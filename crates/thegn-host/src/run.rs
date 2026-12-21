@@ -22,9 +22,7 @@ use termwiz::terminal::buffered::BufferedTerminal;
 use termwiz::terminal::{Terminal, TerminalWaker, new_terminal};
 use tokio::task;
 
-use crate::actions::{
-    CiActionCtx, open_argv_pane, open_command_pane, open_command_tab, open_url_detached,
-};
+use crate::actions::{CiActionCtx, open_argv_pane, open_command_pane, open_command_tab};
 use crate::chrome::{BarBadge, BarItemId, FrameModel, render_tab};
 use crate::compositor::Rect;
 use crate::detail::apply_ci_detail;
@@ -4249,6 +4247,7 @@ struct GitWires<'a> {
     cfg: &'a thegn_core::config::Config,
     op_tx: &'a tokio_mpsc::UnboundedSender<GitOpDone>,
     doc_tx: &'a tokio_mpsc::UnboundedSender<(u64, GitDoc)>,
+    refresh_tx: &'a tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &'a TerminalWaker,
 }
 
@@ -5853,9 +5852,13 @@ fn handle_git_msg(
         GitMsg::OpenPrInBrowser => {
             match sel_branch(panel_ui, model).and_then(|b| b.pr.map(|p| p.url)) {
                 Some(url) => {
-                    model.status = crate::actions::open_status(open_url_detached(&url), || {
-                        "opened PR in the browser".into()
-                    });
+                    crate::actions::spawn_open_url(
+                        url,
+                        String::new(),
+                        "opened PR in the browser".into(),
+                        wires.refresh_tx,
+                        wires.waker,
+                    );
                 }
                 None => model.status = "no PR for this branch".into(),
             }
@@ -22278,6 +22281,7 @@ async fn event_loop<T: Terminal>(
                                                 cfg: keymap.config(),
                                                 op_tx: &gitop_tx,
                                                 doc_tx: &gitdoc_tx,
+                                                refresh_tx: &refresh_tx,
                                                 waker: &waker,
                                             };
                                             let mut ov = GitOverlays {
@@ -25352,6 +25356,7 @@ async fn event_loop<T: Terminal>(
                                 cfg: keymap.config(),
                                 op_tx: &gitop_tx,
                                 doc_tx: &gitdoc_tx,
+                                refresh_tx: &refresh_tx,
                                 waker: &waker,
                             };
                             let mut ov = GitOverlays {
@@ -25441,6 +25446,7 @@ async fn event_loop<T: Terminal>(
                                     cfg: keymap.config(),
                                     op_tx: &gitop_tx,
                                     doc_tx: &gitdoc_tx,
+                                    refresh_tx: &refresh_tx,
                                     waker: &waker,
                                 };
                                 let mut ov = GitOverlays {
@@ -27390,6 +27396,7 @@ async fn event_loop<T: Terminal>(
                         cfg: keymap.config(),
                         op_tx: &gitop_tx,
                         doc_tx: &gitdoc_tx,
+                        refresh_tx: &refresh_tx,
                         waker: &waker,
                     };
                     let mut ov = GitOverlays {
@@ -29391,10 +29398,11 @@ async fn event_loop<T: Terminal>(
                                         }
                                         _ => "",
                                     };
-                                    crate::actions::spawn_open_url(
+                                    crate::actions::spawn_open_url_with_note(
                                         url,
                                         current_config.forward.browser.clone(),
-                                        format!("Opened preview in browser{note}"),
+                                        "Opened preview in browser".into(),
+                                        note.into(),
                                         &refresh_tx,
                                         &waker,
                                     );

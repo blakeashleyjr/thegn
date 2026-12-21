@@ -432,7 +432,7 @@ pub(crate) fn open_url_detached(url: &str) -> Result<(), OpenError> {
 
 /// Open `url` on the blocking pool so process creation (one spawn per opener
 /// candidate, each waiting on the child-exec pipe) never runs on the event
-/// loop, then deliver the [`open_status`] line through the refresh channel as
+/// loop, then deliver the `open_status` line through the refresh channel as
 /// `RefreshKind::PrActionStatus` and pulse the waker. `browser` is the explicit
 /// opener command (`[forward] browser`), or empty for `$BROWSER`/the OS opener.
 /// `ok` is the status shown once a child has actually been spawned.
@@ -443,10 +443,23 @@ pub(crate) fn spawn_open_url(
     refresh_tx: &UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
+    spawn_open_url_with_note(url, browser, ok, String::new(), refresh_tx, waker);
+}
+
+/// Open `url` on the blocking pool and append `note` to either the success or
+/// failure status delivered to the event loop.
+pub(crate) fn spawn_open_url_with_note(
+    url: String,
+    browser: String,
+    ok: String,
+    note: String,
+    refresh_tx: &UnboundedSender<RefreshKind>,
+    waker: &TerminalWaker,
+) {
     let waker = waker.clone();
     spawn_open_url_with(
         url,
-        ok,
+        (ok, note),
         refresh_tx.clone(),
         move |url| open_url_with(url, &browser),
         move || {
@@ -457,21 +470,50 @@ pub(crate) fn spawn_open_url(
     );
 }
 
-/// Testable core of [`spawn_open_url`]: the opener and the wake are seams so a
+/// Testable core of `spawn_open_url`: the opener and the wake are seams so a
 /// test can observe where the open runs and what status is delivered.
 fn spawn_open_url_with(
     url: String,
-    ok: String,
+    ok_and_note: (String, String),
     refresh_tx: UnboundedSender<RefreshKind>,
     open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
     wake: impl FnOnce() + Send + 'static,
 ) {
+    let (ok, note) = ok_and_note;
     drop(tokio::task::spawn_blocking(move || {
-        let status = open_status(open(&url), || ok);
+        let status = format!("{}{note}", open_status(open(&url), || ok));
         match refresh_tx.send(RefreshKind::PrActionStatus(status)) {
             Ok(()) => wake(),
             Err(error) => {
                 tracing::debug!(target: "thegn::actions", %error, "browser open status consumer is gone");
+            }
+        }
+    }));
+}
+
+/// Open a help URL off-loop, copying it only after the opener reports failure.
+pub(crate) fn spawn_help_url(url: String) {
+    spawn_help_url_with(
+        url,
+        |url| open_url_detached(url),
+        |url| crate::clipboard::copy(url).map_err(|error| error.to_string()),
+    );
+}
+
+fn spawn_help_url_with(
+    url: String,
+    open: impl FnOnce(&str) -> Result<(), OpenError> + Send + 'static,
+    copy: impl FnOnce(&str) -> Result<(), String> + Send + 'static,
+) {
+    drop(tokio::task::spawn_blocking(move || {
+        if let Err(error) = open(&url) {
+            tracing::debug!(
+                target: "thegn::help",
+                error = error.label(),
+                "opening help URL failed; copying it instead"
+            );
+            if let Err(error) = copy(&url) {
+                tracing::debug!(target: "thegn::clipboard", %error, "clipboard request rejected");
             }
         }
     }));
@@ -1484,7 +1526,7 @@ fn usage_account_can_record(account: &thegn_core::usage::AccountUsage) -> bool {
 /// Run a full-screen PR-view action off the loop, posting an in-progress status
 /// and pulsing a `RefreshKind::Pr` on completion (which re-hydrates the panel
 /// cache and, if the view is open, re-fetches its diff + conversation). Mirrors
-/// `run.rs`'s `spawn_pr_action`; `OpenUrl` is handled inline (no `gh`).
+/// `run.rs`'s `spawn_pr_action`; `OpenUrl` runs on a blocking worker.
 pub(crate) fn run_pr_view_action(
     session: &Session,
     refresh_tx: &UnboundedSender<RefreshKind>,
@@ -3755,13 +3797,13 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (wake_tx, wake_rx) = tokio::sync::oneshot::channel();
         let opened = Arc::new(AtomicBool::new(false));
-        let woke = Arc::new(AtomicBool::new(false));
         let caller = std::thread::current().id();
-        let (opened_in, woke_in) = (opened.clone(), woke.clone());
+        let opened_in = opened.clone();
         spawn_open_url_with(
             "https://example.com/pr/1".into(),
-            "Opened PR in the browser".into(),
+            ("Opened PR in the browser".into(), String::new()),
             tx.clone(),
             move |url| {
                 assert_eq!(url, "https://example.com/pr/1");
@@ -3771,7 +3813,9 @@ mod tests {
                 opened_in.store(true, Ordering::SeqCst);
                 Ok(())
             },
-            move || woke_in.store(true, Ordering::SeqCst),
+            move || {
+                let _ = wake_tx.send(());
+            },
         );
         assert!(
             !opened.load(Ordering::SeqCst),
@@ -3784,12 +3828,15 @@ mod tests {
             }
             other => panic!("expected a status, got {other:?}"),
         }
-        assert!(woke.load(Ordering::SeqCst));
+        tokio::time::timeout(std::time::Duration::from_secs(10), wake_rx)
+            .await
+            .expect("wake callback did not run")
+            .expect("wake acknowledgment sender was dropped");
 
         // A spawn failure is reported truthfully, never as "Opened".
         spawn_open_url_with(
             "https://example.com/".into(),
-            "Opened".into(),
+            ("Opened".into(), String::new()),
             tx,
             |_| Err(OpenError::Spawn),
             || {},
@@ -3799,6 +3846,75 @@ mod tests {
                 assert_eq!(status, "Could not open link: could not start a browser");
             }
             other => panic!("expected a status, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn help_url_opener_runs_off_loop_and_copies_after_failure() {
+        let caller = std::thread::current().id();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let open_tx = tx.clone();
+        spawn_help_url_with(
+            "https://example.com/help".into(),
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                assert_ne!(std::thread::current().id(), caller);
+                open_tx.send("open").unwrap();
+                Err(OpenError::Spawn)
+            },
+            move |url| {
+                assert_eq!(url, "https://example.com/help");
+                // The test observes the open before this callback, proving
+                // clipboard fallback remains ordered after opener failure.
+                tx.send("copy").unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("opener did not run"),
+            Some("open")
+        );
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("clipboard fallback did not run"),
+            Some("copy")
+        );
+    }
+
+    #[tokio::test]
+    async fn open_url_note_is_kept_on_success_and_failure() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for (result, note, expected) in [
+            (
+                Ok(()),
+                " (server stopped)",
+                "Opened preview (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (server stopped)",
+                "Could not open link: could not start a browser (server stopped)",
+            ),
+            (
+                Err(OpenError::Spawn),
+                " (not answering yet)",
+                "Could not open link: could not start a browser (not answering yet)",
+            ),
+        ] {
+            spawn_open_url_with(
+                "https://example.com/preview".into(),
+                ("Opened preview".into(), note.into()),
+                tx.clone(),
+                move |_| result,
+                || {},
+            );
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+                Ok(Some(RefreshKind::PrActionStatus(status))) => assert_eq!(status, expected),
+                other => panic!("expected preview status, got {other:?}"),
+            }
         }
     }
 
