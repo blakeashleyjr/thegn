@@ -504,7 +504,13 @@ updates a single notification for the candidate and spends nothing, except
 that a duplicate claim exits silently and a cached-context mismatch leaves an
 existing candidate notification unchanged. Candidate identity includes the
 worktree, run, job, head SHA, provider attempt when known, and known provider
-context. Each admitted run spends exactly one attempt of the row's budget
+context. A worktree whose recorded location cannot be read or whose non-local
+descriptor is unrecognised MUST hold the handoff, automatic or human-authorized,
+before any provider resolution, claim or agent dispatch, and MUST NOT be
+treated as local. The fix action MUST be offered only
+by a `pr_queue_needs_human` notification whose message ends with the
+evidence-ready wording, so a hold that embeds a provider-chosen job name never
+offers it. Each admitted run spends exactly one attempt of the row's budget
 (shared with the PR queue's own agent runs) under the row's PR-agent lease, and
 a candidate with the same identity is never dispatched twice. The prompt
 excerpt MUST come from the redacted cache, never a fresh fetch, and the shell
