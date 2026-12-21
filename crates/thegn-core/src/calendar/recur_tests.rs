@@ -1995,6 +1995,114 @@ fn subdaily_byminute_and_bysecond_expand_each_interval() {
 }
 
 #[test]
+fn subdaily_rules_preserve_subsecond_dtstart_precision() {
+    // Rebuilding each candidate with and_hms_opt zeroed the subsecond, which
+    // both dropped the occurrence before a fractional DTSTART and shifted the
+    // whole series. Rules with no finer BY expansion must keep the stepped
+    // timestamp.
+    let start = dt(2026, 8, 1, 9, 0).with_nanosecond(500_000_000).unwrap();
+    let expand = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, start, d(2026, 8, 1), d(2026, 8, 1))
+    };
+    let at = |h: u32, mi: u32, s: u32| {
+        d(2026, 8, 1)
+            .and_hms_opt(h, mi, s)
+            .unwrap()
+            .with_nanosecond(500_000_000)
+            .unwrap()
+    };
+    assert_eq!(
+        expand("FREQ=HOURLY;COUNT=2"),
+        vec![at(9, 0, 0), at(10, 0, 0)]
+    );
+    assert_eq!(
+        expand("FREQ=MINUTELY;COUNT=2"),
+        vec![at(9, 0, 0), at(9, 1, 0)]
+    );
+    assert_eq!(
+        expand("FREQ=SECONDLY;COUNT=2"),
+        vec![at(9, 0, 0), at(9, 0, 1)]
+    );
+}
+
+#[test]
+fn subdaily_leap_second_bysecond_is_refused() {
+    // BYSECOND=60 is accepted by the parser, but Chrono cannot represent a
+    // leap second. Dropping it from the candidate set would make BYSETPOS=2
+    // select from a different set than RFC 5545 names, so refuse the rule.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=MINUTELY;BYSECOND=0,60;BYSETPOS=2").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 9, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Err(ExpansionError::UnsupportedRecurrence)
+    );
+}
+
+#[test]
+fn a_floating_until_stops_subdaily_scan_beyond_the_bound() {
+    // A one-day SECONDLY walk already covers 86,400 steps; charging and
+    // constructing rejected candidates after the midnight bound doubled that
+    // past this small shared budget.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=SECONDLY;UNTIL=20260801T000000").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 100_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 0, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Ok(vec![dt(2026, 8, 1, 0, 0)])
+    );
+}
+
+#[test]
+fn an_extreme_utc_until_projects_without_panicking() {
+    // NaiveDate::MAX in Tokyo is past NaiveDateTime::MAX; naive_local would
+    // panic. The projected bound must clamp and let the normal occurrences
+    // expand.
+    let mut rule = RRule::parse("FREQ=HOURLY;COUNT=2").unwrap();
+    rule.until = Some(NaiveDate::MAX.and_hms_opt(23, 59, 59).unwrap());
+    rule.until_form = UntilForm::Utc;
+    let rec = Recurrence {
+        rules: vec![rule],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_in(
+            &rec,
+            dt(2026, 8, 1, 9, 0),
+            Some(chrono_tz::Asia::Tokyo),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Ok(vec![dt(2026, 8, 1, 9, 0), dt(2026, 8, 1, 10, 0)])
+    );
+}
+
+#[test]
 fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
     let mut rule = RRule::parse("FREQ=SECONDLY;BYDAY=MO").unwrap();
     // Duplicate entries are retained by the model and each is scanned for

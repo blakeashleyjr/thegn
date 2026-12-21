@@ -329,7 +329,8 @@ dates and `EXDATE` removes matching occurrences. YEARLY rules support year-wide
 `BYDAY`, month-wide `BYMONTHDAY`, and `BYYEARDAY`/`BYWEEKNO` selectors combined
 with month and day limits. HOURLY and MINUTELY rules expand each interval by
 `BYMINUTE` and `BYSECOND` as RFC 5545 describes, so `FREQ=HOURLY;BYMINUTE=0,30`
-repeats every half hour.
+repeats every half hour. A leap second (`BYSECOND=60`) cannot be represented in a
+sub-daily rule and is refused rather than silently dropped.
 
 ## Writing a plugin
 

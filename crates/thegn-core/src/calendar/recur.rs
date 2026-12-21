@@ -12,7 +12,10 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Timelike, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Days, Months, NaiveDate, NaiveDateTime, Offset, TimeZone, Timelike, Utc,
+    Weekday,
+};
 
 use super::{EventTime, ExpansionBudget, ExpansionError, ExpansionLimit};
 
@@ -675,7 +678,19 @@ pub(crate) fn until_bound(r: &RRule, zone: Option<chrono_tz::Tz>) -> Option<Naiv
         UntilForm::Date => u.date().and_hms_opt(23, 59, 59).unwrap_or(u),
         UntilForm::Floating => u,
         UntilForm::Utc => match zone {
-            Some(z) => u.and_utc().with_timezone(&z).naive_local(),
+            Some(z) => {
+                // `DateTime::naive_local` panics when the offset carries the
+                // UTC instant outside NaiveDateTime's representable range
+                // (e.g. NaiveDate::MAX in Asia/Tokyo). Clamp to the edge: a
+                // bound above MAX admits every candidate, one below MIN none.
+                let offset = z.offset_from_utc_datetime(&u).fix();
+                u.checked_add_offset(offset)
+                    .unwrap_or(if offset.local_minus_utc() >= 0 {
+                        NaiveDateTime::MAX
+                    } else {
+                        NaiveDateTime::MIN
+                    })
+            }
             None => u,
         },
     })
@@ -1122,6 +1137,11 @@ fn expand_subdaily(
     zone: Option<chrono_tz::Tz>,
     gap: super::GapPolicy,
 ) -> Result<Vec<NaiveDateTime>, ExpansionError> {
+    // A leap second cannot be represented by `NaiveDateTime`, so dropping 60
+    // from the candidate set would silently change BYSETPOS selection.
+    if r.by_second.contains(&60) {
+        return Err(ExpansionError::UnsupportedRecurrence);
+    }
     let unit: i64 = match r.freq {
         Freq::Secondly => 1,
         Freq::Minutely => 60,
@@ -1153,8 +1173,15 @@ fn expand_subdaily(
     // Resolved instants can move backwards around a DST gap for sub-hour
     // intervals, so a candidate past a UTC UNTIL does not prove every later one
     // is. Scan until the nominal wall time is safely beyond the projected bound.
-    let safe_end =
-        until_bound(r, zone).and_then(|bound| bound.checked_add_signed(chrono::Duration::days(1)));
+    let bound = until_bound(r, zone);
+    let safe_end = bound.and_then(|bound| bound.checked_add_signed(chrono::Duration::days(1)));
+    // A floating/date bound is an exact local wall time, so no interval whose
+    // earliest candidate is beyond it can contribute. UTC bounds keep the
+    // slack above and compare per candidate for DST gaps/folds.
+    let exact_end = match r.until_form {
+        UntilForm::Date | UntilForm::Floating => bound,
+        UntilForm::Utc => None,
+    };
 
     let mut out = Vec::new();
     let mut emitted: u32 = 0;
@@ -1172,6 +1199,30 @@ fn expand_subdaily(
         if cur.date() > window.to || safe_end.is_some_and(|end| cur > end) {
             break;
         }
+        let earliest = if minutes.is_some() || seconds.is_some() {
+            let minute = minutes
+                .as_deref()
+                .and_then(|values| values.iter().copied().min())
+                .unwrap_or_else(|| cur.minute());
+            let second = seconds
+                .as_deref()
+                .and_then(|values| values.iter().copied().min())
+                .unwrap_or_else(|| cur.second());
+            cur.date()
+                .and_hms_opt(cur.hour(), minute, second)
+                .map(|t| {
+                    if minute == cur.minute() && second == cur.second() {
+                        cur
+                    } else {
+                        t
+                    }
+                })
+        } else {
+            Some(cur)
+        };
+        if exact_end.zip(earliest).is_some_and(|(end, first)| first > end) {
+            break;
+        }
         set.clear();
         let keep = day_matches(r, cur.date())
             && (r.by_month.is_empty() || r.by_month.contains(&cur.month()))
@@ -1187,6 +1238,13 @@ fn expand_subdaily(
                     // attacker-sized.
                     budget.candidate()?;
                     if let Some(t) = cur.date().and_hms_opt(cur.hour(), *mi, *s) {
+                        // Keep the stepped timestamp (including any fractional
+                        // second) when the expanded fields still match it.
+                        let t = if *mi == cur.minute() && *s == cur.second() {
+                            cur
+                        } else {
+                            t
+                        };
                         set.push(t);
                     }
                 }

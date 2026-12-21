@@ -338,6 +338,9 @@ secondly, minutely or hourly interval, BYMINUTE (hourly) and BYSECOND (hourly
 and minutely) MUST expand the interval into one candidate per listed value,
 defaulting to the start's own minute or second, while coarser parts limit; a
 set-position selection then chooses from that expanded candidate set.
+`BYSECOND=60` names a leap second, which cannot be represented: a sub-daily rule
+listing 60 MUST return an unsupported-recurrence refusal rather than dropping
+that candidate from the set.
 
 YEARLY rules SHALL support BYDAY across the whole year when BYMONTH is absent,
 and BYMONTHDAY across every month when BYMONTH is absent. BYYEARDAY SHALL
@@ -393,6 +396,12 @@ no more than one with an end.
 
 - **WHEN** an hourly rule limited to some hours selects set position 2
 - **THEN** no occurrence is produced, because each hour holds one candidate
+
+#### Scenario: A sub-daily leap-second BYSECOND
+
+- **WHEN** a minutely rule lists `BYSECOND=0,60` and selects set position 2
+- **THEN** expansion returns an unsupported-recurrence refusal instead of
+  selecting from a set with the leap second omitted
 
 #### Scenario: Additional dates without a rule
 
