@@ -12,7 +12,7 @@
 //! incomplete registration) never gets a print, so it never touches the cache
 //! and behaves exactly as before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -42,10 +42,47 @@ const CAP: usize = 8;
 const MAX_DIFF_ROWS: usize = 2_000;
 const MAX_STATUS_ROWS: usize = 2_000;
 
-fn cache() -> &'static Mutex<HashMap<PathBuf, (PanelKey, GitReads)>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<PathBuf, (PanelKey, GitReads)>>> =
-        std::sync::OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<PathBuf, (PanelKey, GitReads)>,
+    lru: VecDeque<PathBuf>,
+}
+
+impl CacheState {
+    fn get(&mut self, path: &Path, key: PanelKey) -> Option<GitReads> {
+        let result = self
+            .entries
+            .get(path)
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, reads)| reads.clone());
+        if result.is_some() {
+            self.touch(path);
+        }
+        result
+    }
+
+    fn put(&mut self, path: &Path, key: PanelKey, mut reads: GitReads) {
+        reads.diff_entries.truncate(MAX_DIFF_ROWS);
+        reads.status.truncate(MAX_STATUS_ROWS);
+        if self.entries.len() >= CAP
+            && !self.entries.contains_key(path)
+            && let Some(oldest) = self.lru.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.entries.insert(path.to_path_buf(), (key, reads));
+        self.touch(path);
+    }
+
+    fn touch(&mut self, path: &Path) {
+        self.lru.retain(|entry| entry != path);
+        self.lru.push_back(path.to_path_buf());
+    }
+}
+
+fn cache() -> &'static Mutex<CacheState> {
+    static CACHE: std::sync::OnceLock<Mutex<CacheState>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CacheState::default()))
 }
 
 /// The stored reads for `path` iff they were taken at exactly `key`.
@@ -53,44 +90,46 @@ pub(crate) fn get(path: &Path, key: PanelKey) -> Option<GitReads> {
     cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .filter(|(k, _)| *k == key)
-        .map(|(_, r)| r.clone())
+        .get(path, key)
 }
 
 /// Store `reads`, taken at `key` (read BEFORE the reads ran).
-pub(crate) fn put(path: &Path, key: PanelKey, mut reads: GitReads) {
-    reads.diff_entries.truncate(MAX_DIFF_ROWS);
-    reads.status.truncate(MAX_STATUS_ROWS);
-    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
-    if c.len() >= CAP
-        && !c.contains_key(path)
-        && let Some(oldest) = c.keys().next().cloned()
-    {
-        c.remove(&oldest);
-    }
-    c.insert(path.to_path_buf(), (key, reads));
+pub(crate) fn put(path: &Path, key: PanelKey, reads: GitReads) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .put(path, key, reads);
 }
 
 /// Drop snapshots for worktrees no longer present in the registry.
 pub(crate) fn retain_registered_worktrees(keep: &HashSet<String>) {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .entries
         .retain(|path, _| keep.contains(path.to_string_lossy().as_ref()));
+    let registered: HashSet<_> = cache.entries.keys().cloned().collect();
+    cache.lru.retain(|path| registered.contains(path));
 }
 
 /// Evict a snapshot at the worktree's close transition.
 pub(crate) fn remove_worktree(path: &Path) {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path);
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.entries.remove(path);
+    cache.lru.retain(|entry| entry != path);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn isolated_cache() -> std::sync::MutexGuard<'static, ()> {
+        static TEST_LOCK: Mutex<()> = Mutex::new(());
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.entries.clear();
+        cache.lru.clear();
+        guard
+    }
 
     fn reads(n: usize) -> GitReads {
         GitReads {
@@ -101,6 +140,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_is_returned_only_for_the_exact_print() {
+        let _guard = isolated_cache();
         let p = Path::new("/tmp/tg-panel-git-cache/a");
         let print = (WatchPrint::for_test(1, 1), 7);
         assert!(get(p, print).is_none());
@@ -125,6 +165,7 @@ mod tests {
 
     #[test]
     fn the_cache_is_bounded() {
+        let _guard = isolated_cache();
         for i in 0..(CAP + 3) {
             put(
                 Path::new(&format!("/tmp/tg-panel-git-cache/bound{i}")),
@@ -132,12 +173,44 @@ mod tests {
                 reads(i),
             );
         }
-        let n = cache().lock().unwrap().len();
+        let n = cache().lock().unwrap().entries.len();
         assert!(n <= CAP, "{n} entries");
     }
 
     #[test]
+    fn cache_evicts_the_least_recently_used_snapshot() {
+        let mut cache = CacheState::default();
+        let key = (WatchPrint::for_test(9, 9), 0);
+        let paths: Vec<_> = (0..CAP)
+            .map(|index| PathBuf::from(format!("/tmp/tg-panel-git-cache/lru{index}")))
+            .collect();
+        for (index, path) in paths.iter().enumerate() {
+            cache.put(path, key, reads(index));
+        }
+        let hash_selected = cache
+            .entries
+            .keys()
+            .next()
+            .cloned()
+            .unwrap();
+        assert!(cache.get(&hash_selected, key).is_some());
+        let oldest = cache.lru.front().cloned().unwrap();
+        let newest = PathBuf::from("/tmp/tg-panel-git-cache/lru-new");
+        cache.put(&newest, key, reads(CAP));
+
+        assert!(
+            cache.get(&hash_selected, key).is_some(),
+            "promoted entry was evicted"
+        );
+        assert!(
+            cache.get(&oldest, key).is_none(),
+            "least-recently used entry survived"
+        );
+    }
+
+    #[test]
     fn registry_cleanup_evicts_closed_worktree_snapshots() {
+        let _guard = isolated_cache();
         let kept = Path::new("/tmp/tg-panel-git-cache/registered");
         let closed = Path::new("/tmp/tg-panel-git-cache/closed");
         let key = (WatchPrint::for_test(1, 1), 0);

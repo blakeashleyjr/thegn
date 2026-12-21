@@ -110,6 +110,10 @@ daemon lists it as exited.
 
 `session snapshot`, `session attach`, and `session wait` accept the id either positionally or with `--session`.
 
+Control API clients can attach as observers with read scope. Observer streams
+are read-only: input, paste and resize are refused, while interactive attach
+continues to require write scope.
+
 Session output replaces terminal control and invisible formatting characters
 in ids, programs, worktree paths, and fork sources with U+FFFD. `--json` escapes
 those characters as `\uXXXX`, preserving parsed values and the layout of clean
@@ -142,8 +146,10 @@ Over the control API the same daemon also answers `GET /v1/worktrees` — the
 worktrees registered with thegn (path, branch, repo root, location) — so a
 thin client can list what it may open before calling `/v1/worktrees/open`.
 
-`thegn attach` with no argument lists sessions to pick from. It is
-local-only — it speaks the unix socket and never dials the TCP listener.
+`thegn attach` with no argument lists sessions to pick from. It normally uses
+the local unix socket. When both `THEGN_CONTROL_ADDR` and
+`THEGN_CONTROL_TOKEN` are set, it uses that scoped bearer-authenticated TCP
+endpoint instead.
 
 `session wait` is the one built for scripting: it exits 0 on match, 2 on
 timeout, and 1 if there is no daemon, so a shell script can drive a long
@@ -213,8 +219,12 @@ credential environment are never loaded into the source process. The git
 worktree directory, branch, and git objects stay where they are.
 
 The persisted worktree registration, every matching current group and tab,
-sidebar collapse/pin keys, and the dispatch ledger (including notes) are
-imported. Active dispatch rows (queued, spawning, running, waiting for a
+the sidebar collapse and pin marks, and the dispatch ledger (including notes)
+are imported. The sidebar marks live in each profile's `client-prefs.json`:
+they are merged into the target's file once the target rows are confirmed (the
+source's copies are removed after its rows are), and are left where they are,
+with a warning in the audit, when the target profile has a running instance,
+because that instance would rewrite its file over the merge. Active dispatch rows (queued, spawning, running, waiting for a
 human, or PR open) arrive as `abandoned` with a `migrated while <status>: not
 resumed` note. Every row's artifact and chunk paths are dropped, so work is
 neither resumed nor re-dispatched under the target profile. Current layout groups/tabs are moved;
@@ -360,8 +370,10 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   have no issue, and an issue that already has an active dispatch row is
   refused before the session is opened.
 - Without `--wait`, the command prints the session id (and
-  `dispatch <row> tracked`) and returns; `--json` prints `{session, row, env}`,
-  where `env` is the env this run pinned, or `null`.
+  `dispatch <row> tracked`) and returns. `--json` includes `session`, `row`,
+  `dispatch_run` and `env`; `dispatch_run` identifies the issue, session, row
+  and run generation when tracking is enabled, and `env` is the env this run
+  pinned, or `null`.
 - With `--wait`, it attaches as an observer and keeps the last 256 KiB of
   output until the session exits. It then prints the tail with escape
   sequences and carriage returns removed: the last 200 non-blank lines. The
@@ -369,14 +381,27 @@ thegn agent run --agent codex --worktree ~/wt/fix-login \
   when `--timeout <secs>` (default 3600) elapses first. On a timeout the
   session is **left running**; the message names it so you can
   `session wait` on it again or `session close` it. `--json` prints
-  `{session, row, env, status, exit_code, output_tail, duration_ms}`, where
-  `status` is `exited` or `timeout`. With `--track`, the observed exit closes
+  `session`, `row`, `dispatch_run`, `env`, `status`, `exit_code`,
+  `output_tail` and `duration_ms`; `dispatch_run` identifies the issue,
+  session, row and run generation when tracking is enabled, and `status` is
+  `exited` or `timeout`. With `--track`, the observed exit closes
   the row too — `dispatch <row> done` after exit 0, `dispatch <row> failed`
   otherwise; a timeout leaves the row running with the session. The close is
   fenced on the run that opened it, so a republished session or a supervisor
   verdict is never overwritten; if a newer verdict owns the row, the output
   says so, and `--json` adds a `row_close` object (`status`, plus a `note`
   whenever the row was not closed).
+- If the bounded tail contains a failed Codex command event with the complete
+  bubblewrap capability bootstrap diagnostic, `--wait` prints a warning that
+  task completion is unverified even when the harness exits 0. `--json` adds
+  `sandbox_warning`; successful commands, partial `bwrap` mentions, quoted
+  agent prose and unrelated command failures do not trigger it. The observed
+  process exit code remains unchanged.
+- If an SSH pane refused to start (for example, the remote host has no
+  usable dtach), the agent never ran, so the run counts as failed even when
+  the transport reported exit 0: `exit_code` is 125, the command exits 1, a
+  tracked row closes `failed`, and `--json` adds `"error": "pane_refused"`
+  with the refusal text in `message`.
 
 ### Reading a run you did not wait for
 
@@ -385,12 +410,15 @@ dispatch row. Two commands finish the job later:
 
 - `thegn dispatch wait --row <row>` **blocks** until the run exits.
 - `thegn agent result --row <row>` (or `--session <id>`) **reports now**: it
-  never waits. It prints the ANSI-stripped output tail, then
+  retries a missing daemon roster entry briefly, then reports without
+  waiting. It prints the ANSI-stripped output tail, then
   `[agent result: session <id> <status> <code>]`. `status` is `running`,
-  `exited` (with its exit code) or `unknown` (the daemon does not list the
-  session). `--json` prints
-  `{row, session, status, exit_code, output_tail, tail_note}`; `output_tail`
-  is `null` with a `tail_note` when no output could be read.
+  `exited` (with its exit code) or `unknown` (neither the daemon nor an exact
+  tracked terminal run has sufficient evidence). `--json` prints
+  `{row, session, status, exit_code, output_tail, tail_note}` and, when a
+  matching dispatch exists, `dispatch_evidence` with its issue, session and
+  run generation; `output_tail` is `null` with a `tail_note` when no output
+  could be read.
   Exit codes: 0 when the agent exited 0, 1 for another exit code, 3 while it
   is still running, 2 when the session is unknown or no daemon answers
   (retryable). `--row` and `--session` are mutually exclusive; give one.
@@ -417,6 +445,11 @@ dropped frames visible as a `lagged` frame with a count; without it, legacy
 consumers retain silent skip behavior. JSON output is NDJSON, one canonical
 frame per line.
 
+`thegn events layout <session>` subscribes to the scoped semantic model and
+revision-ordered layout deltas over WebSocket. Focus stays with each client and
+is not broadcast. The route is reserved ahead of daemon model projection and
+layout mutation, so it can currently return `unimplemented`.
+
 This feed is ephemeral and has no replay or journal. Bootstrap by listing the
 resources you need, subscribing to the applicable observer kinds, and listing
 again after a `sessions` change, an opted-in `lagged` frame, or a reconnect.
@@ -440,11 +473,41 @@ machine (or another window) can attach.
    The code is printed **once**; only its hash is stored.
 3. The client redeems the URL for a token.
 
-`thegn pair list` shows every pairing and its state; `thegn pair revoke
+`thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
+an ordinary token) and its state; `--json` also reports the device policy and
+the peer a device token is bound to. `thegn pair revoke
 <id>` revokes one, closes WebSocket event and attach streams with a policy
 close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
+
+A phone sees only sessions and overview worktrees in its allowlist; pid, cwd,
+recording paths and fork lineage are hidden.
+
+A device token works only from the Iroh endpoint it is bound to, so a copied
+token is refused from any other connection.
+
+> **Read scope is not harmless.** A `read` pairing, including the default link
+> `thegn serve` prints, includes the live contents of every terminal: screen,
+> scrollback and output, secrets typed or echoed there included. Treat a pairing
+> link like a screen-share, mint `read` only for people you would let watch, and
+> use `thegn pair revoke` if one leaks.
+
+An attach is either interactive or an observer. An interactive attach needs a
+**write**-scoped token: it can type into the session and resize it. An
+observer attach needs only **read**. It receives the same `hello`, snapshot and
+deltas, but it never resizes the PTY or keeps a detached session's lease open,
+and any input or resize it sends is refused with a `no_scope` error frame while
+the view carries on. A client that reconnects with the same client id replaces
+its earlier subscription; when the earlier connection closes afterwards, it
+detaches only its own subscription, so the reconnected view keeps streaming.
+Client ids are scoped to the token that chose them, so one pairing cannot
+replace or detach another client's attach by guessing its id, and each pairing
+(and each session) is limited to a bounded number of attaches.
+
+Over the attach connection, `input` is raw keystrokes. A client that pastes
+clipboard text should send it as a `paste` message, which the daemon brackets
+and sanitises for the session's current mode; see the control API spec.
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
@@ -502,20 +565,23 @@ body limit and receive HTTP 413 when they exceed it.
 after the last client detaches. The default is `0`, which means **never
 reap** — a detached session lives until you close its pane, kill it, or
 the machine restarts. That is what makes "come back tomorrow" work. A
-non-zero value reaps on expiry instead.
+non-zero value reaps on expiry instead for a local pane daemon. `thegn serve`
+always keeps detached sessions indefinitely, regardless of this setting.
 
 `[daemon] stream_gap_window_secs` (default 600) ends a pane after sustained
 attach-stream sequence gaps that keep forcing reconnects and fresh snapshots.
 Set it to `0` to keep retrying indefinitely; retries still use increasing
 backoff delays.
 
-`[daemon] idle_exit_secs` (default 30 minutes) exits the daemon once it
-holds no sessions at all. An admitted session resets the idle window even if
-it exits before the next check. Idle exit checks admission under the same
-registration locks used by opens: an open that wins keeps the daemon running;
-if idle exit closes admission first, the open gets "daemon is shutting down".
-A daemon started by `thegn serve` ignores it — it keeps its listener up for
-clients that have not attached yet.
+`[daemon] idle_exit_secs` (default 30 minutes) exits the local pane daemon once
+it holds no sessions at all and has no armed automation schedule or headless
+producer. An admitted session resets the idle window even if it exits before
+the next check. Idle exit checks admission under the same registration locks
+used by opens: an open that wins keeps the daemon running; if idle exit closes
+admission first, the open gets "daemon is shutting down". A daemon started by
+`thegn serve` never idle-exits and does not expire relay session leases. It
+continues provider reaping, measurement scans, and reminder evaluation without
+a UI attached.
 
 ## Turning it off
 

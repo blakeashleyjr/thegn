@@ -2636,9 +2636,44 @@ pub(crate) fn git_text_local(
     worktree: &std::path::Path,
     args: &[&str],
 ) -> std::result::Result<String, thegn_core::git_run::GitTextError> {
+    let mut guarded = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    guarded.extend_from_slice(args);
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let cached_diff = command == "diff"
+            && args
+                .iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+                .any(|arg| *arg == "--cached");
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = guarded
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(guarded.len());
+            guarded.insert(end, policy);
+        }
+    }
     thegn_core::git_run::git_run(
         worktree,
-        args,
+        &guarded,
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &NO_CANCEL,
     )
@@ -2674,6 +2709,17 @@ pub(crate) type ReapPlan = (
     HashMap<i64, thegn_core::issue::DispatchRunRef>,
     HashMap<i64, ReapRowEvidence>,
 );
+
+/// A waiting-human row created by the daemon reaper can be reconciled once
+/// the recorded worker session is confirmed absent. Other parked rows may be
+/// waiting on a human decision and must remain untouched.
+fn is_daemon_parked_row(row: &AgentDispatch) -> bool {
+    row.status == AgentDispatchStatus::WaitingHuman
+        && row
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("reaped (daemon): "))
+}
 
 /// A [`ReapPlan`] plus whether the row limit truncated it.
 type LimitedReapPlan = (
@@ -2713,23 +2759,38 @@ fn reap_plan_limited(
     live_ids: Option<&[String]>,
     limit: usize,
 ) -> Result<LimitedReapPlan> {
-    let (rows, truncated) = db.reap_dispatches_with_status(
-        &[AgentDispatchStatus::Spawning, AgentDispatchStatus::Running],
+    let (snapshots, truncated) = db.reap_dispatch_snapshots_with_status(
+        &[
+            AgentDispatchStatus::Spawning,
+            AgentDispatchStatus::Running,
+            AgentDispatchStatus::WaitingHuman,
+        ],
         limit,
     )?;
-    let run_refs = db
-        .running_dispatch_run_refs()?
+    let snapshots: Vec<_> = snapshots
         .into_iter()
-        .filter(|run| {
-            rows.iter().any(|row| {
-                row.id == run.id
-                    && row.status == AgentDispatchStatus::Running
-                    && row.session_id.as_deref().unwrap_or("") == run.session_id
-            })
+        .filter(|(row, _, _)| {
+            matches!(
+                row.status,
+                AgentDispatchStatus::Spawning | AgentDispatchStatus::Running
+            ) || is_daemon_parked_row(row)
         })
-        .map(|run| (run.id, run))
         .collect();
-    let evidence = reap_row_evidence(db, &rows);
+    let rows: Vec<_> = snapshots.iter().map(|(row, _, _)| row.clone()).collect();
+    // A spawning row's run identity is not settled yet: an exit stamp it
+    // carries belongs to an earlier run, so it gets no fence and is never
+    // auto-reaped (THE-242).
+    let run_refs: HashMap<i64, thegn_core::issue::DispatchRunRef> = snapshots
+        .iter()
+        .filter(|(row, _, _)| row.status != AgentDispatchStatus::Spawning)
+        .map(|(_, run, _)| (run.id, run.clone()))
+        .collect();
+    let mut evidence = reap_row_evidence(db, &rows);
+    for (row, _, note_id) in &snapshots {
+        if let Some(note_id) = note_id {
+            evidence.entry(row.id).or_default().park_note_id = Some(*note_id);
+        }
+    }
     Ok((
         reap_plan_rows(&rows, live_ids, &evidence),
         run_refs,
@@ -2746,6 +2807,9 @@ fn reap_plan_limited(
 pub(crate) struct ReapRowEvidence {
     pub(crate) attestation: Option<thegn_core::StoredGateAttestation>,
     pub(crate) done_fence: Option<thegn_core::db::DoneFence>,
+    /// Latest dispatch note id for a daemon-owned parked row, captured with
+    /// its status and run identity by the candidate query.
+    pub(crate) park_note_id: Option<i64>,
     /// The done-gate evidence could not be read. A row whose evidence is
     /// unreadable is never auto-closed.
     pub(crate) unreadable: bool,
@@ -2853,6 +2917,21 @@ pub(crate) fn reap_plan_rows(
 ) -> Vec<pipeline_reap::Reap> {
     let mut bindings = HashMap::new();
     let mut plan = pipeline_reap::plan(rows, |r| {
+        if is_daemon_parked_row(r) {
+            return pipeline_reap::ReapFacts {
+                worker: pipeline_reap::WorkerLiveness::Unknown,
+                artifact_exists: false,
+                artifact_tracked: false,
+                artifact_probe_unknown: false,
+                artifact_snapshot_moved: false,
+                artifact_ok: false,
+                report_present: false,
+                report_verdict: pipeline_report::Verdict::None,
+                report_gate_valid: false,
+                worktree_unknown: false,
+                trusted_gate_ok: false,
+            };
+        }
         let mut verify_row = r.clone();
         if let Some(fence) = evidence.get(&r.id).and_then(|e| e.done_fence.as_ref()) {
             verify_row.stage.clone_from(&fence.stage);
@@ -2873,7 +2952,15 @@ pub(crate) fn reap_plan_rows(
             .is_some_and(|s| live_ids.is_some_and(|ids| ids.iter().any(|id| id == s)))
         {
             pipeline_reap::WorkerLiveness::Live
-        } else if r.exit_code.is_some() || r.exited_at_ms.is_some() {
+        } else if r.exit_code.is_some()
+            || r.exited_at_ms.is_some()
+            || (r.status == AgentDispatchStatus::WaitingHuman
+                && r.stage.is_none()
+                && r.session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty())
+                && live_ids.is_some())
+        {
             pipeline_reap::WorkerLiveness::Exited
         } else {
             pipeline_reap::WorkerLiveness::Unknown
@@ -2894,6 +2981,36 @@ pub(crate) fn reap_plan_rows(
         };
         reap_facts(&facts, worker, trusted_gate_ok)
     });
+    for (reap, row) in plan.iter_mut().zip(rows) {
+        if !is_daemon_parked_row(row) {
+            continue;
+        }
+        reap.verdict = match live_ids {
+            None => pipeline_reap::ReapVerdict::Unknown {
+                why: "daemon liveness is unavailable; retry `thegn dispatch reap` when the daemon is reachable",
+            },
+            Some(ids)
+                if row.session_id.as_deref().is_some_and(|session| {
+                    !session.is_empty() && ids.iter().any(|id| id == session)
+                }) =>
+            {
+                pipeline_reap::ReapVerdict::Live
+            }
+            Some(_)
+                if row
+                    .session_id
+                    .as_deref()
+                    .is_some_and(|session| !session.is_empty()) =>
+            {
+                pipeline_reap::ReapVerdict::MarkFailed {
+                    why: "daemon-parked worker session no longer exists; close the interrupted run",
+                }
+            }
+            Some(_) => pipeline_reap::ReapVerdict::Unknown {
+                why: "daemon-parked row has no recorded session id; reconcile it by hand",
+            },
+        };
+    }
     // THE-3400: `CloseDone` is applied without the `set-status done` door, so
     // the kind and report-binding refusals that door enforces apply here too.
     for (reap, row) in plan.iter_mut().zip(rows) {
@@ -2990,7 +3107,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     apply_reap_plan(&db, &plan, &run_refs, &evidence)
 }
 
-fn apply_reap_plan(
+pub(crate) fn apply_reap_plan(
     db: &Db,
     plan: &[pipeline_reap::Reap],
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
@@ -3038,12 +3155,23 @@ fn apply_reap_plan(
                     );
                     continue;
                 };
-                if db.compare_and_set_dispatch_status_run(
-                    run,
-                    r.observed_status,
-                    AgentDispatchStatus::Failed,
-                    Some(&format!("reaped: {why}")),
-                )? {
+                let note = format!("reaped: {why}");
+                let applied = match evidence.get(&r.id).and_then(|row| row.park_note_id) {
+                    Some(park_note_id) => db.compare_and_set_dispatch_status_run_note_fenced(
+                        run,
+                        r.observed_status,
+                        AgentDispatchStatus::Failed,
+                        park_note_id,
+                        Some(&note),
+                    )?,
+                    None => db.compare_and_set_dispatch_status_run(
+                        run,
+                        r.observed_status,
+                        AgentDispatchStatus::Failed,
+                        Some(&note),
+                    )?,
+                };
+                if applied {
                     outln!("dispatch {} → failed", r.id);
                 } else {
                     outln!(
@@ -3064,7 +3192,14 @@ async fn live_session_ids(cfg: &Config) -> Option<Vec<String>> {
     const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     query_live_sessions(
         QUERY_TIMEOUT,
-        || crate::cmd::session::connect(cfg),
+        || async {
+            let client = crate::cmd::session::connect(cfg).await?;
+            crate::daemon::client::verify_local_daemon_for_roster(
+                client,
+                &crate::daemon::scope_aliases(),
+            )
+            .await
+        },
         |client| async move {
             let sessions = client.sessions().await?;
             Ok(sessions
@@ -6234,6 +6369,131 @@ mod tests {
             &plan[0].verdict,
             pipeline_reap::ReapVerdict::MarkFailed { .. }
         ));
+    }
+
+    #[test]
+    fn daemon_parked_row_is_failed_only_when_its_session_is_confirmed_gone() {
+        let mut parked = row_in(std::path::Path::new("/unused"), None);
+        parked.status = AgentDispatchStatus::WaitingHuman;
+        parked.note = Some("reaped (daemon): worker vanished; parked for a supervisor".into());
+        parked.session_id = Some("parked-session".into());
+
+        let gone = reap_plan_rows(std::slice::from_ref(&parked), Some(&[]), &HashMap::new());
+        assert!(matches!(
+            &gone[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { why }
+                if why.contains("session no longer exists")
+        ));
+
+        let live_ids = vec![String::from("parked-session")];
+        let live = reap_plan_rows(
+            std::slice::from_ref(&parked),
+            Some(&live_ids),
+            &HashMap::new(),
+        );
+        assert_eq!(live[0].verdict, pipeline_reap::ReapVerdict::Live);
+
+        let unavailable = reap_plan_rows(std::slice::from_ref(&parked), None, &HashMap::new());
+        assert!(matches!(
+            &unavailable[0].verdict,
+            pipeline_reap::ReapVerdict::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn reap_apply_closes_a_gone_daemon_parked_row_with_a_reason() {
+        let (_dir, db) = db("reap-daemon-parked");
+        let id = put(
+            &db,
+            NewDispatch {
+                session_id: Some("gone-session"),
+                ..NewDispatch::new("linear:THE-3688", "/unused", "worker")
+            },
+        )
+        .unwrap()
+        .id;
+        db.update_dispatch_status_with_note(
+            id,
+            AgentDispatchStatus::WaitingHuman,
+            "reaped (daemon): worker exited without a handoff; parked for a supervisor",
+        )
+        .unwrap();
+
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        let row = db.get_dispatch(id).unwrap().unwrap();
+        assert_eq!(row.status, AgentDispatchStatus::Failed);
+        let notes = db.dispatch_notes(id, None, 0).unwrap();
+        assert!(
+            notes
+                .last()
+                .is_some_and(|note| { note.text.contains("session no longer exists") })
+        );
+    }
+
+    #[test]
+    fn reap_does_not_apply_an_old_verdict_to_a_reparked_replacement_run() {
+        let (_dir, db) = db("reap-replacement-park-fence");
+        let row = put(
+            &db,
+            NewDispatch {
+                session_id: Some("old-session"),
+                ..NewDispatch::new("linear:THE-3688", "/unused", "worker")
+            },
+        )
+        .unwrap();
+        db.update_dispatch_status_with_note(
+            row.id,
+            AgentDispatchStatus::WaitingHuman,
+            "reaped (daemon): old worker exited; parked for a supervisor",
+        )
+        .unwrap();
+        let old_run = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        let (plan, run_refs, evidence) = reap_plan(&db, Some(&[])).unwrap();
+        assert!(matches!(
+            &plan[0].verdict,
+            pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+
+        assert!(
+            db.compare_and_set_dispatch_status(
+                row.id,
+                AgentDispatchStatus::WaitingHuman,
+                AgentDispatchStatus::Spawning,
+                None,
+            )
+            .unwrap()
+        );
+        assert!(
+            db.compare_and_set_dispatch_retry_run(
+                row.id,
+                AgentDispatchStatus::Spawning,
+                "replacement-session",
+                "handoff.md",
+            )
+            .unwrap()
+        );
+        db.update_dispatch_status_with_note(
+            row.id,
+            AgentDispatchStatus::WaitingHuman,
+            "operator explicitly parked the replacement run",
+        )
+        .unwrap();
+        let replacement = db.dispatch_run_ref(row.id).unwrap().unwrap();
+        assert_ne!(old_run.run_gen, replacement.run_gen);
+
+        apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+        let after = db.get_dispatch(row.id).unwrap().unwrap();
+        assert_eq!(after.status, AgentDispatchStatus::WaitingHuman);
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert_eq!(
+            notes.last().unwrap().text,
+            "operator explicitly parked the replacement run"
+        );
     }
 
     #[test]

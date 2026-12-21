@@ -1,5 +1,202 @@
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "deterministic bwrap and Git fixture processes, test only"
+)]
+fn local_bwrap_pipeline_handoff_is_host_visible_and_worktree_scoped() {
+    let Some(bwrap) = thegn_core::util::which_path("bwrap") else {
+        assert!(!thegn_core::testenv::require_or_skip(
+            "bwrap on PATH",
+            false
+        ));
+        return;
+    };
+    let probe = std::process::Command::new(&bwrap)
+        .args([
+            "--unshare-user",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--",
+            "true",
+        ])
+        .output()
+        .expect("probe bwrap user namespaces");
+    if !probe.status.success() {
+        assert!(!thegn_core::testenv::require_or_skip(
+            "working bwrap user namespaces",
+            false
+        ));
+        return;
+    }
+    // The profile directory (`target/debug`) holds the CLI. Cargo places the
+    // test executable in `deps/` or, with a separate build dir, deeper under
+    // `build/<pkg>/<hash>/out/`, so walk up instead of assuming a depth.
+    let cli = std::env::current_exe()
+        .ok()
+        .and_then(|test_exe| {
+            test_exe
+                .ancestors()
+                .skip(1)
+                .map(|dir| dir.join("thegn"))
+                .find(|candidate| candidate.is_file())
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .or_else(|| thegn_core::util::which_path("thegn"))
+        .expect("built thegn CLI beside test artifacts or on PATH");
+    let cli = std::fs::canonicalize(cli).expect("canonical thegn CLI");
+    let state = crate::testenv::IsolatedState::new();
+    let first = tempfile::tempdir().expect("first worktree");
+    let second = tempfile::tempdir().expect("second worktree");
+    let agent_home = tempfile::tempdir().expect("agent home");
+    // Stage workers commit, so readiness holds a main checkout whose git
+    // object store stays read-only; both fixtures are linked worktrees of
+    // one repository, as pipeline lanes are.
+    let repo = tempfile::tempdir().expect("main checkout");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        assert!(
+            thegn_core::util::git_cmd(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .status()
+                .expect("run git fixture command")
+                .success(),
+            "git {args:?}"
+        );
+    };
+    git(repo.path(), &["init", "-q", "-b", "main"]);
+    git(
+        repo.path(),
+        &[
+            "-c",
+            "user.name=Thegn Test",
+            "-c",
+            "user.email=thegn-test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "base",
+        ],
+    );
+    // Nested branch names: commit-only git refuses a top-level branch and
+    // keeps its object store read-only.
+    for (dir, branch) in [(first.path(), "lane/first"), (second.path(), "lane/second")] {
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                &dir.to_string_lossy(),
+            ],
+        );
+    }
+    let state_home = state.state_home();
+    let shared_db = state_home.join("thegn/thegn.db");
+    std::fs::create_dir_all(shared_db.parent().expect("database parent"))
+        .expect("database directory");
+    // A real state database: the launch reads this worktree's isolation
+    // setting from it before the sandbox starts.
+    drop(thegn_core::db::Db::open_at(&shared_db).expect("database fixture"));
+    let cli_destination = first.path().join(".thegn-test-cli");
+    std::fs::copy(&cli, &cli_destination).expect("copy CLI into test worktree");
+    let first_handoff =
+        crate::cmd::issue::issue_handoff_dir_at(first.path(), "THE-3117", &state_home)
+            .expect("first handoff path");
+    let other_handoff =
+        crate::cmd::issue::issue_handoff_dir_at(second.path(), "THE-3117", &state_home)
+            .expect("other handoff path");
+    std::fs::create_dir_all(&other_handoff).expect("host-provisioned other handoff");
+    let cli = thegn_core::util::sh_quote(&cli_destination.to_string_lossy());
+    let agent_home = thegn_core::util::sh_quote(&agent_home.path().to_string_lossy());
+    let other_note =
+        thegn_core::util::sh_quote(&other_handoff.join("must-not-exist").to_string_lossy());
+    let db_marker = thegn_core::util::sh_quote(&shared_db.to_string_lossy());
+    let script = format!(
+        "export HOME={agent_home}; unset XDG_STATE_HOME; reported=$({cli} issue handoff THE-3117) || exit; printf 'CLI_PATH=%s\\n' \"$reported\"; printf 'pipeline note' > \"$reported/pipeline-note.md\"; printf 'NOTE='; cat \"$reported/pipeline-note.md\"; if printf 'wrong' > {other_note} 2>/dev/null; then echo OTHER_WRITABLE; fi; if printf 'wrong' > {db_marker} 2>/dev/null; then echo DB_WRITABLE; fi"
+    );
+    let mut cfg = Config::default();
+    cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
+    cfg.sandbox.default_backend = thegn_core::config::SandboxBackend::Bwrap;
+    cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+    cfg.sandbox.file_access = thegn_core::config::FileAccess::Worktree;
+    cfg.sandbox.inject_devshell = false;
+    cfg.sandbox.auto_caches = false;
+    cfg.sandbox.mounts.push(format!(
+        "{}:{}:ro",
+        shared_db.display(),
+        shared_db.display()
+    ));
+    cfg.pipeline
+        .stages
+        .push(thegn_core::config_pipeline::PipelineStage {
+            name: "worker".into(),
+            agent: "shell".into(),
+            ..Default::default()
+        });
+    let launch = crate::agent::launch_spec_full(
+        &cfg,
+        &first.path().to_string_lossy(),
+        None,
+        "shell",
+        false,
+        LaunchExtras {
+            cmd_override: Some(&script),
+            stage: Some("worker"),
+            handoff_issue: Some("THE-3117"),
+            suppress_agent_record: true,
+            ..LaunchExtras::default()
+        },
+    )
+    .expect("resolve staged local bwrap launch");
+    let db_before = std::fs::read(&shared_db).expect("shared database");
+    let output = std::process::Command::new(&launch.argv[0])
+        .args(&launch.argv[1..])
+        .envs(launch.env.clone())
+        .output()
+        .expect("start staged bwrap process");
+    assert!(
+        output.status.success(),
+        "staged bwrap launch failed after the independent probe: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("CLI_PATH={}", first_handoff.display())),
+        "{stdout}"
+    );
+    assert!(stdout.contains("NOTE=pipeline note"), "{stdout}");
+    assert_eq!(
+        std::fs::read_to_string(first_handoff.join("pipeline-note.md")).expect("host note"),
+        "pipeline note"
+    );
+    assert!(!stdout.contains("OTHER_WRITABLE"));
+    assert!(!stdout.contains("DB_WRITABLE"));
+    assert!(!other_handoff.join("must-not-exist").exists());
+    assert_eq!(
+        std::fs::read(&shared_db).expect("shared database"),
+        db_before,
+        "the sandboxed agent must not change the shared database"
+    );
+}
+
 #[test]
 fn mount_drift_refusal_is_terminal_for_auto_backend_fallback() {
     let drift = anyhow::Error::new(thegn_core::sandbox::Refusal {
@@ -338,6 +535,7 @@ fn automatic_prewarm_keeps_remote_native_specs() {
         argv: vec!["ssh".into()],
         cwd: None,
         env: Vec::new(),
+        secret_env_file: None,
         backend: "host".into(),
         warnings: Vec::new(),
         degraded: false,
@@ -495,6 +693,26 @@ fn compose_policy_miss_halts_before_auto_chain_host_entry() {
 /// Put a fake `ssh` first on PATH. It appends its full argument list (one line per call) to the returned log file and answers
 /// with the runtime-present sentinel. The tests inspect the log to prove only probes reached it.
 #[cfg(unix)]
+/// The recorded ssh calls, one per call, with each base64-wrapped remote
+/// script (see `thegn_core::remote::ssh_remote_command`) decoded.
+fn recorded_ssh_scripts(log: &Path) -> Vec<String> {
+    use base64::Engine as _;
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let Some((_, rest)) = line.split_once("decoded=$(printf %s ") else {
+                return line.to_owned();
+            };
+            let payload = rest.split_once(' ').map_or(rest, |(payload, _)| payload);
+            let script = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH command");
+            String::from_utf8(script).expect("SSH command is UTF-8")
+        })
+        .collect()
+}
+
 fn fake_ssh_recorder(scratch: &Path) -> (String, std::path::PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
     let bin = scratch.join("bin");
@@ -567,13 +785,14 @@ fn remote_compose_refusal_runs_only_runtime_probes_on_the_remote() {
         format!("{error:#}").contains("Compose cannot enforce"),
         "the refusal must come from the Compose policy gate: {error:#}"
     );
-    let calls = std::fs::read_to_string(&log).unwrap();
+    let scripts = recorded_ssh_scripts(&log);
+    let calls = scripts.join("\n");
     assert!(
-        calls.lines().count() > 0,
+        !scripts.is_empty(),
         "the runtime probe must have used the fake ssh"
     );
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.iter().all(|script| script.contains("command -v")),
         "only runtime probes may reach the remote, got: {calls}"
     );
     assert!(!calls.contains("thegn-worktrees"));
@@ -608,13 +827,14 @@ fn remote_compose_refusal_never_creates_or_execs_a_container() {
         "{}",
         halt.reason
     );
-    let calls = std::fs::read_to_string(&log).unwrap();
+    let scripts = recorded_ssh_scripts(&log);
+    let calls = scripts.join("\n");
     assert!(
-        calls.lines().count() > 0,
+        !scripts.is_empty(),
         "the runtime probe must have used the fake ssh"
     );
     assert!(
-        calls.lines().all(|line| line.contains("command -v")),
+        scripts.iter().all(|script| script.contains("command -v")),
         "only runtime probes may reach the remote, got: {calls}"
     );
     for effect in [
@@ -669,14 +889,18 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     cfg.sandbox.backend_chain = vec!["podman-rootless".into(), "bwrap".into()];
     cfg.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
     let loc = GitLoc::from_db("/wt/memo", None);
-    let first = prepare_sandbox_env(
+    // THE-3109-S3: the failure memo is reused only under a readable recheck
+    // epoch, so this resolution needs a DB.
+    let db = Db::open().unwrap();
+    let first = prepare_sandbox_env_with_selection(
         &cfg,
         Path::new("/repo"),
         "/wt/memo",
         &loc,
         None,
         false,
-        None,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        Some(&db),
     )
     .expect("bwrap fake succeeds after podman ensure fails");
     assert_eq!(first.backend_label, "bwrap");
@@ -684,14 +908,15 @@ fn prepare_sandbox_env_reuses_failed_podman_probe_and_keeps_warnings() {
     let podman_runs = std::fs::read_to_string(&counter).unwrap().lines().count();
     assert!(podman_runs > 0, "the first resolution must attempt podman");
 
-    let second = prepare_sandbox_env(
+    let second = prepare_sandbox_env_with_selection(
         &cfg,
         Path::new("/repo"),
         "/wt/memo",
         &loc,
         None,
         false,
-        None,
+        &thegn_core::sandbox_pin::EnvSelection::none(),
+        Some(&db),
     )
     .expect("memoized podman failure still falls through to bwrap");
     assert_eq!(second.backend_label, "bwrap");
@@ -1032,6 +1257,7 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
             argv: vec!["fake-shell".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1051,6 +1277,7 @@ fn automatic_prewarm_rejects_host_specs_but_keeps_contained_specs() {
             argv: vec!["fake-bwrap".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "bwrap".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1095,6 +1322,7 @@ fn automatic_prewarm_rejects_host_reintroduced_by_remembered_agent_relaunch() {
                         argv: vec!["fake-contained-shell".into()],
                         cwd: None,
                         env: Vec::new(),
+                        secret_env_file: None,
                         backend: "bwrap".into(),
                         warnings: Vec::new(),
                         degraded: false,
@@ -2189,6 +2417,7 @@ fn compose_spec_propagates_volume_refusal_without_host_fallback() {
     let cfg = Config::default();
     let loc = GitLoc::from_db("/wt/x", None);
     let outcome = SandboxOutcome {
+        compose_container_id: None,
         spec: Some(sandbox_with_invalid_volume()),
         backend_label: "podman".into(),
         warnings: Vec::new(),
@@ -2761,6 +2990,7 @@ fn compose_spec_host_fallback_is_login_shell() {
     let cfg = cfg_with(&[("claude", "claude --foo")], &[]);
     let loc = GitLoc::from_db("/wt/x", None);
     let host = SandboxOutcome {
+        compose_container_id: None,
         spec: None,
         backend_label: "host".into(),
         warnings: vec!["sandbox auto selected host".into()],
@@ -2896,6 +3126,7 @@ fn invalidated_devcontainer_exec_refuses_before_invoking_a_host_shell() {
         let cfg = Config::default();
         let loc = GitLoc::from_db(&worktree, None);
         let outcome = SandboxOutcome {
+            compose_container_id: None,
             spec: None,
             backend_label: "devcontainer".into(),
             warnings: Vec::new(),
@@ -3138,6 +3369,7 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
     let cfg = Config::default();
     let loc = GitLoc::from_db("/wt/x", None);
     let sb = SandboxOutcome {
+        compose_container_id: None,
         spec: None, // host fallback → `$SHELL -lc <cmd>`
         backend_label: "host".into(),
         warnings: vec![],
@@ -3166,6 +3398,226 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
     assert!(
         joined.contains("bash --norc --noprofile"),
         "clean-shell argv must carry the rc-free chain, got: {joined}"
+    );
+}
+
+#[test]
+fn host_shell_pane_ignores_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let mut sb = outcome_for(None, false, None);
+    sb.shell = "/bin/zsh; touch /tmp/thegn-shell-injection".into();
+    let spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "shell",
+        &loc,
+        &sb,
+        LaunchExtras::default(),
+    )
+    .expect("host shell composes");
+    let joined = spec.argv.join(" ");
+    assert!(
+        !joined.contains("touch"),
+        "host shell must ignore the sandbox override: {joined}"
+    );
+    assert!(
+        joined.contains(&shell_inner(false)),
+        "host shell uses the host login shell: {joined}"
+    );
+}
+
+#[test]
+fn host_process_launches_ignore_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let job_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::WinJobObject,
+        placement: thegn_core::placement::Placement::Local,
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let ssh_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::Ssh(
+            thegn_core::placement::SshPlacement::plain(
+                "example-host".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+        ),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for (spec, is_remote) in [(job_spec, false), (ssh_spec, true)] {
+        let mut sb = outcome_for(Some(spec), is_remote, None);
+        sb.shell = "x&whoami&rem".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("host-process launch composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            !joined.contains("whoami"),
+            "host-process launch must ignore the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn contained_placements_honor_a_quoted_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let k8s_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::K8s(thegn_core::placement::K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "pod".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        }),
+        worktree: PathBuf::from("/wt/x"),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for mut sb in [
+        outcome_for(Some(provider_spec_with_transport()), true, None),
+        outcome_for(Some(k8s_spec), true, None),
+    ] {
+        sb.shell = "/bin/bash".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("contained placement composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            joined.contains("exec /bin/bash -l"),
+            "contained placement must honor the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn shell_inner_override_quotes_one_program_token() {
+    assert_eq!(shell_inner_override("/bin/zsh"), "exec /bin/zsh -l");
+    assert_eq!(
+        shell_inner_override("/bin/zsh; touch /tmp/x"),
+        "exec '/bin/zsh; touch /tmp/x' -l"
+    );
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: re-run the umask-sensitive test as a bounded child under umask 0"
+)]
+fn run_with_permissive_umask(test_name: &str, child_env: &str, body: impl FnOnce()) {
+    if std::env::var_os(child_env).is_some() {
+        body();
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let executable = std::env::current_exe().expect("test executable path");
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1");
+    // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: this changes only the child process's file-creation mask.
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("run permissive-umask child");
+    assert!(
+        output.status.success(),
+        "status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_home_dirs_are_created_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::provider_home_dirs_are_created_owner_only",
+        "THEGN_PROVIDER_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("fresh-codex-home");
+            ensure_credential_home_dirs(&[(
+                "CODEX_HOME".into(),
+                dir.to_string_lossy().into_owned(),
+            )]);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_creates_a_bundle_credential_home_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::launch_creates_a_bundle_credential_home_owner_only",
+        "THEGN_BUNDLE_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            use thegn_core::config::{Bundle, SandboxBackend};
+            use thegn_core::store::WorkspaceStore;
+
+            with_temp_state("bundle-cred-home-mode", || {
+                let root = tempfile::tempdir().unwrap();
+                let worktree = root.path().join("wt");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let home = root.path().join("bundle-home");
+                let wt = worktree.to_string_lossy().into_owned();
+                let mut cfg = Config::default();
+                cfg.sandbox.enabled = false;
+                cfg.sandbox.backend = SandboxBackend::None;
+                cfg.sandbox.inject_devshell = false;
+                let bundle = Bundle {
+                    home: home.to_string_lossy().into_owned(),
+                    ..Bundle::default()
+                };
+                cfg.bundle.insert("home-mode".into(), bundle);
+                let db = Db::open().unwrap();
+                db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+                    .unwrap();
+                thegn_core::bundle::set_active(
+                    &db,
+                    thegn_core::bundle::Bind::Worktree,
+                    &wt,
+                    None,
+                    "home-mode",
+                )
+                .unwrap();
+                drop(db);
+                launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
+                    .expect("host launch with bundle home");
+                let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
+            });
+        },
     );
 }
 
@@ -3567,6 +4019,7 @@ fn inject_devshell_host_prepends_path_and_merges_vars() {
         argv: vec!["sh".into()],
         cwd: None,
         env: vec![("KEEP_ME".to_string(), "user-set".to_string())],
+        secret_env_file: None,
         backend: "host".into(),
         warnings: vec![],
         degraded: false,
@@ -3738,6 +4191,106 @@ fn reserved_credential_home_is_carved_at_the_entrys_own_path() {
             "/home/u/.thegn/codex-pipeline".to_string()
         )],
         "only the provider home is carved, path-preserving"
+    );
+}
+
+#[test]
+fn remote_agent_pane_does_not_receive_a_host_provider_home() {
+    let host_home = "/home/u/.thegn/codex-pipeline";
+    let mut cfg = cfg_with(&[("codex", "codex")], &[]);
+    cfg.agents[0]
+        .env
+        .insert("CODEX_HOME".into(), host_home.into());
+    cfg.agents[0].env.insert("RUST_LOG".into(), "debug".into());
+    let effective = thegn_core::agent_task::effective_agent_with(&cfg, "codex", None, &[], false)
+        .expect("configured agent resolves");
+    let agent_env = expand_agent_provider_home_env(effective.expanded_env());
+    let mut remote_sandbox = provider_spec_with_transport();
+    remote_sandbox
+        .env_overrides
+        .insert("CODEX_HOME".into(), host_home.into());
+    reserve_sandbox_overrides(&mut remote_sandbox.env_overrides, Some(&effective.env));
+    apply_agent_provider_home_exports(&mut remote_sandbox, &agent_env);
+
+    assert!(!remote_sandbox.env_overrides.contains_key("CODEX_HOME"));
+    assert!(
+        remote_sandbox
+            .mounts
+            .iter()
+            .all(|mount| mount.dest != host_home)
+    );
+    let remote = outcome_for(Some(remote_sandbox), true, None);
+    let remote_spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &GitLoc::from_db("/wt/x", None),
+        &remote,
+        LaunchExtras::default(),
+    )
+    .expect("remote pane composes");
+    let remote_argv = remote_spec.argv.join(" ");
+    assert!(
+        !remote_argv.contains(host_home),
+        "remote argv: {remote_argv}"
+    );
+    assert!(!remote_spec.env.iter().any(|(key, _)| key == "CODEX_HOME"));
+    assert!(
+        remote_spec
+            .env
+            .contains(&("RUST_LOG".into(), "debug".into()))
+    );
+
+    let mut local_sandbox = provider_spec_without_transport();
+    local_sandbox.placement = thegn_core::placement::Placement::Local;
+    local_sandbox
+        .env_overrides
+        .insert("CODEX_HOME".into(), host_home.into());
+    reserve_sandbox_overrides(&mut local_sandbox.env_overrides, Some(&effective.env));
+    apply_agent_provider_home_exports(&mut local_sandbox, &agent_env);
+    assert_eq!(
+        local_sandbox
+            .env_overrides
+            .get("CODEX_HOME")
+            .map(String::as_str),
+        Some(host_home)
+    );
+    let local_mounts = provider_home_mounts_from_env(&agent_env);
+    for (host, dest) in local_mounts {
+        local_sandbox.mounts.push(thegn_core::sandbox::Mount {
+            host,
+            dest,
+            ro: false,
+            cache: false,
+        });
+    }
+    let local = outcome_for(Some(local_sandbox), false, None);
+    let local_spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "codex",
+        &GitLoc::from_db("/wt/x", None),
+        &local,
+        LaunchExtras::default(),
+    )
+    .expect("local pane composes");
+    assert!(
+        local_spec
+            .env
+            .contains(&("CODEX_HOME".into(), host_home.into()))
+    );
+    assert!(
+        local_spec
+            .env
+            .contains(&("RUST_LOG".into(), "debug".into()))
+    );
+    assert!(
+        local
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.mounts.iter().any(|mount| mount.dest == host_home))
     );
 }
 
@@ -4569,6 +5122,7 @@ fn auto_provision_sandbox_refuses_an_unreadable_provider_location() {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     auto_provision: true,
                     ..Default::default()
                 },
@@ -4851,6 +5405,69 @@ fn record_provider_worktree() -> (tempfile::TempDir, String) {
 }
 
 #[test]
+fn recorded_provider_launch_keeps_bundle_values_and_drops_host_provider_home() {
+    use thegn_core::config::{Bundle, Config};
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    let mut bundle = Bundle::default();
+    bundle
+        .env
+        .insert("API_BASE".into(), "https://proxy.internal".into());
+    bundle
+        .env
+        .insert("CODEX_HOME".into(), "/home/example/.codex".into());
+    let mut cfg = Config::default();
+    cfg.bundle.insert("remote-agent".into(), bundle);
+    thegn_core::bundle::set_active(
+        &db,
+        thegn_core::bundle::Bind::Worktree,
+        &wt,
+        None,
+        "remote-agent",
+    )
+    .unwrap();
+    let loc = provider_pane_loc_in(&db, &wt, "agent launch").expect("recorded remote location");
+    assert!(loc.is_remote());
+
+    let resolved = compose_launch_bundle(&cfg, Some(&db), &loc, &wt, Path::new(&wt), "codex");
+    let mut remote_spec = provider_spec_without_transport();
+    resolved.merge_into_spec(&mut remote_spec);
+    remote_spec.placement =
+        thegn_core::placement::Placement::Provider(thegn_core::placement::ProviderPlacement {
+            provider: "sprites".into(),
+            id: "dev".into(),
+            interactive_prefix: vec!["sprite".into(), "exec".into()],
+            control_prefix: vec!["sprite".into(), "exec".into()],
+            up_command: Vec::new(),
+            down_command: Vec::new(),
+        });
+    assert_eq!(
+        remote_spec
+            .env_overrides
+            .get("API_BASE")
+            .map(String::as_str),
+        Some("https://proxy.internal")
+    );
+    assert!(!remote_spec.env_overrides.contains_key("CODEX_HOME"));
+    let outcome = outcome_for(Some(remote_spec), true, None);
+    let launch = compose_spec(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        &loc,
+        &outcome,
+        LaunchExtras::default(),
+    )
+    .expect("recorded remote bundle composes into a provider command");
+    let remote_command = launch.argv.join(" ");
+    assert!(remote_command.contains("API_BASE"), "{remote_command}");
+    assert!(!remote_command.contains("CODEX_HOME"), "{remote_command}");
+}
+
+#[test]
 fn native_exec_without_a_provider_env_is_unavailable_like_the_full_resolution() {
     use thegn_core::config::PlacementMode;
 
@@ -4909,6 +5526,83 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn provision_check_opens_the_state_database_once() {
+    use thegn_core::config::PlacementMode;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provision_check(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "provision check's initial resolution must read location, repo root, selection and profile over one handle"
+    );
+}
+
+#[test]
+fn clear_native_exec_cooldown_opens_the_state_database_once() {
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "cloud").unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    provider: "cooldown-clear-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    native_exec_report("cooldown-clear-test", false);
+    assert!(!native_exec_healthy("cooldown-clear-test"));
+
+    let before = thegn_core::db_open_stats::total_opens();
+    clear_native_exec_cooldown(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "clearing the cooldown must resolve the location, repo root, selection and profile over one handle"
+    );
+    assert!(
+        native_exec_healthy("cooldown-clear-test"),
+        "clearing the cooldown must report the selected provider healthy"
+    );
+}
+
+#[test]
+fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
+    let _env = crate::testenv::EnvVarGuard::set(&[
+        ("CODEX_HOME", "/home/example/.codex"),
+        ("ANTHROPIC_API_KEY", "secret-value"),
+    ]);
+    let sandbox = thegn_core::config::SandboxConfig {
+        env_passthrough: vec!["CODEX_HOME".into(), "ANTHROPIC_API_KEY".into()],
+        ..Default::default()
+    };
+    let env = remote_provider_exec_env(sandbox.passthrough_env_remote());
+
+    assert!(!env.iter().any(|(key, _)| key == "CODEX_HOME"));
+    assert_eq!(
+        env.as_slice(),
+        &[("ANTHROPIC_API_KEY".to_string(), "secret-value".to_string())]
+    );
+}
+
+#[test]
 fn provider_pane_loc_in_matches_provider_pane_loc() {
     use thegn_core::store::WorkspaceStore;
 
@@ -4945,6 +5639,20 @@ fn provider_proxy_refusal_names_an_unreadable_location() {
     assert!(
         refusal.contains("unrecognised worktree location"),
         "{refusal}"
+    );
+}
+
+#[test]
+fn provider_proxy_refusal_reuses_the_location_handle() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provider_proxy_refusal(&wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "the location error and selection reads must share one handle"
     );
 }
 
@@ -5122,6 +5830,43 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
 }
 
 #[test]
+fn degraded_provider_fallback_uses_the_local_worktree_cwd() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "ghost").unwrap();
+    drop(db);
+    let cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let spec = launch_spec_full(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        true,
+        LaunchExtras {
+            suppress_agent_record: true,
+            ..Default::default()
+        },
+    )
+    .expect("a dropped provider selection degrades to a local shell");
+    assert!(!spec.remote);
+    assert_eq!(spec.cwd, Some(PathBuf::from(&wt)));
+}
+
+#[test]
 fn spawn_failure_message_names_the_missing_program() {
     let missing = std::io::Error::from(std::io::ErrorKind::NotFound);
     let text = spawn_failure_message(
@@ -5154,6 +5899,7 @@ fn outcome_for(
     location: Option<String>,
 ) -> SandboxOutcome {
     SandboxOutcome {
+        compose_container_id: None,
         spec,
         backend_label: "none".into(),
         warnings: Vec::new(),
@@ -5303,6 +6049,62 @@ fn provider_codex_command_sandbox_override_is_placement_scoped() {
     assert!(!claude.provider_sandbox);
 }
 
+#[test]
+fn remote_split_composition_applies_target_overrides_and_unique_identity() {
+    use thegn_core::config::Config;
+
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let provider = outcome_for(Some(provider_spec_with_transport()), true, None);
+    let env = vec![("SPLIT_TEST".to_string(), "target value".to_string())];
+    let compose = |identity, command| {
+        compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &provider,
+            LaunchExtras {
+                cmd_override: command,
+                interactive_session_identity: Some(identity),
+                working_directory: Some("/remote/worktree/subdir"),
+                env: &env,
+                ..Default::default()
+            },
+        )
+        .expect("remote split command composes")
+    };
+
+    let first = compose("thegn-split-first", Some("exec bash"));
+    let second = compose("thegn-split-second", Some("exec bash"));
+    let bare = compose("thegn-split-bare", None);
+    let first_argv = first.argv.join(" ");
+    let second_argv = second.argv.join(" ");
+    let bare_argv = bare.argv.join(" ");
+
+    assert!(first.remote);
+    assert!(first_argv.contains("thegn-split-first"), "{first_argv}");
+    assert!(
+        first_argv.contains("/remote/worktree/subdir"),
+        "{first_argv}"
+    );
+    assert!(
+        first_argv.contains("SPLIT_TEST=target value"),
+        "{first_argv}"
+    );
+    assert_ne!(
+        first_argv, second_argv,
+        "split identities must not share dtach"
+    );
+    assert!(bare.remote);
+    assert!(bare_argv.contains("thegn-split-bare"), "{bare_argv}");
+    assert_ne!(
+        bare_argv, first_argv,
+        "bare split must keep shell resolution distinct"
+    );
+}
+
 /// THE-2044: no settled outcome that claims a remote/provider env may compose
 /// a host argv, and a provider spec with no transport is refused.
 #[test]
@@ -5379,6 +6181,7 @@ fn unset_sprites_asks_once_and_withholds_headless() {
     use thegn_core::model_credential_consent::Launch;
 
     let mut pc = EnvProviderConfig {
+        api_version: None,
         provider: "sprites".into(),
         ..Default::default()
     };

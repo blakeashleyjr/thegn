@@ -852,6 +852,7 @@ fn write_message(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .parser_reset_pending;
+    let mut payload_skipped = false;
     let result = if reset_pending {
         match write(PARSER_RESET) {
             Ok(()) => {
@@ -859,7 +860,12 @@ fn write_message(
                 q.parser_reset_pending = false;
                 let fatal = matches!(q.status, WriterStatus::Fatal(_));
                 drop(q);
-                if fatal { Ok(()) } else { write(bytes) }
+                if fatal {
+                    payload_skipped = true;
+                    Ok(())
+                } else {
+                    write(bytes)
+                }
             }
             Err(error) => Err(error),
         }
@@ -868,12 +874,12 @@ fn write_message(
     };
     let write_finished = Instant::now();
     let finished = started.map(|_| write_finished);
-    let errored = result.is_err();
+    let errored = result.is_err() || payload_skipped;
     let mut released_oob = false;
     let mut released_clipboard = false;
     let mut replay = VecDeque::new();
     let successful_frame_seq = match &msg {
-        Msg::Frame(_, _, seq) if result.is_ok() => Some(*seq),
+        Msg::Frame(_, _, seq) if result.is_ok() && !payload_skipped => Some(*seq),
         _ => None,
     };
     {
@@ -888,7 +894,11 @@ fn write_message(
             released_oob = matches!(&msg, Msg::Oob(..));
             released_clipboard = matches!(&msg, Msg::Clipboard(..));
             if let Msg::Clipboard(_, id) = &msg {
-                let outcome = result.is_err().then_some(ClipboardOutcome::Uncertain);
+                let outcome = if payload_skipped {
+                    Some(ClipboardOutcome::NotWritten)
+                } else {
+                    result.is_err().then_some(ClipboardOutcome::Uncertain)
+                };
                 note_clipboard(&mut q, *id, outcome);
             }
             release_message_capacity(&mut q, &msg);
@@ -932,6 +942,20 @@ fn write_message(
     inner.done_cv.notify_all();
     let mut replay_errored = false;
     while let Some(replay_msg) = replay.pop_front() {
+        let stale_clipboard = {
+            let mut q = inner.q.lock().unwrap_or_else(|e| e.into_inner());
+            match &replay_msg {
+                Msg::Clipboard(_, id) if *id < q.clipboard_committed => {
+                    release_message_capacity(&mut q, &replay_msg);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if stale_clipboard {
+            released_clipboard = true;
+            continue;
+        }
         let (fatal, abandoned_oob, abandoned_clipboard) = {
             let mut q = inner.q.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(q.status, WriterStatus::Fatal(_)) {
@@ -1685,6 +1709,54 @@ mod tests {
     }
 
     #[test]
+    fn stale_deferred_clipboard_is_not_replayed_after_a_newer_copy_commits() {
+        let writer = test_writer();
+        assert!(writer.try_submit_host_clipboard(vec![b'A']).is_ok());
+        let older = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
+        let mut sink = Vec::new();
+        assert!(
+            write_message(&writer.inner, older, |bytes| {
+                sink.push(bytes.to_vec());
+                Err(std::io::ErrorKind::Interrupted.into())
+            })
+            .0
+        );
+
+        assert!(writer.try_submit_host_clipboard(vec![b'B']).is_ok());
+        let newer = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
+        assert!(
+            !write_message(&writer.inner, newer, |bytes| {
+                sink.push(bytes.to_vec());
+                Ok(())
+            })
+            .0
+        );
+        assert!(writer.submit_frame(vec![b'F'], None));
+        let frame = pop_message(&mut writer.inner.q.lock().unwrap()).unwrap();
+        assert!(
+            !write_message(&writer.inner, frame, |bytes| {
+                sink.push(bytes.to_vec());
+                Ok(())
+            })
+            .0
+        );
+
+        assert_eq!(
+            sink.iter().filter(|bytes| bytes.as_slice() == b"A").count(),
+            1
+        );
+        let q = writer.inner.q.lock().unwrap();
+        assert!(q.deferred.is_empty());
+        assert_eq!(q.clipboard_queued, 0);
+        assert_eq!(q.clipboard_bytes, 0);
+        drop(q);
+        assert_eq!(
+            writer.take_clipboard_outcome(),
+            Some(ClipboardOutcome::Committed)
+        );
+    }
+
+    #[test]
     fn deferred_clipboard_abandoned_on_worker_exit_reports_uncertain() {
         let writer = test_writer();
         writer
@@ -2216,8 +2288,55 @@ mod tests {
         assert!(submit.join().unwrap());
         assert!(matches!(writer.take_status(), WriterStatus::Fatal(_)));
         release_tx.send(()).unwrap();
+        let inner = Arc::clone(&writer.inner);
         drop(writer);
         assert_eq!(*log.lock().unwrap(), vec![PARSER_RESET.to_vec()]);
+        assert_eq!(inner.q.lock().unwrap().successful_frames, 0);
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = Arc::new(FrameWriter::spawn_with(
+            true,
+            true,
+            |_| {},
+            move |bytes| {
+                if bytes == PARSER_RESET {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                }
+                Ok(())
+            },
+        ));
+        writer.inner.q.lock().unwrap().parser_reset_pending = true;
+        let submitting = Arc::clone(&writer);
+        let submit = std::thread::spawn(move || submitting.try_submit_host_clipboard(vec![b'C']));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(submit.join().unwrap().is_ok());
+        assert!(matches!(writer.take_status(), WriterStatus::Fatal(_)));
+        release_tx.send(()).unwrap();
+        {
+            // The worker keeps running until the writer drops; wait for the
+            // in-flight clipboard message to settle instead.
+            let mut q = writer.inner.q.lock().unwrap();
+            let deadline = Instant::now() + TEST_LIVENESS_WATCHDOG;
+            while q.clipboard_outcome.is_none() {
+                let now = Instant::now();
+                assert!(now < deadline, "writer did not finish parser reset cleanup");
+                let (next, _) = writer
+                    .inner
+                    .done_cv
+                    .wait_timeout(q, deadline.saturating_duration_since(now))
+                    .unwrap();
+                q = next;
+            }
+        }
+        assert_eq!(
+            writer.take_clipboard_outcome(),
+            Some(ClipboardOutcome::NotWritten)
+        );
+        drop(writer);
     }
 
     #[test]

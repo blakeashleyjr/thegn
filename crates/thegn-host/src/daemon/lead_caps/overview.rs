@@ -154,10 +154,25 @@ fn gather(
     }
 
     let roster = section(&mut errors, "roster", || {
-        Ok(db
-            .list_dispatches()?
+        const ACTIVE: [thegn_core::issue::AgentDispatchStatus; 5] = [
+            thegn_core::issue::AgentDispatchStatus::Queued,
+            thegn_core::issue::AgentDispatchStatus::Spawning,
+            thegn_core::issue::AgentDispatchStatus::Running,
+            thegn_core::issue::AgentDispatchStatus::WaitingHuman,
+            thegn_core::issue::AgentDispatchStatus::PrOpen,
+        ];
+        let (dispatches, truncated) = db.list_roster_dispatches_newest_first(
+            &ACTIVE,
+            thegn_core::db::Db::ROSTER_ACTIVE_LIMIT,
+        )?;
+        if truncated {
+            anyhow::bail!(
+                "active dispatch roster exceeds the safety limit of {} rows",
+                thegn_core::db::Db::ROSTER_ACTIVE_LIMIT
+            );
+        }
+        Ok(dispatches
             .into_iter()
-            .filter(|d| d.status.is_active())
             .map(|d| RosterInput {
                 stage: d.stage.clone(),
                 view: RosterView {
@@ -180,18 +195,23 @@ fn gather(
             branch: r.branch.clone(),
             status: r.status.clone(),
             detail: r.error_detail.clone(),
+            headless_hold_code: None,
             updated_at: r.updated_at,
         })
         .collect();
     let pr_queue = pr_rows
         .into_iter()
-        .map(|r| QueueView {
-            id: r.key,
-            worktree: r.worktree,
-            branch: r.branch,
-            status: r.status,
-            detail: r.detail,
-            updated_at: 0,
+        .map(|r| {
+            let headless_hold_code = r.headless_hold_code();
+            QueueView {
+                id: r.key,
+                worktree: r.worktree,
+                branch: r.branch,
+                status: r.status,
+                detail: r.detail,
+                headless_hold_code,
+                updated_at: 0,
+            }
         })
         .collect();
 
@@ -314,6 +334,52 @@ mod tests {
         assert_eq!(reply.notifications.unread, 1);
         assert_eq!(reply.roster["code"].len(), 1);
         assert!(reply.partial.iter().any(|p| p.starts_with("activity:")));
+    }
+
+    #[test]
+    fn overview_serializes_the_trusted_pr_headless_hold_code() {
+        let db = Db::open_memory().expect("db");
+        db.enqueue_bound_pr(
+            "/repo",
+            7,
+            Some("/repo/wt1"),
+            "feat",
+            "main",
+            "github",
+            "https://github.com/acme/repo/pull/7",
+        )
+        .expect("PR row");
+        let key = db.list_pr_queue().unwrap().remove(0).key;
+        // Only a blocked row projects a typed headless hold code.
+        db.update_pr_status(&key, "blocked_ci", Some("ci"), None, None)
+            .expect("blocked PR row");
+        db.record_pr_agent_refusal(
+            &key,
+            None,
+            Some("head-7"),
+            &thegn_core::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                kind: thegn_core::agent_task::TaskKind::PrCiFailure,
+            },
+        )
+        .expect("typed refusal");
+        let facts = SessionFacts::new();
+        let cfg = thegn_core::config::CalendarConfig::default();
+        let inputs = gather(
+            &db,
+            &facts,
+            &cfg,
+            1_700_000_000,
+            1_700_000_000_000,
+            50,
+            86_400,
+        );
+        let reply = overview::assemble(inputs, &OverviewRequest::default(), 1_700_000_000);
+        let value = serde_json::to_value(reply).expect("serialized overview");
+
+        assert_eq!(
+            value["pr_queue"][0]["headless_hold_code"],
+            "unsupported_headless_platform"
+        );
     }
 
     #[test]

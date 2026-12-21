@@ -52,6 +52,12 @@ pub enum TreeManifestError {
     UnsupportedSymlinkTarget,
     /// A file or aggregate snapshot exceeded its capture budget.
     TooLarge,
+    /// The supplied commit id is not a full object id.
+    InvalidCommit,
+    /// Git resolved the requested id to a different object.
+    CommitMismatch { requested: String, resolved: String },
+    /// A committed tree contains an entry the remote snapshot cannot represent.
+    UnsupportedCommittedEntry,
     /// The Git inventory or an opened input changed during capture.
     ChangedDuringCapture,
 }
@@ -67,6 +73,14 @@ impl std::fmt::Display for TreeManifestError {
                 f.write_str("changed symlink target is not a relocatable UTF-8 path")
             }
             Self::TooLarge => f.write_str("worktree snapshot exceeds its capture budget"),
+            Self::InvalidCommit => f.write_str("claimed commit must be a full object id"),
+            Self::CommitMismatch { requested, resolved } => write!(
+                f,
+                "claimed commit {requested} resolved to a different object {resolved}"
+            ),
+            Self::UnsupportedCommittedEntry => {
+                f.write_str("committed tree contains an unsupported entry")
+            }
             Self::ChangedDuringCapture => {
                 f.write_str("worktree changed while its snapshot was captured")
             }
@@ -82,6 +96,129 @@ impl std::error::Error for TreeManifestError {}
 /// loop. The returned hashes are stable for the same base and file contents.
 pub fn collect(worktree: &Path, base: &str) -> Result<TreeManifest, TreeManifestError> {
     collect_with_limits(worktree, base, 128 * 1024 * 1024, 512 * 1024 * 1024)
+}
+
+/// Capture the committed files at one exact full commit id, ignoring the
+/// current branch, index, and worktree contents.
+///
+/// Unlike [`collect`], this returns the whole committed tree and never applies
+/// uncommitted changes. The requested id must resolve to itself; abbreviations
+/// and revision expressions are refused.
+pub fn collect_commit(worktree: &Path, commit: &str) -> Result<TreeManifest, TreeManifestError> {
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(TreeManifestError::InvalidCommit);
+    }
+    let root_path = fs::canonicalize(worktree).map_err(TreeManifestError::Io)?;
+    let cancel = AtomicBool::new(false);
+    let mut policy = crate::git_run::GitPolicy::read(Duration::from_secs(30));
+    policy.stdout_cap = 128 * 1024 * 1024;
+    let resolved = git_text(
+        &root_path,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit}^{{commit}}"),
+        ],
+        &policy,
+        &cancel,
+    )?;
+    if !resolved.eq_ignore_ascii_case(commit) {
+        return Err(TreeManifestError::CommitMismatch {
+            requested: commit.to_owned(),
+            resolved,
+        });
+    }
+    let tree = git_bytes(
+        &root_path,
+        &[
+            "--no-replace-objects",
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+        ],
+        &policy,
+        &cancel,
+    )?;
+    let records: Vec<_> = tree
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .collect();
+    if records.len() > 20_000 {
+        return Err(TreeManifestError::TooLarge);
+    }
+    let mut objects = Vec::with_capacity(records.len());
+    for record in records {
+        let separator = record
+            .iter()
+            .position(|byte| *byte == b'\t')
+            .ok_or(TreeManifestError::InvalidPath)?;
+        let metadata = std::str::from_utf8(&record[..separator])
+            .map_err(|_| TreeManifestError::InvalidPath)?;
+        let mut fields = metadata.split_ascii_whitespace();
+        let mode = fields
+            .next()
+            .and_then(|value| u32::from_str_radix(value, 8).ok())
+            .ok_or(TreeManifestError::InvalidPath)?;
+        let kind = fields.next().ok_or(TreeManifestError::InvalidPath)?;
+        let object = fields.next().ok_or(TreeManifestError::InvalidPath)?;
+        if fields.next().is_some() || kind != "blob" || !matches!(mode, 0o100644 | 0o100755) {
+            return Err(TreeManifestError::UnsupportedCommittedEntry);
+        }
+        let path = std::str::from_utf8(&record[separator + 1..])
+            .map_err(|_| TreeManifestError::InvalidPath)?;
+        validate_relative(path)?;
+        if is_protected_path(path) && !is_exact_project_file(path) {
+            return Err(TreeManifestError::EscapingPath(path.to_owned()));
+        }
+        objects.push((path.to_owned(), mode, object.to_owned()));
+    }
+    let mut entries = Vec::with_capacity(objects.len());
+    let mut total_bytes = 0u64;
+    let capture_started = std::time::Instant::now();
+    for (path, mode, object) in objects {
+        if capture_started.elapsed() >= Duration::from_secs(120) {
+            return Err(TreeManifestError::TooLarge);
+        }
+        let contents = git_bytes(
+            &root_path,
+            &["--no-replace-objects", "cat-file", "blob", &object],
+            &policy,
+            &cancel,
+        )?;
+        if contents.len() as u64 > 128 * 1024 * 1024 {
+            return Err(TreeManifestError::TooLarge);
+        }
+        total_bytes = total_bytes.saturating_add(contents.len() as u64);
+        if total_bytes > 512 * 1024 * 1024 {
+            return Err(TreeManifestError::TooLarge);
+        }
+        entries.push(TreeEntry {
+            path,
+            mode,
+            contents: Some(contents),
+        });
+    }
+    entries.sort_by(|left, right| left.path.cmp(&right.path));
+    let patch_hash = hash_entries(&entries);
+    let mut tree_hash = Sha256::new();
+    hash_field(&mut tree_hash, resolved.as_bytes());
+    hash_field(&mut tree_hash, patch_hash.as_bytes());
+    Ok(TreeManifest {
+        base_sha: resolved,
+        entries,
+        patch_hash,
+        tree_hash: hex(&tree_hash.finalize()),
+    })
+}
+
+/// Reviewed project workflow files carried by the project's lane base.
+/// Credential paths remain excluded by the protected-path policy.
+pub fn is_exact_project_file(path: &str) -> bool {
+    matches!(path, ".claude/settings.json" | ".envrc")
 }
 
 fn collect_with_limits(
@@ -304,49 +441,79 @@ fn validate_symlink_target(root: &Path, link: &str, target: &str) -> Result<(), 
     Ok(())
 }
 
+const PROTECTED_COMPONENTS: &[&str] = &[
+    ".git",
+    ".thegn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".claude",
+    ".codex",
+    ".kube",
+    ".docker",
+    ".direnv",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".dockercfg",
+    ".git-credentials",
+    "credentials.json",
+];
+
+const PROTECTED_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".tfvars"];
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(value: &str, suffix: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(value: &str, needle: &str) -> bool {
+    let haystack = value.as_bytes();
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Shared secret and credential exclusion policy for worktree snapshots.
 pub fn is_protected_path(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    parts.iter().enumerate().any(|(index, part)| {
-        let lower = part.to_ascii_lowercase();
-        [
-            ".git",
-            ".thegn",
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".claude",
-            ".codex",
-            ".kube",
-            ".docker",
-            ".direnv",
-            ".env",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".pgpass",
-            ".dockercfg",
-            ".git-credentials",
-            "credentials.json",
-        ]
-        .contains(&lower.as_str())
-            || (lower.starts_with("id_") && !lower.ends_with(".pub"))
-            || [".pem", ".key", ".p12", ".pfx", ".tfvars"]
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let next = parts.peek().copied();
+        if PROTECTED_COMPONENTS
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+            || (starts_with_ignore_ascii_case(part, "id_")
+                && !ends_with_ignore_ascii_case(part, ".pub"))
+            || PROTECTED_SUFFIXES
                 .iter()
-                .any(|suffix| lower.ends_with(suffix))
-            || lower.starts_with(".env.")
-            || lower.starts_with(".envrc")
-            || lower.contains(".tfstate")
-            || (lower.starts_with("service-account") && lower.ends_with(".json"))
-            || (lower == ".cargo"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.to_ascii_lowercase().starts_with("credentials")))
-            || (lower == ".config"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.eq_ignore_ascii_case("gh")))
-    })
+                .any(|suffix| ends_with_ignore_ascii_case(part, suffix))
+            || starts_with_ignore_ascii_case(part, ".env.")
+            || starts_with_ignore_ascii_case(part, ".envrc")
+            || contains_ignore_ascii_case(part, ".tfstate")
+            || (starts_with_ignore_ascii_case(part, "service-account")
+                && ends_with_ignore_ascii_case(part, ".json"))
+            || (part.eq_ignore_ascii_case(".cargo")
+                && next.is_some_and(|name| starts_with_ignore_ascii_case(name, "credentials")))
+            || (part.eq_ignore_ascii_case(".config")
+                && next.is_some_and(|name| name.eq_ignore_ascii_case("gh")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn git_bytes(
@@ -457,6 +624,114 @@ mod tests {
             ],
         );
         dir
+    }
+
+    #[test]
+    fn exact_commit_ignores_replacement_refs_when_reading_blobs() {
+        let dir = base_repo();
+        let commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        let original = git(dir.path(), &["rev-parse", "HEAD:tracked.txt"])
+            .trim()
+            .to_owned();
+        fs::write(dir.path().join("replacement.txt"), "replacement bytes\n").unwrap();
+        let replacement = git(dir.path(), &["hash-object", "-w", "replacement.txt"])
+            .trim()
+            .to_owned();
+        git(dir.path(), &["replace", &original, &replacement]);
+
+        let manifest = super::collect_commit(dir.path(), &commit).unwrap();
+        assert_eq!(manifest.base_sha, commit);
+        assert_eq!(
+            manifest.entries[1].contents.as_deref(),
+            Some(&b"before\n"[..])
+        );
+    }
+
+    #[test]
+    fn exact_commit_allows_reviewed_project_files_but_refuses_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        fs::create_dir_all(dir.path().join(".claude")).unwrap();
+        fs::write(
+            dir.path().join(".claude/settings.json"),
+            "{\"project\":true}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join(".envrc"), "use flake\n").unwrap();
+        git(dir.path(), &["add", ".claude/settings.json", ".envrc"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "project files",
+            ],
+        );
+        let commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        let manifest = super::collect_commit(dir.path(), &commit).unwrap();
+        assert_eq!(manifest.entries.len(), 2);
+        assert!(manifest.entries.iter().any(|entry| entry.path == ".envrc"));
+        assert!(manifest
+            .entries
+            .iter()
+            .any(|entry| entry.path == ".claude/settings.json"));
+
+        fs::create_dir(dir.path().join(".ssh")).unwrap();
+        fs::write(dir.path().join(".ssh/id_ed25519"), "private key\n").unwrap();
+        git(dir.path(), &["add", ".ssh/id_ed25519"]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "credential",
+            ],
+        );
+        let credential_commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        assert!(matches!(
+            super::collect_commit(dir.path(), &credential_commit),
+            Err(TreeManifestError::EscapingPath(path)) if path == ".ssh/id_ed25519"
+        ));
+    }
+
+    #[test]
+    fn exact_commit_rejects_over_limit_inventory_before_blob_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q"]);
+        git(dir.path(), &["config", "core.hooksPath", "/dev/null"]);
+        git(dir.path(), &["config", "commit.gpgsign", "false"]);
+        for index in 0..=20_000 {
+            let path = dir.path().join(format!("f{index:05}"));
+            fs::write(path, []).unwrap();
+        }
+        git(dir.path(), &["add", "."]);
+        git(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-qm",
+                "too many files",
+            ],
+        );
+        let commit = git(dir.path(), &["rev-parse", "HEAD"]).trim().to_owned();
+        assert!(matches!(
+            super::collect_commit(dir.path(), &commit),
+            Err(TreeManifestError::TooLarge)
+        ));
     }
 
     #[test]

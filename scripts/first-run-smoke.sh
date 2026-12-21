@@ -9,6 +9,7 @@ source "$HERE/test/lib/pty.sh"
 
 TG="${1:?usage: first-run-smoke.sh /path/to/thegn}"
 TG="$(cd "$(dirname "$TG")" && pwd)/$(basename "$TG")"
+[[ $TG == /* ]] || { echo "cannot resolve an absolute path for the binary (unreadable working directory?): $TG" >&2; exit 1; }
 [[ -x $TG ]] || { echo "not executable: $TG" >&2; exit 1; }
 command -v script >/dev/null 2>&1 || { echo "first-run smoke requires script(1)" >&2; exit 1; }
 TIMEOUT="$(pty_timeout_bin)"
@@ -45,7 +46,10 @@ fi
 # native release runner, every other new PID owned by the user thegn runs as
 # during the bounded smoke window is treated as run-owned, including
 # re-parented descendants. Other users' processes are the runner's own daemons.
-if [[ $(uname -s) == Linux ]]; then RUN_UID="$(id -u nobody)"; else RUN_UID="$(id -u)"; fi
+# On macOS, take the uid in ps's own format from this shell: nobody is uid -2,
+# which `id -u` prints as 4294967294 but ps prints as -2, so comparing the two
+# matched no process and hid every leak.
+if [[ $(uname -s) == Linux ]]; then RUN_UID="$(id -u nobody)"; else RUN_UID="$(ps -o uid= -p $$ | tr -d ' ')"; fi
 snapshot_processes() {
   ps -axo pid=,uid=,comm= | awk -v uid="$RUN_UID" '{ name=$3; sub(".*/", "", name); if ($2 == uid && name != "ps" && name != "awk" && name != "sort") print $1 }' | LC_ALL=C sort -n
 }

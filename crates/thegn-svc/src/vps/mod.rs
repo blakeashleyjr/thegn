@@ -1172,6 +1172,7 @@ impl VpsProvider {
             instance_id: inst.id,
             ip: ip.clone(),
             created_at: inst.created.unwrap_or_else(thegn_core::util::now),
+            intent_id: None,
             owner: String::new(),
             account: account.clone(),
             worktree: String::new(),
@@ -1202,6 +1203,19 @@ impl VpsProvider {
         Ok(ip)
     }
 
+    /// Resolve an instance from this configured account without reading or
+    /// writing the shared name-only IP cache.
+    pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
+        registry::checked_name(name)?;
+        let instance = self
+            .find_by_name(name)
+            .await?
+            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
+        instance
+            .ip
+            .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))
+    }
+
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
         let ip = self.resolve_ip(name).await?;
         Ok(ssh_shim::SshShim {
@@ -1209,6 +1223,7 @@ impl VpsProvider {
             ip,
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -1278,6 +1293,7 @@ impl VpsProvider {
             ip: ip.to_string(),
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let script = "command -v cloud-init >/dev/null 2>&1 && \
                       cloud-init status --wait >/dev/null 2>&1; true"
@@ -1671,15 +1687,18 @@ impl RemoteProvider for VpsProvider {
                 instance_id: String::new(),
                 ip: String::new(),
                 created_at: thegn_core::util::now(),
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
                 worktree: String::new(),
             };
             let cap = self.spec.max_instances();
-            let reservation_name = name.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
+                let mut intent = intent;
+                intent.intent_id =
+                    Some(registry::new_intent_id().map_err(registry::ReserveError::Store)?);
                 registry::reserve_new(&intent, cap, registry::ReserveScope::All)
-                    .map(|()| registry::IntentGuard::new(&reservation_name))
+                    .map(|()| registry::IntentGuard::for_record(&intent))
             })
             .await
             .context("vps: reservation worker failed")?;
@@ -1706,17 +1725,8 @@ impl RemoteProvider for VpsProvider {
             let key_id = match self.ensure_ssh_key().await {
                 Ok(key_id) => key_id,
                 Err(error) => {
-                    // No remote create was submitted; remove the intent off the runtime.
-                    intent_guard.preserve();
-                    let cleanup_name = name.clone();
-                    if let Err(cleanup) = off_runtime("intent cleanup", move || {
-                        registry::remove(&cleanup_name);
-                        Ok(())
-                    })
-                    .await
-                    {
-                        tracing::debug!(target: "thegn::vps", error = %cleanup, "intent cleanup worker failed");
-                    }
+                    // No remote create was submitted; the armed guard removes
+                    // only the exact intent it reserved, under the ledger lock.
                     return Err(error);
                 }
             };
@@ -1741,9 +1751,11 @@ impl RemoteProvider for VpsProvider {
                     if crate::provider::is_provider_auth_expired(&e)
                         || e.to_string().contains("failed (4")
                     {
-                        let name = name.clone();
+                        let expected = intent_guard.record().cloned();
                         if let Err(cleanup) = off_runtime("intent cleanup", move || {
-                            registry::remove(&name);
+                            if let Some(expected) = expected {
+                                registry::remove_record_if_matches_at(&registry::dir(), &expected)?;
+                            }
                             Ok(())
                         })
                         .await
@@ -1781,6 +1793,7 @@ impl RemoteProvider for VpsProvider {
                 instance_id,
                 ip: ip.clone(),
                 created_at,
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
                 worktree: String::new(),
@@ -2023,6 +2036,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: "acct1-other".into(),
             worktree: String::new(),
@@ -2859,6 +2873,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2911,6 +2926,7 @@ mod tests {
             instance_id: "instance-1".into(),
             ip: "192.0.2.1".into(),
             created_at: 1,
+            intent_id: None,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
             worktree: String::new(),
@@ -3037,6 +3053,7 @@ mod tests {
             instance_id: "42".into(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -3155,6 +3172,7 @@ mod tests {
             instance_id: instance_id.into(),
             ip: ip.into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -3597,6 +3615,7 @@ mod tests {
             instance_id: "42".into(),
             ip: "203.0.113.5".into(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -3675,6 +3694,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),

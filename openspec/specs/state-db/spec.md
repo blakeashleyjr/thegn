@@ -169,6 +169,14 @@ store. Static CLI help SHALL complete before state startup.
 - **THEN** checked location and selection lookups report the read failure rather
   than falling back to local placement or the default environment
 
+#### Scenario: A read-only sandbox cannot recover a residual WAL
+
+- **WHEN** a read-only state command finds a non-empty WAL without its shared-
+  memory index
+- **THEN** its diagnostic identifies the sandbox restriction and directs the
+  caller to retry through the allowed host or daemon path
+- **AND** the diagnostic does not expose the database path
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.
@@ -812,13 +820,15 @@ report ordinary success.
 ### Requirement: CI job logs are cached bounded and pre-redacted
 
 The store SHALL carry a `ci_log_cache` table keyed by (worktree, run id, job
-id) holding redacted log text, a truncation flag, and `fetched_at`, with the
+id, attempt key) holding redacted log text, a truncation flag, and `fetched_at`, with the
 schema `user_version` bumped for its introduction. Rows MUST only ever contain
 text that has passed the CI redaction chokepoint; retention MUST evict the
 oldest runs' rows per worktree beyond the configured `[ci] log_cache_runs`
 count; and the table remains a cache — deleting it loses nothing the CI
-provider cannot restore, and a terminal run's row is authoritative enough to
-skip re-fetching (finished-job logs are immutable upstream).
+provider cannot restore. A known attempt is stored under its positive attempt
+key and the unknown-attempt sentinel is reserved for providers that omit
+attempt metadata; an attempt value that cannot fit the SQLite key is not cached.
+An exact attempt lookup never falls back to the unknown-attempt row.
 
 #### Scenario: A cached log round-trips
 

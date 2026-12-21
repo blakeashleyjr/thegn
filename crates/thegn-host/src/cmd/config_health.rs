@@ -233,6 +233,23 @@ fn sandbox_rules_advisory_warning(cfg: &thegn_core::config::Config) -> Option<St
 fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
     if let Some(candidate) = discovery.selected() {
         health.repo_path = Some(candidate.path.clone());
+    } else if discovery.is_ambiguous() {
+        let path = discovery
+            .candidates
+            .first()
+            .map(|candidate| candidate.path.clone())
+            .or_else(|| {
+                discovery
+                    .unreadable_candidates()
+                    .first()
+                    .map(|candidate| candidate.path.clone())
+            });
+        if let Some(path) = path {
+            health.repo_path = Some(path.clone());
+            if let Some(message) = discovery.conflict_message() {
+                add_problem(health, Layer::Repo, &path, message);
+            }
+        }
     } else if let Some(candidate) = discovery.unreadable_candidates().first() {
         // There is no selected readable layer, but an existing unreadable
         // candidate is still the repo layer that validation must identify.
@@ -252,9 +269,6 @@ fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
         return;
     };
 
-    if let Some(warning) = discovery.shadow_warning() {
-        add_warning(health, &candidate.path, warning);
-    }
     for diagnostic in
         thegn_core::config_repo::validate_repo_overlay(&candidate.body, candidate.format)
     {
@@ -621,16 +635,15 @@ mod tests {
     }
 
     #[test]
-    fn selected_repo_winner_and_shadow_warning_are_reported() {
+    fn non_repo_path_does_not_report_repo_overlay_candidates() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".thegn.toml"), "mystery = true\n").unwrap();
         std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
         let main = dir.path().join("config.toml");
         std::fs::write(&main, "").unwrap();
 
-        // This test supplies a directory only when it is a git repo; the
-        // discovery API itself is covered in core.  The host collector should
-        // remain quiet for an ordinary non-repo path.
+        // The host collector only associates repo overlays with a discovered
+        // worktree. The core discovery API covers the files in this directory.
         let health = collect(&main, Some(dir.path()));
         assert_eq!(health.problems(), 0);
         assert!(health.repo_path.is_none());
@@ -699,7 +712,14 @@ mod tests {
         let unreadable = dir.path().join(".thegn.toml");
         let selected = dir.path().join(".thegn.yaml");
         assert_eq!(health.repo_path.as_deref(), Some(selected.as_path()));
-        assert_eq!(health.repo_problems, 1);
+        assert_eq!(health.repo_problems, 2);
+        assert!(health.findings().any(|finding| {
+            finding
+                .message
+                .contains("multiple repo overlay formats are present")
+                && finding.message.contains(&unreadable.display().to_string())
+                && finding.message.contains(&selected.display().to_string())
+        }));
         assert!(health.findings().any(|finding| {
             finding.path == unreadable && finding.message.starts_with("cannot read repo overlay:")
         }));

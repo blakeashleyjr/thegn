@@ -51,7 +51,10 @@ fn unknown_status_glyph() -> Seg {
 }
 
 pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
-    let rows = &ctx.model.panel.merge_queue;
+    let mut rows = ctx.model.panel.merge_queue.clone();
+    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
+        rows.retain(|row| paths.contains(&crate::sidebar_pipeline::path_identity(&row.worktree)));
+    }
     let scope_tail = if crate::panel::scope::merge_all() {
         "merge queue empty (all projects)"
     } else {
@@ -68,7 +71,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         return out;
     }
     if ctx.full() {
-        return full_view(ctx, rows);
+        return full_view(ctx, &rows);
     }
     let mut out: Vec<PanelRow> = Vec::new();
     if crate::panel::scope::merge_all() {
@@ -153,7 +156,10 @@ fn held_reason(r: &thegn_core::db::MergeQueueRow) -> Option<(String, Hue)> {
         {
             crate::merge_sweep::safe_display(&headline)
         } else if status == MqStatus::AgentBlocked {
-            format!("environment/policy blocked — {reason}")
+            match r.headless_hold_code() {
+                Some(code) => format!("environment/policy blocked [{}] — {reason}", code.as_str()),
+                None => format!("environment/policy blocked — {reason}"),
+            }
         } else {
             reason.to_string()
         }
@@ -265,6 +271,12 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
             format!("agent attempts  {}", r.agent_attempts),
         )]);
     }
+    if let Some(code) = r.headless_hold_code() {
+        detail.push(vec![
+            seg(g2(), "capability  "),
+            seg(hue(Hue::Amber), code.as_str()),
+        ]);
+    }
     if let Some(paths) = r.conflict_paths.as_deref().filter(|s| !s.is_empty()) {
         detail.push(Vec::new());
         detail.push(vec![seg(hue(Hue::Red), "conflicts".to_string()).bold()]);
@@ -273,11 +285,15 @@ fn full_view(ctx: &SectionCtx, rows: &[thegn_core::db::MergeQueueRow]) -> Vec<Pa
         }
     }
     if let Some(err) = r.error_detail.as_deref().filter(|s| !s.is_empty()) {
+        let trusted_headless_hold = r.headless_hold_code().is_some();
         detail.push(Vec::new());
         detail.push(vec![seg(g2(), "detail".to_string()).bold()]);
         // The whole recorded detail (gate log tail), line by line, wrapped —
         // the Normal row shows only the first line.
         for line in err.lines() {
+            if trusted_headless_hold && line.starts_with("[thegn-headless-hold:v1:") {
+                continue;
+            }
             if line.is_empty() {
                 detail.push(Vec::new());
             } else {
@@ -506,6 +522,7 @@ mod expiry_tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 150,
@@ -538,6 +555,54 @@ mod expiry_tests {
             let rendered = render_width(width);
             assert!(rendered.contains(&expected), "{width:?}: {rendered}");
         }
+    }
+
+    #[test]
+    fn full_view_shows_typed_headless_hold_code() {
+        let mut held = row("agent_blocked", thegn_core::util::now());
+        held.error_detail = Some(
+            thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform
+                .hold_detail("headless agent handoff is unsupported; held"),
+        );
+        let model = crate::chrome::FrameModel {
+            panel: crate::panel::PanelData {
+                merge_queue: vec![held],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::MergeQueue,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 30,
+        };
+
+        let rendered = content(&ctx)
+            .iter()
+            .filter_map(|row| match &row.line {
+                Line::Segs(parts) => Some(
+                    parts
+                        .iter()
+                        .map(|part| part.text.as_str())
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            rendered.contains("unsupported_headless_platform"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("[thegn-headless-hold:v1:"), "{rendered}");
     }
 
     #[test]

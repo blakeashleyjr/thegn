@@ -396,20 +396,26 @@ fn check_branch_name(worktree: &Path, branch: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bundle `refs/heads/<branch>` of `worktree` into `out`.
-fn bundle_branch(worktree: &Path, branch: &str, out: &Path) -> anyhow::Result<()> {
+/// Bundle `refs/heads/<branch>` of `worktree` into `out`; with `exclude`, a
+/// thin bundle of only the commits not reachable from that commit.
+fn bundle_branch(
+    worktree: &Path,
+    branch: &str,
+    exclude: Option<&str>,
+    out: &Path,
+) -> anyhow::Result<()> {
     let refname = format!("refs/heads/{branch}");
-    git_write(
-        worktree,
-        [
-            OsStr::new("bundle"),
-            OsStr::new("create"),
-            out.as_os_str(),
-            OsStr::new(&refname),
-        ],
-        "git bundle create",
-    )
-    .map(|_| ())
+    let mut args = vec![
+        OsStr::new("bundle"),
+        OsStr::new("create"),
+        out.as_os_str(),
+        OsStr::new(&refname),
+    ];
+    let exclude = exclude.map(|oid| format!("^{oid}"));
+    if let Some(exclude) = &exclude {
+        args.push(OsStr::new(exclude));
+    }
+    git_write(worktree, args, "git bundle create").map(|_| ())
 }
 
 /// Write a shallow repository's reachable objects as a fetchable pack. Bundles
@@ -461,6 +467,253 @@ fn shallow_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<Vec<u8
         );
     }
     Ok(boundaries)
+}
+
+/// Write a depth-1 pack of `tip`: the commit and every object of its tree, no
+/// history. The caller records `tip` itself as the shallow boundary. A full
+/// clone of a large repository bundles to more than a provider's upload limit
+/// (THE-3099: ~480 MB for thegn, over Sprites' 256 MiB file write); its tip
+/// tree is a few tens of MB. Streams git's output straight into `out`.
+fn tip_pack(worktree: &Path, tip: &str, out: &Path) -> anyhow::Result<()> {
+    use std::process::Stdio;
+
+    let pack_file = std::fs::File::create(out)
+        .with_context(|| format!("create tip seed pack {}", out.display()))?;
+    let mut objects = thegn_core::util::git_cmd(worktree)
+        .args(["rev-list", "--objects", "-n", "1", tip])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("git rev-list: could not run git")?;
+    let listed = objects
+        .stdout
+        .take()
+        .context("git rev-list: missing stdout")?;
+    let pack = thegn_core::util::git_cmd(worktree)
+        .args(["pack-objects", "--stdout", "-q"])
+        .stdin(Stdio::from(listed))
+        .stdout(Stdio::from(pack_file))
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("git pack-objects: could not run git")?;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "blocking provider-git path runs off the UI loop; both git children end when rev-list's output ends"
+    )]
+    let (listed, packed) = (objects.wait_with_output(), pack.wait_with_output());
+    let listed = listed.context("git rev-list: could not wait for git")?;
+    let packed = packed.context("git pack-objects: could not wait for git")?;
+    if !listed.status.success() {
+        anyhow::bail!(
+            "git rev-list --objects failed ({}): {}",
+            listed.status,
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&listed.stderr))
+        );
+    }
+    if !packed.status.success() {
+        anyhow::bail!(
+            "git pack-objects failed ({}): {}",
+            packed.status,
+            crate::provision_recover::stderr_gist(&String::from_utf8_lossy(&packed.stderr))
+        );
+    }
+    Ok(())
+}
+
+/// An anonymous fetch URL for `origin` that a sandbox can use, or `None`.
+/// scp-style and `ssh://` remotes become https (the sandbox has no ssh key);
+/// a URL carrying credentials is never forwarded.
+fn sandbox_fetch_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if let Some(rest) = url.strip_prefix("https://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return (!authority.contains('@') && !authority.is_empty()).then(|| url.to_string());
+    }
+    if url.starts_with("file://") {
+        return Some(url.to_string());
+    }
+    let (host, path) = if let Some(rest) = url.strip_prefix("ssh://") {
+        let rest = rest.strip_prefix("git@").unwrap_or(rest);
+        let (authority, path) = rest.split_once('/')?;
+        (authority.split(':').next()?, path)
+    } else {
+        let rest = url.strip_prefix("git@")?;
+        rest.split_once(':')?
+    };
+    if host.is_empty() || host.contains('@') || path.is_empty() {
+        return None;
+    }
+    Some(format!("https://{host}/{path}"))
+}
+
+/// Where a sandbox can fetch most of `tip` itself: `origin`'s fetch URL and
+/// the newest commit of `tip`'s history that `origin` already has.
+fn remote_seed_base(worktree: &Path, tip: &str) -> Option<(String, String)> {
+    let url = sandbox_fetch_url(&git_read(worktree, &["remote", "get-url", "origin"]).ok()?)?;
+    [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ]
+    .iter()
+    .find_map(|r| {
+        git_read(worktree, &["merge-base", tip, r])
+            .ok()
+            .filter(|base| !base.is_empty())
+    })
+    .map(|base| (url, base))
+}
+
+/// Seed an empty sandbox workdir from the git remote plus a thin bundle: the
+/// sandbox fetches `base` at depth 1 from `url` itself, and only the commits
+/// `base..tip` cross the host-to-sandbox link (THE-3099: assume that link is
+/// slow). Any failure removes the half-built repository so the caller can
+/// fall back to uploading the tip. Returns the bytes uploaded.
+#[expect(clippy::too_many_arguments, reason = "one seeding step's inputs")]
+fn seed_from_remote(
+    t: &dyn SeedTransport,
+    wt: &Path,
+    tmp: &Path,
+    workdir: &str,
+    branch: &str,
+    tip: &str,
+    url: &str,
+    base: &str,
+    cap: u64,
+    read_artifact: &mut dyn FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
+) -> anyhow::Result<usize> {
+    let dir = stage_dir_with(t)?;
+    let staged = syncstate::staged_artifact_path(&dir, "seed.bundle");
+    let mut uploaded = 0;
+    if tip != base {
+        let bundle = tmp.join("seed.thin.bundle");
+        let refname = format!("refs/heads/{branch}");
+        let exclude = format!("^{base}");
+        git_write(
+            wt,
+            [
+                OsStr::new("bundle"),
+                OsStr::new("create"),
+                bundle.as_os_str(),
+                OsStr::new(&refname),
+                OsStr::new(&exclude),
+            ],
+            "git bundle create (thin)",
+        )?;
+        let bytes = read_artifact(&bundle, cap)?;
+        uploaded = bytes.len();
+        if let Err(error) = t
+            .write(&staged, &bytes)
+            .with_context(|| format!("upload the commits since {base} to {staged}"))
+        {
+            remove_stage_dir_with(t, &dir);
+            return Err(error);
+        }
+    }
+    let q = thegn_core::util::sh_quote;
+    let (wd, br, oid) = (q(workdir), q(branch), q(tip));
+    let apply = if tip == base {
+        String::new()
+    } else {
+        format!(
+            "git -C {wd} fetch -q --no-tags {bundle} {src} 2>&1 || fail bundle_fetch; ",
+            bundle = q(&staged),
+            src = q(&format!("refs/heads/{branch}:refs/thegn/seed")),
+        )
+    };
+    let script = format!(
+        "fail() {{ rm -rf -- {wd}/.git; rm -rf -- {dir}; printf 'TG-SEED-ERROR:%s\\n' \"$1\"; exit 70; }}; \
+         mkdir -p -- {wd} || fail workdir; \
+         [ -z \"$(ls -A -- {wd} 2>/dev/null)\" ] || fail workdir; \
+         git -C {wd} init -q 2>&1 || fail init; \
+         git -C {wd} fetch -q --depth=1 --no-tags {url} {base} 2>&1 || fail remote_fetch; \
+         {apply}\
+         git -C {wd} update-ref refs/heads/{br} {oid} 2>&1 || fail ref; \
+         git -C {wd} update-ref -d refs/thegn/seed 2>/dev/null; \
+         git -C {wd} checkout -q {br} 2>&1 || fail checkout; \
+         [ \"$(git -C {wd} rev-parse HEAD 2>/dev/null)\" = {oid} ] || fail verify; \
+         rm -rf -- {dir}; echo 'TG-SEED-OK remote'",
+        dir = q(&dir),
+        url = q(url),
+        base = q(base),
+    );
+    let (code, out) = t
+        .sh(&script)
+        .with_context(|| format!("seed {} repository from the git remote", t.label()))?;
+    if code != 0 {
+        let marker = out
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("TG-SEED-ERROR:"))
+            .unwrap_or("TG-SEED-ERROR:exec");
+        anyhow::bail!(
+            "seeding {workdir} from {url} failed ({marker}, exit {code}): {}",
+            crate::provision_recover::stderr_gist(&out)
+        );
+    }
+    Ok(uploaded)
+}
+
+/// What a tip seed finds in the remote workdir before it uploads anything.
+#[derive(Debug, PartialEq, Eq)]
+enum RemoteRepo {
+    /// No repository: a depth-1 seed cannot overwrite commits made there. A
+    /// lone `.git` with no commit (a seed killed part way) is cleared to this.
+    Empty,
+    /// HEAD already contains the tip and the tree is clean: upload nothing.
+    Present,
+    /// A repository at this HEAD that lacks the tip.
+    Head(String),
+    /// Anything else (no HEAD beside other files, unreadable output).
+    Unknown,
+}
+
+/// Probe the remote `workdir` so a re-seed sends only what the sandbox lacks
+/// (THE-3099: a full-history bundle can exceed the provider's write cap).
+fn probe_remote_repo(
+    t: &dyn SeedTransport,
+    workdir: &str,
+    tip: &str,
+) -> anyhow::Result<RemoteRepo> {
+    let q = thegn_core::util::sh_quote;
+    let (wd, oid) = (q(workdir), q(tip));
+    let script = format!(
+        "if [ ! -e {wd}/.git ]; then echo TG-SEED-EMPTY; exit 0; fi; \
+         h=$(git -C {wd} rev-parse -q --verify 'HEAD^{{commit}}' 2>/dev/null); \
+         if [ -z \"$h\" ]; then \
+           if [ \"$(ls -A -- {wd})\" = .git ]; then rm -rf -- {wd}/.git && echo TG-SEED-EMPTY; exit 0; fi; \
+           echo TG-SEED-REPO; exit 0; \
+         fi; \
+         if git -C {wd} merge-base --is-ancestor {oid} HEAD 2>/dev/null \
+           && git -C {wd} diff-index --quiet HEAD -- 2>/dev/null; then echo TG-SEED-PRESENT; exit 0; fi; \
+         echo \"TG-SEED-HEAD $h\""
+    );
+    let (code, out) = t
+        .sh(&script)
+        .with_context(|| format!("check for an existing repository in {}", t.label()))?;
+    anyhow::ensure!(
+        code == 0,
+        "checking {workdir} for an existing repository failed (exit {code}): {}",
+        crate::provision_recover::stderr_gist(&out)
+    );
+    Ok(parse_remote_repo(&out))
+}
+
+fn parse_remote_repo(out: &str) -> RemoteRepo {
+    for line in out.lines().map(str::trim) {
+        match line {
+            "TG-SEED-EMPTY" => return RemoteRepo::Empty,
+            "TG-SEED-PRESENT" => return RemoteRepo::Present,
+            _ => {}
+        }
+        if let Some(oid) = line.strip_prefix("TG-SEED-HEAD ") {
+            let oid = oid.trim();
+            if !oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return RemoteRepo::Head(oid.to_string());
+            }
+        }
+    }
+    RemoteRepo::Unknown
 }
 
 /// Read a local seed artifact (bundle or pack), sizing it on disk first so one
@@ -610,13 +863,36 @@ pub(crate) fn seed_from_bundle(
         id,
         exec_env,
     };
-    seed_from_bundle_with(&t, worktree, workdir, branch)
+    // Provider sandboxes take a depth-1 seed into an empty workdir: a full
+    // bundle of a large repository exceeds the provider's upload limit.
+    seed_with_options(&t, worktree, workdir, branch, true)
+}
+
+/// `seed_from_bundle_with`, optionally seeding an empty remote workdir with a
+/// depth-1 pack of the branch tip instead of a full-history bundle.
+pub(crate) fn seed_with_options(
+    t: &dyn SeedTransport,
+    worktree: &str,
+    workdir: &str,
+    branch: &str,
+    tip_seed: bool,
+) -> anyhow::Result<()> {
+    seed_from_bundle_with_reader(
+        t,
+        worktree,
+        workdir,
+        branch,
+        MAX_SEED_BUNDLE_BYTES,
+        tip_seed,
+        read_seed_artifact,
+    )
 }
 
 /// `seed_from_bundle` over any `SeedTransport`: bundle the local branch,
 /// stage it remotely, run [`syncstate::bundle_seed_script`] and fail on
 /// anything but a clean exit (the `TG-SEED-ERROR:` marker names the step).
 // off-loop: provisioning path — reached only via spawn_blocking / the pool thread / CLI.
+#[cfg(test)]
 pub(crate) fn seed_from_bundle_with(
     t: &dyn SeedTransport,
     worktree: &str,
@@ -626,6 +902,7 @@ pub(crate) fn seed_from_bundle_with(
     seed_from_bundle_with_cap(t, worktree, workdir, branch, MAX_SEED_BUNDLE_BYTES)
 }
 
+#[cfg(test)]
 fn seed_from_bundle_with_cap(
     t: &dyn SeedTransport,
     worktree: &str,
@@ -633,7 +910,7 @@ fn seed_from_bundle_with_cap(
     branch: &str,
     cap: u64,
 ) -> anyhow::Result<()> {
-    seed_from_bundle_with_reader(t, worktree, workdir, branch, cap, read_seed_artifact)
+    seed_from_bundle_with_reader(t, worktree, workdir, branch, cap, false, read_seed_artifact)
 }
 
 fn seed_from_bundle_with_reader(
@@ -642,6 +919,7 @@ fn seed_from_bundle_with_reader(
     workdir: &str,
     branch: &str,
     cap: u64,
+    tip_seed: bool,
     mut read_artifact: impl FnMut(&Path, u64) -> anyhow::Result<Vec<u8>>,
 ) -> anyhow::Result<()> {
     let mut tip = String::new();
@@ -657,9 +935,71 @@ fn seed_from_bundle_with_reader(
         } else {
             wt.join(shallow_path)
         };
-        if shallow_path.is_file() {
+        let remote = if tip_seed && !shallow_path.is_file() {
+            probe_remote_repo(t, workdir, &tip)?
+        } else {
+            RemoteRepo::Unknown
+        };
+        if remote == RemoteRepo::Present {
+            tracing::info!(
+                target: "thegn::git_audit",
+                worktree,
+                branch,
+                to = %tip,
+                bytes = 0,
+                outcome = "seeded",
+                "sandbox repository already contains the branch tip"
+            );
+            return Ok(());
+        }
+        let shallow_seed = if shallow_path.is_file() {
             let pack = tmp.path().join("seed.pack");
             let boundaries = shallow_pack(wt, &tip, &pack)?;
+            Some((pack, boundaries))
+        } else if tip_seed && remote == RemoteRepo::Empty {
+            // Prefer the sandbox fetching from the git remote itself: only the
+            // commits the remote lacks cross the (assumed slow) host link.
+            if let Some((url, base)) = remote_seed_base(wt, &tip) {
+                match seed_from_remote(
+                    t,
+                    wt,
+                    tmp.path(),
+                    workdir,
+                    branch,
+                    &tip,
+                    &url,
+                    &base,
+                    cap,
+                    &mut read_artifact,
+                ) {
+                    Ok(uploaded) => {
+                        tracing::info!(
+                            target: "thegn::git_audit",
+                            worktree,
+                            branch,
+                            to = %tip,
+                            base = %base,
+                            bytes = uploaded,
+                            outcome = "seeded",
+                            "sandbox repository seeded from the git remote plus local commits"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => tracing::warn!(
+                        target: "thegn::git_audit",
+                        worktree,
+                        error = %format!("{error:#}"),
+                        "seeding from the git remote failed; uploading the branch tip instead"
+                    ),
+                }
+            }
+            let pack = tmp.path().join("seed.pack");
+            tip_pack(wt, &tip, &pack)?;
+            Some((pack, format!("{tip}\n").into_bytes()))
+        } else {
+            None
+        };
+        if let Some((pack, boundaries)) = shallow_seed {
             let bytes = read_artifact(&pack, cap)?;
             let dir = stage_dir_with(t)?;
             let staged_pack = syncstate::staged_artifact_path(&dir, "seed.pack");
@@ -709,8 +1049,19 @@ fn seed_from_bundle_with_reader(
             );
             return Ok(());
         }
+        // A sandbox HEAD that the tip descends from needs only the newer
+        // commits; anything else gets the full branch history.
+        let exclude = match &remote {
+            RemoteRepo::Head(head)
+                if head != &tip
+                    && git_read(wt, &["merge-base", "--is-ancestor", head, &tip]).is_ok() =>
+            {
+                Some(head.as_str())
+            }
+            _ => None,
+        };
         let bundle = tmp.path().join("seed.bundle");
-        bundle_branch(wt, branch, &bundle)?;
+        bundle_branch(wt, branch, exclude, &bundle)?;
         let bytes = read_artifact(&bundle, cap)?;
 
         let dir = stage_dir_with(t)?;
@@ -1496,6 +1847,10 @@ pub(crate) enum BeforeDestroy {
     NotBound,
     /// A complete listing proves the sandbox gone.
     Gone,
+    /// The provider could not prove the binding or sandbox presence. An
+    /// explicit loss choice does not authorize destroying an unidentified
+    /// sandbox.
+    Uncertain(String),
     /// The pull ran (`report: None` = the read-only policy: no pull is due).
     Pulled {
         report: Option<PullReport>,
@@ -1511,10 +1866,15 @@ pub(crate) fn pull_before_destroy_with(
     ops: &dyn PreLandOps,
     worktree: &str,
 ) -> anyhow::Result<BeforeDestroy> {
-    if !ops
-        .is_provider(worktree)
-        .map_err(|e| anyhow::anyhow!("cannot tell whether {worktree} still has a provider sandbox: the provider listing is incomplete or unreachable ({e:#})"))?
-    {
+    let is_provider = match ops.is_provider(worktree) {
+        Ok(is_provider) => is_provider,
+        Err(error) => {
+            return Ok(BeforeDestroy::Uncertain(format!(
+                "cannot tell whether {worktree} still has a provider sandbox: the provider listing is incomplete or unreachable ({error:#})"
+            )));
+        }
+    };
+    if !is_provider {
         return if ops.sandbox_listed(worktree) == Some(false) {
             Ok(BeforeDestroy::Gone)
         } else {
@@ -1522,18 +1882,27 @@ pub(crate) fn pull_before_destroy_with(
         };
     }
     match ops.pull_counted(worktree) {
-        Ok(None) => Ok(BeforeDestroy::Pulled {
-            report: None,
-            sandbox_dirty: None,
-        }),
+        Ok(None) => match ops.sandbox_listed(worktree) {
+            Some(false) => Ok(BeforeDestroy::Gone),
+            Some(true) => Ok(BeforeDestroy::Pulled {
+                report: None,
+                sandbox_dirty: None,
+            }),
+            None => Ok(BeforeDestroy::Uncertain(format!(
+                "could not prove whether {worktree}'s sandbox is present under the read-only git policy"
+            ))),
+        },
         Ok(Some((report, sandbox_dirty))) => Ok(BeforeDestroy::Pulled {
             report: Some(report),
             sandbox_dirty,
         }),
         Err(error) => match ops.sandbox_listed(worktree) {
             Some(false) => Ok(BeforeDestroy::Gone),
-            Some(true) | None => Err(error.context(format!(
+            Some(true) => Err(error.context(format!(
                 "pull {worktree} from its sandbox before destroying it"
+            ))),
+            None => Ok(BeforeDestroy::Uncertain(format!(
+                "could not prove whether {worktree}'s sandbox is present after the pull failed ({error:#})"
             ))),
         },
     }
@@ -1577,6 +1946,13 @@ pub(crate) fn destroy_guard(
         BeforeDestroy::Gone => Ok(vec![GuardNote {
             warn: false,
             text: format!("sandbox {sandbox} is already gone; nothing was lost"),
+        }]),
+        BeforeDestroy::Uncertain(reason) if !accept_loss => Err(format!(
+            "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
+        )),
+        BeforeDestroy::Uncertain(reason) => Ok(vec![GuardNote {
+            warn: true,
+            text: format!("{reason}; proceeding under the explicit sandbox-loss option"),
         }]),
         BeforeDestroy::Pulled {
             report: None,
@@ -1859,6 +2235,7 @@ fn download_and_apply(
 
 #[cfg(test)]
 mod tests {
+    use super::{BeforeDestroy, pull_before_destroy_with};
     use super::{
         MAX_PULL_BUNDLE_BYTES, MAX_SEED_BUNDLE_BYTES, PULL_REF_PREFIX, PreLandOps, PullOutcome,
         PullReport, PullTransport, SeedTransport, apply_pulled_bundle, branch_tip, bundle_branch,
@@ -2300,6 +2677,7 @@ mod tests {
             "/workspace",
             "lane",
             0,
+            false,
             |path, cap| {
                 pack_size.set(std::fs::metadata(path)?.len());
                 super::read_seed_artifact_with(path, cap, |_| {
@@ -2332,6 +2710,297 @@ mod tests {
             std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
             "third\n"
         );
+    }
+
+    /// THE-3099: a full clone seeds an empty provider workdir with a depth-1
+    /// pack of the tip, not a full-history bundle; an existing remote
+    /// repository still takes the fast-forward-only bundle path.
+    #[test]
+    fn full_clone_tip_seed_sends_only_the_tip_and_keeps_existing_repos_on_bundles() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        git(&host, &["init", "-q", "-b", "lane"]);
+        git(&host, &["config", "user.name", "Seed Test"]);
+        git(&host, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n", "third\n"] {
+            std::fs::write(host.join("seed.txt"), content).unwrap();
+            git(&host, &["add", "seed.txt"]);
+            git(&host, &["commit", "-q", "-m", content.trim()]);
+        }
+        let tip = branch_tip(&host, "lane").unwrap();
+
+        let sandbox = root.path().join("sandbox");
+        super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&sandbox, &["rev-list", "--count", "HEAD"]), "1");
+        assert!(
+            git(&sandbox, &["rev-parse", "--is-shallow-repository"]).contains("true"),
+            "a tip seed marks the tip as the shallow boundary"
+        );
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("seed.txt")).unwrap(),
+            "third\n"
+        );
+        git(&sandbox, &["fsck", "--connectivity-only"]);
+
+        // A repository already in the workdir is never overwritten by a tip
+        // seed: a commit made there survives, and the bundle path refuses to
+        // move the branch backwards over it.
+        std::fs::write(sandbox.join("seed.txt"), "sandbox\n").unwrap();
+        git(
+            &sandbox,
+            &[
+                "-c",
+                "user.name=S",
+                "-c",
+                "user.email=s@example.invalid",
+                "commit",
+                "-qam",
+                "sandbox",
+            ],
+        );
+        let sandbox_head = git(&sandbox, &["rev-parse", "HEAD"]);
+        let reseed = super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        );
+        assert_eq!(
+            git(&sandbox, &["rev-parse", "HEAD"]),
+            sandbox_head,
+            "{reseed:?}"
+        );
+    }
+
+    /// THE-3099: re-seeding a sandbox that already holds the repository sends
+    /// only what it lacks: nothing when HEAD has the tip, a thin bundle when
+    /// the host moved ahead, and a killed seed's lone `.git` is cleared.
+    #[test]
+    fn reseed_uploads_only_what_the_sandbox_lacks() {
+        struct Uploads(std::cell::RefCell<Vec<usize>>);
+        impl SeedTransport for Uploads {
+            fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+                LocalSeedTransport.sh(script)
+            }
+            fn write(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+                self.0.borrow_mut().push(bytes.len());
+                LocalSeedTransport.write(path, bytes)
+            }
+            fn label(&self) -> String {
+                "uploads".to_string()
+            }
+        }
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let host = root.path().join("host");
+        std::fs::create_dir_all(&host).unwrap();
+        git(&host, &["init", "-q", "-b", "lane"]);
+        git(&host, &["config", "user.name", "Seed Test"]);
+        git(&host, &["config", "user.email", "seed@example.invalid"]);
+        let commit = |content: &str| {
+            std::fs::write(host.join("seed.txt"), content).unwrap();
+            git(&host, &["add", "seed.txt"]);
+            git(&host, &["commit", "-q", "-m", content.trim()]);
+        };
+        commit("first\n");
+        commit("second\n");
+        let sandbox = root.path().join("sandbox");
+        let seed = |t: &Uploads| {
+            super::seed_with_options(
+                t,
+                host.to_str().unwrap(),
+                sandbox.to_str().unwrap(),
+                "lane",
+                true,
+            )
+            .unwrap();
+        };
+        let t = Uploads(std::cell::RefCell::new(Vec::new()));
+        seed(&t);
+        // No `origin`: the first seed uploads the tip pack and its boundary.
+        assert_eq!(t.0.borrow().len(), 2, "{:?}", t.0.borrow());
+
+        // Already present: nothing is uploaded.
+        t.0.borrow_mut().clear();
+        seed(&t);
+        assert!(t.0.borrow().is_empty(), "{:?}", t.0.borrow());
+
+        // The host moved ahead: a thin bundle of the new commit fast-forwards.
+        commit("third\n");
+        let tip = branch_tip(&host, "lane").unwrap();
+        let full = root.path().join("full.bundle");
+        bundle_branch(&host, "lane", None, &full).unwrap();
+        let full_len = std::fs::metadata(&full).unwrap().len();
+        seed(&t);
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        let sent = t.0.borrow().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            (sent[0] as u64) < full_len,
+            "thin {sent:?} vs full {full_len}"
+        );
+
+        // A seed killed after `git init` leaves only `.git`: it is cleared and
+        // the workdir seeds as if empty.
+        let broken = root.path().join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        git(&broken, &["init", "-q"]);
+        super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            broken.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&broken, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&broken, &["rev-list", "--count", "HEAD"]), "1");
+    }
+
+    #[test]
+    fn parse_remote_repo_reads_each_marker() {
+        use super::{RemoteRepo, parse_remote_repo};
+        assert_eq!(parse_remote_repo("TG-SEED-EMPTY\n"), RemoteRepo::Empty);
+        assert_eq!(parse_remote_repo("TG-SEED-PRESENT"), RemoteRepo::Present);
+        assert_eq!(
+            parse_remote_repo("noise\nTG-SEED-HEAD abc123\n"),
+            RemoteRepo::Head("abc123".to_string())
+        );
+        assert_eq!(parse_remote_repo("TG-SEED-HEAD $(x)"), RemoteRepo::Unknown);
+        assert_eq!(parse_remote_repo("TG-SEED-REPO"), RemoteRepo::Unknown);
+        assert_eq!(parse_remote_repo(""), RemoteRepo::Unknown);
+    }
+
+    /// THE-3099: with a reachable `origin`, the sandbox fetches the merge base
+    /// from the remote and only the local commits are uploaded; an unreachable
+    /// remote falls back to the tip pack and still seeds.
+    #[test]
+    fn tip_seed_fetches_from_the_remote_and_uploads_only_local_commits() {
+        let _state = IsolatedState::new();
+        let root = tempfile::tempdir().unwrap();
+        let origin = root.path().join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["config", "user.name", "Seed Test"]);
+        git(&origin, &["config", "user.email", "seed@example.invalid"]);
+        for content in ["first\n", "second\n"] {
+            std::fs::write(origin.join("seed.txt"), content).unwrap();
+            git(&origin, &["add", "seed.txt"]);
+            git(&origin, &["commit", "-q", "-m", content.trim()]);
+        }
+        let base = git(&origin, &["rev-parse", "HEAD"]);
+        let host = root.path().join("host");
+        let mut clone = thegn_core::util::git_cmd(root.path());
+        clone.args([
+            "clone",
+            "-q",
+            &format!("file://{}", origin.display()),
+            host.to_str().unwrap(),
+        ]);
+        run(&mut clone);
+        git(&host, &["checkout", "-q", "-b", "lane"]);
+        std::fs::write(host.join("local.txt"), "local\n").unwrap();
+        git(&host, &["add", "local.txt"]);
+        git(
+            &host,
+            &[
+                "-c",
+                "user.name=S",
+                "-c",
+                "user.email=s@example.invalid",
+                "commit",
+                "-qm",
+                "local",
+            ],
+        );
+        let tip = branch_tip(&host, "lane").unwrap();
+
+        let uploads = std::cell::RefCell::new(Vec::new());
+        struct Recording<'a>(&'a std::cell::RefCell<Vec<(String, usize)>>);
+        impl SeedTransport for Recording<'_> {
+            fn sh(&self, script: &str) -> anyhow::Result<(i32, String)> {
+                LocalSeedTransport.sh(script)
+            }
+            fn write(&self, path: &str, bytes: &[u8]) -> anyhow::Result<()> {
+                self.0.borrow_mut().push((path.to_string(), bytes.len()));
+                LocalSeedTransport.write(path, bytes)
+            }
+            fn label(&self) -> String {
+                "recording".to_string()
+            }
+        }
+        let sandbox = root.path().join("sandbox");
+        super::seed_with_options(
+            &Recording(&uploads),
+            host.to_str().unwrap(),
+            sandbox.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD"]), tip);
+        assert_eq!(git(&sandbox, &["rev-parse", "HEAD~1"]), base);
+        assert_eq!(
+            std::fs::read_to_string(sandbox.join("local.txt")).unwrap(),
+            "local\n"
+        );
+        let sent = uploads.borrow();
+        assert_eq!(sent.len(), 1, "only the thin bundle is uploaded: {sent:?}");
+        assert!(sent[0].0.ends_with("seed.bundle"), "{sent:?}");
+
+        // An unreachable remote falls back to uploading the tip pack.
+        git(
+            &host,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "file:///nonexistent/thegn-seed-origin",
+            ],
+        );
+        let fallback = root.path().join("fallback");
+        super::seed_with_options(
+            &LocalSeedTransport,
+            host.to_str().unwrap(),
+            fallback.to_str().unwrap(),
+            "lane",
+            true,
+        )
+        .unwrap();
+        assert_eq!(git(&fallback, &["rev-parse", "HEAD"]), tip);
+    }
+
+    #[test]
+    fn sandbox_fetch_url_rewrites_ssh_and_never_forwards_credentials() {
+        use super::sandbox_fetch_url;
+        assert_eq!(
+            sandbox_fetch_url("git@github.com:owner/repo.git").as_deref(),
+            Some("https://github.com/owner/repo.git")
+        );
+        assert_eq!(
+            sandbox_fetch_url("ssh://git@github.com:22/owner/repo.git").as_deref(),
+            Some("https://github.com/owner/repo.git")
+        );
+        assert_eq!(
+            sandbox_fetch_url("https://github.com/owner/repo").as_deref(),
+            Some("https://github.com/owner/repo")
+        );
+        assert_eq!(
+            sandbox_fetch_url("https://user:token@github.com/owner/repo"),
+            None
+        );
+        assert_eq!(sandbox_fetch_url("/srv/repo.git"), None);
     }
 
     #[test]
@@ -3127,7 +3796,7 @@ mod tests {
         let stage = root.path().join("stage");
         std::fs::create_dir_all(&stage).unwrap();
         let staged = stage.join("seed.bundle");
-        bundle_branch(&host, "lane", &staged).unwrap();
+        bundle_branch(&host, "lane", None, &staged).unwrap();
         let vm = root.path().join("vm");
         sh(&thegn_core::syncstate::bundle_seed_script(
             vm.to_str().unwrap(),
@@ -3244,6 +3913,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -3300,6 +3970,7 @@ mod tests {
 
     struct FakePreLand {
         provider: bool,
+        binding_error: bool,
         pull: std::cell::RefCell<Option<anyhow::Result<Option<PullReport>>>>,
         dirty: Option<u64>,
         listed: Option<bool>,
@@ -3314,6 +3985,7 @@ mod tests {
         ) -> Self {
             FakePreLand {
                 provider,
+                binding_error: false,
                 pull: std::cell::RefCell::new(Some(pull)),
                 dirty: Some(0),
                 listed,
@@ -3324,6 +3996,9 @@ mod tests {
 
     impl super::PreLandOps for FakePreLand {
         fn is_provider(&self, _worktree: &str) -> anyhow::Result<bool> {
+            if self.binding_error {
+                anyhow::bail!("binding lookup failed")
+            }
             Ok(self.provider)
         }
         fn pull(&self, _worktree: &str) -> anyhow::Result<Option<PullReport>> {
@@ -3443,7 +4118,9 @@ mod tests {
         );
         assert_eq!(absent_headless.pulls.get(), 0);
 
-        let fake = FakePreLand::new(true, Ok(None), None);
+        // THE-3077: a skipped pull only counts as pulled when the sandbox is
+        // listed; an unknown listing is uncertain, not a clean pull.
+        let fake = FakePreLand::new(true, Ok(None), Some(true));
         assert_eq!(
             pull_before_destroy_with(&fake, wt).unwrap(),
             BeforeDestroy::Pulled {
@@ -3451,6 +4128,11 @@ mod tests {
                 sandbox_dirty: None,
             }
         );
+        let unlisted = FakePreLand::new(true, Ok(None), None);
+        assert!(matches!(
+            pull_before_destroy_with(&unlisted, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("read-only git policy")
+        ));
 
         let mut fake = FakePreLand::new(true, Ok(Some(report(PullOutcome::UpToDate))), None);
         fake.dirty = Some(2);
@@ -3468,11 +4150,22 @@ mod tests {
             pull_before_destroy_with(&fake, wt).unwrap(),
             BeforeDestroy::Gone
         );
-        for listed in [Some(true), None] {
-            let fake = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), listed);
-            let error = pull_before_destroy_with(&fake, wt).unwrap_err();
-            assert!(format!("{error:#}").contains("before destroying it"));
-        }
+        let listed = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), Some(true));
+        let error = pull_before_destroy_with(&listed, wt).unwrap_err();
+        assert!(format!("{error:#}").contains("before destroying it"));
+
+        let ambiguous = FakePreLand::new(true, Err(anyhow::anyhow!("exec timed out")), None);
+        assert!(matches!(
+            pull_before_destroy_with(&ambiguous, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("could not prove")
+        ));
+
+        let mut unknown_binding = FakePreLand::new(true, Ok(None), None);
+        unknown_binding.binding_error = true;
+        assert!(matches!(
+            pull_before_destroy_with(&unknown_binding, wt),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("binding lookup failed")
+        ));
     }
 
     #[test]
@@ -3600,6 +4293,41 @@ mod tests {
         let notes =
             destroy_guard(Err(anyhow::anyhow!("provider unavailable")), "tg-box", true).unwrap();
         assert!(notes[0].warn && notes[0].text.contains("lost"));
+
+        let uncertain = destroy_guard(
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
+            "tg-box",
+            false,
+        )
+        .unwrap_err();
+        assert!(uncertain.contains("identity or presence is uncertain"));
+        let forced_uncertain = destroy_guard(
+            Ok(BeforeDestroy::Uncertain(
+                "provider listing unavailable".into(),
+            )),
+            "tg-box",
+            true,
+        )
+        .unwrap();
+        assert!(forced_uncertain[0].warn);
+    }
+
+    #[test]
+    fn read_only_bound_sandbox_uses_inventory_to_prove_absence() {
+        let worktree = "/wt/read-only";
+        let absent = FakePreLand::new(true, Ok(None), Some(false));
+        assert_eq!(
+            pull_before_destroy_with(&absent, worktree).unwrap(),
+            BeforeDestroy::Gone
+        );
+
+        let unknown = FakePreLand::new(true, Ok(None), None);
+        assert!(matches!(
+            pull_before_destroy_with(&unknown, worktree),
+            Ok(BeforeDestroy::Uncertain(reason)) if reason.contains("read-only git policy")
+        ));
     }
 
     #[test]

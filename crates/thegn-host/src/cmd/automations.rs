@@ -101,6 +101,7 @@ struct RunView {
     error: Option<String>,
     started_at: i64,
     autonomy: Option<String>,
+    headless_capability_code: Option<thegn_core::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -253,8 +254,8 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
         return vec!["No automation runs recorded.".into()];
     }
     let mut out = vec![format!(
-        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
-        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "ERROR"
+        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
+        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "CAPABILITY", "ERROR"
     )];
     for row in rows {
         let time = chrono::DateTime::from_timestamp(row.started_at, 0)
@@ -270,17 +271,22 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
             .or(row.skip_reason.as_deref())
             .unwrap_or("-")
             .replace(['\n', '\r'], " ");
+        let capability = row
+            .headless_capability_code
+            .map(thegn_core::agent_task::HeadlessCapabilityCode::as_str)
+            .unwrap_or("-");
         // Action errors carry provider/tool output; make every cell inert
         // before it reaches the terminal.
         let cell = |s: &str| thegn_core::terminal_text::display_text(s).into_owned();
         out.push(format!(
-            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
+            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
             time,
             cell(&row.rule_id),
             cell(&row.trigger_kind),
             cell(&row.action_cap),
             cell(&row.outcome),
             cell(row.autonomy.as_deref().unwrap_or("-")),
+            cell(capability),
             cell(&error)
         ));
     }
@@ -667,12 +673,17 @@ mod tests {
             outcome: "failed".into(),
             error: Some("a\nb".into()),
             autonomy: Some("review".into()),
+            headless_capability_code: Some(
+                thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform,
+            ),
             ..Default::default()
         };
         let lines = format_runs(&[row]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("AUTONOMY"));
+        assert!(lines[0].contains("CAPABILITY"));
         assert!(lines[1].contains("r1") && lines[1].contains("review"));
+        assert!(lines[1].contains("unsupported_headless_platform"));
         assert!(lines[1].ends_with("a b"));
     }
 

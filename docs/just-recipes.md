@@ -17,20 +17,20 @@ compile, so treat every `Mac` row as off-limits locally. Iterate with
 
 ## Common tasks
 
-| Task                                | Command                                                                                                                                                                                                            |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Start the dev instance              | `just live` (release build, rebuilds only when inputs changed). `just live-plan` previews. `--here` starts in this pane, `--restart-daemon` replaces the dev daemon.                                               |
-| Start the dev instance, debug build | `just devel`                                                                                                                                                                                                       |
-| Update the stable instance          | `just update stable` (latest verified release), `just update stable 0.1.0-alpha.130`, `just update stable --dry-run`, `just update stable --rollback`                                                              |
-| Update the dev instance             | `just update dev` (latest release via `dev_live.py --prebuilt`), `just update dev main`, `just update dev checkout`, `just update dev <branch>`                                                                    |
-| See what is installed               | `just update` (stable, dev, latest release, behind or not)                                                                                                                                                         |
-| Run tests on the Mac                | `just test-remote host=<mac>` (whole gate), `just test-remote host=<mac> <crate> [filter]`; the personal helpers in `~/.local/share/thegn-devbox/` (`mac-check.sh`, `rgate.sh`, `rbuild.sh`) are outside this repo |
-| Inner loop                          | `just quick <crate>` and `cargo nextest run -p <crate> <filter>`, on the Mac                                                                                                                                       |
-| Cheap lint, no compile              | `just ratchets` (seconds; the source ratchets and grep guards)                                                                                                                                                     |
-| Full lint                           | `just lint` (clippy, treefmt, shellcheck, yamllint, taplo, delivery-check; Mac)                                                                                                                                    |
-| Format                              | `just fmt`                                                                                                                                                                                                         |
-| Pre-push gate                       | `just test`, `just smoke`, `just lint`; `just ci` for everything (Mac)                                                                                                                                             |
-| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; publish with the personal `release-alpha.py`       |
+| Task                                | Command                                                                                                                                                                                                              |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Start the dev instance              | `just live` (release build, rebuilds only when inputs changed). `just live-plan` previews. `--here` starts in this pane, `--restart-daemon` replaces the dev daemon.                                                 |
+| Start the dev instance, debug build | `just devel`                                                                                                                                                                                                         |
+| Update the stable instance          | `just update stable` (latest verified release), `just update stable 0.1.0-alpha.130`, `just update stable --dry-run`, `just update stable --rollback`                                                                |
+| Update the dev instance             | `just update dev` (latest release via `dev_live.py --prebuilt`), `just update dev main`, `just update dev checkout`, `just update dev <branch>`                                                                      |
+| See what is installed               | `just update` (stable, dev, latest release, behind or not)                                                                                                                                                           |
+| Run tests on the Mac                | `just test-remote host=<mac>` (whole gate), `just test-remote host=<mac> <crate> [filter]`; the personal helpers in `~/.local/share/thegn-devbox/` (`mac-check.sh`, `rgate.sh`, `rbuild.sh`) are outside this repo   |
+| Inner loop                          | `just quick <crate>` and `cargo nextest run -p <crate> <filter>`, on the Mac                                                                                                                                         |
+| Cheap lint, no compile              | `just ratchets` (seconds; the source ratchets and grep guards)                                                                                                                                                       |
+| Full lint                           | `just lint` (clippy, treefmt, shellcheck, yamllint, taplo, delivery-check; Mac)                                                                                                                                      |
+| Format                              | `just fmt`                                                                                                                                                                                                           |
+| Pre-push gate                       | `just test`, `just smoke`, `just lint`; `just ci` for everything (Mac)                                                                                                                                               |
+| Release                             | `RELEASING.md`: `just third-party-notices`, `just nix-build-full`, `just release-artifacts v<ver>`, `just release-verify v<ver>`, `just rehearse-packages ...`; watch with `scripts/release-alpha.py watch <run-id>` |
 
 ### `just update`
 
@@ -46,7 +46,10 @@ by `test/update_instance_test.py`, wired into `just test` as `test-update-instan
   binary to `thegn.prev`. It refuses a downgrade without `--force` and does nothing
   when already current. `--rollback` swaps `thegn.prev` back in (and keeps the
   replaced binary as the new `thegn.prev`). `--dry-run` prints the plan and downloads
-  nothing.
+  nothing. Verified artifacts are cached under `~/.cache/thegn/update-artifacts`
+  by tag and SHA-256, so stable and dev can share one download. `--from-file PATH`
+  uses a local archive with its matching `.sha256` sidecar. Download timeouts scale
+  with the asset size, and failures report the number of bytes received.
 - **After an install the instance is restarted**, because a newer database schema
   refuses to migrate while a daemon (or client) of the old binary still uses the old
   schema. The recipe finds the instance's processes (`/proc/<pid>/environ`
@@ -139,54 +142,55 @@ Anything that compiles runs on the Mac (see the guard note below).
 
 `test` is the unit gate shared by CI and the pre-push hook. The many `test-*` recipes are hermetic Python/Bash checks and are all dependencies of `test`.
 
-| Recipe                     | Params       | Purpose                                                                                                                     | Heavy        | Status  |
-| -------------------------- | ------------ | --------------------------------------------------------------------------------------------------------------------------- | ------------ | ------- |
-| `test`                     |              | All hermetic helper tests, then `cargo nextest run --workspace` and the contract-test discovery pin.                        | Mac          | OK      |
-| `test-doc`                 |              | `cargo test --doc --workspace` (CI only).                                                                                   | Mac          | OK      |
-| `smoke`                    |              | Hermetic end-to-end scripts against the debug binary.                                                                       | Mac          | OK      |
-| `smoke-pkg`                |              | Same smoke against the Nix-built package.                                                                                   | Mac          | OK      |
-| `term-check`               |              | Terminal-capability matrix under degraded `TERM`/`LANG`.                                                                    | Mac          | OK      |
-| `coverage`                 |              | Core line coverage gate at 95%, lcov to target/coverage.                                                                    | Mac          | OK      |
-| `coverage-html`            |              | Coverage as an HTML report.                                                                                                 | Mac          | OK      |
-| `e2e`                      |              | Every muse spec against a live binary in a PTY, hermetic env, ~8 min. Opt-in in CI.                                         | Mac          | OK      |
-| `e2e-spec`                 | `spec`       | One muse spec under test/muse/specs/.                                                                                       | Mac          | OK      |
-| `e2e-update`               |              | Re-record muse snapshot baselines.                                                                                          | Mac          | OK      |
-| `e2e-glitch`               |              | Specs 18 to 28 (glitch-hunt subset).                                                                                        | Mac          | OK      |
-| `sandbox-e2e`              |              | Podman-backed sandbox tests (`cargo test -p thegn-core -- sandbox`); skips without podman.                                  | Mac          | OK      |
-| `sandbox-e2e-db`           |              | Tier 1 container-event DB audit test; runs in CI.                                                                           | Mac          | OK      |
-| `sandbox-e2e-full`         |              | Tier 2 podman suite (six named integration tests); skips without podman.                                                    | Mac          | OK      |
-| `sandbox-userns-e2e`       |              | User-namespace confinement scripts `test/userns-e2e.d/*.sh` (nightly).                                                      | light        | OK      |
-| `security-e2e`             |              | THE-307 bwrap security gate (requires Linux, bwrap, userns).                                                                | Mac          | OK      |
-| `plugin-conformance`       |              | `thegn plugin preview` and app-tab PTY conformance (needs the debug build; not in `ci`).                                    | light        | OK      |
-| `test-windows-wine`        | `*args`      | Cross-compile tests for windows-gnu and run them under Wine.                                                                | Mac          | OK      |
-| `test-windows-vm`          | `*args`      | Run the CI `windows` job's groups in the local Windows VM.                                                                  | Mac          | OK      |
-| `windows-vm-setup`         |              | Create the local Windows 11 VM (needs `THEGN_WINVM_ACCEPT_LICENSES=1`).                                                     | light        | OK      |
-| `windows-vm-up`            |              | Boot the VM headless and wait for ssh.                                                                                      | light        | OK      |
-| `windows-vm-down`          |              | Clean VM shutdown.                                                                                                          | light        | OK      |
-| `windows-vm-status`        |              | VM status.                                                                                                                  | light        | OK      |
-| `windows-vm-destroy`       |              | Delete the VM and its state dir.                                                                                            | light        | OK      |
-| `test-remote`              | `host *args` | Ship this worktree to an ssh host and run the gate there (`scripts/test-remote.sh`). The in-repo way to run tests on a Mac. | remote (Mac) | OK      |
-| `mobile-remote`            | `host step *args` | Ship this worktree and run a mobile step in `nix develop .#mobile` (`scripts/mobile-remote.sh`). | remote (Mac) | OK      |
-| `test-remote-selftest`     |              | Hermetic check of the remote runner with an ssh shim.                                                                       | light        | OK      |
-| `macos-ondevice`           | `outdir`     | Opt-in macOS OCI runtime capture on the Apple-silicon Mac.                                                                  | Mac only     | OK      |
-| `macos-ondevice-selftest`  |              | Hermetic checks for the on-device evidence runner.                                                                          | light        | OK      |
-| `verify-kani`              |              | Kani proofs for `termcaps` colour math. Documented as not compiling (libsqlite3-sys `cfg_select!`).                         | Mac          | UNCLEAR |
-| `test-dev-live`            |              | Tests for `scripts/dev_live.py`.                                                                                            | light        | OK      |
-| `test-update-instance`     |              | Tests for `scripts/update_instance.py` (no network).                                                                        | light        | OK      |
-| `test-devel-launch`        |              | Tests for `scripts/devel-launch.sh`.                                                                                        | light        | OK      |
-| `test-heredoc-guard`       |              | Tests for the PreToolUse heredoc guard.                                                                                     | light        | OK      |
-| `test-build-metadata`      |              | Git-only build invalidation fixtures.                                                                                       | light        | OK      |
-| `test-the429`              |              | Read-only checkout-hook regression.                                                                                         | light        | OK      |
-| `test-action-pins`         |              | GitHub Actions must be pinned to commit SHAs; also the act guard self-test.                                                 | light        | OK      |
-| `test-apply-backend`       |              | Backend overlay preservation regression.                                                                                    | light        | OK      |
-| `test-nix-metadata`        |              | Nix package identity and licence drift.                                                                                     | light        | OK      |
-| `test-nextest-setup`       |              | nextest isolate-state setup script tolerates /tmp churn.                                                                    | light        | OK      |
-| `test-packaging`           |              | `packaging/release.py` admission and archive-limit tests; iroh-relay template, version pin and `check.sh` selftest.         | light        | OK      |
-| `test-third-party-notices` |              | Notices generator test.                                                                                                     | light        | OK      |
-| `test-changelog-lint`      |              | Self-test of the changelog heading lint.                                                                                    | light        | OK      |
-| `test-net-trace`           |              | Net-trace summariser test with canned strace text.                                                                          | light        | OK      |
-| `test-sprites-exec-repro`  |              | Sprites exec reproduction test.                                                                                             | light        | OK      |
-| `test-remote-parity-tui`   |              | Remote-parity TUI probe in a throwaway HOME.                                                                                | light        | OK      |
+| Recipe                     | Params            | Purpose                                                                                                                     | Heavy        | Status  |
+| -------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------- | ------------ | ------- |
+| `test`                     |                   | All hermetic helper tests, then `cargo nextest run --workspace` and the contract-test discovery pin.                        | Mac          | OK      |
+| `test-doc`                 |                   | `cargo test --doc --workspace` (CI only).                                                                                   | Mac          | OK      |
+| `smoke`                    |                   | Hermetic end-to-end scripts against the debug binary.                                                                       | Mac          | OK      |
+| `smoke-pkg`                |                   | Same smoke against the Nix-built package.                                                                                   | Mac          | OK      |
+| `term-check`               |                   | Terminal-capability matrix under degraded `TERM`/`LANG`.                                                                    | Mac          | OK      |
+| `coverage`                 |                   | Core line coverage gate at 95%, lcov to target/coverage.                                                                    | Mac          | OK      |
+| `coverage-html`            |                   | Coverage as an HTML report.                                                                                                 | Mac          | OK      |
+| `e2e`                      |                   | Every muse spec against a live binary in a PTY, hermetic env, ~8 min. Opt-in in CI.                                         | Mac          | OK      |
+| `e2e-spec`                 | `spec`            | One muse spec under test/muse/specs/.                                                                                       | Mac          | OK      |
+| `e2e-update`               |                   | Re-record muse snapshot baselines.                                                                                          | Mac          | OK      |
+| `e2e-glitch`               |                   | Specs 18 to 28 (glitch-hunt subset).                                                                                        | Mac          | OK      |
+| `sandbox-e2e`              |                   | Podman-backed sandbox tests (`cargo test -p thegn-core -- sandbox`); skips without podman.                                  | Mac          | OK      |
+| `sandbox-e2e-db`           |                   | Tier 1 container-event DB audit test; runs in CI.                                                                           | Mac          | OK      |
+| `sandbox-e2e-full`         |                   | Tier 2 podman suite (six named integration tests); skips without podman.                                                    | Mac          | OK      |
+| `sandbox-userns-e2e`       |                   | User-namespace confinement scripts `test/userns-e2e.d/*.sh` (nightly).                                                      | light        | OK      |
+| `security-e2e`             |                   | THE-307 bwrap security gate (requires Linux, bwrap, userns).                                                                | Mac          | OK      |
+| `plugin-conformance`       |                   | `thegn plugin preview` and app-tab PTY conformance (needs the debug build; not in `ci`).                                    | light        | OK      |
+| `test-windows-wine`        | `*args`           | Cross-compile tests for windows-gnu and run them under Wine.                                                                | Mac          | OK      |
+| `test-windows-vm`          | `*args`           | Run the CI `windows` job's groups in the local Windows VM.                                                                  | Mac          | OK      |
+| `windows-vm-setup`         |                   | Create the local Windows 11 VM (needs `THEGN_WINVM_ACCEPT_LICENSES=1`).                                                     | light        | OK      |
+| `windows-vm-up`            |                   | Boot the VM headless and wait for ssh.                                                                                      | light        | OK      |
+| `windows-vm-down`          |                   | Clean VM shutdown.                                                                                                          | light        | OK      |
+| `windows-vm-status`        |                   | VM status.                                                                                                                  | light        | OK      |
+| `windows-vm-destroy`       |                   | Delete the VM and its state dir.                                                                                            | light        | OK      |
+| `test-remote`              | `host *args`      | Ship this worktree to an ssh host and run the gate there (`scripts/test-remote.sh`). The in-repo way to run tests on a Mac. | remote (Mac) | OK      |
+| `mobile-remote`            | `host step *args` | Ship this worktree and run a mobile step in `nix develop .#mobile` (`scripts/mobile-remote.sh`).                            | remote (Mac) | OK      |
+| `test-remote-selftest`     |                   | Hermetic check of the remote runner with an ssh shim.                                                                       | light        | OK      |
+| `macos-ondevice`           | `outdir`          | Opt-in macOS OCI runtime capture on the Apple-silicon Mac.                                                                  | Mac only     | OK      |
+| `macos-ondevice-selftest`  |                   | Hermetic checks for the on-device evidence runner.                                                                          | light        | OK      |
+| `verify-kani`              |                   | Kani proofs for `termcaps` colour math. Documented as not compiling (libsqlite3-sys `cfg_select!`).                         | Mac          | UNCLEAR |
+| `test-dev-live`            |                   | Tests for `scripts/dev_live.py`.                                                                                            | light        | OK      |
+| `test-update-instance`     |                   | Tests for `scripts/update_instance.py` (no network).                                                                        | light        | OK      |
+| `test-devel-launch`        |                   | Tests for `scripts/devel-launch.sh`.                                                                                        | light        | OK      |
+| `test-heredoc-guard`       |                   | Tests for the PreToolUse heredoc guard.                                                                                     | light        | OK      |
+| `test-build-metadata`      |                   | Git-only build invalidation fixtures.                                                                                       | light        | OK      |
+| `test-the429`              |                   | Read-only checkout-hook regression.                                                                                         | light        | OK      |
+| `test-the3201`             |                   | Pre-push merge-base guard fixtures using temporary Git repositories.                                                        | light        | OK      |
+| `test-action-pins`         |                   | GitHub Actions must be pinned to commit SHAs; also the act guard self-test.                                                 | light        | OK      |
+| `test-apply-backend`       |                   | Backend overlay preservation regression.                                                                                    | light        | OK      |
+| `test-nix-metadata`        |                   | Nix package identity and licence drift.                                                                                     | light        | OK      |
+| `test-nextest-setup`       |                   | nextest isolate-state setup script tolerates /tmp churn.                                                                    | light        | OK      |
+| `test-packaging`           |                   | `packaging/release.py` admission and archive-limit tests; iroh-relay template, version pin and `check.sh` selftest.         | light        | OK      |
+| `test-third-party-notices` |                   | Notices generator test.                                                                                                     | light        | OK      |
+| `test-changelog-lint`      |                   | Self-test of the changelog heading lint.                                                                                    | light        | OK      |
+| `test-net-trace`           |                   | Net-trace summariser test with canned strace text.                                                                          | light        | OK      |
+| `test-sprites-exec-repro`  |                   | Sprites exec reproduction test.                                                                                             | light        | OK      |
+| `test-remote-parity-tui`   |                   | Remote-parity TUI probe in a throwaway HOME.                                                                                | light        | OK      |
 
 ## Gates and lint
 
@@ -194,6 +198,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | --------------------- | ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- | ------ |
 | `ci`                  |                                     | The full gate: lint, deps-audit, build, cross, features, msrv, test, doctests, docs, openspec, coverage, smoke, sandbox-e2e-db, term-check, nix-build. | Mac                             | OK     |
 | `ci-local`            |                                     | `ci` plus the muse e2e suite.                                                                                                                          | Mac                             | OK     |
+| `release-gate`        | `[candidate]`                       | Release-feature clippy, all `just test` shell legs, `just smoke`, and first-run smoke for a fresh or supplied candidate.                               | Mac                             | OK     |
 | `lint`                |                                     | Ratchets, perf-selftest, treefmt, clippy, shellcheck, yamllint, taplo, then `delivery-check`.                                                          | Mac                             | OK     |
 | `ratchets`            |                                     | Source-only architecture ratchets and grep guards; no compile, seconds. Safe for merge-queue gates.                                                    | light                           | OK     |
 | `ratchets-all`        |                                     | `ratchets` plus every Rust-side ratchet test (compiles).                                                                                               | Mac                             | DUP    |
@@ -205,7 +210,7 @@ Anything that compiles runs on the Mac (see the guard note below).
 | `fmt-check`           |                                     | `nix fmt -- --ci`; `lint` already runs `treefmt --ci`.                                                                                                 | light                           | DUP    |
 | `changelog-lint`      |                                     | CHANGELOG heading lint.                                                                                                                                | light                           | OK     |
 | `delivery-check`      |                                     | Offline OpenSpec and delivery-state validation (date-dependent).                                                                                       | light                           | OK     |
-| `integration-check`   | `crate filter first_tip second_tip` | Verify two lane tips are in HEAD, then clippy and nextest a crate.                                                                                     | Mac                             | OK     |
+| `integration-check`   | `crate filter first_tip second_tip` | Verify two lane tips are in HEAD, run focused clippy/nextest, then run the shared gate with a candidate built from HEAD.                               | Mac                             | OK     |
 | `doctor`              |                                     | Report missing dev tools; non-zero if any are missing.                                                                                                 | light                           | OK     |
 | `heal-git`            |                                     | Strip a leaked `core.worktree` from `.git/config`.                                                                                                     | light                           | OK     |
 | `act`                 | `*ARGS`                             | Run the CI workflow locally with `act`.                                                                                                                | Mac (container)                 | OK     |
@@ -244,7 +249,7 @@ Machine-dependent benchmarks run as developer commands. The release flood gate a
 
 ## Release and packaging
 
-The actual release is driven by RELEASING.md and the personal `release-alpha.py`; these recipes are the local rehearsals.
+The actual release is driven by RELEASING.md and `.github/workflows/release.yml`; use `scripts/release-alpha.py watch <run-id>` to monitor the release run. These recipes are the local rehearsals.
 
 | Recipe                          | Params            | Purpose                                                         | Heavy              | Status  |
 | ------------------------------- | ----------------- | --------------------------------------------------------------- | ------------------ | ------- |

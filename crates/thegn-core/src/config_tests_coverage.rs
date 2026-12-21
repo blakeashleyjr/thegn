@@ -1070,6 +1070,7 @@ fn config_overlay_apply_sets_every_field() {
         metrics_max_body_bytes: Some(4096),
         apps_default_tab: Some("chat".into()),
         apps_tab_order: Some(vec!["chat".into(), "work".into()]),
+        sidebar_inactive_workspaces: Some(InactiveWorkspaces::Main),
         log_level: Some(LogLevel::Debug),
         log_file: Some(true),
         log_dir: Some("/logs".into()),
@@ -1115,6 +1116,7 @@ fn config_overlay_apply_sets_every_field() {
             max_body_bytes: Some(8192),
             allow_external_urls: Some(true),
         },
+        palette_atuin_history: Some(true),
         sandbox: SandboxOverlay {
             enabled: Some(false),
             ..Default::default()
@@ -1155,6 +1157,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.metrics.max_body_bytes, 4096);
     assert_eq!(cfg.apps.default_tab, "chat");
     assert_eq!(cfg.apps.tab_order, vec!["chat", "work"]);
+    assert_eq!(cfg.sidebar.inactive_workspaces, InactiveWorkspaces::Main);
     assert_eq!(cfg.log.level, LogLevel::Debug);
     assert!(cfg.log.file);
     assert_eq!(cfg.log.dir, "/logs");
@@ -1201,6 +1204,7 @@ fn config_overlay_apply_sets_every_field() {
     assert_eq!(cfg.preview.fetch_timeout_ms, 850);
     assert_eq!(cfg.preview.max_body_bytes, 8192);
     assert!(cfg.preview.allow_external_urls);
+    assert!(cfg.palette.atuin_history);
     assert!(!cfg.sandbox.enabled);
 }
 
@@ -1431,6 +1435,7 @@ fn env_overlay_bad_enum_values_yield_none() {
         ("THEGN_SANDBOX_BACKEND", "bogus"),
         ("THEGN_SANDBOX_NETWORK", "bogus"),
         ("THEGN_SANDBOX_ON_MISSING", "bogus"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "bogus"),
     ]);
     let o = env_overlay(&env);
     assert_eq!(o.editor_provider, None);
@@ -1441,6 +1446,7 @@ fn env_overlay_bad_enum_values_yield_none() {
     assert_eq!(o.sandbox.backend, None);
     assert_eq!(o.sandbox.network, None);
     assert_eq!(o.sandbox.on_missing, None);
+    assert_eq!(o.sidebar_inactive_workspaces, None);
 }
 
 #[test]
@@ -1943,12 +1949,9 @@ run = "echo hi"
     let a = &cfg.actions[0];
     assert!(a.menu);
     assert_eq!(a.hint.as_deref(), Some("logs"));
-    assert!(a.floating); // default_true
-    assert!(a.close_on_exit); // default_true
-    // bare action keeps menu=false and the default_true flags.
+    // bare action keeps menu=false.
     let b = &cfg.actions[1];
     assert!(!b.menu);
-    assert!(b.floating && b.close_on_exit);
     // run-form leaves the composite fields empty.
     assert_eq!(a.run.as_deref(), Some("journalctl -f"));
     assert!(a.action.is_none() && a.params.is_empty());

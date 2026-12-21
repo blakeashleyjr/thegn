@@ -133,3 +133,103 @@ provider call, no event or transcript body, no provider reference).
 - **WHEN** a worker's create has not returned a provider reference
 - **THEN** its status entry reports `unresolved_intent: true` and its stable
   state spelling
+
+### Requirement: Worker spend and concurrency are bounded
+
+The runtime SHALL refuse a metered spawn that carries no positive budget, with
+no ledger row and no provider call. Each worker SHALL carry `budget_usd`,
+`max_turns` and `timeout`. A provider advertising `HARD_BUDGET` SHALL receive
+the cap at spawn and its `budget_reached` SHALL map to `paused_budget`; for any
+other provider thegn SHALL interrupt the worker at its cap (cancel it when the
+provider cannot interrupt). Only a budget raise SHALL resume a paused worker.
+A raise SHALL be allowed from the CLI and HTTP with write scope, and from MCP
+only when `[workers] agents_may_raise_budget = true`. Active workers SHALL hold
+slot leases against the env's `max_active` and the global `[workers]
+max_active`, taken in the intent's transaction, released on a terminal state
+and reclaimed by the reaper. A metered spawn SHALL be refused once today's
+(UTC) metered spend reaches `metered_daily_usd`. Worker cost reports SHALL feed
+the top bar's cloud spend and budget alerts. Configured `default_budget_usd`
+SHALL fill an omitted budget before admission. Cost observations SHALL be
+finite, monotone cumulative values; event deltas SHALL be assigned to their
+event UTC day. A stale status snapshot SHALL NOT undo a pause recorded by a
+newer event. Provider reads SHALL be bounded, and timeouts SHALL be enforced
+even when provider reads fail. A terminal row with unresolved cancellation
+SHALL retain its slot until cancellation acknowledgement or inventory
+reconciliation. Adapters SHALL enforce a supplied `max_turns` or refuse
+preflight.
+
+#### Scenario: Every slot is held
+
+- **WHEN** a spawn finds the env or global pool full
+- **THEN** it is refused with `capacity_exhausted` naming the workers holding
+  the slots, and the provider is not called
+
+#### Scenario: A worker reaches its budget
+
+- **WHEN** reported spend reaches the worker's budget on a provider without a
+  server-side cap
+- **THEN** thegn interrupts it, it reads `paused_budget` (roster
+  `waiting_human`), and raising the budget resumes it
+
+#### Scenario: The process dies holding a slot
+
+- **WHEN** a create's response is lost and the process restarts
+- **THEN** reconciliation fails the intent, its slot is released, and a new
+  spawn is admitted
+
+#### Scenario: Metered spend reaches the daily cap across workers
+
+- **WHEN** two metered workers' reported spend together reaches
+  `metered_daily_usd`
+- **THEN** the next metered spawn is refused with `budget_exceeded`
+
+#### Scenario: A stale status arrives with a newer budget pause event
+
+- **WHEN** status reports `running` and the event stream reports
+  `budget_reached` in the same poll
+- **THEN** the persisted worker remains `paused_budget`
+
+#### Scenario: A cumulative report is replayed or arrives out of order
+
+- **WHEN** an older or duplicate cost report follows a newer cumulative report
+- **THEN** the enforcement baseline and total spend do not decrease or double
+  count, and event deltas remain assigned to their event UTC day
+
+#### Scenario: A read fails after the worker timeout
+
+- **WHEN** status or events repeatedly fail after the configured deadline
+- **THEN** the driver still cancels the worker and continues polling to collect
+  final events and cost
+
+### Requirement: Codex Cloud follow-ups resume one registered thread
+
+The Codex Cloud transport SHALL invoke `codex exec --cloud --json resume`
+with the already-validated thread UUID, using the approved absolute executable
+and the worker's trusted Git worktree as its working directory, and send the
+follow-up message through stdin. It SHALL stream the JSONL bytes to a new durable
+per-turn output file, preserving partial output when the CLI fails. Approval or
+user-input requests, interruption, malformed output, and other failed invocations SHALL be returned
+as outcomes without retrying the invocation or creating another task.
+The transport SHALL classify interruption only from an observed process SIGINT.
+Codex 0.175 may end an interrupted Cloud turn with exit status 1 and no terminal
+JSONL event, which is indistinguishable from a generic failure with the same
+output; recognizing that Cloud-reported interruption remains blocked upstream.
+
+#### Scenario: A Codex Cloud follow-up succeeds
+
+- **WHEN** the CLI completes one resume invocation with valid JSONL events
+- **THEN** the transport persists the exact streamed bytes and reports completion
+
+#### Scenario: A Codex Cloud follow-up needs interaction or fails
+
+- **WHEN** the CLI reports approval or user input, is interrupted, or returns
+  malformed output or an ambiguous failure
+- **THEN** the transport preserves all streamed bytes, returns the matching
+  non-success outcome, and invokes the CLI exactly once
+
+#### Scenario: A Cloud interruption has no verifiable process signal
+
+- **WHEN** a failed invocation emits no terminal event, or emits a failure
+  message containing interruption wording, without an observed SIGINT exit
+- **THEN** the transport reports an ambiguous failure because the CLI contract
+  does not distinguish that Cloud interruption from a generic failure

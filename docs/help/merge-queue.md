@@ -16,11 +16,13 @@ set `enabled = false` to turn it off. A landing requires a successful
 `gate_command` on the folded tip. If the command is empty or `gate_on = false`,
 the queue holds the branch; `thegn land --trust-gate` can skip the run only when
 a trusted attestation matches both the branch commit and current target tip.
-Set `gate_command` to run a check on each folded tip before it lands.
+Set `gate_command` to run a check on each folded tip before it lands. For this
+repository, use `gate_command = "just release-gate"` to build and check a fresh
+release candidate from the folded checkout.
 
 ## Queueing
 
-A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
+A worktree with pipeline rows is admitted only when its newest row that is not failed or abandoned is finished and has a trusted gate attestation for the enqueued commit. A refusal for a finished row directs the operator to run `thegn dispatch gate <row>` on the committed HEAD. An unfinished or unrecognized row must first be completed or reconciled; its refusal directs the operator to `thegn dispatch verify <row>` and an allowed `thegn dispatch set-status <row> <status>` transition. `thegn merge add <worktree> --admin --why <reason>` records an override on that pipeline row.
 
 Add the current worktree's branch from the [[panel]]'s _merge_ section,
 the sidebar row menu, or `thegn merge add` in the pane. The queue is
@@ -50,6 +52,10 @@ branch, when that history should be landed.
 On native Windows, the shared headless agent runner is unsupported. A merge
 conflict or gate failure handoff is rejected before an agent attempt is spent,
 and `thegn config validate` warns when queue agent settings are configured.
+The held row keeps the reason and reports the typed
+`headless_hold_code: "unsupported_headless_platform"` field in
+`thegn merge list --json` and the queue panel. It remains eligible for a
+supported runner.
 
 - **Integrate** (palette, or the section's key) drains the queue once:
   each queued branch is folded into `main` and the configured gate must pass
@@ -96,6 +102,8 @@ and `thegn config validate` warns when queue agent settings are configured.
   it is about to fold and asks before folding any of them; `--dry-run`
   prints that plan and stops, and `--yes` skips the prompt (required to
   fold non-interactively).
+  If the state database cannot be opened or the queue cannot be read, the
+  integration is held during preparation and reports the database error.
 
 For a one-off stacked fold, `thegn integrate --order a,b,c` nominates exactly
 those candidate branches in that order, even when `require_enqueue` is on.
@@ -138,10 +146,15 @@ verifies the new commits. Otherwise they refuse with the reason; use
   no saved target branch, it reports that refresh or record repair is needed
   instead of creating or overwriting a queue row.
 - A local queue row is bound to the branch tip recorded at enqueue. If the
-  branch moves or disappears before a fold, or a fixing agent leaves the
-  worktree off that branch, the row is held `agent_blocked` with an
-  `identity drift:` reason and no attempt spent. `thegn merge add` re-enqueues
-  it against the current tip.
+  branch moves or disappears before a fold or fixer dispatch, the row is held
+  `agent_blocked` with an `identity drift:` reason and no attempt spent. If a
+  fixer runs but exits with a replaced checkout or branch, its attempt remains
+  spent and the result is held. `thegn merge add` re-enqueues it against the
+  current tip. This also applies when a held branch fast-forwards outside the
+  fixer: `thegn merge retry` preserves the saved candidate pin, so use
+  `thegn merge add` to adopt the new tip. A fixer result is recorded only after
+  the original checkout identity and branch are verified, under the same
+  active drain claim and saved candidate.
   The row also records which repository and Git worktree registration the path
   belonged to; if the worktree is gone, now belongs to another repository, or
   has a different registration, the row is held the same way before any fold.

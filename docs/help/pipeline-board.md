@@ -110,7 +110,9 @@ frozen the board also stops re-reading the roster at all.
 
 `x` hides rows whose work has finished (merged, done, abandoned, failed). The
 stage headers keep counting every row, so a stage never under-reports itself
-while you are looking at a filtered view. Roster reads retain every active row
+while you are looking at a filtered view. A visible same-stage child of a
+hidden finished row has no child connector to the missing parent; a cross-stage
+child keeps its inbound stage marker. Roster reads retain every active row
 and the newest 2048 finished rows; older finished lanes are dropped. When the
 board hits that limit, its footer says "newest 2048 finished".
 
@@ -222,6 +224,16 @@ the issue before its first roster row exists or when aliases are ambiguous.
 Linked worktrees share repository authority and distinct repositories do not.
 During upgrade, acquisition fails closed while a live legacy-key lease remains;
 existing dispatch rows retain their prior lease binding.
+
+If the daemon reaper parked an interrupted worker in `waiting_human`,
+`thegn dispatch reap --apply` closes that row as failed only after the daemon
+confirms its recorded session is gone. It uses the latest dispatch note as the
+park evidence and fences apply against the observed run and note, so a later
+parked replacement is left alone. Review the dry run first. Ordinary
+human-parked rows and rows whose session liveness is unknown remain open. If
+reap leaves a row open and you have confirmed its worker session is gone, close
+that specific row with
+`thegn dispatch set-status <id> abandoned --why 'worker session is gone'`.
 
 Progress notes are limited to 2,000 notes and 2 MiB of text per dispatch row.
 Further `thegn dispatch note` requests are refused with a pointer to

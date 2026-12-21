@@ -1,9 +1,15 @@
+//! Bounded process-group supervision and output capture: spawn a command in its
+//! own process group, feed its stdin, capture stdout and stderr up to a byte
+//! budget, and kill the whole group on timeout or cancellation.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 pub use std::process::ExitStatus;
 use std::{
-    io,
+    io::{self, Read},
     process::{ChildStderr, ChildStdin, ChildStdout, Command},
     sync::atomic::AtomicBool,
-    time::Duration,
+    thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 #[cfg(not(unix))]
@@ -62,6 +68,12 @@ pub struct TreeOwner {
     _private: (),
 }
 
+impl std::fmt::Debug for TreeOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeOwner").finish_non_exhaustive()
+    }
+}
+
 impl TreeOwner {
     #[cfg(all(test, windows))]
     pub(crate) fn test_leader_exited(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -98,9 +110,510 @@ impl TreeOwner {
 }
 
 /// A contained child with its requested pipes and generation-bound owner.
+#[derive(Debug)]
 pub struct OwnedChild {
     pub owner: TreeOwner,
     pub pipes: OwnedPipes,
+}
+
+/// A contained child whose stdout and stderr reader threads both started.
+#[derive(Debug)]
+pub struct StreamingChild {
+    pub owner: TreeOwner,
+    pub stdout_reader: JoinHandle<()>,
+    pub stderr_reader: JoinHandle<()>,
+}
+
+/// Exposes at most [`STREAMING_READER_BYTE_LIMIT`] bytes to a reader starter,
+/// then drains and discards the rest until EOF.
+#[derive(Debug)]
+pub struct BoundedOutputReader<R> {
+    inner: R,
+    remaining: usize,
+}
+
+/// Maximum retained output exposed to either streaming reader.
+pub const STREAMING_READER_BYTE_LIMIT: usize = 1024 * 1024;
+
+impl<R: Read> Read for BoundedOutputReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut discard = [0_u8; 8192];
+            loop {
+                match self.inner.read(&mut discard) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        let limit = buffer.len().min(self.remaining);
+        let count = self.inner.read(&mut buffer[..limit])?;
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+/// Which startup stage failed while creating a streaming child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamingStartStage {
+    Spawn,
+    Cancelled,
+    StdoutReader,
+    StderrReader,
+}
+
+/// Whether Windows containment setup cleanup confirmed termination and reaping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetupCleanupState {
+    Complete,
+    Incomplete,
+}
+
+/// Startup error and the result of cleaning up any process and readers already started.
+#[derive(Debug)]
+pub struct StreamingStartError {
+    pub stage: StreamingStartStage,
+    pub startup_error: io::Error,
+    /// `None` means no process was successfully spawned. `Unverified` means
+    /// process-tree cleanup did not complete within the startup deadline.
+    pub cleanup: Option<TreeStopOutcome>,
+    pub setup_cleanup: Option<SetupCleanupState>,
+    pub stdout_reader_joined: bool,
+    pub stderr_reader_joined: bool,
+}
+
+impl std::fmt::Display for StreamingStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "streaming child startup failed at {:?}: {}",
+            self.stage, self.startup_error
+        )?;
+        if let Some(cleanup) = &self.cleanup {
+            write!(f, "; process cleanup: {:?}", cleanup.state)?;
+        }
+        if !self.stdout_reader_joined || !self.stderr_reader_joined {
+            write!(f, "; reader cleanup incomplete")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StreamingStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.startup_error)
+    }
+}
+
+/// Start a contained child and its two output readers before returning ownership.
+/// Reader starters receive readers that expose at most one MiB and then drain
+/// and discard output. On any later startup failure, the process
+/// tree is stopped and started readers are joined within the remaining
+/// `startup_timeout` where possible.
+pub fn spawn_streaming_tree<StartOut, StartErr>(
+    cmd: &mut Command,
+    cancel: &AtomicBool,
+    startup_timeout: Duration,
+    start_stdout: StartOut,
+    start_stderr: StartErr,
+) -> Result<StreamingChild, StreamingStartError>
+where
+    StartOut: FnOnce(BoundedOutputReader<ChildStdout>) -> io::Result<JoinHandle<()>>,
+    StartErr: FnOnce(BoundedOutputReader<ChildStderr>) -> io::Result<JoinHandle<()>>,
+{
+    let deadline = Instant::now() + startup_timeout.min(Duration::from_secs(60));
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(streaming_start_error(
+            StreamingStartStage::Cancelled,
+            io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"),
+            None,
+            None,
+            None,
+            deadline,
+        ));
+    }
+    let mut spawned = spawn_streaming_spawn(cmd, deadline).map_err(|failure| {
+        let mut start_error = streaming_start_error(
+            StreamingStartStage::Spawn,
+            failure.startup_error,
+            None,
+            None,
+            None,
+            deadline,
+        );
+        start_error.setup_cleanup = failure.cleanup;
+        start_error
+    })?;
+
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::Spawn,
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "streaming startup deadline elapsed",
+            ),
+            Some(spawned.owner),
+            None,
+            None,
+            deadline,
+        ));
+    }
+
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(streaming_start_error(
+            StreamingStartStage::Cancelled,
+            io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"),
+            Some(spawned.owner),
+            None,
+            None,
+            deadline,
+        ));
+    }
+    let stdout = match spawned.pipes.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            return Err(streaming_start_error(
+                StreamingStartStage::StdoutReader,
+                io::Error::other("stdout pipe was not created"),
+                Some(spawned.owner),
+                None,
+                None,
+                deadline,
+            ));
+        }
+    };
+    let stdout_reader = match start_stdout(BoundedOutputReader {
+        inner: stdout,
+        remaining: STREAMING_READER_BYTE_LIMIT,
+    }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return Err(streaming_start_error(
+                StreamingStartStage::StdoutReader,
+                error,
+                Some(spawned.owner),
+                None,
+                None,
+                deadline,
+            ));
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::StdoutReader,
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "streaming startup deadline elapsed",
+            ),
+            Some(spawned.owner),
+            Some(stdout_reader),
+            None,
+            deadline,
+        ));
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(streaming_start_error(
+            StreamingStartStage::Cancelled,
+            io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"),
+            Some(spawned.owner),
+            Some(stdout_reader),
+            None,
+            deadline,
+        ));
+    }
+    let stderr = match spawned.pipes.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            return Err(streaming_start_error(
+                StreamingStartStage::StderrReader,
+                io::Error::other("stderr pipe was not created"),
+                Some(spawned.owner),
+                Some(stdout_reader),
+                None,
+                deadline,
+            ));
+        }
+    };
+    let stderr_reader = match start_stderr(BoundedOutputReader {
+        inner: stderr,
+        remaining: STREAMING_READER_BYTE_LIMIT,
+    }) {
+        Ok(reader) => reader,
+        Err(error) => {
+            return Err(streaming_start_error(
+                StreamingStartStage::StderrReader,
+                error,
+                Some(spawned.owner),
+                Some(stdout_reader),
+                None,
+                deadline,
+            ));
+        }
+    };
+    if Instant::now() >= deadline {
+        return Err(streaming_start_error(
+            StreamingStartStage::StderrReader,
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "streaming startup deadline elapsed",
+            ),
+            Some(spawned.owner),
+            Some(stdout_reader),
+            Some(stderr_reader),
+            deadline,
+        ));
+    }
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(streaming_start_error(
+            StreamingStartStage::Cancelled,
+            io::Error::new(io::ErrorKind::Interrupted, "startup cancelled"),
+            Some(spawned.owner),
+            Some(stdout_reader),
+            Some(stderr_reader),
+            deadline,
+        ));
+    }
+    Ok(StreamingChild {
+        owner: spawned.owner,
+        stdout_reader,
+        stderr_reader,
+    })
+}
+
+fn streaming_start_error(
+    stage: StreamingStartStage,
+    startup_error: io::Error,
+    owner: Option<TreeOwner>,
+    stdout_reader: Option<JoinHandle<()>>,
+    stderr_reader: Option<JoinHandle<()>>,
+    deadline: Instant,
+) -> StreamingStartError {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let phase = remaining / 2;
+    let cleanup = owner.map(|owner| owner.stop(Duration::ZERO, phase));
+    let stdout_reader_joined = join_reader_until(stdout_reader, deadline);
+    let stderr_reader_joined = join_reader_until(stderr_reader, deadline);
+    StreamingStartError {
+        stage,
+        startup_error,
+        cleanup,
+        setup_cleanup: None,
+        stdout_reader_joined,
+        stderr_reader_joined,
+    }
+}
+
+fn join_reader_until(reader: Option<JoinHandle<()>>, deadline: Instant) -> bool {
+    let Some(reader) = reader else {
+        return true;
+    };
+    while !reader.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    if reader.is_finished() {
+        reader.join().is_ok()
+    } else {
+        false
+    }
+}
+
+struct StreamingSpawnFailure {
+    startup_error: io::Error,
+    cleanup: Option<SetupCleanupState>,
+}
+
+#[cfg(windows)]
+fn spawn_streaming_spawn(
+    cmd: &mut Command,
+    deadline: Instant,
+) -> Result<OwnedChild, StreamingSpawnFailure> {
+    fallback::spawn_streaming_tree(cmd, deadline).map_err(|(startup_error, complete)| {
+        StreamingSpawnFailure {
+            startup_error,
+            cleanup: Some(if complete {
+                SetupCleanupState::Complete
+            } else {
+                SetupCleanupState::Incomplete
+            }),
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn spawn_streaming_spawn(
+    cmd: &mut Command,
+    _deadline: Instant,
+) -> Result<OwnedChild, StreamingSpawnFailure> {
+    spawn_tree(
+        cmd,
+        OwnedPipeRequest {
+            stdout: true,
+            stderr: true,
+            ..OwnedPipeRequest::default()
+        },
+    )
+    .map_err(|startup_error| StreamingSpawnFailure {
+        startup_error,
+        cleanup: None,
+    })
+}
+
+#[cfg(all(test, unix))]
+mod streaming_start_tests {
+    use super::{StreamingStartStage, TreeStopState, spawn_streaming_tree};
+    use std::{
+        io::{self, Read},
+        process::Command,
+        sync::atomic::AtomicBool,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn consume_stdout(
+        reader: super::BoundedOutputReader<std::process::ChildStdout>,
+    ) -> thread::JoinHandle<()> {
+        thread::Builder::new()
+            .name("thegn-out-rd".to_owned())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut sink = io::sink();
+                assert!(io::copy(&mut reader, &mut sink).is_ok());
+            })
+            .expect("stdout reader thread starts")
+    }
+
+    fn consume_stderr(
+        reader: super::BoundedOutputReader<std::process::ChildStderr>,
+    ) -> thread::JoinHandle<()> {
+        thread::Builder::new()
+            .name("thegn-err-rd".to_owned())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut bytes = Vec::new();
+                assert!(reader.read_to_end(&mut bytes).is_ok());
+            })
+            .expect("stderr reader thread starts")
+    }
+
+    fn startup_error(
+        result: Result<super::StreamingChild, super::StreamingStartError>,
+    ) -> super::StreamingStartError {
+        match result {
+            Err(error) => error,
+            Ok(_) => panic!("streaming startup unexpectedly succeeded"),
+        }
+    }
+
+    fn long_lived_command() -> Command {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & wait"]);
+        command
+    }
+
+    #[test]
+    fn streaming_start_reports_spawn_failure_without_readers() {
+        let mut command = Command::new("thegn-missing-streaming-test-command");
+        let error = startup_error(spawn_streaming_tree(
+            &mut command,
+            &AtomicBool::new(false),
+            Duration::from_secs(1),
+            |reader| {
+                drop(reader);
+                unreachable!()
+            },
+            |reader| {
+                drop(reader);
+                unreachable!()
+            },
+        ));
+        assert_eq!(error.stage, StreamingStartStage::Spawn);
+        assert!(error.cleanup.is_none());
+    }
+
+    #[test]
+    fn streaming_start_cleans_up_when_first_reader_fails() {
+        let mut command = long_lived_command();
+        let error = startup_error(spawn_streaming_tree(
+            &mut command,
+            &AtomicBool::new(false),
+            Duration::from_secs(2),
+            |reader| {
+                drop(reader);
+                Err(io::Error::other("injected stdout reader startup failure"))
+            },
+            |reader| Ok(consume_stderr(reader)),
+        ));
+        assert_eq!(error.stage, StreamingStartStage::StdoutReader);
+        assert!(
+            error
+                .startup_error
+                .to_string()
+                .contains("injected stdout reader startup failure")
+        );
+        assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
+    }
+
+    #[test]
+    fn streaming_start_joins_first_reader_when_second_reader_fails() {
+        let mut command = long_lived_command();
+        let error = startup_error(spawn_streaming_tree(
+            &mut command,
+            &AtomicBool::new(false),
+            Duration::from_secs(2),
+            |reader| Ok(consume_stdout(reader)),
+            |reader| {
+                drop(reader);
+                Err(io::Error::other("injected stderr reader startup failure"))
+            },
+        ));
+        assert_eq!(error.stage, StreamingStartStage::StderrReader);
+        assert!(
+            error
+                .startup_error
+                .to_string()
+                .contains("injected stderr reader startup failure")
+        );
+        assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
+        assert!(error.stdout_reader_joined);
+    }
+
+    #[test]
+    fn streaming_start_cancellation_cleans_up_pipe_holding_descendant() {
+        let cancel = AtomicBool::new(false);
+        let mut command = long_lived_command();
+        let error = startup_error(spawn_streaming_tree(
+            &mut command,
+            &cancel,
+            Duration::from_secs(2),
+            |reader| {
+                let handle = consume_stdout(reader);
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+                Ok(handle)
+            },
+            |reader| Ok(consume_stderr(reader)),
+        ));
+        assert_eq!(error.stage, StreamingStartStage::Cancelled);
+        assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
+        assert!(error.stdout_reader_joined);
+        assert!(error.stderr_reader_joined);
+    }
+
+    #[test]
+    fn join_reader_until_reports_a_finished_reader_past_the_deadline() {
+        let handle = thread::Builder::new()
+            .name("thegn-finished-rd".to_owned())
+            .spawn(|| {})
+            .expect("finished reader thread starts");
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(super::join_reader_until(Some(handle), Instant::now()));
+    }
 }
 
 /// Spawn a child in a verified process container and transfer ownership of

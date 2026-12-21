@@ -72,6 +72,27 @@ failing; a duplicate id within one page is a malformed response.
 - **THEN** the incomplete reason names the shorter budget with its available
   fractional-second precision
 
+### Requirement: CI mutations from the checks surface
+
+The checks surface and searchable command palette SHALL offer workflow trigger,
+run rerun and run cancellation. Every operation MUST remain bound to the
+displayed worktree and selected workflow or run, show its target before sending,
+use the `ci-control.v1` permission and provider capability checks, validate
+workflow inputs through the shared CI validator, and refresh only rows for the
+affected run.
+
+#### Scenario: A provider cannot trigger workflows
+
+- **WHEN** the selected provider does not advertise trigger capability
+- **THEN** trigger is unavailable with a reason and no mutation is sent
+
+#### Scenario: The displayed target becomes stale
+
+- **WHEN** the sidebar selection or selected run changes while a mutation is
+  pending
+- **THEN** its result remains bound to the original worktree and run, and a
+  refresh cannot replace unrelated rows
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
@@ -81,6 +102,11 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **WHEN** the latest CI run has failures
 - **THEN** the statusbar shows a red CI badge and the panel section reflects the
   failure
+
+#### Scenario: Cancelled and skipped runs are marked in the summary
+
+- **WHEN** the latest run for a workflow is cancelled or skipped
+- **THEN** the CI panel summary marks its count with the cancelled glyph
 
 #### Scenario: Find CI actions in the command palette
 
@@ -100,13 +126,20 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 
 ### Requirement: CI refresh runs off the event loop
 
-CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant.
+CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant. Every successful complete provider fetch SHALL advance the cache freshness timestamp, even when its branch and payload match the stored row.
 
 #### Scenario: Background CI poll
 
 - **WHEN** CI data is refreshed
 - **THEN** it runs off-loop and wakes the loop only with new data, adding no
   polling timeout
+
+#### Scenario: An unchanged run list is revalidated
+
+- **WHEN** a complete provider fetch returns the same branch and run payload
+  after the cached row expires
+- **THEN** the cache row receives a fresh `fetched_at` timestamp
+- **AND** a read within the configured TTL does not trigger another fetch
 
 ### Requirement: "Why did it fail" is AI-free
 
@@ -165,6 +198,21 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Provider response diagnostics are value-free
+
+CI provider error diagnostics SHALL NOT interpolate raw provider response
+values. When a provider detail response has a missing, non-numeric, or otherwise
+invalid identifier or required field, the provider SHALL return a value-free
+malformed-response diagnostic so configured token material cannot appear in
+error text or logs.
+
+#### Scenario: Malformed provider detail identifier
+
+- **WHEN** a GitHub or GitLab detail response carries a non-numeric identifier
+  value
+- **THEN** the provider returns a malformed-response error without the raw
+  identifier value
+
 ### Requirement: Daemon CI run reads keep the shared run cache whole
 
 The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`
@@ -191,18 +239,21 @@ failing jobs' log tails off the event loop (bounded by `[ci] log_tail_lines`
 and a `[ci] log_cache_runs` retention count, `0` disabling the cache), and
 every log consumer — the drill overlay, `thegn ci logs` (with `ci log` as a
 compatibility alias), and the control/MCP surfaces — SHALL serve a terminal
-run's log from the cache without
-re-fetching. A cache miss for an in-flight or uncached job MAY fall through to
-a live provider fetch on the TUI/CLI paths; retention MUST evict oldest-run
-logs per worktree so the table stays bounded.
+run's log from the cache without fetching log text again when a trusted attempt
+identity is already available. When the caller has no trusted attempt identity,
+it MUST resolve run detail before the cache lookup; failed or incomplete
+identity resolution is a cache miss, and the detail and log fetch MUST use the
+same provider and context snapshot. A cache miss for an in-flight or uncached
+job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
+MUST evict oldest-run logs per worktree so the table stays bounded.
 
 #### Scenario: A run fails and its log is cached once
 
 - **WHEN** the off-loop CI refresh observes a run transition to a terminal
   failed state
 - **THEN** the failing jobs' log tails are fetched via the `CiProvider` seam,
-  written to the log cache, and subsequent drill/CLI/API reads of that run's
-  logs are served from the cache with no provider call
+  written under the observed attempt key, and subsequent reads with that
+  trusted attempt identity are served from cache without fetching log text
 
 #### Scenario: A run with many failing jobs is ingested across refreshes
 
@@ -234,6 +285,31 @@ incomplete because of the deadline, job limit, or failed fetch.
 - **WHEN** a run has more than 16 failed jobs
 - **THEN** at most 16 are inspected and the summary reports the served count
   against the full failed-job count and identifies the job limit
+
+#### Scenario: The drill reports a partial log batch
+
+- **WHEN** the drill's log-fetch budget is exhausted before all failed-job
+  excerpts are loaded
+- **THEN** the drill identifies the batch as partial and reports how many of
+  the failed jobs were loaded, including when one or more excerpts were loaded
+- **AND** the loaded excerpts and their job log lines remain visible
+
+#### Scenario: Logs from separate run attempts stay distinct
+
+- **WHEN** logs for two provider attempts of the same run and job are cached
+- **THEN** each attempt is stored under its own cache identity
+- **AND** a lookup for either attempt returns only that attempt's log
+
+#### Scenario: Identity lookup fails closed
+
+- **WHEN** run detail fails or does not include the requested job
+- **THEN** the log request does not read or write the unknown-attempt cache key
+- **AND** it may show a live log with the identity warning
+
+#### Scenario: Provider omits attempt metadata
+
+- **WHEN** run detail succeeds and identifies the requested job but the provider omits an attempt
+- **THEN** the request may read or write the unknown-attempt key
 
 ### Requirement: CI cache reads require known matching provider context
 

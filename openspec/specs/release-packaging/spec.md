@@ -63,6 +63,62 @@ requested verification fails.
 - **THEN** the commands stop before extraction and leave the existing install
   untouched
 
+### Requirement: Instance updates reuse verified release artifacts
+
+The stable and dev instance updater SHALL cache release archives only after
+checksum, requested provenance verification, extraction, and embedded binary
+version validation succeed. Cache entries SHALL be keyed by release tag and
+SHA-256, and later updates SHALL verify and reuse a matching cached artifact
+without downloading the archive again. Checksum-only cache reuse SHALL require
+a private cache path owned by the current user. Cache publication failures
+SHALL NOT prevent installation of an already verified archive. Download
+timeouts SHALL apply to individual reads so transfers can continue while they
+make progress, and failures SHALL report the bytes received. A failed download
+SHALL explain how to retry with the archive and
+its checksum sidecar. Both update targets SHALL accept `--from-file` for that
+archive, and the dev target SHALL reject that option for source builds.
+
+#### Scenario: Stable and dev use one verified download
+
+- **WHEN** the updater installs one release into stable and then dev
+- **THEN** the second update reuses the checksum-matching cached archive
+
+#### Scenario: A release download fails
+
+- **WHEN** an asset download fails before completion
+- **THEN** the error reports the received byte count and explains how to retry
+  with `--from-file` and the matching checksum sidecar
+
+#### Scenario: Asset GET works without a HEAD response
+
+- **WHEN** the asset GET succeeds but a size probe is unavailable
+- **THEN** the updater downloads and verifies the asset using the GET response
+
+#### Scenario: Truncated asset response
+
+- **WHEN** the server ends an asset response before its advertised length or
+  interrupts a chunked response
+- **THEN** the updater reports the bytes received and gives a recovery command
+  naming the archive, even when the checksum sidecar failed
+
+#### Scenario: Rejected archive is not cached
+
+- **WHEN** an archive passes its checksum but extraction or its embedded
+  version check fails
+- **THEN** the archive is not published as a cache hit
+
+#### Scenario: Concurrent cache publication
+
+- **WHEN** another update publishes the same verified archive concurrently
+- **THEN** this update accepts the verified cache entry and continues
+
+#### Scenario: Cache is not private
+
+- **WHEN** a cached artifact is not under a private path owned by the current
+  user
+- **THEN** the updater ignores it and obtains the release through the normal
+  download path
+
 ### Requirement: Release validation covers first-run startup
 
 Release validation SHALL launch the native release binary on Linux and macOS
@@ -88,3 +144,52 @@ natively.
 - **WHEN** a maintainer runs the pre-push smoke gate on Linux or macOS
 - **THEN** the built-binary smoke and first-run harness regression test run
   before the gate succeeds
+
+### Requirement: The pre-push test gate retains its complete log
+
+The Thegn-owned pre-push test hook SHALL stream and retain the combined output
+from the full test gate. It SHALL preserve the gate command's exit status and,
+on failure, report the retained log path and the failed test names extracted
+from the complete log.
+
+#### Scenario: A failed test appears before the end of a long log
+
+- **WHEN** a test fails and more than 60 lines follow its failure output
+- **THEN** the hook keeps the complete log and reports the failed test name and
+  the path to that log while returning failure
+
+### Requirement: Publication reconciliation recovers verified registry receipts
+
+The publication reconciliation operation SHALL load the approved release
+generation from the durable publication ledger and read each configured
+registry ref without pushing to either registry. Each approved intent SHALL
+retain the metadata digests validated against the signed release manifest and,
+for AUR, the verified metadata sidecar. Reconciliation SHALL bind each readback
+endpoint to the intent's exact target repository and full ref, then recover a
+missing ledger receipt through compare-and-swap only when the observed tip is
+the approved candidate and its metadata matches both the candidate bundle and
+the retained digests. A registry still at its approved old tip, including an
+approved absent ref, SHALL be reported as pending; an approved ref deleted
+since the intent was recorded SHALL be reported as divergent. A divergent tip, invalid
+candidate metadata, unreadable registry, or failed receipt write SHALL be
+reported as a distinct machine-readable per-target state, preserving the
+observed OID when one was read.
+
+#### Scenario: Candidate was pushed but its receipt was lost
+
+- **WHEN** reconciliation reads a registry at the approved candidate tip with
+  valid target metadata
+- **THEN** it records the verified outcome in the publication ledger and
+  reports that target as verified
+
+#### Scenario: Registry remains at the approved old tip
+
+- **WHEN** reconciliation reads a registry at its approved old tip
+- **THEN** it reports the target as pending and does not push to the registry
+
+#### Scenario: Registry has a maintainer update or cannot be read
+
+- **WHEN** reconciliation reads a tip outside the approved old and candidate
+  OIDs, or cannot read the configured registry
+- **THEN** it reports divergent or unreadable respectively and does not replace
+  the registry tip

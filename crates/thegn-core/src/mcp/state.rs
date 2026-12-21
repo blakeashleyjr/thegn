@@ -817,7 +817,7 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
     StateToolSpec {
         cap: "sessions.open",
         description: "Open a new terminal session: a raw argv, or a configured agent (an \
-                      [[agents]]/[[tools]] name or provider id) launched with the daemon's \
+                      [[agents]] name or provider id) launched with the daemon's \
                       full sandbox/env/credential composition. Write-scoped \
                       (`--scopes write`). Requires a running daemon.",
         args: &[
@@ -861,7 +861,7 @@ pub const STATE_TOOLS: &[StateToolSpec] = &[
                 name: "agent",
                 kind: ArgKind::String,
                 required: false,
-                description: "An [[agents]]/[[tools]] name, or a provider id (claude, \
+                description: "An [[agents]] name, or a provider id (claude, \
                               codex, …) — launches a configured agent instead of `argv`",
             },
             ArgSpec {

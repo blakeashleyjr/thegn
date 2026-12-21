@@ -106,8 +106,223 @@ fn trusted_deny_ref_rejects_invalid_glob() {
     assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
 }
 
+#[test]
+fn metrics_aliases_compose_across_base_and_profile_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval-secs = 7.5\nmax-body-bytes = 4096\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[metrics]\ntimeout-ms = 250\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("declared metrics aliases are admitted");
+    assert_eq!(admitted.config().metrics.interval_secs, 7.5);
+    assert_eq!(admitted.config().metrics.timeout_ms, 250);
+    assert_eq!(admitted.config().metrics.max_body_bytes, 4096);
+}
+
+#[test]
+fn duplicate_metrics_aliases_in_one_source_are_still_refused() {
+    let env = TestEnv::default();
+    let result = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[metrics]\ninterval_secs = 7.5\ninterval-secs = 8.0\n",
+        ),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(result, Err(ConfigAdmissionError::SchemaInvalid)));
+}
+
+#[test]
+fn non_finite_display_floats_are_warned_and_kept_in_admitted_layers() {
+    let env = TestEnv::default();
+    let admitted = super::admit_layers(super::LayerInputs {
+        defaults: Config::default(),
+        base: super::SourceInput::bytes(
+            "base",
+            false,
+            b"[media]\nvolume_step = nan\n[stats]\nrefresh_rates = [1.0, inf]\n",
+        ),
+        profile: Some(super::SourceInput::bytes(
+            "profile",
+            false,
+            b"[stats]\nrefresh_rates = [inf]\n",
+        )),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("non-finite display values are retained with warnings");
+    assert!(admitted.config().media.volume_step.is_nan());
+    assert_eq!(admitted.config().stats.refresh_rates.len(), 1);
+    assert!(admitted.config().stats.refresh_rates[0].is_infinite());
+    let admitted = admitted
+        .with_hosts(&hosts())
+        .expect("empty host composition");
+    let warnings: Vec<_> = admitted
+        .trace()
+        .diagnostics()
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("media.volume_step"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.contains("stats.refresh_rates[0]"))
+    );
+}
+
 fn path_context() -> PathExpansionContext {
     PathExpansionContext::from_home(std::path::PathBuf::from("/captured/home"))
+}
+
+#[test]
+fn ordinary_base_and_profile_workflow_layers_are_admitted() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes("base", false, b"[workflow]\npaused = true\n");
+    let profile = SourceInput::bytes(
+        "profile",
+        false,
+        b"[workflow]\ndefault = \"profile-chart\"\n[workflows.profile-chart]\n[[workflows.profile-chart.steps]]\nname = \"finish\"\nkind = \"land\"\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: Some(profile),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("ordinary base and profile workflow configuration should admit");
+    assert!(admitted.config().workflow.paused);
+    assert_eq!(
+        admitted.config().workflow.default.as_deref(),
+        Some("profile-chart")
+    );
+    assert!(admitted.config().workflows.contains_key("profile-chart"));
+}
+
+#[test]
+fn named_agent_workflow_is_admitted() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes(
+        "base",
+        false,
+        b"[workflows.custom]\n[[workflows.custom.steps]]\nname = \"implement\"\nkind = \"agent\"\nagent = \"coder\"\nprompt = \"Make the change.\"\nverdicts = [\"pass\", \"fail\"]\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("a named agent chart should admit without prescribed review steps");
+    assert_eq!(
+        admitted.config().workflows["custom"].steps[0]
+            .agent
+            .as_deref(),
+        Some("coder")
+    );
+}
+
+#[test]
+fn valid_legacy_chart_trims_next_target_during_admission() {
+    let env = TestEnv::default();
+    let base = SourceInput::bytes(
+        "base",
+        false,
+        b"[[pipeline.stages]]\nname = \"implement\"\nagent = \"claude\"\nprompt = \"Implement.\"\nnext = \" review \"\n[[pipeline.stages]]\nname = \"review\"\nagent = \"claude\"\nprompt = \"Review.\"\n",
+    );
+    let admitted = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base,
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    })
+    .expect("legacy stage target whitespace is trimmed before semantic validation");
+    assert_eq!(
+        admitted.config().workflows["pipeline"].steps[0].next,
+        Some(crate::config_workflow::Next::Step("review".to_string()))
+    );
+}
+
+#[test]
+fn reserved_pipeline_chart_is_rejected_in_each_file_layer() {
+    let env = TestEnv::default();
+    let reserved =
+        b"[workflows.pipeline]\n[[workflows.pipeline.steps]]\nname = \"finish\"\nkind = \"land\"\n";
+    let base_result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, reserved),
+        profile: None,
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(
+        base_result,
+        Err(ConfigAdmissionError::SchemaInvalid)
+    ));
+
+    let profile_result = admit_layers(LayerInputs {
+        defaults: Config::default(),
+        base: SourceInput::bytes("base", false, b""),
+        profile: Some(SourceInput::bytes("profile", false, reserved)),
+        env: &env,
+        overrides: &[],
+        paths: &path_context(),
+    });
+    assert!(matches!(
+        profile_result,
+        Err(ConfigAdmissionError::ProfileInvalid)
+    ));
+}
+
+#[test]
+fn reserved_pipeline_chart_is_rejected_in_cli_assignments_before_replacement() {
+    let env = TestEnv::default();
+    for overrides in [
+        vec![
+            "workflows.pipeline={}".to_string(),
+            "workflows={}".to_string(),
+        ],
+        vec!["workflows={pipeline={}}".to_string()],
+    ] {
+        let result = admit_layers(LayerInputs {
+            defaults: Config::default(),
+            base: SourceInput::bytes("base", false, b""),
+            profile: None,
+            env: &env,
+            overrides: &overrides,
+            paths: &path_context(),
+        });
+        assert!(matches!(result, Err(ConfigAdmissionError::CliInvalid)));
+    }
 }
 
 #[test]

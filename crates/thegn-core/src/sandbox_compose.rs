@@ -466,6 +466,9 @@ impl std::error::Error for ComposeBindRefusal {}
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EnsureReport {
     pub compose_unverified: Option<String>,
+    /// Full ID of the single running container attested for a service pane.
+    /// `None` means the caller must not enter a Compose service by replica index.
+    pub compose_container_id: Option<String>,
 }
 
 /// Report host-process isolation whenever Compose config could not be checked.
@@ -489,6 +492,27 @@ pub struct ComposeGuard {
 impl ComposeGuard {
     /// Local host paths Compose must not make reachable to a sandbox service.
     pub fn for_host(extra: &[PathBuf]) -> Self {
+        Self::for_host_from(
+            &crate::util::xdg_state_home(),
+            std::env::var_os("HOME"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            extra,
+        )
+    }
+
+    fn for_host_from(
+        state_home: &Path,
+        home: Option<std::ffi::OsString>,
+        runtime: Option<std::ffi::OsString>,
+        extra: &[PathBuf],
+    ) -> Self {
+        // An empty variable is unset, as in `control_dirs_from`; otherwise
+        // `"".join("thegn")` protects a cwd-relative `thegn` instead.
+        let non_empty =
+            |value: Option<std::ffi::OsString>| value.filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = non_empty(home);
+        let runtime = non_empty(runtime);
+        let (home, runtime) = (home.as_deref(), runtime.as_deref());
         let mut protected = Vec::new();
         let mut classes = Vec::new();
         {
@@ -496,13 +520,10 @@ impl ComposeGuard {
                 protected.push(path);
                 classes.push(class.to_owned());
             };
-            let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-            for (index, path) in crate::sandbox_runtime_escape::thegn_control_paths(
-                &crate::util::xdg_state_home(),
-                runtime.as_deref(),
-            )
-            .into_iter()
-            .enumerate()
+            for (index, path) in
+                crate::sandbox_runtime_escape::thegn_control_paths(state_home, runtime)
+                    .into_iter()
+                    .enumerate()
             {
                 add(
                     path,
@@ -513,8 +534,7 @@ impl ComposeGuard {
                     },
                 );
             }
-            if let Some(home) = std::env::var_os("HOME") {
-                let home = PathBuf::from(home);
+            if let Some(home) = home {
                 for path in [
                     ".ssh",
                     ".aws",
@@ -528,11 +548,7 @@ impl ComposeGuard {
                     add(home.join(path), "credential");
                 }
             }
-            let home = std::env::var_os("HOME").map(PathBuf::from);
-            for path in crate::sandbox_runtime_escape::engine_socket_paths(
-                home.as_deref(),
-                runtime.as_deref(),
-            ) {
+            for path in crate::sandbox_runtime_escape::engine_socket_paths(home, runtime) {
                 add(path, "engine socket");
             }
             for path in extra {
@@ -669,6 +685,8 @@ fn protected_binds_with_classes(
             }));
         }
         if crate::sandbox_mounts::path_reaches_protected(Path::new(&source), protected) {
+            // Classify by the entry the source actually reaches, not by the
+            // first classifiable entry in the whole protected list.
             let class = protected
                 .iter()
                 .position(|entry| {
@@ -677,8 +695,11 @@ fn protected_binds_with_classes(
                         std::slice::from_ref(entry),
                     )
                 })
-                .and_then(|index| classes.get(index))
-                .cloned()
+                .map(|index| {
+                    classes.get(index).cloned().unwrap_or_else(|| {
+                        protected_path_class(std::slice::from_ref(&protected[index]))
+                    })
+                })
                 .unwrap_or_else(|| protected_path_class(protected));
             return Ok(Some(ComposeBindRefusal {
                 service,
@@ -867,6 +888,46 @@ pub(crate) struct ComposeTarget {
     profiles: Vec<String>,
 }
 
+/// Compose backend modes. These modes do not identify a provider, so current
+/// capability rows deliberately disable container identity and policy claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ComposeVariant {
+    Docker,
+    PodmanRootless,
+    PodmanRootful,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ComposeVariantCapabilities {
+    inspect_container_ids: bool,
+    attest_runtime_policy: bool,
+    enforce_requested_hardening: bool,
+}
+
+/// Conservative capabilities for each backend mode. Provider identity and its
+/// output contract must be resolved before enabling container or policy claims.
+fn compose_variant_capabilities(
+    backend: Backend,
+) -> Option<(ComposeVariant, ComposeVariantCapabilities)> {
+    let capabilities = ComposeVariantCapabilities {
+        // Backend mode alone does not identify the external Compose provider.
+        // Until provider selection and its listing/inspect contracts are
+        // verified, do not use either inspection for identity or policy claims.
+        inspect_container_ids: false,
+        // The resolved SandboxSpec has no expected container UID, and Compose
+        // does not receive a policy projection. No current provider can prove
+        // full policy equivalence from the evidence available here.
+        attest_runtime_policy: false,
+        enforce_requested_hardening: false,
+    };
+    match backend {
+        Backend::Docker => Some((ComposeVariant::Docker, capabilities)),
+        Backend::Podman => Some((ComposeVariant::PodmanRootless, capabilities)),
+        Backend::PodmanRootful => Some((ComposeVariant::PodmanRootful, capabilities)),
+        _ => None,
+    }
+}
+
 impl ComposeTarget {
     pub(crate) fn for_spec(spec: &SandboxSpec) -> Result<Self, ComposeError> {
         Self::for_spec_with_profiles(
@@ -879,10 +940,7 @@ impl ComposeTarget {
         spec: &SandboxSpec,
         profiles: Vec<String>,
     ) -> Result<Self, ComposeError> {
-        if !matches!(
-            spec.backend,
-            Backend::Docker | Backend::Podman | Backend::PodmanRootful
-        ) {
+        if compose_variant_capabilities(spec.backend).is_none() {
             return Err(ComposeError::Unsupported {
                 backend: spec.backend.label(),
             });
@@ -1443,7 +1501,7 @@ fn judge_runtime_inspect(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RuntimeAttestation {
-    Clean,
+    Clean(Vec<String>),
     Refused(ComposeRuntimeRefusal),
     Unverified(String),
 }
@@ -1465,7 +1523,45 @@ fn runtime_attestation(
     };
     match judge_runtime_inspect(&inspect, guard) {
         Ok(Some(refusal)) => RuntimeAttestation::Refused(refusal),
-        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => RuntimeAttestation::Clean,
+        Ok(None) if runtime_inspect_covers_ids(&ids, &inspect) => {
+            match serde_json::from_str::<serde_json::Value>(&inspect) {
+                Ok(containers) => {
+                    let Some(containers) = containers.as_array() else {
+                        return RuntimeAttestation::Unverified(
+                            "container inspect output is not an array".into(),
+                        );
+                    };
+                    let mut full_ids = Vec::with_capacity(containers.len());
+                    for container in containers {
+                        let Some(object) = container.as_object() else {
+                            return RuntimeAttestation::Unverified(
+                                "container inspect entry is not an object".into(),
+                            );
+                        };
+                        if object
+                            .get("State")
+                            .and_then(|state| state.get("Running"))
+                            .and_then(serde_json::Value::as_bool)
+                            != Some(true)
+                        {
+                            return RuntimeAttestation::Unverified(
+                                "a listed container is not confirmed running".into(),
+                            );
+                        }
+                        let Some(id) = object.get("Id").and_then(serde_json::Value::as_str) else {
+                            return RuntimeAttestation::Unverified(
+                                "container inspect omitted a full container ID".into(),
+                            );
+                        };
+                        full_ids.push(id.to_owned());
+                    }
+                    RuntimeAttestation::Clean(full_ids)
+                }
+                Err(error) => RuntimeAttestation::Unverified(format!(
+                    "container inspect could not be parsed: {error}"
+                )),
+            }
+        }
         Ok(None) => RuntimeAttestation::Unverified(
             "container inspect did not attest every listed container ID".into(),
         ),
@@ -1473,6 +1569,233 @@ fn runtime_attestation(
             "container inspect could not be parsed: {error}"
         )),
     }
+}
+
+fn runtime_attestation_for_backend(
+    backend: Backend,
+    ps: Option<String>,
+    inspect: Option<String>,
+    guard: &ComposeGuard,
+) -> RuntimeAttestation {
+    let Some((_, capabilities)) = compose_variant_capabilities(backend) else {
+        return RuntimeAttestation::Unverified(
+            "unrecognized Compose engine variant; runtime inspection is unsupported".into(),
+        );
+    };
+    if !capabilities.inspect_container_ids || !capabilities.attest_runtime_policy {
+        return RuntimeAttestation::Unverified(
+            "Compose variant does not support required runtime inspection".into(),
+        );
+    }
+    runtime_attestation(ps, inspect, guard)
+}
+
+fn required_inspect_value<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    group: &str,
+) -> Result<&'a serde_json::Value, String> {
+    object
+        .get(key)
+        .ok_or_else(|| format!("runtime inspection omitted {group}.{key}"))
+}
+
+/// Compare Docker/Podman inspect evidence with the resolved policy. Values the
+/// spec cannot express (currently an exact UID) are deliberately unverified.
+fn runtime_policy_matches(
+    container: &serde_json::Value,
+    spec: &SandboxSpec,
+    expected_user: Option<&str>,
+) -> Result<(), String> {
+    let object = container
+        .as_object()
+        .ok_or_else(|| "container inspect entry is not an object".to_owned())?;
+    let host = object
+        .get("HostConfig")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "runtime inspection omitted HostConfig".to_owned())?;
+    let config = object
+        .get("Config")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| "runtime inspection omitted Config".to_owned())?;
+    let bool_field = |key: &str, expected: bool| -> Result<(), String> {
+        let actual = required_inspect_value(host, key, "HostConfig")?
+            .as_bool()
+            .ok_or_else(|| format!("runtime inspection has malformed HostConfig.{key}"))?;
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(format!(
+                "runtime HostConfig.{key} does not match the resolved policy"
+            ))
+        }
+    };
+    bool_field("ReadonlyRootfs", spec.read_only_root)?;
+    bool_field("Privileged", false)?;
+    let security = required_inspect_value(host, "SecurityOpt", "HostConfig")?
+        .as_array()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.SecurityOpt".to_owned())?;
+    let no_new_privileges = security
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .any(|option| option == "no-new-privileges:true" || option == "no-new-privileges");
+    if no_new_privileges != spec.no_new_privileges {
+        return Err("runtime no-new-privileges setting does not match the resolved policy".into());
+    }
+    let network = required_inspect_value(host, "NetworkMode", "HostConfig")?
+        .as_str()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.NetworkMode".to_owned())?;
+    let network_matches = match spec.network.resolved() {
+        crate::config::Network::None => network == "none",
+        crate::config::Network::Host => network == "host",
+        crate::config::Network::Nat => network != "none" && network != "host",
+        crate::config::Network::Allowlist => false,
+    };
+    if !network_matches {
+        return Err("runtime network mode does not match the resolved policy".into());
+    }
+    let string_set = |key: &str| -> Result<std::collections::BTreeSet<String>, String> {
+        required_inspect_value(host, key, "HostConfig")?
+            .as_array()
+            .ok_or_else(|| format!("runtime inspection has malformed HostConfig.{key}"))?
+            .iter()
+            .map(|value| {
+                value.as_str().map(str::to_owned).ok_or_else(|| {
+                    format!("runtime inspection has malformed HostConfig.{key} entry")
+                })
+            })
+            .collect()
+    };
+    let normalize_cap = |cap: String| {
+        let upper = cap.to_ascii_uppercase();
+        upper.strip_prefix("CAP_").unwrap_or(&upper).to_owned()
+    };
+    let add = string_set("CapAdd")?
+        .into_iter()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let drop = string_set("CapDrop")?
+        .into_iter()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_add = spec
+        .add_capabilities
+        .iter()
+        .cloned()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    let expected_drop = spec
+        .drop_capabilities
+        .iter()
+        .cloned()
+        .map(normalize_cap)
+        .collect::<std::collections::BTreeSet<_>>();
+    if add != expected_add || drop != expected_drop {
+        return Err("runtime capabilities do not match the resolved policy".into());
+    }
+    let pids = required_inspect_value(host, "PidsLimit", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.PidsLimit".to_owned())?;
+    if spec.pids_limit.unwrap_or(0) != pids {
+        return Err("runtime PID limit does not match the resolved policy".into());
+    }
+    let memory = required_inspect_value(host, "Memory", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.Memory".to_owned())?;
+    if let Some(limit) = &spec.limits.memory {
+        let expected = crate::sandbox_manage::parse_size_bytes(limit)
+            .and_then(|bytes| i64::try_from(bytes).ok())
+            .ok_or_else(|| "resolved memory limit has an unsupported format".to_owned())?;
+        if memory <= 0 || memory > expected {
+            return Err("runtime memory limit is weaker than the resolved policy".into());
+        }
+    }
+    let cpu_quota = required_inspect_value(host, "CpuQuota", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.CpuQuota".to_owned())?;
+    let cpu_period = required_inspect_value(host, "CpuPeriod", "HostConfig")?
+        .as_i64()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.CpuPeriod".to_owned())?;
+    if let Some(limit) = &spec.limits.cpu {
+        let cores = limit
+            .parse::<f64>()
+            .map_err(|_| "resolved CPU limit has an unsupported format".to_owned())?;
+        if !cores.is_finite()
+            || cores <= 0.0
+            || cpu_quota <= 0
+            || cpu_period <= 0
+            || (cpu_quota as f64 / cpu_period as f64) > cores
+        {
+            return Err("runtime CPU limit is weaker than the resolved policy".into());
+        }
+    }
+    let env = required_inspect_value(config, "Env", "Config")?
+        .as_array()
+        .ok_or_else(|| "runtime inspection has malformed Config.Env".to_owned())?;
+    let env = env
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    if spec.env_block.iter().any(|key| {
+        env.iter()
+            .any(|entry| entry.split_once('=').is_some_and(|(name, _)| name == key))
+    }) {
+        return Err("runtime environment restores a blocked key".into());
+    }
+    if spec
+        .env
+        .iter()
+        .any(|(key, value)| !env.iter().any(|entry| *entry == format!("{key}={value}")))
+    {
+        return Err("runtime environment does not match the resolved policy".into());
+    }
+    let user = required_inspect_value(config, "User", "Config")?
+        .as_str()
+        .ok_or_else(|| "runtime inspection has malformed Config.User".to_owned())?;
+    let expected_user = expected_user.ok_or_else(|| {
+        "resolved sandbox policy does not specify an expected container UID".to_owned()
+    })?;
+    if user.is_empty() || user != expected_user {
+        return Err("runtime UID does not match the resolved policy".into());
+    }
+    let ports = required_inspect_value(host, "PortBindings", "HostConfig")?
+        .as_object()
+        .ok_or_else(|| "runtime inspection has malformed HostConfig.PortBindings".to_owned())?;
+    if spec.ports.is_empty() && !ports.is_empty() {
+        return Err("runtime published ports exceed the resolved policy".into());
+    }
+    if !spec.ports.is_empty() && ports.is_empty() {
+        return Err("runtime published ports are weaker than the resolved policy".into());
+    }
+    let mounts = object
+        .get("Mounts")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| "runtime inspection omitted Mounts".to_owned())?;
+    if spec.read_only_root {
+        let tmpfs = required_inspect_value(host, "Tmpfs", "HostConfig")?
+            .as_object()
+            .ok_or_else(|| "runtime inspection has malformed HostConfig.Tmpfs".to_owned())?;
+        if !tmpfs.contains_key("/tmp") {
+            return Err("runtime /tmp is not a private tmpfs".into());
+        }
+    }
+    for required in &spec.mounts {
+        let found = mounts.iter().any(|mount| {
+            mount.get("Type").and_then(serde_json::Value::as_str) == Some("bind")
+                && mount.get("Source").and_then(serde_json::Value::as_str)
+                    == Some(required.host.as_str())
+                && mount.get("Destination").and_then(serde_json::Value::as_str)
+                    == Some(required.dest.as_str())
+                && mount.get("RW").and_then(serde_json::Value::as_bool) == Some(!required.ro)
+        });
+        if !found {
+            return Err(format!(
+                "runtime mount {} -> {} does not match the resolved policy",
+                required.host, required.dest
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn runtime_inspect_covers_ids(ids: &[String], inspect: &str) -> bool {
@@ -1527,6 +1850,9 @@ fn recreate_for_policy(ids: &[String], inspect: Option<&str>, expected: &str) ->
     let Some(inspect) = inspect else {
         return true;
     };
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return true;
+    }
     let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
         return true;
     };
@@ -1543,6 +1869,73 @@ fn recreate_for_policy(ids: &[String], inspect: Option<&str>, expected: &str) ->
             .and_then(|labels| labels.get(crate::sandbox::POLICY_LABEL))
             .and_then(serde_json::Value::as_str)
             != Some(expected)
+    })
+}
+
+fn runtime_policy_labels_match(ids: &[String], inspect: &str, expected: &str) -> bool {
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return false;
+    }
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return false;
+    };
+    let Some(containers) = containers.as_array() else {
+        return false;
+    };
+    containers.iter().all(|container| {
+        container
+            .get("Config")
+            .and_then(|config| config.get("Labels"))
+            .and_then(|labels| labels.get(crate::sandbox::POLICY_LABEL))
+            .and_then(serde_json::Value::as_str)
+            == Some(expected)
+    })
+}
+
+fn runtime_service_container_id(ids: &[String], inspect: &str, service: &str) -> Option<String> {
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return None;
+    }
+    let containers = serde_json::from_str::<serde_json::Value>(inspect).ok()?;
+    let containers = containers.as_array()?;
+    let mut matches = containers.iter().filter_map(|container| {
+        let is_service = container
+            .get("Config")?
+            .get("Labels")?
+            .get("com.docker.compose.service")?
+            .as_str()?
+            == service;
+        let is_running = container.get("State")?.get("Running")?.as_bool()?;
+        let id = container.get("Id")?.as_str()?;
+        (is_service && is_running).then(|| id.to_owned())
+    });
+    let id = matches.next()?;
+    matches.next().is_none().then_some(id)
+}
+
+fn recreate_for_runtime_policy(ids: &[String], inspect: Option<&str>, spec: &SandboxSpec) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let Some(inspect) = inspect else {
+        return true;
+    };
+    if !runtime_inspect_covers_ids(ids, inspect) {
+        return true;
+    }
+    let Ok(containers) = serde_json::from_str::<serde_json::Value>(inspect) else {
+        return true;
+    };
+    let Some(containers) = containers.as_array() else {
+        return true;
+    };
+    containers.iter().any(|container| {
+        container
+            .get("State")
+            .and_then(|state| state.get("Running"))
+            .and_then(serde_json::Value::as_bool)
+            != Some(true)
+            || runtime_policy_matches(container, spec, None).is_err()
     })
 }
 
@@ -1625,16 +2018,92 @@ fn attest_runtime(
     compose: &ComposeSpec,
     project: &str,
     guard: &ComposeGuard,
+    spec: &SandboxSpec,
     mut report: EnsureReport,
 ) -> anyhow::Result<EnsureReport> {
     use crate::sandbox::proc::{Capture, ProcOutcome, run_bounded};
+    let Some((variant, capabilities)) = compose_variant_capabilities(spec.backend) else {
+        if compose_hardening_required(spec) {
+            anyhow::bail!("unrecognized Compose engine variant; refusing hardened launch");
+        }
+        report.compose_unverified = Some("unrecognized Compose engine variant".into());
+        return Ok(report);
+    };
+    if !capabilities.inspect_container_ids || !capabilities.attest_runtime_policy {
+        if compose_hardening_required(spec) {
+            anyhow::bail!(
+                "{variant:?} Compose runtime inspection is unsupported; refusing hardened launch"
+            );
+        }
+        report.compose_unverified = Some(format!(
+            "{variant:?} Compose runtime inspection is unsupported"
+        ));
+        return Ok(report);
+    }
     let inspection = inspect_project(target, compose, project);
-    match runtime_attestation(inspection.ps, inspection.inspect, guard) {
-        RuntimeAttestation::Clean => Ok(report),
-        RuntimeAttestation::Unverified(reason) => {
-            if report.compose_unverified.is_none() {
-                report.compose_unverified = Some(format!("Compose runtime inspection {reason}"));
+    let labels_match = inspection.ids.is_empty()
+        || runtime_policy_labels_match(
+            &inspection.ids,
+            inspection.inspect.as_deref().unwrap_or_default(),
+            &crate::sandbox::expected_policy(spec),
+        );
+    if !labels_match && compose_hardening_required(spec) {
+        anyhow::bail!(
+            "Compose runtime inspection did not confirm the expected policy label for every listed container; refusing hardened launch"
+        );
+    }
+    if !inspection.ids.is_empty() && !labels_match {
+        report.compose_unverified = Some("Compose runtime inspection did not confirm the expected policy label for every listed container".into());
+    }
+    let policy_mismatch = inspection.inspect.as_deref().and_then(|inspect| {
+        let containers = serde_json::from_str::<serde_json::Value>(inspect).ok()?;
+        let containers = containers.as_array()?;
+        containers
+            .iter()
+            .find_map(|container| runtime_policy_matches(container, spec, None).err())
+    });
+    let service_id = spec
+        .compose_spec()
+        .and_then(|compose| compose.service)
+        .and_then(|service| {
+            inspection.inspect.as_deref().and_then(|inspect| {
+                runtime_service_container_id(&inspection.ids, inspect, &service)
+            })
+        });
+    if compose_hardening_required(spec) {
+        if let Some(reason) = policy_mismatch {
+            anyhow::bail!(
+                "Compose runtime policy is unverified or weaker ({reason}); refusing hardened launch"
+            );
+        }
+    } else if let Some(reason) = policy_mismatch {
+        report
+            .compose_unverified
+            .get_or_insert_with(|| format!("runtime policy could not be confirmed: {reason}"));
+    }
+    match runtime_attestation_for_backend(spec.backend, inspection.ps, inspection.inspect, guard) {
+        RuntimeAttestation::Clean(_) => {
+            if compose_hardening_required(spec)
+                && spec
+                    .compose_spec()
+                    .is_some_and(|compose| compose.has_service())
+                && service_id.is_none()
+            {
+                anyhow::bail!(
+                    "Compose runtime inspection did not identify exactly one running container for the requested service; refusing hardened launch"
+                );
             }
+            report.compose_container_id = service_id;
+            Ok(report)
+        }
+        RuntimeAttestation::Unverified(reason) => {
+            if compose_hardening_required(spec) {
+                anyhow::bail!("Compose runtime inspection {reason}; refusing hardened launch");
+            }
+            report.compose_container_id = None;
+            report
+                .compose_unverified
+                .get_or_insert_with(|| format!("Compose runtime inspection {reason}"));
             Ok(report)
         }
         RuntimeAttestation::Refused(refusal) => {
@@ -1748,17 +2217,18 @@ fn compose_project_dir(compose: &ComposeSpec) -> anyhow::Result<PathBuf> {
 }
 
 fn compose_hardening_required(spec: &SandboxSpec) -> bool {
-    spec.read_only_root
-        || spec.no_new_privileges
-        || spec.pids_limit.is_some()
-        || !spec.drop_capabilities.is_empty()
-        || !spec.add_capabilities.is_empty()
-        || !matches!(&spec.network, crate::config::Network::Nat)
-        || spec.seal_home.is_some()
-        || !spec.ports.is_empty()
-        || spec.gpu.is_some()
-        || spec.oci_runtime.is_some()
-        || spec.vpn.is_some()
+    crate::sandbox::compose_policy_refusal(spec).is_some()
+}
+
+/// Isolation class available to admission before a Compose launch has produced
+/// runtime evidence. Compose semantics remain user controlled, so this is the
+/// host-process class until a provider-specific runtime contract is verified.
+pub fn compose_admission_isolation(spec: &SandboxSpec) -> crate::capabilities::IsolationClass {
+    if spec.compose_spec().is_some() {
+        crate::capabilities::IsolationClass::HostProcess
+    } else {
+        spec.capabilities().isolation
+    }
 }
 
 fn remote_docker_endpoint(spec: &SandboxSpec) -> Option<String> {
@@ -1951,9 +2421,27 @@ fn pin_inspected_config(
     static PIN_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let directory =
         crate::fsperm::ensure_private_dir_beneath(state_home, Path::new("thegn/compose-labels"))?;
-    let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pinned_name = format!("{project}.{}.{}.pinned.json", std::process::id(), sequence);
-    let pinned = directory.write_owner_only_atomic(&pinned_name, output.as_bytes())?;
+    let pinned = loop {
+        let sequence = PIN_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("l{:x}{sequence:x}.pinned.json", std::process::id());
+        let mut file = match directory.create_owner_only_exclusive(&name) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        };
+        use std::io::Write as _;
+        if let Err(error) = file
+            .write_all(output.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            if directory.remove_file(&name).is_err() {
+                tracing::debug!(name, "unable to remove incomplete pinned Compose config");
+            }
+            return Err(error.into());
+        }
+        break directory.path().join(name);
+    };
     let up = target.control_argv(&pinned_up_argv(
         target,
         project,
@@ -2177,6 +2665,7 @@ fn up_attested(
     launch_result?;
     Ok(EnsureReport {
         compose_unverified: verified,
+        compose_container_id: None,
     })
 }
 
@@ -2205,6 +2694,14 @@ pub(crate) fn up_and_verify(
 ) -> anyhow::Result<EnsureReport> {
     let mut target = ComposeTarget::for_spec(spec)?;
     let hardening_required = compose_hardening_required(spec);
+    if let Some((variant, capabilities)) = compose_variant_capabilities(spec.backend)
+        && hardening_required
+        && !capabilities.enforce_requested_hardening
+    {
+        anyhow::bail!(
+            "{variant:?} Compose cannot enforce the requested sandbox hardening; refusing launch"
+        );
+    }
     if hardening_required
         && matches!(&spec.placement, Placement::Local)
         && let Some(reason) = remote_docker_endpoint(spec)
@@ -2285,11 +2782,24 @@ pub(crate) fn up_and_verify(
             } else {
                 "open Compose profile uses user supplied policy at lower trust on a remote placement".into()
             }),
+            compose_container_id: None,
         });
     }
     let policy = crate::sandbox::expected_policy(spec);
-    let pre = inspect_project(&target, &labelled, &project);
-    let force = recreate_for_policy(&pre.ids, pre.inspect.as_deref(), &policy);
+    let supports_container_inspection = compose_variant_capabilities(spec.backend)
+        .is_some_and(|(_, capabilities)| capabilities.inspect_container_ids);
+    let pre = if supports_container_inspection {
+        inspect_project(&target, &labelled, &project)
+    } else {
+        ProjectInspection {
+            ps: None,
+            ids: Vec::new(),
+            inspect: None,
+        }
+    };
+    let force = recreate_for_policy(&pre.ids, pre.inspect.as_deref(), &policy)
+        || (hardening_required
+            && recreate_for_runtime_policy(&pre.ids, pre.inspect.as_deref(), spec));
     if force {
         tracing::info!(target: "thegn::sandbox", project, "Compose services carry a stale sandbox policy; recreating");
     }
@@ -2343,9 +2853,10 @@ pub(crate) fn up_and_verify(
             compose_unverified: Some(
                 "open Compose profile uses user supplied policy at lower trust".into(),
             ),
+            compose_container_id: None,
         }
     };
-    attest_runtime(&target, &labelled, &project, guard, report)
+    attest_runtime(&target, &labelled, &project, guard, spec, report)
 }
 
 /// `docker compose … exec [-it] --index 1 [--workdir wd] <service> /bin/sh -lc <script>`.
@@ -2375,40 +2886,67 @@ pub(crate) fn exec_argv(
     Some(v)
 }
 
+/// Build engine-level exec against the full container ID returned by inspect.
+/// A vanished container fails at exec and cannot redirect to another replica.
+pub(crate) fn exec_container_argv(
+    target: &ComposeTarget,
+    container_id: &str,
+    workdir: Option<&str>,
+    script: &str,
+    interactive: bool,
+) -> Option<Vec<String>> {
+    if container_id.is_empty() || target.engine.last().map(String::as_str) != Some("compose") {
+        return None;
+    }
+    let mut argv = target.engine[..target.engine.len() - 1].to_vec();
+    argv.push("exec".into());
+    if interactive {
+        argv.push("-it".into());
+    }
+    if let Some(workdir) = workdir {
+        argv.push("--workdir".into());
+        argv.push(workdir.to_owned());
+    }
+    argv.push(container_id.to_owned());
+    argv.extend(["/bin/sh".into(), "-lc".into(), script.to_owned()]);
+    Some(argv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn compose_guard_list_unchanged() {
-        let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let runtime = PathBuf::from("/run/user/42");
+        let home = PathBuf::from("/home/u");
         let extra = PathBuf::from("/tmp/extra-control.sock");
-        let guard = ComposeGuard::for_host(std::slice::from_ref(&extra));
+        let guard = ComposeGuard::for_host_from(
+            Path::new("/state"),
+            Some(home.clone().into_os_string()),
+            Some(runtime.clone().into_os_string()),
+            std::slice::from_ref(&extra),
+        );
 
-        let mut expected = vec![(crate::util::xdg_state_home().join("thegn"), "thegn state")];
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("thegn"), "thegn runtime"));
-        }
-        if let Some(home) = &home {
-            for path in [
-                ".ssh",
-                ".aws",
-                ".gnupg",
-                ".config/gh",
-                ".kube",
-                ".docker",
-                ".netrc",
-                ".git-credentials",
-            ] {
-                expected.push((home.join(path), "credential"));
-            }
+        let mut expected = vec![
+            (PathBuf::from("/state/thegn"), "thegn state"),
+            (runtime.join("thegn"), "thegn runtime"),
+        ];
+        for path in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".config/gh",
+            ".kube",
+            ".docker",
+            ".netrc",
+            ".git-credentials",
+        ] {
+            expected.push((home.join(path), "credential"));
         }
         // Snapshot of the engine-socket entries `for_host` listed inline before
         // they moved to `engine_socket_paths`; do not derive this from it.
-        if let Some(home) = &home {
-            expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
-        }
+        expected.push((home.join(".docker/run/docker.sock"), "engine socket"));
         for path in [
             "/var/run/docker.sock",
             "/run/docker.sock",
@@ -2417,9 +2955,7 @@ mod tests {
         ] {
             expected.push((PathBuf::from(path), "engine socket"));
         }
-        if let Some(runtime) = &runtime {
-            expected.push((runtime.join("podman/podman.sock"), "engine socket"));
-        }
+        expected.push((runtime.join("podman/podman.sock"), "engine socket"));
         expected.push((extra, "control socket"));
 
         assert_eq!(
@@ -2595,6 +3131,9 @@ mod tests {
         );
 
         spec.read_only_root = true;
+        // THE-250-S3: hardening is only required for a spec that carries a
+        // Compose config.
+        spec.compose = Some("compose.yml".into());
         let mut remote_target = ComposeTarget {
             engine: vec!["docker".into(), "compose".into()],
             placement: Placement::Local,
@@ -2880,12 +3419,11 @@ mod tests {
     #[test]
     fn policy_recreate_decision_table() {
         let ids = ["one".into()];
-        let matching = r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#;
-        let different = r#"[{"Config":{"Labels":{"thegn.policy":"fp2"}}}]"#;
-        let missing = r#"[{"Config":{"Labels":null}}]"#;
+        let matching = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#;
+        let different = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp2"}}}]"#;
+        let missing = r#"[{"Id":"one-full","Config":{"Labels":null}}]"#;
         let two_ids = ["one".into(), "two".into()];
-        let one_matching_one_missing =
-            r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}},{"Config":{"Labels":null}}]"#;
+        let one_matching_one_missing = r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}},{"Id":"two-full","Config":{"Labels":null}}]"#;
         let cases = [
             (&[][..], None, false),
             (&ids[..], None, true),
@@ -2894,12 +3432,110 @@ mod tests {
             (&ids[..], Some(matching), false),
             (&ids[..], Some(different), true),
             (&ids[..], Some(missing), true),
-            (&ids[..], Some(r#"[{"Config":{"Labels":{}}}]"#), true),
+            (
+                &ids[..],
+                Some(r#"[{"Id":"one-full","Config":{"Labels":{}}}]"#),
+                true,
+            ),
+            (
+                &ids[..],
+                Some(r#"[{"Id":"replacement","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#),
+                true,
+            ),
+            (
+                &ids[..],
+                Some(r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#),
+                true,
+            ),
+            (&ids[..], Some("[]"), true),
             (&two_ids[..], Some(one_matching_one_missing), true),
         ];
         for (ids, inspect, expected) in cases {
             assert_eq!(recreate_for_policy(ids, inspect, "fp1"), expected);
         }
+    }
+
+    #[test]
+    fn runtime_policy_labels_require_the_listed_container_ids() {
+        let ids = ["one".to_owned()];
+        let cases = [
+            (
+                r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#,
+                true,
+            ),
+            (
+                r#"[{"Id":"replacement","Config":{"Labels":{"thegn.policy":"fp1"}}}]"#,
+                false,
+            ),
+            (
+                r#"[{"Id":"one-full","Config":{"Labels":{"thegn.policy":"fp2"}}}]"#,
+                false,
+            ),
+            (r#"[{"Config":{"Labels":{"thegn.policy":"fp1"}}}]"#, false),
+            (r#"[]"#, false),
+        ];
+        for (inspect, expected) in cases {
+            assert_eq!(runtime_policy_labels_match(&ids, inspect, "fp1"), expected);
+        }
+    }
+
+    #[test]
+    fn inspected_service_id_is_required_and_entry_targets_that_full_id() {
+        let ids = ["short".to_owned()];
+        let inspect = r#"[{"Id":"short-full-id","State":{"Running":true},"Config":{"Labels":{"com.docker.compose.service":"web"}}}]"#;
+        assert_eq!(
+            runtime_service_container_id(&ids, inspect, "web").as_deref(),
+            Some("short-full-id")
+        );
+        assert_eq!(runtime_service_container_id(&ids, inspect, "db"), None);
+        let stopped = inspect.replace(r#""Running":true"#, r#""Running":false"#);
+        assert_eq!(runtime_service_container_id(&ids, &stopped, "web"), None);
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        assert_eq!(
+            exec_container_argv(&target, "short-full-id", Some("/work"), "true", false),
+            Some(
+                vec![
+                    "docker",
+                    "exec",
+                    "--workdir",
+                    "/work",
+                    "short-full-id",
+                    "/bin/sh",
+                    "-lc",
+                    "true"
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            )
+        );
+    }
+
+    #[test]
+    fn strict_runtime_policy_drift_requires_recreation_and_fresh_evidence() {
+        let spec = SandboxSpec {
+            read_only_root: true,
+            ..SandboxSpec::default()
+        };
+        let ids = ["old".to_owned()];
+        let stopped = r#"[{"Id":"old-full","State":{"Running":false}}]"#;
+        assert!(recreate_for_runtime_policy(&ids, Some(stopped), &spec));
+        assert!(recreate_for_runtime_policy(&ids, None, &spec));
+        let running_but_unattested = r#"[{"Id":"old-full","State":{"Running":true}}]"#;
+        assert!(recreate_for_runtime_policy(
+            &ids,
+            Some(running_but_unattested),
+            &spec
+        ));
+        // `runtime_attestation` only attests IDs and liveness (a running,
+        // listed container is Clean there); the policy evidence that strict
+        // launches need is `runtime_policy_matches`, which this lacks.
+        let running: serde_json::Value = serde_json::from_str(running_but_unattested).unwrap();
+        assert!(runtime_policy_matches(&running[0], &spec, None).is_err());
     }
 
     #[test]
@@ -3777,7 +4413,8 @@ mod tests {
             compose_reported_isolation(
                 base,
                 &EnsureReport {
-                    compose_unverified: Some("timeout".into())
+                    compose_unverified: Some("timeout".into()),
+                    ..EnsureReport::default()
                 }
             ),
             crate::capabilities::IsolationClass::HostProcess
@@ -3840,6 +4477,131 @@ mod tests {
     }
 
     #[test]
+    fn runtime_policy_comparison_checks_each_supported_group_and_missing_evidence() {
+        let spec = SandboxSpec {
+            network: crate::config::Network::Nat,
+            read_only_root: true,
+            no_new_privileges: true,
+            pids_limit: Some(128),
+            add_capabilities: vec!["NET_BIND_SERVICE".into()],
+            drop_capabilities: vec!["ALL".into()],
+            env: vec![("APP_MODE".into(), "safe".into())],
+            env_block: vec!["BLOCKED".into()],
+            limits: crate::sandbox::SandboxLimits {
+                memory: Some("512MiB".into()),
+                cpu: Some("1".into()),
+                ..Default::default()
+            },
+            mounts: vec![crate::sandbox::Mount {
+                host: "/work".into(),
+                dest: "/workspace".into(),
+                ro: false,
+                cache: false,
+            }],
+            ..SandboxSpec::default()
+        };
+        let baseline = serde_json::json!({
+            "HostConfig": {
+                "ReadonlyRootfs": true,
+                "Privileged": false,
+                "SecurityOpt": ["no-new-privileges:true"],
+                "NetworkMode": "project_default",
+                "CapAdd": ["NET_BIND_SERVICE"],
+                "CapDrop": ["ALL"],
+                "PidsLimit": 128,
+                "Memory": 536870912,
+                "CpuQuota": 100000,
+                "CpuPeriod": 100000,
+                "PortBindings": {},
+                "Tmpfs": {"/tmp": "rw,noexec,nosuid"}
+            },
+            "Config": {"Env": ["APP_MODE=safe"], "User": "1000"},
+            "Mounts": [{"Type":"bind","Source":"/work","Destination":"/workspace","RW":true}]
+        });
+        assert_eq!(
+            runtime_policy_matches(&baseline, &spec, Some("1000")),
+            Ok(())
+        );
+        for group in [
+            "root",
+            "tmp",
+            "network",
+            "capabilities",
+            "privileged",
+            "privilege",
+            "pids",
+            "memory",
+            "cpu",
+            "environment",
+            "uid",
+            "ports",
+            "mounts",
+        ] {
+            let mut mismatch = baseline.clone();
+            match group {
+                "root" => mismatch["HostConfig"]["ReadonlyRootfs"] = serde_json::json!(false),
+                "tmp" => mismatch["HostConfig"]["Tmpfs"] = serde_json::json!({}),
+                "network" => mismatch["HostConfig"]["NetworkMode"] = serde_json::json!("host"),
+                "capabilities" => mismatch["HostConfig"]["CapDrop"] = serde_json::json!([]),
+                "privileged" => mismatch["HostConfig"]["Privileged"] = serde_json::json!(true),
+                "privilege" => mismatch["HostConfig"]["SecurityOpt"] = serde_json::json!([]),
+                "pids" => mismatch["HostConfig"]["PidsLimit"] = serde_json::json!(0),
+                "memory" => mismatch["HostConfig"]["Memory"] = serde_json::json!(1073741824_i64),
+                "cpu" => mismatch["HostConfig"]["CpuQuota"] = serde_json::json!(200000),
+                "environment" => {
+                    mismatch["Config"]["Env"] =
+                        serde_json::json!(["APP_MODE=safe", "BLOCKED=secret"])
+                }
+                "uid" => mismatch["Config"]["User"] = serde_json::json!("1001"),
+                "ports" => {
+                    mismatch["HostConfig"]["PortBindings"] = serde_json::json!({"80/tcp": []})
+                }
+                "mounts" => mismatch["Mounts"][0]["RW"] = serde_json::json!(false),
+                _ => unreachable!(),
+            }
+            assert!(
+                runtime_policy_matches(&mismatch, &spec, Some("1000")).is_err(),
+                "{group}"
+            );
+        }
+        for (group, remove) in [
+            ("root", "ReadonlyRootfs"),
+            ("tmp", "Tmpfs"),
+            ("network", "NetworkMode"),
+            ("capabilities", "CapDrop"),
+            ("privileged", "Privileged"),
+            ("privilege", "SecurityOpt"),
+            ("pids", "PidsLimit"),
+            ("memory", "Memory"),
+            ("cpu", "CpuQuota"),
+            ("ports", "PortBindings"),
+        ] {
+            let mut missing = baseline.clone();
+            missing["HostConfig"]
+                .as_object_mut()
+                .unwrap()
+                .remove(remove);
+            assert!(
+                runtime_policy_matches(&missing, &spec, Some("1000")).is_err(),
+                "{group}"
+            );
+        }
+        let mut missing_env = baseline.clone();
+        missing_env["Config"].as_object_mut().unwrap().remove("Env");
+        assert!(runtime_policy_matches(&missing_env, &spec, Some("1000")).is_err());
+        let mut missing_user = baseline.clone();
+        missing_user["Config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("User");
+        assert!(runtime_policy_matches(&missing_user, &spec, Some("1000")).is_err());
+        let mut missing_mounts = baseline;
+        missing_mounts.as_object_mut().unwrap().remove("Mounts");
+        assert!(runtime_policy_matches(&missing_mounts, &spec, Some("1000")).is_err());
+        assert!(runtime_policy_matches(&serde_json::json!({}), &spec, None).is_err());
+    }
+
+    #[test]
     fn runtime_attestation_fails_closed_for_missing_or_malformed_inspection() {
         let guard = ComposeGuard::default();
         assert!(matches!(
@@ -3861,10 +4623,10 @@ mod tests {
         assert_eq!(
             runtime_attestation(
                 Some("container-id".into()),
-                Some(r#"[{"Id":"container-id-full"}]"#.into()),
+                Some(r#"[{"Id":"container-id-full","State":{"Running":true}}]"#.into()),
                 &guard
             ),
-            RuntimeAttestation::Clean
+            RuntimeAttestation::Clean(vec!["container-id-full".into()])
         );
         assert!(matches!(
             runtime_attestation(
@@ -3914,6 +4676,79 @@ mod tests {
             ),
             RuntimeAttestation::Refused(_)
         ));
+    }
+
+    #[test]
+    fn compose_backend_modes_do_not_claim_unknown_provider_inspection() {
+        let guard = ComposeGuard::default();
+        let fixture = r#"[{"Id":"container-full-id","State":{"Running":true}}]"#;
+        let matrix = [
+            (Backend::Docker, ComposeVariant::Docker),
+            (Backend::Podman, ComposeVariant::PodmanRootless),
+            (Backend::PodmanRootful, ComposeVariant::PodmanRootful),
+        ];
+        for (backend, expected_variant) in matrix {
+            let (variant, capabilities) = compose_variant_capabilities(backend)
+                .expect("supported Compose backend has a capability row");
+            assert_eq!(variant, expected_variant);
+            assert!(!capabilities.inspect_container_ids);
+            assert!(!capabilities.attest_runtime_policy);
+            assert!(!capabilities.enforce_requested_hardening);
+            assert!(matches!(
+                runtime_attestation_for_backend(
+                    backend,
+                    Some("container".into()),
+                    Some(fixture.into()),
+                    &guard
+                ),
+                RuntimeAttestation::Unverified(_)
+            ));
+            let strict = SandboxSpec {
+                read_only_root: true,
+                compose: Some("compose.yml".into()),
+                backend,
+                ..SandboxSpec::default()
+            };
+            assert!(compose_hardening_required(&strict));
+        }
+        assert!(compose_variant_capabilities(Backend::Apple).is_none());
+        assert!(matches!(
+            runtime_attestation_for_backend(
+                Backend::Apple,
+                Some("container".into()),
+                Some(fixture.into()),
+                &guard
+            ),
+            RuntimeAttestation::Unverified(_)
+        ));
+    }
+
+    #[test]
+    fn compose_admission_uses_host_process_class_and_disabled_aggregate_limits_stay_open() {
+        let base = SandboxSpec {
+            compose: Some("compose.yml".into()),
+            ..SandboxSpec::default()
+        };
+        assert_eq!(
+            compose_admission_isolation(&base),
+            crate::capabilities::IsolationClass::HostProcess
+        );
+
+        let mut disabled = base;
+        disabled.limits.cpu_total = Some("off".into());
+        disabled.limits.memory_total = Some("off".into());
+        disabled.limits.memory_swap_total = Some("off".into());
+        assert!(!compose_hardening_required(&disabled));
+        assert_eq!(
+            compose_admission_isolation(&disabled),
+            crate::capabilities::IsolationClass::HostProcess
+        );
+
+        let non_compose = SandboxSpec::default();
+        assert_eq!(
+            compose_admission_isolation(&non_compose),
+            non_compose.capabilities().isolation
+        );
     }
 
     #[test]
@@ -4201,6 +5036,108 @@ mod tests {
             Err(error) => assert!(error.to_string().contains("no source file")),
             Ok(_) => panic!("missing Compose source file must refuse pinning"),
         }
+    }
+
+    // Regression: two concurrent launches of one project shared
+    // `<project>.pinned.json`, so the first to finish deleted the file the
+    // second had not yet handed to `compose up`.
+    #[test]
+    fn pin_inspected_config_gives_each_launch_its_own_file() {
+        let state = crate::testenv::IsolatedState::new();
+        let state_home = state.state_home();
+        std::fs::create_dir_all(&state_home).expect("isolated state home exists");
+        let target = ComposeTarget {
+            engine: vec!["docker".into(), "compose".into()],
+            placement: Placement::Local,
+            profiles: Vec::new(),
+        };
+        let compose = ComposeSpec {
+            files: vec!["/workspace/project/compose.yml".into()],
+            service: Some("app".into()),
+            run_services: Vec::new(),
+        };
+        let project = "p".repeat(243);
+        let first = pin_inspected_config(
+            &state_home,
+            &project,
+            &target,
+            &compose,
+            Path::new("/workspace/project"),
+            "{\"a\":1}",
+        )
+        .expect("first launch pins");
+        let second = pin_inspected_config(
+            &state_home,
+            &project,
+            &target,
+            &compose,
+            Path::new("/workspace/project"),
+            "{\"b\":2}",
+        )
+        .expect("second launch pins");
+        let (first, second) = (first.file.unwrap(), second.file.unwrap());
+        assert_ne!(first, second);
+        std::fs::remove_file(&first).expect("first launch cleans up its own file");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "{\"b\":2}");
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".json"),
+            "the stale-label sweep still matches pinned files"
+        );
+        assert!(second.file_name().unwrap().to_string_lossy().len() <= 255);
+    }
+
+    // Regression: an empty `HOME` or `XDG_RUNTIME_DIR` produced cwd-relative
+    // protected entries (`thegn`, `.ssh`, `podman/podman.sock`), which
+    // `path_reaches_protected` resolves against the process cwd.
+    #[test]
+    fn compose_guard_treats_empty_home_and_runtime_dir_as_unset() {
+        let guard =
+            ComposeGuard::for_host_from(Path::new("/state"), Some("".into()), Some("".into()), &[]);
+        for unwanted in ["thegn", ".ssh", "podman/podman.sock"] {
+            assert!(!guard.protected.contains(&PathBuf::from(unwanted)));
+        }
+        assert_eq!(guard.protected.len(), guard.classes.len());
+        let unset = ComposeGuard::for_host_from(Path::new("/state"), None, None, &[]);
+        assert_eq!(guard.protected, unset.protected);
+        assert_eq!(guard.classes, unset.classes);
+
+        let set = ComposeGuard::for_host_from(
+            Path::new("/state"),
+            Some("/home/u".into()),
+            Some("/run/user/42".into()),
+            &[],
+        );
+        assert!(set.protected.contains(&PathBuf::from("/run/user/42/thegn")));
+        assert!(set.protected.contains(&PathBuf::from("/home/u/.ssh")));
+    }
+
+    // Regression: without per-entry classes the refusal named the class of the
+    // first classifiable protected entry (`.ssh` → "credential") even when the
+    // bind reached a different entry.
+    #[test]
+    fn protected_binds_classifies_by_the_entry_the_source_reaches() {
+        let protected = vec![
+            PathBuf::from("/home/u/.ssh"),
+            PathBuf::from("/srv/state/thegn"),
+        ];
+        let json = protected_json(
+            serde_json::json!({"type":"bind","source":"/srv/state/thegn/run","target":"/x"}),
+        );
+        let refusal = protected_binds(&json, &protected)
+            .unwrap()
+            .expect("state bind is refused");
+        assert_eq!(refusal.class, "thegn state");
+        let json = protected_json(
+            serde_json::json!({"type":"bind","source":"/home/u/.ssh","target":"/x"}),
+        );
+        assert_eq!(
+            protected_binds(&json, &protected).unwrap().unwrap().class,
+            "credential"
+        );
     }
 
     #[test]

@@ -74,6 +74,19 @@ Recent queries are kept in memory only, so they are gone after a restart.
 The active controls show as `Aa`, `ab`, `.*` and `~` chips beside the scope
 in the overlay header.
 
+`Alt+e` filters to common error lines, including compiler errors, and `Alt+a`
+filters to panes running configured agent CLIs. `Alt+d` searches captured
+commands once per run, so output that mentions the command is not included.
+Commands are available only when a pane in the current scope has reported
+OSC 133 prompt marks; otherwise the header explains that the integration is
+unavailable. Enter on a command result offers `c` to copy the exact command,
+`r` to choose a rerun, and `v` to inspect the pinned command and its origin.
+Arrow keys scroll the command view. A second Enter confirms the rerun only when
+the originating shell is at an untouched prompt. Commands that cannot be
+replayed as literal paste are copy-only. Esc closes the search and cancels that
+choice. If the originating pane is closed or replaced, or its captured run has
+gone away, the command is not sent.
+
 `Ctrl-/` starts at the active worktree. `Tab` widens the scope and `Shift-Tab`
 narrows it, through pane, tab, worktree and workspace. Workspace covers every
 worktree in the active workspace; there is no wider scope. These scopes are the

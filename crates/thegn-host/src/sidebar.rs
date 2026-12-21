@@ -279,6 +279,8 @@ pub struct SidebarRow {
     pub tab_target: Option<RowTarget>,
     /// Whether this row is (in) the session's active worktree/tab.
     pub active: bool,
+    /// Whether this worktree has a live, non-shell coding agent bound to it.
+    pub has_agent: bool,
     /// For Worktree rows: the worktree path — the key for git/activity/disk
     /// lookups, and for row actions like "copy path". For Workspace rows: the
     /// repo path (the remove-workspace target), or `None` for a live fallback
@@ -402,6 +404,7 @@ impl SidebarRow {
             workspace_slug: workspace_slug.into(),
             tab_target: None,
             active: false,
+            has_agent: false,
             worktree_path: None,
             pin_key: String::new(),
             branch: None,
@@ -533,6 +536,9 @@ pub struct SidebarStatus {
     /// worktree), so the displayed branch must come from here or it goes stale
     /// forever. Absent for a detached HEAD or a worktree never scanned.
     pub branches: std::collections::BTreeMap<String, String>,
+    /// Git-observed branch identity keyed by worktree path, excluding detached
+    /// markers and creation-time display fallbacks.
+    pub observed_branches: std::collections::BTreeMap<String, String>,
     /// Read-only devcontainer variant/provider status, keyed by worktree path.
     pub devcontainer_status: std::collections::BTreeMap<String, String>,
     pub agent: std::collections::BTreeMap<String, String>,
@@ -685,6 +691,10 @@ pub struct ViewState {
     pub freeze: Option<std::sync::Arc<crate::sidebar_freeze::SortFreeze>>,
     /// Batch groups the user opened (`batch_open:{key}` = "1"); absent = collapsed.
     pub batch_open: HashSet<String>,
+    /// Workspaces opened from the inactive-workspace fold, paired with the
+    /// active workspace that scopes the expansion. These are session-only and
+    /// expire when the active workspace identity changes.
+    pub inactive_workspace_open: HashSet<(String, String)>,
     /// "Clear finished" cut-offs, keyed by workspace slug (epoch ms): a
     /// finished pipeline lane whose last activity is at or before the cut-off
     /// leaves that workspace's sidebar (its worktree is untouched). Persisted
@@ -1367,8 +1377,22 @@ pub fn build_rows(
         }
     }
 
+    let active_slug = session
+        .active_group()
+        .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+        .and_then(|group| split_tab(&group.name).map(|(slug, _)| slug));
+    let active_key = active_slug.as_deref().unwrap_or_default();
     for (repo_slug, display, kind, repo_path) in if view.flat { Vec::new() } else { workspaces } {
-        let collapsed = view.collapsed.contains(repo_slug);
+        let transient_open = view.display.inactive_workspaces
+            == thegn_core::config::InactiveWorkspaces::Main
+            && view
+                .inactive_workspace_open
+                .contains(&(active_key.to_string(), repo_slug.clone()));
+        let active_workspace_is_expanded = view.display.inactive_workspaces
+            == thegn_core::config::InactiveWorkspaces::Main
+            && active_slug.as_deref() == Some(repo_slug.as_str());
+        let collapsed =
+            view.collapsed.contains(repo_slug) && !active_workspace_is_expanded && !transient_open;
         rows.push(SidebarRow {
             folder_gone: false,
             // Workspace rows carry the repo path (not a worktree path) so the
@@ -1777,6 +1801,7 @@ pub fn build_rows(
     apply_pins(&mut rows, &view.pins, lead_len);
     apply_row_limits(&mut rows, view);
     apply_filter(&mut rows, &view.filter);
+    fold::apply_inactive_workspaces(&mut rows, view);
     rows
 }
 
@@ -2293,6 +2318,10 @@ fn worktree_row(
     SidebarRow {
         tab_target: Some(gr.target.clone()),
         active: gr.active,
+        has_agent: wt_path
+            .as_deref()
+            .and_then(|path| status.agent.get(path))
+            .is_some_and(|agent| thegn_core::activity::is_real_agent(agent)),
         worktree_path: wt_path,
         pin_key,
         branch: Some(live_branch.unwrap_or_else(|| gr.label.clone())),
@@ -3066,6 +3095,54 @@ mod tests {
                 tier: thegn_core::merge_queue_view::MqTier::Blocked,
                 count: 1,
             })
+        );
+    }
+
+    #[test]
+    fn inactive_workspace_mode_expands_the_active_workspace_without_clearing_its_saved_collapse() {
+        let s = session(
+            vec![tab("alpha/home", "/wt/alpha"), tab("beta/feat", "/wt/beta")],
+            0,
+        );
+        let ws = vec![
+            (
+                "alpha".into(),
+                "alpha".into(),
+                "repo".into(),
+                "/repos/alpha".into(),
+            ),
+            (
+                "beta".into(),
+                "beta".into(),
+                "repo".into(),
+                "/repos/beta".into(),
+            ),
+        ];
+        let view = ViewState {
+            collapsed: ["alpha".to_string()].into_iter().collect(),
+            display: crate::sidebar_view::SidebarDisplay {
+                inactive_workspaces: thegn_core::config::InactiveWorkspaces::Main,
+                ..crate::sidebar_view::SidebarDisplay::default()
+            },
+            ..ViewState::default()
+        };
+        let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &[]);
+        let alpha = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Workspace && row.workspace_slug == "alpha")
+            .unwrap();
+        let alpha_home = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Worktree && row.workspace_slug == "alpha")
+            .unwrap();
+        assert!(
+            !alpha.collapsed,
+            "the active workspace expands for this view mode"
+        );
+        assert!(alpha_home.visible);
+        assert!(
+            view.collapsed.contains("alpha"),
+            "manual preference stays persisted in view state"
         );
     }
 

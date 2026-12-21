@@ -23,10 +23,12 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use thegn_core::secret_audit::{SecretAudit, SecretOutcome};
+use thegn_core::seam::SeamError;
 use thegn_core::secret_store::{SecretBackendCaps, SecretBackendKind, SecretError, SecretStore};
 use thegn_core::secretref::{BareAs, SecretRef};
 
 pub(crate) const MAX_SECRET_BYTES: u64 = 64 * 1024;
+const MAX_SEALED_OVERHEAD: u64 = 128;
 const MAX_ACCOUNT_BYTES: usize = 1024;
 const MAX_INDEX_BYTES: u64 = 64 * 1024;
 const MAX_INDEX_ENTRIES: usize = 4096;
@@ -80,8 +82,12 @@ pub fn resolve_stored(account: &str) -> Option<String> {
 }
 
 pub(crate) fn resolve_stored_from_dir(account: &str, dir: &std::path::Path) -> Option<String> {
-    let path = resolve_token_path_in(dir, account).ok()?;
-    resolve_for(&format!("file:{}", path.display()), "stored-account")
+    if secrets_dir_path().is_ok_and(|managed_dir| managed_dir.as_path() == dir) {
+        let path = resolve_token_path_in(dir, account).ok()?;
+        return resolve_for(&format!("file:{}", path.display()), "stored-account");
+    }
+    let _lock = lock_secrets_in(dir).ok()?;
+    file_get_in(dir, account).ok()
 }
 
 /// [`resolve`] with an explicit consumer tag for the audit trail
@@ -206,6 +212,21 @@ fn resolve_file_ref(
 ) -> (Option<String>, SecretOutcome) {
     let candidates = file_ref_candidates(path, account_home, env_home);
     for p in &candidates {
+        if let Some(result) = resolve_managed_file_ref(std::path::Path::new(p)) {
+            return match result {
+                Ok(value) => (Some(value), SecretOutcome::Resolved),
+                Err(error) => {
+                    let outcome = match error.class() {
+                        thegn_core::seam::ErrorClass::NotFound => SecretOutcome::Missing,
+                        thegn_core::seam::ErrorClass::NotInstalled
+                        | thegn_core::seam::ErrorClass::Transient => SecretOutcome::Unavailable,
+                        _ => SecretOutcome::Denied,
+                    };
+                    tracing::warn!(target: "thegn::secret", %error, "managed file secret could not be resolved");
+                    return (None, outcome);
+                }
+            };
+        }
         match thegn_core::fsperm::read_owner_only_secret_file(
             std::path::Path::new(p),
             MAX_SECRET_BYTES,
@@ -222,10 +243,40 @@ fn resolve_file_ref(
     (None, SecretOutcome::Missing)
 }
 
+/// Resolve a path inside the managed store through its authenticated reader.
+/// `None` means the reference is an ordinary external `file:` path.
+fn resolve_managed_file_ref(
+    path: &std::path::Path,
+) -> Option<Result<String, SecretError>> {
+    let managed_dir = secrets_dir_path().ok()?;
+    if path.parent()? != managed_dir.as_path() {
+        return None;
+    }
+    let token_name = path.file_name()?.to_str()?;
+    let private = match open_secrets_in(&managed_dir) {
+        Ok(private) => private,
+        Err(error) => return Some(Err(SecretError::unavailable(error.to_string()))),
+    };
+    let sidecar = match account_name(token_name) {
+        Ok(sidecar) => sidecar,
+        Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
+    };
+    let account = match read_account_sidecar_with(&private, &sidecar) {
+        Ok(account) => account,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(Err(SecretError::denied(
+                "managed secret has no identity sidecar; run `thegn secret seal` to repair it",
+            )));
+        }
+        Err(error) => return Some(Err(SecretError::denied(error.to_string()))),
+    };
+    Some(file_get_with(&private, token_name, &account))
+}
+
 /// The paths a `file:` ref is tried at, in order: a `~` path expands under the
 /// account (passwd) home first, then `$HOME` when that differs; any other path
 /// is tried as written.
-fn file_ref_candidates(
+pub(crate) fn file_ref_candidates(
     path: &str,
     account_home: Option<&std::path::Path>,
     env_home: &std::path::Path,
@@ -289,14 +340,25 @@ fn explain_file_ref(
         .iter()
         .map(|p| {
             let candidate = std::path::Path::new(p);
-            let outcome = if std::fs::symlink_metadata(candidate).is_err() {
-                "not found".to_string()
+            // The value (if any) is dropped here; only its class is kept.
+            let outcome = if let Some(result) = resolve_managed_file_ref(candidate) {
+                match result {
+                    Ok(_) => "managed entry resolves".to_string(),
+                    Err(error) if error.class() == thegn_core::seam::ErrorClass::NotInstalled => {
+                        format!("unavailable: {}; configure [secrets].key_source", error.message())
+                    }
+                    Err(error) => format!("denied: {}", error.message()),
+                }
             } else {
-                // The value (if any) is dropped here; only its class is kept.
-                match thegn_core::fsperm::read_owner_only_secret_file(candidate, MAX_SECRET_BYTES) {
+                match thegn_core::fsperm::read_owner_only_secret_file(
+                    candidate,
+                    MAX_SECRET_BYTES,
+                ) {
                     Ok(value) if value.is_empty() => "empty".to_string(),
                     Ok(_) => "readable".to_string(),
-                    Err(thegn_core::fsperm::SecretFileError::NotFound) => "not found".to_string(),
+                    Err(thegn_core::fsperm::SecretFileError::NotFound) => {
+                        "not found".to_string()
+                    }
                     Err(thegn_core::fsperm::SecretFileError::Refused(reason)) => {
                         format!("refused: {reason}")
                     }
@@ -351,7 +413,11 @@ fn resolve_present_cached_with(
     let parsed = SecretRef::parse(secret_ref, BareAs::EnvName);
     let present = match resolve(&parsed) {
         Ok(value) => value.is_some(),
-        Err(SecretResolveFailure::OutcomeUnknown) => return false,
+        // A timed-out or busy backend says nothing about presence: never
+        // memoize it as absent for the TTL.
+        Err(SecretResolveFailure::OutcomeUnknown | SecretResolveFailure::Unavailable) => {
+            return false;
+        }
         Err(_) => false,
     };
 
@@ -411,6 +477,7 @@ pub fn present(r: &SecretRef) -> bool {
     }
 }
 
+#[derive(Default)]
 struct PresenceMemo {
     generation: u64,
     entries: std::collections::HashMap<String, (bool, std::time::Instant)>,
@@ -418,33 +485,35 @@ struct PresenceMemo {
 
 fn presence_memo() -> &'static std::sync::Mutex<PresenceMemo> {
     static MEMO: std::sync::OnceLock<std::sync::Mutex<PresenceMemo>> = std::sync::OnceLock::new();
-    MEMO.get_or_init(|| {
-        std::sync::Mutex::new(PresenceMemo {
-            generation: 0,
-            entries: std::collections::HashMap::new(),
-        })
-    })
+    MEMO.get_or_init(Default::default)
 }
 
 fn clear_presence_memo() {
-    if let Ok(mut memo) = presence_memo().lock() {
+    clear_presence_memo_in(presence_memo());
+}
+
+fn clear_presence_memo_in(memo: &std::sync::Mutex<PresenceMemo>) {
+    if let Ok(mut memo) = memo.lock() {
         memo.generation = memo.generation.wrapping_add(1);
         memo.entries.clear();
     }
 }
 
-struct PresenceCacheInvalidation;
+/// Clears the memo on creation and again on drop (a panicking mutation
+/// included): a hydration that runs while the write is in flight could
+/// otherwise re-memoize the pre-write answer for the full TTL.
+struct PresenceCacheInvalidation<'a>(&'a std::sync::Mutex<PresenceMemo>);
 
-impl PresenceCacheInvalidation {
-    fn new() -> Self {
-        clear_presence_memo();
-        Self
+impl<'a> PresenceCacheInvalidation<'a> {
+    fn new(memo: &'a std::sync::Mutex<PresenceMemo>) -> Self {
+        clear_presence_memo_in(memo);
+        Self(memo)
     }
 }
 
-impl Drop for PresenceCacheInvalidation {
+impl Drop for PresenceCacheInvalidation<'_> {
     fn drop(&mut self) {
-        clear_presence_memo();
+        clear_presence_memo_in(self.0);
     }
 }
 
@@ -455,8 +524,28 @@ impl Drop for PresenceCacheInvalidation {
 /// (`keyring:<name>` or `file:<path>`), so the token itself never lands in
 /// `config.toml`.
 pub fn store(name: &str, token: &str) -> Result<String> {
-    let _invalidate = PresenceCacheInvalidation::new();
     store_with_dir(name, token, keyring_set, secrets_dir_path)
+}
+
+/// Run a credential mutation with the presence memo cleared before and after.
+fn with_presence_invalidation<T>(
+    memo: &std::sync::Mutex<PresenceMemo>,
+    mutation: impl FnOnce() -> T,
+) -> T {
+    let _invalidate = PresenceCacheInvalidation::new(memo);
+    mutation()
+}
+
+/// The `file:` ref for a managed token path. A ref is a config string, so a
+/// non-UTF-8 path is refused rather than rendered lossily into a ref that can
+/// never resolve back to the file.
+fn managed_file_ref(path: &std::path::Path) -> Result<String> {
+    path.to_str().map(|p| format!("file:{p}")).with_context(|| {
+        format!(
+            "secrets directory path {} is not valid UTF-8; a file secret ref cannot name it",
+            path.display()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -475,6 +564,32 @@ fn store_with_dir(
     set: impl FnOnce(&str, &str, Option<KeyringHold>) -> KeyringMutation,
     dir: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<String> {
+    store_with_dir_using_memo(name, token, set, dir, presence_memo())
+}
+
+fn store_with_dir_using_memo(
+    name: &str,
+    token: &str,
+    set: impl FnOnce(&str, &str, Option<KeyringHold>) -> KeyringMutation,
+    dir: impl FnOnce() -> Result<PathBuf>,
+    memo: &std::sync::Mutex<PresenceMemo>,
+) -> Result<String> {
+    with_presence_invalidation(memo, || store_with_dir_uncached(name, token, set, dir))
+}
+
+fn store_with_dir_uncached(
+    name: &str,
+    token: &str,
+    set: impl FnOnce(&str, &str, Option<KeyringHold>) -> KeyringMutation,
+    dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<String> {
+    // Both backends store the same value: the file leg trims, so the keyring
+    // leg must too, or a pasted trailing newline reaches the keyring and every
+    // later resolve hands it to the provider verbatim.
+    let token = token.trim();
+    if token.is_empty() {
+        anyhow::bail!("refusing to store an empty secret for `{name}`");
+    }
     // Lock FIRST and hand a clone of the cross-process lock to the keyring job:
     // the keyring write and the file fallback for one account are then one
     // serialized mutation across thegn processes, and a write that times out
@@ -504,14 +619,15 @@ fn store_with_dir(
             tracing::debug!(target: "thegn::secret", %error, "keyring write failed; using owner-only file")
         }
     }
+    validate_file_token_size(token)?;
     let private = open_secrets_in(&dir)?;
     let token_name = resolve_token_name(&private, name)?;
+    let reference = managed_file_ref(&private.path().join(&token_name))?;
     write_account_sidecar_with(&private, &token_name, name)?;
     write_private_with(&private, &token_name, token)?;
     private.sync()?;
     drop(lock);
-    let path = private.path().join(token_name);
-    Ok(format!("file:{}", path.display()))
+    Ok(reference)
 }
 
 /// Persist a token to a `0600` **file** only (never the keyring), returning a
@@ -528,16 +644,30 @@ fn store_with_dir(
 /// configs; pointing it at [`store`] instead is a separate, opt-in change. CI
 /// tokens are what genuinely still require this path.
 pub fn store_file(name: &str, token: &str) -> Result<String> {
-    let _invalidate = PresenceCacheInvalidation::new();
-    let dir = secrets_dir()?;
-    let _lock = lock_secrets_in(&dir)?;
-    let private = open_secrets_in(&dir)?;
+    store_file_using_memo(name, token, presence_memo(), secrets_dir)
+}
+
+fn store_file_using_memo(
+    name: &str,
+    token: &str,
+    memo: &std::sync::Mutex<PresenceMemo>,
+    dir: impl FnOnce() -> Result<PathBuf>,
+) -> Result<String> {
+    with_presence_invalidation(memo, || {
+        dir().and_then(|dir| store_file_in(&dir, name, token))
+    })
+}
+
+fn store_file_in(dir: &std::path::Path, name: &str, token: &str) -> Result<String> {
+    validate_file_token_size(token)?;
+    let _lock = lock_secrets_in(dir)?;
+    let private = open_secrets_in(dir)?;
     let token_name = resolve_token_name(&private, name)?;
+    let reference = managed_file_ref(&private.path().join(&token_name))?;
     write_account_sidecar_with(&private, &token_name, name)?;
     write_private_with(&private, &token_name, token)?;
     private.sync()?;
-    let path = private.path().join(token_name);
-    Ok(format!("file:{}", path.display()))
+    Ok(reference)
 }
 
 /// Remove a stored secret (best-effort, both backends) — used when an env is
@@ -599,7 +729,6 @@ impl ForgetReport {
 /// Remove a stored secret and retain the outcome from each backend for callers
 /// that need to report uncertainty (notably `thegn secret rm`).
 pub fn forget_with_report(name: &str) -> ForgetReport {
-    let _invalidate = PresenceCacheInvalidation::new();
     forget_with_dir_result(name, secrets_dir_path(), keyring_del)
 }
 
@@ -677,6 +806,23 @@ fn forget_file_reference(path: &str, account: &str) -> Result<()> {
 }
 
 fn forget_in(
+    dir: &std::path::Path,
+    name: &str,
+    del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
+) -> ForgetReport {
+    forget_in_with_memo(dir, name, del, presence_memo())
+}
+
+fn forget_in_with_memo(
+    dir: &std::path::Path,
+    name: &str,
+    del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
+    memo: &std::sync::Mutex<PresenceMemo>,
+) -> ForgetReport {
+    with_presence_invalidation(memo, || forget_in_uncached(dir, name, del))
+}
+
+fn forget_in_uncached(
     dir: &std::path::Path,
     name: &str,
     del: impl FnOnce(&str, Option<KeyringHold>) -> KeyringMutation,
@@ -1430,8 +1576,20 @@ fn write_private_with(
     name: &str,
     token: &str,
 ) -> Result<()> {
+    validate_file_token_size(token)?;
+    let value = if crate::secret_seal::enabled() {
+        let key = crate::secret_seal::key_material()
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "managed secret sealing is unavailable ({error}); repair [secrets].key_source before storing secrets"
+                )
+            })?;
+        crate::secret_seal::seal(token.trim().as_bytes(), key)?
+    } else {
+        token.trim().as_bytes().to_vec()
+    };
     private
-        .write_owner_only_atomic(name, token.trim().as_bytes())
+        .write_owner_only_atomic(name, &value)
         .map(|_| ())
         .with_context(|| {
             format!(
@@ -1465,6 +1623,14 @@ impl Probe for KeyringStore {
         };
         ProbeReport::new("secret", "keyring", avail)
     }
+}
+
+fn validate_file_token_size(token: &str) -> Result<()> {
+    let trimmed = token.trim();
+    if trimmed.len() as u64 > MAX_SECRET_BYTES {
+        anyhow::bail!("secret exceeds the maximum size of {MAX_SECRET_BYTES} bytes");
+    }
+    Ok(())
 }
 impl SecretStore for KeyringStore {
     fn kind(&self) -> SecretBackendKind {
@@ -1611,9 +1777,21 @@ fn file_get_with(
         )));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_SECRET_BYTES + 1)
+    file.take(MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| SecretError::denied(e.to_string()))?;
+    if bytes.len() as u64 > MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD {
+        return Err(SecretError::denied("secret file exceeds size limit"));
+    }
+    if crate::secret_seal::is_sealed_entry(&bytes) {
+        let key = crate::secret_seal::key_material().map_err(|error| {
+            SecretError::unavailable(format!(
+                "managed secret is sealed but its key source is unavailable ({error}); configure [secrets].key_source"
+            ))
+        })?;
+        bytes = crate::secret_seal::unseal(&bytes, key)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+    }
     if bytes.len() as u64 > MAX_SECRET_BYTES {
         return Err(SecretError::denied("secret file exceeds size limit"));
     }
@@ -1645,6 +1823,14 @@ fn file_set_with(
     account: &str,
     value: &str,
 ) -> Result<(), SecretError> {
+    validate_file_token_size(value).map_err(|e| SecretError::denied(e.to_string()))?;
+    if crate::secret_seal::enabled() {
+        crate::secret_seal::key_material().map_err(|error| {
+            SecretError::unavailable(format!(
+                "managed secret sealing is unavailable ({error}); repair [secrets].key_source before storing secrets"
+            ))
+        })?;
+    }
     let name =
         resolve_token_name(private, account).map_err(|e| SecretError::denied(e.to_string()))?;
     write_account_sidecar_with(private, &name, account)
@@ -1756,6 +1942,66 @@ fn file_list_with(private: &thegn_core::fsperm::PrivateDir) -> Result<Vec<String
     }
     names.sort();
     Ok(names)
+}
+
+/// Migrate managed file entries from plaintext to authenticated envelopes.
+pub(crate) fn seal_file_entries() -> Result<usize> {
+    if !crate::secret_seal::enabled() {
+        anyhow::bail!("configure [secrets].key_source before sealing managed secrets");
+    }
+    crate::secret_seal::key_material()
+        .map_err(|error| anyhow::anyhow!("managed secret sealing is unavailable: {error}"))?;
+    let dir = secrets_dir()?;
+    let _lock = lock_secrets_in(&dir).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let private = open_secrets_in(&dir)?;
+    let accounts = file_list_with(&private).map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    let mut sealed = 0;
+    for account in accounts {
+        let name = resolve_token_name(&private, &account)?;
+        let value = file_get_with(&private, &name, &account)
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let file = private.open_regular_nofollow(&name)?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        file.take(MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_SECRET_BYTES + MAX_SEALED_OVERHEAD {
+            anyhow::bail!("secret file exceeds size limit");
+        }
+        if crate::secret_seal::is_sealed_entry(&bytes) {
+            continue;
+        }
+        write_private_with(&private, &name, &value)?;
+        sealed += 1;
+    }
+    private.sync()?;
+    Ok(sealed)
+}
+
+pub(crate) fn unsealed_file_entries() -> Result<Vec<String>, SecretError> {
+    let dir = secrets_dir().map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let _lock =
+        lock_secrets_in(&dir).map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let private =
+        open_secrets_in(&dir).map_err(|error| SecretError::unavailable(error.to_string()))?;
+    let accounts = file_list_with(&private)?;
+    let mut unsealed = Vec::new();
+    for account in accounts {
+        let name = resolve_token_name(&private, &account)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        let mut file = private
+            .open_regular_nofollow(&name)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        use std::io::Read;
+        let mut prefix = [0_u8; crate::secret_seal::MARKER_LEN];
+        let read = file
+            .read(&mut prefix)
+            .map_err(|error| SecretError::denied(error.to_string()))?;
+        if read < prefix.len() || !crate::secret_seal::is_sealed_entry(&prefix) {
+            unsealed.push(account);
+        }
+    }
+    Ok(unsealed)
 }
 
 /// The environment-variable backend (read-only).
@@ -3176,6 +3422,208 @@ mod tests {
         .unwrap();
         assert_eq!(result, "keyring:acct");
         assert_eq!(non_lock_entries(temp.path()), 0);
+    }
+
+    /// HUNT-host-171: the file leg trimmed the token but the keyring leg got
+    /// it verbatim, so a pasted trailing newline landed in the keyring.
+    #[test]
+    fn store_trims_token_before_keyring_write_and_refuses_empty() {
+        let temp = private_temp();
+        let seen = std::cell::RefCell::new(None::<String>);
+        let result = store_in(temp.path(), "acct", "  tok\n", |_, token, _| {
+            *seen.borrow_mut() = Some(token.to_string());
+            KeyringOutcome::Completed(Ok(()))
+        })
+        .unwrap();
+        assert_eq!(result, "keyring:acct");
+        assert_eq!(seen.borrow().as_deref(), Some("tok"));
+
+        let mut called = false;
+        let empty = store_in(temp.path(), "acct", " \n\t", |_, _, _| {
+            called = true;
+            KeyringOutcome::Completed(Ok(()))
+        });
+        assert!(empty.is_err(), "whitespace-only token must be refused");
+        assert!(!called, "an empty token must never reach the keyring");
+        assert_eq!(non_lock_entries(temp.path()), 0);
+    }
+
+    /// HUNT-host-171: cache invalidation brackets each public mutation path.
+    #[test]
+    fn each_mutation_path_invalidates_an_isolated_presence_memo() {
+        let temp = private_temp();
+        let memo = std::sync::Mutex::new(PresenceMemo::default());
+        let key = "keyring:host171-isolated-presence";
+        let memoize = |present: bool| {
+            memo.lock()
+                .unwrap()
+                .entries
+                .insert(key.to_string(), (present, std::time::Instant::now()));
+        };
+        let memoized = || memo.lock().unwrap().entries.contains_key(key);
+
+        store_with_dir_using_memo(
+            "host171-isolated-presence",
+            "tok",
+            |_, _, _| {
+                memoize(false);
+                KeyringOutcome::Completed(Ok(()))
+            },
+            || Ok(temp.path().to_path_buf()),
+            &memo,
+        )
+        .unwrap();
+        assert!(!memoized(), "store left a presence answer cached");
+
+        memoize(false);
+        store_file_using_memo("host171-isolated-presence", "tok", &memo, || {
+            Ok(temp.path().to_path_buf())
+        })
+        .unwrap();
+        assert!(!memoized(), "store_file left a presence answer cached");
+
+        let report = forget_in_with_memo(
+            temp.path(),
+            "host171-isolated-presence",
+            |_, _| {
+                memoize(true);
+                KeyringOutcome::Completed(Ok(()))
+            },
+            &memo,
+        );
+        assert_eq!(report.keyring, ForgetKeyringOutcome::Removed);
+        assert!(!memoized(), "forget left a presence answer cached");
+    }
+
+    #[test]
+    fn busy_keyring_read_is_not_cached_during_timed_out_write() {
+        let worker = KeyringWorker::new();
+        let memo = std::sync::Mutex::new(PresenceMemo::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let timeout = std::time::Duration::from_millis(30);
+        let write = worker.run("set", timeout, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            finished_tx.send(()).unwrap();
+        });
+        assert!(matches!(write, KeyringOutcome::TimedOut));
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        loop {
+            let busy_since = *worker.busy_since.lock().unwrap();
+            if busy_since.is_some_and(|started| started.elapsed() > timeout) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+
+        let ref_name = "keyring:host171-late-write";
+        let present = resolve_present_cached_with(ref_name, &memo, |_| {
+            match worker.run("get", timeout, || Ok(Some("token".to_string()))) {
+                KeyringOutcome::Completed(result) => result,
+                KeyringOutcome::TimedOut => Err(SecretResolveFailure::OutcomeUnknown),
+                KeyringOutcome::NotStarted(_) => Err(SecretResolveFailure::Unavailable),
+            }
+        });
+        assert!(!present, "busy worker cannot confirm presence");
+        assert!(!memo.lock().unwrap().entries.contains_key(ref_name));
+
+        release_tx.send(()).unwrap();
+        finished_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        while worker.busy_since.lock().unwrap().is_some() {
+            std::thread::yield_now();
+        }
+        let fresh = resolve_present_cached_with(ref_name, &memo, |_| {
+            match worker.run("get", timeout, || Ok(Some("token".to_string()))) {
+                KeyringOutcome::Completed(result) => result,
+                KeyringOutcome::TimedOut => Err(SecretResolveFailure::OutcomeUnknown),
+                KeyringOutcome::NotStarted(_) => Err(SecretResolveFailure::Unavailable),
+            }
+        });
+        assert!(fresh, "presence is read again after the write completes");
+    }
+
+    #[test]
+    fn file_writers_reject_tokens_above_the_resolver_limit_before_mutation() {
+        let temp = private_temp();
+        let at_limit = "x".repeat(MAX_SECRET_BYTES as usize);
+        let reference = store_file_in(temp.path(), "at-limit", &at_limit).unwrap();
+        let path = reference.strip_prefix("file:").unwrap();
+        assert_eq!(
+            resolve_file_ref(path, None, std::path::Path::new("/"))
+                .0
+                .as_deref(),
+            Some(at_limit.as_str())
+        );
+
+        let oversized = "x".repeat(MAX_SECRET_BYTES as usize + 1);
+        file_set_at(temp.path(), "existing", "original").unwrap();
+
+        let error = store_file_in(temp.path(), "existing", &oversized)
+            .expect_err("store_file must reject unreadable token size");
+        assert!(error.to_string().contains("maximum size"), "{error:#}");
+        assert_eq!(file_get_in(temp.path(), "existing").unwrap(), "original");
+
+        let error = store_in(temp.path(), "new", &oversized, |_, _, _| {
+            KeyringOutcome::Completed(Err(KeyringWriteError::Denied("denied".into())))
+        })
+        .expect_err("file fallback must reject unreadable token size");
+        assert!(error.to_string().contains("maximum size"), "{error:#}");
+        let new_token = resolve_token_path_in(temp.path(), "new").unwrap();
+        assert!(!new_token.exists(), "oversized token must not be written");
+        assert!(
+            !account_path(&new_token).exists(),
+            "oversized token must not create account metadata"
+        );
+    }
+
+    /// HUNT-host-171: a non-UTF-8 secrets directory produced a lossy
+    /// `file:` ref (U+FFFD) that never resolves back to the written file.
+    #[cfg(unix)]
+    #[test]
+    fn file_fallback_refuses_non_utf8_secrets_dir_instead_of_lossy_ref() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = private_temp();
+        let dir = temp
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"secrets-\xff"));
+        let result = store_in(&dir, "acct", "tok", |_, _, _| {
+            KeyringOutcome::Completed(Err(KeyringWriteError::Denied("denied".into())))
+        });
+        let error = result.expect_err("lossy file ref must not be returned");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert_eq!(non_lock_entries(&dir), 0, "nothing may be written");
+
+        let error = store_file_in(&dir, "acct", "tok").expect_err("store_file lossy ref");
+        assert!(error.to_string().contains("not valid UTF-8"), "{error:#}");
+        assert_eq!(non_lock_entries(&dir), 0, "nothing may be written");
+    }
+
+    /// HUNT-host-171: any lstat error was reported as "not found", while the
+    /// resolver itself refuses such a path; the explanation hid the reason.
+    #[test]
+    fn explain_file_ref_reports_unreachable_path_as_refused_like_resolver() {
+        let temp = private_temp();
+        open_secrets_in(temp.path())
+            .unwrap()
+            .write_owner_only_atomic("plain", b"x")
+            .unwrap();
+        let through_file = temp.path().join("plain").join("tok");
+        let path = through_file.to_str().unwrap();
+        let env_home = std::path::Path::new("/nonexistent-home");
+
+        let (value, outcome) = resolve_file_ref(path, None, env_home);
+        assert!(value.is_none());
+        assert!(matches!(outcome, SecretOutcome::Denied));
+
+        let message = explain_file_ref(path, None, env_home);
+        assert!(message.starts_with("token file unusable ("), "{message}");
+        assert!(message.contains("refused:"), "{message}");
     }
 
     /// Entries in a secrets dir other than the (persistent) lock file.

@@ -129,6 +129,8 @@ pub async fn execute(
                     body,
                     urgency,
                     source: Some(format!("automation:{}", action.rule_id)),
+                    kind: None,
+                    worktree: None,
                     automation_origin: Some(wire_origin),
                 })
                 .await?;
@@ -142,10 +144,10 @@ pub async fn execute(
             );
             let client = client().await?;
             let request = ToolRunRequest {
-                    name,
-                    worktree: event.worktree.clone(),
-                    automation_origin: Some(wire_origin),
-                };
+                name,
+                worktree: event.worktree.clone(),
+                automation_origin: Some(wire_origin),
+            };
             let task = tokio::spawn(async move {
                 supervise_tools_run(
                     client,
@@ -218,7 +220,10 @@ fn action_known(cap: &str) -> bool {
 enum WaitEnd {
     TimedOut,
     Failed(anyhow::Error),
-    CleanupFailed { end: Box<WaitEnd>, error: anyhow::Error },
+    CleanupFailed {
+        end: Box<WaitEnd>,
+        error: anyhow::Error,
+    },
 }
 
 async fn supervise_tools_run(
@@ -247,16 +252,19 @@ async fn supervise_tools_run(
     )
     .await
     .map_err(|error| error.context("launching tools.run session"))?;
-    let outcome = outcome.map_err(|end| match end {
-        WaitEnd::TimedOut => anyhow::Error::new(ActionTimedOut(format!(
-            "tools.run deadline {timeout_secs}s; session cleanup completed"
-        ))),
-        WaitEnd::Failed(error) => error.context("tools.run wait failed; session cleanup completed"),
-        WaitEnd::CleanupFailed { end, error } => {
-            anyhow::anyhow!("tools.run session cleanup failed after {end:?}: {error:#}")
-        }
-    })
-    .map_err(|error| error.context(format!("tools.run session {}", opened.id)))?;
+    let outcome = outcome
+        .map_err(|end| match end {
+            WaitEnd::TimedOut => anyhow::Error::new(ActionTimedOut(format!(
+                "tools.run deadline {timeout_secs}s; session cleanup completed"
+            ))),
+            WaitEnd::Failed(error) => {
+                error.context("tools.run wait failed; session cleanup completed")
+            }
+            WaitEnd::CleanupFailed { end, error } => {
+                anyhow::anyhow!("tools.run session cleanup failed after {end:?}: {error:#}")
+            }
+        })
+        .map_err(|error| error.context(format!("tools.run session {}", opened.id)))?;
     Ok(outcome)
 }
 
@@ -581,9 +589,11 @@ mod tests {
             std::time::Duration::ZERO,
         ));
         started_rx.await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), &mut task)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut task)
+                .await
+                .is_err()
+        );
         drop(task);
         assert!(reply_tx.send(()).is_ok());
         tokio::time::timeout(std::time::Duration::from_secs(1), killed_rx)
@@ -668,9 +678,11 @@ mod tests {
             },
         ));
         accepted_rx.await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), accepted)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), accepted)
+                .await
+                .is_err()
+        );
         assert!(accepted_reply_tx.send(()).is_ok());
         for _ in 0..100 {
             if stored_origin("/wt/accepted").as_deref() == Some("{\"run\":5}") {
@@ -678,7 +690,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        assert_eq!(stored_origin("/wt/accepted").as_deref(), Some("{\"run\":5}"));
+        assert_eq!(
+            stored_origin("/wt/accepted").as_deref(),
+            Some("{\"run\":5}")
+        );
 
         let (rejected_tx, rejected_rx) = tokio::sync::oneshot::channel();
         let (rejected_reply_tx, rejected_reply_rx) = tokio::sync::oneshot::channel();
@@ -692,9 +707,11 @@ mod tests {
             },
         ));
         rejected_rx.await.unwrap();
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(10), rejected)
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), rejected)
+                .await
+                .is_err()
+        );
         assert!(rejected_reply_tx.send(()).is_ok());
         for _ in 0..100 {
             if stored_origin("/wt/rejected").is_none() {

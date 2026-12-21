@@ -12,6 +12,11 @@ pub mod calendar;
 pub mod ci;
 pub mod ci_credential_report;
 pub mod claude_cloud;
+pub mod codex_cloud_probe;
+
+pub mod claude_managed;
+
+pub mod codex_cloud_transport;
 pub mod conformance;
 pub mod control;
 pub mod fly;
@@ -29,6 +34,7 @@ pub mod iroh_reach;
 #[path = "iroh_reach_off.rs"]
 pub mod iroh_reach;
 pub mod issue;
+pub mod lane_verification;
 pub mod log;
 pub mod lsp;
 pub mod machine0;

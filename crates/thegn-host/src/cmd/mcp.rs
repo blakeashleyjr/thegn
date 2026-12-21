@@ -726,7 +726,8 @@ fn issue_write_call(
 }
 
 /// The state tools' clean no-daemon answer (the JSON-RPC error message).
-const NO_DAEMON: &str = "daemon not reachable — start thegn or `thegn daemon`";
+const NO_DAEMON: &str =
+    "daemon endpoint unavailable; retry through the allowed host or start `thegn daemon`";
 
 /// Control-route params for the routed state tools (`sessions.resize`,
 /// `sessions.snapshot`, `sessions.split`, `worktrees.open`) from the
@@ -795,7 +796,7 @@ fn routed_params(
     }
     if cap == "dispatches.set_status" {
         let id = params.get("id").ok_or("missing `id`")?;
-        if !id.as_i64().is_some_and(|n| n > 0) {
+        if id.as_i64().is_none_or(|n| n <= 0) {
             return Err("`id` must be a positive integer".into());
         }
     }
@@ -1072,7 +1073,13 @@ async fn fetch_state(
         // `notify.push` arguments are exactly the validated `PushedNote`
         // caller fields (automation ancestry is never MCP-supplied).
         "merge.add" | "notify.push" => {
-            let c = client.map_err(|_| NO_DAEMON.to_string())?;
+            let c = client.map_err(|error| {
+                if cap == "notify.push" {
+                    notification_control_error_message(error)
+                } else {
+                    NO_DAEMON.to_string()
+                }
+            })?;
             let mut params = args.as_object().cloned().unwrap_or_default();
             if cap == "merge.add" && !params.contains_key("worktree") {
                 params.insert("worktree".into(), json!(serving_worktree));
@@ -1087,7 +1094,7 @@ async fn fetch_state(
                 })?;
             c.call_raw(method, &path, body)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(state_control_error_message)
         }
         "pr.status" => {
             let c = client.map_err(|_| NO_DAEMON.to_string())?;
@@ -1187,7 +1194,8 @@ async fn fetch_state(
                 params.insert("worktree".into(), json!(serving_worktree));
             }
             let (method, path, body) = thegn_svc::control::routes::build_call(cap, params)?;
-            let mut result = c.call_raw(method, &path, body)
+            let mut result = c
+                .call_raw(method, &path, body)
                 .await
                 .map_err(state_control_error_message)?;
             if cap == "workers.list"
@@ -1324,6 +1332,8 @@ async fn fetch_state(
                 issue: str_arg(args, "issue").map(str::to_string),
                 branch: str_arg(args, "branch").map(str::to_string),
                 env_name: create_env.map(str::to_string),
+                base: None,
+                template: None,
             };
             let info = c.worktree_create(&request).await.map_err(|e| e.to_string())?;
             serde_json::to_value(&info).map_err(|e| e.to_string())
@@ -1570,10 +1580,69 @@ fn state_control_error_message(error: anyhow::Error) -> String {
         || error
             .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
             .is_some();
-    let code = request_code
-        .or_else(|| is_transport_unavailable.then_some(-32003))
-        .unwrap_or(-32000);
+    if is_transport_unavailable {
+        return format!("\0jsonrpc:-32003:{NO_DAEMON}");
+    }
+    let code = request_code.unwrap_or(-32000);
     format!("\0jsonrpc:{code}:{error}")
+}
+
+fn notification_control_error_message(error: anyhow::Error) -> String {
+    let request_code = error
+        .downcast_ref::<thegn_svc::control::client::ControlRequestError>()
+        .and_then(|request| match request.code() {
+            Some(thegn_svc::control::ControlErrorCode::Unavailable) => Some(-32003),
+            Some(thegn_svc::control::ControlErrorCode::BadRequest) => Some(-32602),
+            _ => None,
+        });
+    let endpoint_failure = error
+        .to_string()
+        .contains("THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable")
+        || error
+            .to_string()
+            .starts_with("no thegn pane daemon is running")
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlTransportError>()
+            .is_some()
+        || error
+            .downcast_ref::<thegn_svc::control::client::ControlBoundError>()
+            .is_some_and(|bound| {
+                matches!(
+                    bound,
+                    thegn_svc::control::client::ControlBoundError::ConnectTimeout
+                        | thegn_svc::control::client::ControlBoundError::RequestTimeout
+                )
+            })
+        || error.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::ConnectionRefused
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::TimedOut
+                )
+            })
+        });
+    if endpoint_failure {
+        let message = if std::env::var_os("THEGN_SANDBOX").is_some() {
+            "The sandbox cannot reach the daemon notification endpoint; retry through the allowed host path or start `thegn daemon`"
+        } else {
+            "The daemon notification endpoint is unavailable; check daemon health and retry, or start `thegn daemon`"
+        };
+        return format!("\0jsonrpc:-32003:{message}");
+    }
+    let code = request_code.unwrap_or(-32000);
+    format!("\0jsonrpc:{code}:{error}")
+}
+
+fn state_error_message(error: anyhow::Error) -> String {
+    let error = crate::classify_read_only_state_error(error);
+    if let Some(message) = crate::sandbox_state_error_message(&error) {
+        message
+    } else {
+        error.to_string()
+    }
 }
 
 fn redact_snapshot_credentials(text: String, ansi: Vec<u8>) -> (String, Vec<u8>) {
@@ -1729,7 +1798,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
         .map(|b| (b as usize).max(1))
         .unwrap_or_else(|| cfg.semantic.budget());
     let cap = cfg.semantic.file_cap();
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     let load =
         crate::repo_index::load_repo_map_read_only(&root, cap, db.as_ref(), str_arg(args, "file"))
             .map_err(|e| e.to_string())?;
@@ -1737,6 +1806,8 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
     Ok(json!({
         "worktree": root.to_string_lossy(),
         "has_indexable_files": load.has_ts_files,
+        "available": load.unavailable.is_none(),
+        "message": load.unavailable.as_ref().map(ToString::to_string),
         "partial": load.map.partial(),
         "total": load.map.total(),
         "shown": rows.len(),
@@ -1751,7 +1822,7 @@ fn semantic_map(cfg: &Config, args: &serde_json::Value) -> Result<serde_json::Va
 fn semantic_blast_radius(args: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::json;
     let root = semantic_root(args);
-    let db = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())?;
+    let db = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?;
     match db
         .as_ref()
         .and_then(|db| crate::blast_radius::blast_report_for_worktree(&root, db))
@@ -1854,6 +1925,9 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
         already_capped: false,
         automation_origin: None,
         pane_request_id: None,
+        secret_env_file_path: None,
+        program: None,
+        parent_session: None,
     })
 }
 
@@ -1861,7 +1935,8 @@ fn open_spec_from_args(args: &serde_json::Value) -> Result<thegn_svc::control::O
 /// the control API's `WorktreeInfo`.
 fn db_worktrees() -> Result<Vec<serde_json::Value>, String> {
     use thegn_core::store::WorkspaceStore;
-    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(|e| e.to_string())? else {
+    let Some(db) = thegn_core::db::Db::open_read_only_current().map_err(state_error_message)?
+    else {
         return Ok(Vec::new());
     };
     let rows = db.worktrees().map_err(|e| e.to_string())?;
@@ -1888,7 +1963,7 @@ fn known_agent_worktrees_with(
 ) -> Result<std::collections::HashSet<String>, String> {
     use thegn_core::store::WorkspaceStore;
 
-    let Some(db) = open().map_err(|error| error.to_string())? else {
+    let Some(db) = open().map_err(state_error_message)? else {
         return Ok(std::collections::HashSet::new());
     };
     db.worktree_paths()
@@ -2021,9 +2096,11 @@ mod tests {
     use super::open_spec_from_args;
 
     use super::known_agent_worktrees_with;
+    use super::notification_control_error_message;
     use super::redact_snapshot_credentials;
     use super::routed_params;
     use super::sessions_for_worktree;
+    use super::state_error_message;
     use super::state_fetch_jsonrpc_error;
     use super::with_terminal_search_opt_in;
     use thegn_core::config::Config;
@@ -2259,6 +2336,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn readonly_wal_failure_is_a_safe_jsonrpc_state_error() {
+        // The sandbox-specific recovery wording is keyed on the sandbox marker.
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let error = anyhow::Error::new(thegn_core::db::ReadOnlyOpenError::WalWithoutIndex {
+            path: std::path::PathBuf::from("/private/state/thegn.db"),
+        });
+        let message = state_error_message(error);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32000);
+        assert!(rendered.contains("sandbox cannot recover it"));
+        assert!(rendered.contains("allowed host or daemon path"));
+        assert!(!rendered.contains("/private/state"));
+        let response = serde_json::json!({
+            "jsonrpc": "2.0", "id": 9,
+            "error": { "code": code, "message": rendered }
+        });
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert!(response["error"]["code"].is_i64());
+        assert!(response["error"]["message"].is_string());
+    }
+
+    #[test]
+    fn notification_transport_failure_uses_safe_jsonrpc_unavailable_mapping() {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        let message = notification_control_error_message(anyhow::Error::new(
+            thegn_svc::control::client::ControlTransportError,
+        ));
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach the daemon notification endpoint"));
+        assert!(rendered.contains("allowed host"));
+        assert!(rendered.contains("thegn daemon"));
+
+        let disappeared =
+            anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+                .context("connect failed for /private/control/endpoint.sock");
+        let message = notification_control_error_message(disappeared);
+        let (code, rendered) = state_fetch_jsonrpc_error(message);
+        assert_eq!(code, -32003);
+        assert!(rendered.contains("sandbox cannot reach"));
+        assert!(!rendered.contains("/private/control"));
+
+        let authorization = thegn_svc::control::client::ControlRequestError::with_code(
+            403,
+            "write scope required",
+            Some(thegn_svc::control::ControlErrorCode::NoScope),
+        );
+        let message = notification_control_error_message(anyhow::Error::new(authorization));
+        assert!(message.contains("write scope required"));
+        assert!(!message.contains("daemon endpoint unavailable"));
+    }
+
     /// The Lead's write-scoped MCP tools (THE-2172).
     const LEAD_WRITE_CAPS: &[&str] = &[
         "notifications.ack",
@@ -2440,6 +2570,7 @@ mod tests {
             thegn_core::config::EnvConfig {
                 placement: thegn_core::config::PlacementMode::AgentOnly,
                 provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
                     provider: "fake-worker".into(),
                     ..Default::default()
                 },
@@ -3141,6 +3272,11 @@ api_key = "mcp-token-sentinel-9e0"
                 modify_other_keys: 0,
                 mouse: 0,
                 sgr_mouse: false,
+                utf8_mouse: false,
+                focus_reporting: false,
+                application_keypad: false,
+                alternate_scroll: false,
+                kitty_keyboard_flags: 0,
                 title: String::new(),
                 history_tail: String::new(),
                 cells,

@@ -75,17 +75,19 @@ pub struct ResolvedContainerScope {
     pub path: PathBuf,
 }
 
+fn valid_scope_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && !path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+}
+
 impl ResolvedContainerScope {
     pub fn new(id: impl Into<String>, path: impl Into<PathBuf>) -> Option<Self> {
         let id = id.into();
         let path = path.into();
-        if id.is_empty()
-            || path.as_os_str().is_empty()
-            || path.is_absolute()
-            || path
-                .components()
-                .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
-        {
+        if id.is_empty() || !valid_scope_path(&path) {
             return None;
         }
         Some(Self {
@@ -169,6 +171,9 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
     ) -> &[ContainerStatsRow] {
         self.generation = self.generation.wrapping_add(1);
         for scope in scopes {
+            if !valid_scope_path(&scope.path) {
+                continue;
+            }
             if let Some(previous) = self.previous.get_mut(scope.id.as_ref()) {
                 previous.present_generation = self.generation;
             }
@@ -186,6 +191,11 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         for selected_index in 0..self.selected.len() {
             let index = self.selected[selected_index];
             let scope = &scopes[index];
+            if !valid_scope_path(&scope.path) {
+                self.previous.remove(&scope.id);
+                self.failed.remove(&scope.id);
+                continue;
+            }
             self.path.clear();
             self.path.push(&self.root);
             self.path.push(&scope.path);
@@ -277,7 +287,9 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
 
     fn select_scopes(&mut self, scopes: &[ResolvedContainerScope]) {
         self.prioritized.clear();
-        self.prioritized.extend(0..scopes.len());
+        self.prioritized.extend(
+            (0..scopes.len()).filter(|index| valid_scope_path(&scopes[*index].path)),
+        );
         self.prioritized.sort_unstable_by(|left, right| {
             let left_cpu = self
                 .previous
@@ -289,7 +301,7 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
                 .map_or(0.0, |previous| previous.cpu_pct);
             right_cpu.total_cmp(&left_cpu).then_with(|| left.cmp(right))
         });
-        let priority_count = scopes.len().min(CPU_PRIORITY_SLOTS);
+        let priority_count = self.prioritized.len().min(CPU_PRIORITY_SLOTS);
         self.priority.resize(scopes.len(), false);
         self.priority.fill(false);
         self.selected.clear();
@@ -298,12 +310,13 @@ impl<F: CgroupFs> ContainerStatsSampler<F> {
         for &index in &self.selected {
             self.priority[index] = true;
         }
-        let remainder_count = scopes.len().saturating_sub(priority_count);
+        let remainder_count = self.prioritized.len().saturating_sub(priority_count);
         if remainder_count > 0 {
             let needed = MAX_CONTAINER_SCOPES_PER_TICK.saturating_sub(self.selected.len());
             self.prioritized.clear();
-            self.prioritized
-                .extend((0..scopes.len()).filter(|index| !self.priority[*index]));
+            self.prioritized.extend((0..scopes.len()).filter(|index| {
+                valid_scope_path(&scopes[*index].path) && !self.priority[*index]
+            }));
             self.prioritized.sort_unstable_by(|left, right| {
                 let seen = |index: usize| {
                     let id = &scopes[index].id;
@@ -472,7 +485,7 @@ mod collector_tests {
 
     #[test]
     fn rescans_are_limited_by_tick_time() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let mut collector =
             ContainersStatsCollector::with_directory_fs(Box::new(FakeDirs::default()));
@@ -499,7 +512,7 @@ mod collector_tests {
 
     #[test]
     fn frame_row_capacity_stays_stable_for_1000_ticks_within_rescan_window() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::collect::linux::private_tempdir();
         std::fs::write(temp.path().join("cgroup.controllers"), b"cpu memory\n").unwrap();
         let group = temp.path().join("system.slice/docker-111111.scope");
         std::fs::create_dir_all(&group).unwrap();

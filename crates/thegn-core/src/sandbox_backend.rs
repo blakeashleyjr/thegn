@@ -449,6 +449,45 @@ thread_local! {
     /// while a pass guard is live; keyed like the global cache.
     static PASS_MEMO: std::cell::RefCell<Option<std::collections::HashMap<(String, Backend), RuntimeProbe>>> =
         const { std::cell::RefCell::new(None) };
+    static PASS_EPOCH: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
+}
+
+static OBSERVED_RECHECK_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Publish an epoch read from the shared state database before backend use.
+/// A pass on another worker clears its thread-local memo at its next probe.
+pub fn observe_recheck_epoch(epoch: i64) -> bool {
+    let previous = OBSERVED_RECHECK_EPOCH.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+    if previous < epoch {
+        clear_probe_cache();
+        true
+    } else {
+        sync_pass_epoch();
+        false
+    }
+}
+
+fn sync_pass_epoch() {
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    PASS_EPOCH.with(|seen| {
+        if seen.get() != epoch {
+            PASS_MEMO.with(|memo| {
+                if let Some(entries) = memo.borrow_mut().as_mut() {
+                    entries.clear();
+                }
+            });
+            seen.set(epoch);
+        }
+    });
+}
+
+fn memo_epoch_is(epoch: i64) -> bool {
+    OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+}
+
+/// The latest shared recheck epoch observed by this process.
+pub fn observed_recheck_epoch() -> i64 {
+    OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Scope a **probe pass**: while the returned guard is alive, `available`
@@ -463,6 +502,7 @@ thread_local! {
 /// safe; only the outermost guard installs and clears the memo.
 #[must_use]
 pub fn probe_pass_guard() -> ProbePass {
+    sync_pass_epoch();
     let outermost = PASS_MEMO.with(|m| {
         let mut slot = m.borrow_mut();
         if slot.is_none() {
@@ -517,6 +557,9 @@ pub fn clear_probe_cache() {
             map.clear();
         }
     });
+    PASS_EPOCH.with(|seen| {
+        seen.set(OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire));
+    });
     crate::sandbox_userns::clear_status_cache();
 }
 
@@ -542,6 +585,7 @@ pub fn invalidate_probe(placement: &Placement, backend: Backend) {
 
 /// Re-probe one backend immediately before launch.
 pub fn recheck_available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    sync_pass_epoch();
     let key = (format!("{placement:?}"), backend);
     let cache =
         avail_cache().get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -554,21 +598,25 @@ fn recheck_available_with(
     key: &(String, Backend),
     probe: impl FnOnce() -> RuntimeProbe,
 ) -> RuntimeProbe {
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     // The probe must not go through `available`: its memo can otherwise return a
     // stale answer, and a concurrent `available` can refill the entry between a
     // clear and that lookup. Do not retain a failed result for launch preflight.
     cache.lock().unwrap().remove(key);
     let result = probe();
     if result == RuntimeProbe::Present {
-        cache
-            .lock()
-            .unwrap()
-            .insert(key.clone(), (result, std::time::Instant::now()));
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.insert(key.clone(), (result, std::time::Instant::now()));
+        }
     } else {
         // A concurrent normal availability lookup may have repopulated the old
         // answer while the uncached subprocess was running. A confirmed failure
         // always wins for this backend.
-        cache.lock().unwrap().remove(key);
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.remove(key);
+        }
     }
     PASS_MEMO.with(|memo| {
         if let Some(entries) = memo.borrow_mut().as_mut() {
@@ -650,19 +698,27 @@ fn pass_memo_put(key: &(String, Backend), v: RuntimeProbe) {
 /// even `Unreachable` is memoized so one wedged transport isn't re-probed for
 /// every candidate in the pass.
 pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    sync_pass_epoch();
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let cache =
         avail_cache().get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = (format!("{placement:?}"), backend);
     // Pass memo first: freshest within a resolve pass, and the only place an
     // `Unreachable` is remembered (dedupes the per-candidate probe storm).
     if let Some(v) = pass_memo_get(&key) {
-        return v;
+        if memo_epoch_is(epoch) {
+            return v;
+        }
+        sync_pass_epoch();
     }
     if let Some(&(v, at)) = cache.lock().unwrap().get(&key)
         && cache_is_fresh(v, at, placement.is_local(), backend)
     {
-        pass_memo_put(&key, v);
-        return v;
+        if memo_epoch_is(epoch) {
+            pass_memo_put(&key, v);
+            return v;
+        }
+        sync_pass_epoch();
     }
     // A remote probe rides ssh: retry an `Unreachable` answer through a short
     // backoff before believing it — a one-off transport flap must not abort a
@@ -696,14 +752,16 @@ pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe
         v
     };
     if avail_cacheable(v) {
-        cache
-            .lock()
-            .unwrap()
-            .insert(key.clone(), (v, std::time::Instant::now()));
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.insert(key.clone(), (v, std::time::Instant::now()));
+        }
     }
     // Always record in the pass memo (incl. `Unreachable`) so this pass doesn't
     // re-probe the same (placement, backend). No-op when no pass is active.
-    pass_memo_put(&key, v);
+    if memo_epoch_is(epoch) {
+        pass_memo_put(&key, v);
+    }
     v
 }
 
@@ -947,17 +1005,16 @@ mod tests {
         ));
         let chain = vec!["bwrap".into(), "host".into()];
         let mut probed = Vec::new();
-        let reachable = placement_reachable_with(
-            &placement,
-            Some(Backend::Podman),
-            &chain,
-            |_, backend| {
+        let reachable =
+            placement_reachable_with(&placement, Some(Backend::Podman), &chain, |_, backend| {
                 probed.push(backend);
                 RuntimeProbe::Unreachable
-            },
-        );
+            });
 
-        assert!(!reachable, "an unreachable explicit probe must remain a halt");
+        assert!(
+            !reachable,
+            "an unreachable explicit probe must remain a halt"
+        );
         assert_eq!(probed, vec![Backend::Podman]);
     }
 

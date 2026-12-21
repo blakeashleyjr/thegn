@@ -265,13 +265,37 @@ fn isolation_json(report: &thegn_core::sandbox_floor::IsolationReport) -> serde_
         "resolved": {
             "backend": report.resolved.backend.label(),
             "class": report.resolved.class.as_str(),
+            "network": report.requested.network.resolved().as_str(),
         },
         "enforced": {
             "floor": report.enforced.floor.as_str(),
             "containment": report.enforced.containment.as_str(),
             "file_access": report.enforced.file_access,
+            "network": enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         },
     })
+}
+
+fn enforced_network_label(
+    requested: thegn_core::config::Network,
+    backend: thegn_core::sandbox::Backend,
+    class: thegn_core::capabilities::IsolationClass,
+) -> &'static str {
+    use thegn_core::config::Network;
+    use thegn_core::sandbox::Backend;
+    if class == thegn_core::capabilities::IsolationClass::ProviderManaged {
+        return "provider-managed (unverified)";
+    }
+    match (backend, requested.resolved()) {
+        (Backend::None, _) => "host",
+        (Backend::Apple, Network::None | Network::Host) => "nat (requested mode unsupported)",
+        (_, Network::Allowlist) => "none",
+        (_, network) => network.as_str(),
+    }
 }
 
 /// Token-level warning heuristic for harnesses that offer a full-access mode.
@@ -1385,6 +1409,23 @@ fn secrets_report(cfg: &Config) {
     }
     for note in secret_hard_link_notes(&thegn_core::util::xdg_state_home().join("thegn")) {
         outln!("  note: {note}");
+    }
+    if !crate::secret::keyring_available() {
+        match crate::secret::unsealed_file_entries() {
+            Ok(entries) if !entries.is_empty() => {
+                let hint = if cfg.secrets.key_source.is_some() {
+                    "run `thegn secret seal` to encrypt them"
+                } else {
+                    "configure [secrets].key_source, then run `thegn secret seal`"
+                };
+                outln!(
+                    "  finding: {} managed file secret(s) are unsealed and no OS keyring is available; {hint}",
+                    entries.len()
+                );
+            }
+            Err(error) => outln!("  note: could not inspect managed secret sealing state: {error}"),
+            _ => {}
+        }
     }
 }
 
@@ -3232,12 +3273,9 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
 }
 
 fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
-    let listing = thegn_core::util::git_out_strict(root, &["worktree", "list", "--porcelain"])
-        .map_err(|error| anyhow::anyhow!("git worktree list failed: {error}"))?;
-    Ok(listing
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree ").map(str::to_owned))
-        .collect())
+    thegn_core::util::worktree_entries(root)
+        .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+        .ok_or_else(|| anyhow::anyhow!("git worktree list --porcelain -z failed or was malformed"))
 }
 
 fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
@@ -3355,11 +3393,58 @@ mod worktree_cleanup_tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
     }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs bounded git commands outside the event loop"
+    )]
+    #[test]
+    fn cleanup_keeps_a_registered_newline_path_from_the_nul_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(run(&["init", "-q", "-b", "main"]).success());
+        assert!(run(&["config", "user.name", "Semantic Test"]).success());
+        assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
+        assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
+
+        let linked = dir.path().join("registered\nworktree");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
+        std::fs::remove_dir_all(&linked).unwrap();
+
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &repo_path,
+            &linked_arg,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert!(
+            stale.is_empty(),
+            "the exact newline-bearing path is registered"
+        );
+    }
 }
 
 /// The state DB as the read-only diagnostic path in `thegn doctor` may see it: opened read-only, and only when
 /// its schema is this build's. Doctor never creates, migrates or prunes it.
-enum DoctorDb {
+pub(super) enum DoctorDb {
     Ready(Db),
     Absent,
     OtherSchema { on_disk: i64, build: i64 },
@@ -3367,7 +3452,7 @@ enum DoctorDb {
 }
 
 impl DoctorDb {
-    fn ready(self) -> Option<Db> {
+    pub(super) fn ready(self) -> Option<Db> {
         match self {
             Self::Ready(db) => Some(db),
             Self::Absent | Self::OtherSchema { .. } | Self::Unavailable(_) => None,
@@ -3389,7 +3474,7 @@ impl DoctorDb {
     }
 }
 
-fn doctor_db() -> DoctorDb {
+pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
@@ -4036,6 +4121,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
+        "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
         "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
         "builders": builder_status_json(cfg, &ssh_persistence),
@@ -4067,6 +4153,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "model_proxy": model_proxy_json(cfg),
         "local_control": local_control_security_json_with_legacy_state(cfg, legacy_state_override),
         "remote_control": remote_control_transport_json(cfg),
+        "headless_posture": super::doctor_posture::json(cfg),
         "lifecycle_hooks": lifecycle_hooks_json(cfg),
         "worktree_identity": worktree_identity_json(),
         "calendar_diagnostics": calendar_diagnostics_json(cfg),
@@ -4760,6 +4847,9 @@ pub fn run(
     secrets_report(cfg);
 
     outln!("");
+    super::doctor_posture::report(cfg);
+
+    outln!("");
     hostkey_report();
 
     outln!("");
@@ -4869,6 +4959,7 @@ pub fn run(
     worker_readiness_report(cfg);
     super::doctor_remote::report(cfg);
     worker_doctor_report(&worker_doctor(cfg));
+    codex_cloud_exec_report();
 
     outln!("");
     warm_pool_report(cfg);
@@ -4918,6 +5009,12 @@ pub fn run(
         strict_result(report)?;
     }
     Ok(())
+}
+
+fn codex_cloud_exec_report() {
+    let probe = thegn_svc::codex_cloud_probe::probe_codex_cloud_exec();
+    outln!("Codex Cloud exec resume");
+    outln!("  support       {}", probe.summary());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5039,13 +5136,20 @@ fn ssh_persistence_report(report: &serde_json::Value) {
             row["mosh_server"].as_str().unwrap_or("unknown"),
         );
         if row["status"] == "not_persistent" {
-            let remedy = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let remedy = ssh_persistence_remedy(row["transport"] == "mosh");
             outln!("    next step: {remedy}");
         }
+    }
+}
+
+fn ssh_persistence_remedy(mosh_transport: bool) -> &'static str {
+    if mosh_transport {
+        concat!(
+            "install dtach on the remote host and ensure it is on the non-interactive SSH PATH, ",
+            "or install the local mosh client and remote mosh-server"
+        )
+    } else {
+        "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
     }
 }
 
@@ -5215,11 +5319,7 @@ fn strict_violations(
         if row["status"] == "not_persistent" {
             let name = row["name"].as_str().unwrap_or("unknown");
             let source = row["source"].as_str().unwrap_or("SSH target");
-            let next_step = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let next_step = ssh_persistence_remedy(row["transport"] == "mosh");
             violations.push(StrictViolation {
                 check: "ssh_persistence",
                 detail: format!("SSH {source} `{name}` has no usable persistence path for its configured transport"),
@@ -5611,11 +5711,7 @@ fn ssh_env_lines(
         out.push("    refusing to start this ssh pane; no usable persistence path".into());
         out.push(format!(
             "    next step: {}",
-            if mosh_transport {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            }
+            ssh_persistence_remedy(mosh_transport)
         ));
     }
     for (bin, probe) in runtimes {
@@ -5683,6 +5779,65 @@ fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
             outln!("{line}");
         }
     }
+    outln!("");
+    ssh_job_runner_report(cfg);
+}
+
+/// Probe each SSH environment with the bounded check used by the job runner.
+fn ssh_job_runner_report(cfg: &Config) {
+    let lines =
+        ssh_job_runner_lines_with(
+            cfg,
+            |spec| match thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone()) {
+                Ok(runner) => runner
+                    .with_builder_config(
+                        cfg.env
+                            .get(&spec.env)
+                            .map(|env| env.builder.clone().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                    .check()
+                    .line(&spec.env, &spec.target.host, spec.max_heavy),
+                Err(error) => format!("ssh runner {}: invalid: {error}", spec.env),
+            },
+        );
+    if lines.is_empty() {
+        return;
+    }
+    outln!("SSH job runners");
+    for line in lines {
+        outln!("  {line}");
+    }
+}
+
+fn ssh_job_runner_lines_with(
+    cfg: &Config,
+    mut check: impl FnMut(&thegn_svc::ssh_job::SshRunnerSpec) -> String,
+) -> Vec<String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = thegn_core::repo::main_worktree(&cwd).unwrap_or(cwd);
+    let project = crate::selected_runner::project_key(&root)
+        .unwrap_or_else(|| thegn_core::repo::repo_name_from_path(&root));
+    let mut envs = ssh_env_placements(cfg);
+    envs.sort_by(|left, right| left.0.cmp(&right.0));
+    envs.into_iter()
+        .map(|(name, _ssh, _)| {
+            let target =
+                crate::selected_runner::effective_ssh_target(cfg, &name, &cfg.env[&name], &project);
+            let target = match target {
+                Ok(target) => target,
+                Err(error) => return format!("ssh runner {name}: invalid: {error}"),
+            };
+            let spec = thegn_svc::ssh_job::SshRunnerSpec {
+                env: name,
+                project: project.clone(),
+                target,
+                max_heavy: 1,
+                root: root.clone(),
+            };
+            check(&spec)
+        })
+        .collect()
 }
 
 fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
@@ -5920,6 +6075,11 @@ fn provider_cache_report(cfg: &Config) {
             outln!("               {warning}");
         }
         if is_sprites(p) {
+            outln!(
+                "               API: Sprites {} · reachability: {}",
+                p.api_version.unwrap_or(1),
+                sprites_api_reachability(p)
+            );
             let ledger = sprites_ledger_counts(&thegn_svc::vps::registry::list());
             for line in sprites_report_lines(p, bridge.is_some(), ledger) {
                 outln!("               {line}");
@@ -5975,6 +6135,41 @@ fn is_sprites(pc: &thegn_core::config::EnvProviderConfig) -> bool {
         EnvProviderKind::of(pc.provider.trim()),
         EnvProviderKind::Sprites
     )
+}
+
+fn sprites_api_reachability(pc: &thegn_core::config::EnvProviderConfig) -> &'static str {
+    let provider = match crate::provider_factory::provider_for_inventory(pc) {
+        Ok(provider) => provider,
+        Err(error) if error.contains("could not be resolved") => return "token unresolved",
+        Err(_) => return "configuration unavailable",
+    };
+    match crate::agent::block_on_provider(|| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), provider.list())
+            .await
+            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))
+    }) {
+        Ok(Ok(_)) => "reachable",
+        Ok(Err(error)) => {
+            if error
+                .downcast_ref::<thegn_svc::provider::SpritesRateLimitError>()
+                .is_some()
+            {
+                return "reachable (rate limited)";
+            }
+            let error = format!("{error:#}").to_ascii_lowercase();
+            if error.contains("401")
+                || error.contains("403")
+                || error.contains("authentication expired")
+            {
+                "token rejected"
+            } else if error.contains("409") || error.contains("400") {
+                "API version rejected"
+            } else {
+                "network failure"
+            }
+        }
+        Err(_) => "network failure",
+    }
 }
 
 /// `(recorded, creating)` over the local ledger (no network): sprites records.
@@ -6362,6 +6557,8 @@ fn provider_cache_json_with(
             });
             entry["sprites_memory_limit_mb"] = serde_json::json!(sprites_memory_limit_mb(p));
             entry["sprites_hold_ceiling_secs"] = serde_json::json!(sprites_hold_ceiling_secs(p));
+            entry["sprites_api_version"] = serde_json::json!(p.api_version.unwrap_or(1));
+            entry["sprites_api_reachability"] = serde_json::json!(sprites_api_reachability(p));
         }
         map.insert(name.clone(), entry);
     }
@@ -8251,12 +8448,13 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             thegn_core::sandbox_floor::file_access_str(report.requested.file_access),
         ),
         format!(
-            "  resolved      `{}` at `{}`",
+            "  resolved      `{}` at `{}`, network `{}`",
             report.resolved.backend.label(),
             report.resolved.class.as_str(),
+            report.requested.network.resolved().as_str(),
         ),
         format!(
-            "  enforced      floor: {}; containment: {}; file access: {}",
+            "  enforced      floor: {}; containment: {}; file access: {}; network: {}",
             report.enforced.floor.as_str(),
             report.enforced.containment.as_str(),
             if report.enforced.file_access {
@@ -8264,6 +8462,11 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             } else {
                 "NOT ENFORCED"
             },
+            enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         ),
     ]
 }
@@ -9676,6 +9879,40 @@ mod tests {
         assert!(lines[1].contains("reachable   NO"), "{lines:?}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ssh_job_doctor_probes_each_inline_runner_and_reports_unreachable_builder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 255\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        let mut cfg = Config::default();
+        for (name, host) in [("builder-a", "build-host-1"), ("builder-b", "example-host")] {
+            let mut env = thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Ssh,
+                ..Default::default()
+            };
+            env.ssh.host = host.into();
+            cfg.env.insert(name.into(), env);
+        }
+
+        let lines = ssh_job_runner_lines_with(&cfg, |spec| {
+            thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone())
+                .unwrap()
+                .with_programs(fake_ssh.display().to_string(), "git")
+                .check()
+                .line(&spec.env, &spec.target.host, spec.max_heavy)
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("ssh runner builder-a (build-host-1): unreachable"));
+        assert!(lines[1].contains("ssh runner builder-b (example-host): unreachable"));
+    }
+
     #[test]
     fn ssh_env_lines_configured_none_backend_suppresses_runtime_recommendation() {
         let lines = ssh_env_lines(
@@ -9713,7 +9950,13 @@ mod tests {
         assert!(text.contains("dtach       absent"), "{text}");
         assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(
-            text.contains("install dtach, or install the local mosh client and remote mosh-server"),
+            text.contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("or install the local mosh client and remote mosh-server"),
             "{text}"
         );
 
@@ -9730,6 +9973,12 @@ mod tests {
             plain_ssh_with_mosh_server
                 .join("\n")
                 .contains("refusing to start this ssh pane"),
+            "{plain_ssh_with_mosh_server:?}"
+        );
+        assert!(
+            plain_ssh_with_mosh_server.join("\n").contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
             "{plain_ssh_with_mosh_server:?}"
         );
 
@@ -9854,6 +10103,7 @@ mod tests {
     #[test]
     fn sprites_doctor_json_keys_only_for_sprites_envs() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["SPRITES_TOKEN"]);
         let mut cfg = Config::default();
         cfg.env.insert(
             "sprites".into(),
@@ -9879,9 +10129,73 @@ mod tests {
         let v = provider_cache_json(&cfg);
         assert_eq!(v["sprites"]["sprites_memory_limit_mb"], 2048);
         assert_eq!(v["sprites"]["sprites_hold_ceiling_secs"], 4 * 3600);
+        assert_eq!(v["sprites"]["sprites_api_version"], 1);
+        assert_eq!(v["sprites"]["sprites_api_reachability"], "token unresolved");
         assert!(v["sprites"]["sprites_ledger"]["recorded"].is_u64());
         assert!(v["vps"].get("sprites_ledger").is_none());
         assert!(v["vps"].get("sprites_hold_ceiling_secs").is_none());
+    }
+
+    #[test]
+    fn sprites_doctor_probes_the_selected_version_without_exposing_the_token() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::config::{EnvConfig, EnvProviderConfig};
+
+        let _state =
+            crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "secret-test-token")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let server_observed = Arc::clone(&observed);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sprites-api-version:")
+                {
+                    *server_observed.lock().unwrap() = Some(line.trim().to_string());
+                }
+            }
+            let body = r#"{"sprites":[],"has_more":false,"next_continuation_token":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                provider: EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: format!("http://{address}/v1"),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = provider_cache_json(&cfg);
+        assert_eq!(report["sprites"]["sprites_api_version"], 2);
+        assert_eq!(report["sprites"]["sprites_api_reachability"], "reachable");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some("sprites-api-version: 2026-12-01")
+        );
+        assert!(!report.to_string().contains("secret-test-token"));
     }
 
     #[test]
@@ -10023,6 +10337,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 0,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -12477,6 +12792,9 @@ args = ["--verbose"]
         assert_eq!(contained["requested"]["isolation_floor"], "shared-kernel");
         assert_eq!(contained["requested"]["isolation_floor_source"], "default");
         assert_eq!(contained["resolved"]["class"], "shared-kernel");
+        assert_eq!(contained["requested"]["network"], "nat");
+        assert_eq!(contained["resolved"]["network"], "nat");
+        assert_eq!(contained["enforced"]["network"], "nat");
         assert_eq!(contained["enforced"]["floor"], "met");
 
         let uncontained =
@@ -12484,12 +12802,17 @@ args = ["--verbose"]
                 .clone();
         assert_eq!(uncontained["enforced"]["floor"], "missed-refuse");
         assert_eq!(uncontained["enforced"]["containment"], "not-contained");
+        assert_eq!(uncontained["enforced"]["network"], "host");
 
         let provider =
             sandbox_json_with(&cfg, Backend::None, IsolationClass::ProviderManaged)["isolation"]
                 .clone();
         assert_eq!(
             provider["enforced"]["floor"],
+            "provider-managed (unverified)"
+        );
+        assert_eq!(
+            provider["enforced"]["network"],
             "provider-managed (unverified)"
         );
     }
@@ -12508,8 +12831,10 @@ args = ["--verbose"]
         assert!(lines[0].contains("floor `shared-kernel` (default, on miss: fail)"));
         assert!(lines[1].starts_with("  resolved"));
         assert!(lines[1].contains("`bwrap` at `shared-kernel`"));
+        assert!(lines[1].contains("network `nat`"));
         assert!(lines[2].starts_with("  enforced"));
         assert!(lines[2].contains("floor: met; containment: contained:shared-kernel"));
+        assert!(lines[2].contains("network: nat"));
 
         let uncontained = thegn_core::sandbox_floor::isolation_report(
             &cfg.sandbox,

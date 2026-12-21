@@ -70,6 +70,7 @@ impl WorkerFacts {
             return WorkerChip::Unknown;
         };
         match state {
+            WorkerState::PausedBudget => WorkerChip::PausedBudget,
             WorkerState::Failed if self.budget_paused => WorkerChip::PausedBudget,
             WorkerState::Failed => WorkerChip::Failed,
             WorkerState::Completed if self.has_results && !self.collected => {

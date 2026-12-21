@@ -37,3 +37,9 @@ handlers/sidebar_actions.rs
 # Command::env and to the pure shims_candidate lookup as an injected env map;
 # neither mutates the test process environment.
 mise_provider.rs
+
+# ssh_shim.rs (THE-3286): the bwrap ~/.ssh snapshot tests put HOME in its own
+# directory beside the worktree and agent socket under one temp root.
+# IsolatedState sets HOME to its root, which would nest the worktree and socket
+# inside the read-only home bind the tests inspect.
+ssh_shim.rs

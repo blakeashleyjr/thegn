@@ -107,6 +107,20 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Queue read failures hold integration during preparation
+
+When enqueue is required, integration SHALL read queue membership successfully
+before folding candidates. A database open or queue read failure SHALL hold the
+integration during preparation and report the failure; it MUST NOT be treated as
+an empty queue or reported as candidates that were not enqueued.
+
+#### Scenario: The queue database cannot be read
+
+- **WHEN** integration requires enqueue and opening the database or reading
+  queue membership fails
+- **THEN** integration holds during preparation and reports the database error
+  without folding candidates
+
 ### Requirement: Worktree removal retires merge-queue state
 
 When a worktree is closed by tab or removed from a workspace, thegn SHALL
@@ -400,6 +414,14 @@ timeout.
 - **THEN** the built-in task contains the target branch, target base commit OID,
   and bounded gate-log tail, and the fold and enabled gate run again after the
   agent finishes
+
+#### Scenario: Unsupported headless platforms hold merge agent handoffs
+
+- **WHEN** a conflict or gate failure needs a headless agent on an unsupported
+  platform
+- **THEN** the row remains eligible for a supported runner, spends no agent
+  attempt, retains a human-readable reason, and exposes the typed
+  `unsupported_headless_platform` hold in the merge queue read model
 
 #### Scenario: Sandbox admission refuses an agent task
 
@@ -988,6 +1010,27 @@ Cleanup SHALL compare retained parent and leaf identities before removing an ent
 - **WHEN** a failure occurs after exclusive creation
 - **THEN** the retained descriptor is closed and cleanup checks ownership without recursive removal or pathname-only fallback
 
+### Requirement: Remove verified scratch trees with inaccessible owned directories
+
+Descriptor-relative removal of an owned scratch tree SHALL repair owner access
+to an owned child directory before opening or enumerating it. Permission repair
+SHALL use the retained parent descriptor without following symlinks, and the
+opened child SHALL match the observed device, inode and owner before recursion.
+Symlinks SHALL remain leaves, and identity mismatches SHALL refuse removal.
+
+#### Scenario: An owned child directory has no read or search permission
+
+- **WHEN** a verified scratch tree contains a populated owned child directory
+  with mode `0444`, `0000` or `0300`
+- **THEN** removal repairs access and removes the tree while leaving symlink
+  targets outside the tree unchanged
+
+#### Scenario: A child directory changes identity during permission repair
+
+- **WHEN** a child directory no longer matches its observed identity after
+  access repair or reopen
+- **THEN** removal refuses to recurse into it
+
 ### Requirement: Publish only observed final queue outcomes
 
 The system MUST capture queue and registry observations before folding and MUST
@@ -1388,9 +1431,12 @@ branch deletion, or an unexpected ref update SHALL create a typed identity hold
 without dispatching an agent or consuming an attempt. The fixer SHALL never
 switch or repair worktree identity. After the fixer exits, the drain SHALL
 validate the same repository/worktree registration and branch before adopting
-its resulting candidate. Re-enqueue is the explicit operation that captures a
-new identity and candidate. Cross-host routing SHALL continue to use registered
-location metadata without probing remote paths on the local host.
+its resulting candidate, and SHALL write that candidate only if the active claim
+generation and previous candidate pair still match. A branch fast-forward or
+rewrite outside the claimed fixer SHALL remain held until explicit re-enqueue,
+including on a retry of a held row; retry alone SHALL preserve the candidate
+pin. Cross-host routing SHALL continue to use registered location metadata
+without probing remote paths on the local host.
 
 #### Scenario: A queued worktree changes identity before fixer dispatch
 
@@ -1405,6 +1451,20 @@ location metadata without probing remote paths on the local host.
   longer on the queued branch
 - **THEN** the drain records an identity hold and does not fold the changed
   checkout
+
+#### Scenario: A fixer result is recorded against the active claim and old candidate
+
+- **WHEN** the fixer produces a verified commit on the captured checkout and
+  the same claim generation still owns the previous candidate
+- **THEN** the candidate advances to that commit before the next fold, while a
+  stale claim or changed candidate cannot adopt it
+
+#### Scenario: Retry preserves the candidate pin and the next drain holds moved tips
+
+- **WHEN** an operator retries a held row after its branch fast-forwards or is
+  rewritten outside the fixer
+- **THEN** retry re-arms the row with its saved candidate pin, and the next drain
+  holds it without spending an attempt until `merge add` captures the intended tip
 
 #### Scenario: Lifecycle action uses an aliased or changed checkout path
 

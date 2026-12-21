@@ -128,10 +128,10 @@ quick pkg="":
 # needing macOS/Windows runners.
 #
 # macOS coverage is every crate that builds WITHOUT a darwin cross C toolchain
-# (there isn't one here): the leaf crates plus tg-kit. It stops
-# at `thegn-core`/`-svc`/`-host`, whose build scripts (`ring`,
-# bundled sqlite) compile C for the target. Those are covered by the
-# opt-in `macos` CI job and the on-device checklist in CONTRIBUTING.
+# (there isn't one here): the C-free leaves plus tg-kit. The C-dependent
+# `thegn-core`/`-svc`/`-host` use ring or bundled sqlite, and `thegn-jobs` /
+# `thegn-lease` also bundle sqlite. The opt-in `macos` CI job covers the host;
+# see the on-device checklist in CONTRIBUTING for what CI cannot prove.
 #
 # Windows checks the WHOLE workspace (the native-Windows port): windows-gnu
 # shares `cfg(windows)` with -msvc, so this catches any newly ungated unix API
@@ -146,11 +146,13 @@ check-cross:
     set -euo pipefail
     rustlib="$(rustc --print sysroot)/lib/rustlib"
     # The C-dep-free leaves: no build script compiles C for the target, so these
-    # typecheck against any target with rust-std, no cross cc required. They also
-    # carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/AppleScript
-    # media). thegn-core/-svc/-host are NOT here — ring and bundled
-    # sqlite make them need a real cross cc.
-    leaves="thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-jobs thegn-lease thegn-guest-proto thegn-sandbox-proto tg-kit"
+    # typecheck against any target with rust-std, no cross cc required. In
+    # particular, -jobs and -lease are omitted because rusqlite bundles sqlite.
+    # They also carry most of the per-OS code (sysinfo metrics; MPRIS/SMTC/
+    # AppleScript media). thegn-core/-svc/-host are NOT here — ring and bundled
+    # sqlite need a real cross cc. -jobs and -lease are omitted because
+    # rusqlite bundles sqlite, so they also need a target C compiler.
+    leaves="thegn-proto thegn-ui-core thegn-metrics thegn-media thegn-proc thegn-cas thegn-job-spec thegn-guest-proto thegn-sandbox-proto tg-kit"
     if [ -d "$rustlib/aarch64-apple-darwin" ]; then
       for crate in $leaves; do
         cargo check -p "$crate" --target aarch64-apple-darwin
@@ -183,7 +185,7 @@ check-cross:
 # list is PORTABLE_CRATES in crates/thegn-core/tests/crate_boundaries.rs
 # (`shared_crates_are_wasm_clean`): that test forbids the wrong DIRECT
 # dependencies, this proves the whole graph compiles there. Keep the two lists
-# in step; each shared-crate slice adds its name to both. Empty until A2a.
+# in step; each shared-crate slice adds its name to both.
 check-wasm:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -197,9 +199,9 @@ check-wasm:
       echo "  Use 'nix develop' — the flake toolchain declares it." >&2
       exit 0
     fi
-    crates=()
+    crates=(thegn-proto thegn-ui-core thegn-term thegn-client)
     if [ "${#crates[@]}" -eq 0 ]; then
-      echo "check-wasm: no shared crates yet — nothing to check." >&2
+      echo "check-wasm: no shared crates configured — nothing to check." >&2
       exit 0
     fi
     for crate in "${crates[@]}"; do
@@ -383,6 +385,7 @@ help-ratchet-update:
 ratchet-update:
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-host ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core platform_ratchet
+    THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test safety_comment_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-svc platform_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-media platform_ratchet
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-metrics platform_ratchet
@@ -392,6 +395,16 @@ ratchet-update:
     RATCHET_UPDATE=1 bash test/ratchet.sh ignored-result 'let _ = |let _ =[[:space:]]*$|\.ok\(\);' crates
     RATCHET_UPDATE=1 bash test/ratchet.sh json-emit 'serde_json::to_string(_pretty)?\(' crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/mod.rs'
     RATCHET_UPDATE=1 bash test/ratchet.sh element 'draw_text\(' crates/thegn-host/src ':!crates/thegn-host/src/logotype.rs' ':!crates/thegn-host/src/loading/screen.rs' ':!crates/thegn-host/src/chrome_tests.rs'
+    RATCHET_UPDATE=1 bash test/ratchet.sh api-bypass '{{api_bypass_pat}}' {{api_bypass_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh daemon-import '{{daemon_import_pat}}' {{daemon_import_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh daemon-view-timer 'tokio::time::(interval|sleep)|time::(interval|sleep)|tokio::spawn' crates/thegn-host/src/daemon/view*.rs ':!crates/thegn-host/src/daemon/views.rs' ':!*_tests.rs' ':!*/tests.rs'
+    RATCHET_UPDATE=1 bash test/ratchet.sh frontend-db '{{frontend_db_pat}}' {{frontend_db_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh frontend-git '{{frontend_git_pat}}' {{frontend_git_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh gui-direct-io '{{gui_direct_io_pat}}' {{gui_direct_io_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh gui-purity '{{gui_purity_pat}}' {{gui_purity_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
+    RATCHET_UPDATE=1 bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
     RATCHET_UPDATE=1 bash test/ratchet.sh i18n-literal 'jump|type to filter|matches|dismiss|offline|VIM NORMAL|VIM INSERT|NORMAL|EMACS|LOC|New terminal|New folder|Move to folder' crates/thegn-host/src/chrome.rs crates/thegn-host/src/statusbar_left.rs crates/thegn-host/src/statusbar_badges.rs crates/thegn-host/src/run.rs crates/thegn-host/src/handlers/status_line.rs crates/thegn-host/src/palette.rs crates/thegn-host/src/keymap_specs.rs
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test env_overlay_coverage
     THEGN_RATCHET_UPDATE=1 cargo test -p thegn-core --test fsperm_path_write_ratchet
@@ -667,6 +680,7 @@ integration-check crate filter first_tip second_tip:
     @if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then echo "Local edits included. Repeat on the clean combined commit for handoff evidence."; fi
     cargo clippy -p "$1" -- -D warnings
     cargo nextest run -p "$1" --no-tests=fail -E "$2"
+    just release-gate
 
 [positional-arguments]
 agent-metrics csv:
@@ -706,6 +720,29 @@ ci: lint deps-audit build check-cross check-features check-msrv test test-doc do
 ci-local: ci e2e
     @echo "ci-local: all green"
 
+# Shared integration and pre-tag gate. Without a candidate, build one from this
+# checkout; pre-tag callers supply the release-configured candidate they built.
+[positional-arguments]
+release-gate *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    candidate="${1:-}"
+    if [ -z "$candidate" ]; then
+      CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked -p thegn-host --bin thegn --features iroh
+      candidate=target/release/thegn
+    fi
+    candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
+    case "$candidate" in
+      /*|..|../*|*/../*|*/..) echo "release-gate: candidate must be inside the checkout: $candidate" >&2; exit 1 ;;
+    esac
+    [ -x "$candidate" ] || { echo "release-gate: candidate is missing or not executable: $candidate" >&2; exit 1; }
+    cargo clippy --locked -p thegn-host --no-default-features --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --features iroh --all-targets -- -D warnings
+    cargo clippy --locked -p thegn-host --no-default-features --all-targets -- -D warnings
+    just _test-shell
+    just smoke
+    just release-smoke "$candidate"
+
 # Feature matrix: every named feature compiles alone and all together, so a
 # feature nobody enables by default (`control-grpc`, `test-utils`, `profiling`,
 # `standalone`) can't rot. `dev` is covered by `build`.
@@ -716,7 +753,7 @@ check-features:
     cargo check -p thegn-host --features profiling
     cargo check -p thegn-host --features iroh
     cargo clippy -p thegn-svc -p thegn-host --features thegn-host/iroh --all-targets -- -D warnings
-    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::)'
+    cargo nextest run -p thegn-svc --features iroh -E 'test(iroh_reach::) | test(/^control::tests::.*(iroh|relay_policy|control_address)/)'
     cargo check -p tg-kit --features standalone
 
 # Offline conformance for `thegn plugin preview` and the embedded app-tab PTY conformance (build the host first: `cargo build -p thegn-host`). Not part of `ci`.
@@ -853,21 +890,55 @@ e2e-glitch:
 cov_ignore := 'thegn-core/src/(repo|worktree|sandbox|sandbox_mounts|sandbox_preflight|sandbox_prefetch|sandbox_events_podman|remote|github|picker|util|msg|out|log|devenv|direnv|profile|host_probe)\.rs'
 
 # Coverage gate: core ≥95% lines. Writes lcov to target/coverage.
+# `thegn-proto` is measured with it: its modules were carved out of core and
+# are re-exported there, so a move must never take code out of the gate.
 coverage:
     mkdir -p target/coverage
     # Discard any stale .profraw from earlier instrumented runs — merging them
     # produces a false-low (or false-high) line %, which can spuriously fail the
     # gate locally (CI's clean checkout never sees this).
     cargo llvm-cov clean --workspace
-    cargo llvm-cov -p thegn-core --lib --fail-under-lines 95 \
+    cargo llvm-cov -p thegn-core -p thegn-proto -p thegn-ui-core --lib --fail-under-lines 95 \
       --ignore-filename-regex '{{cov_ignore}}' \
       --lcov --output-path target/coverage/lcov.info
-    @echo "coverage: core ≥95% lines"
+    @echo "coverage: core and proto ≥95% lines"
 
 # Coverage as a browsable HTML report (target/llvm-cov/html).
 coverage-html:
-    cargo llvm-cov -p thegn-core --lib --html \
+    cargo llvm-cov -p thegn-core -p thegn-proto -p thegn-ui-core --lib --html \
       --ignore-filename-regex '{{cov_ignore}}'
+
+# API-bypass ratchet inputs (shared by `ratchets` and `ratchet-update`; the rule,
+# boundary and burn-down target are in test/api-bypass-ratchet.txt). The pattern
+# names the direct state/git/forge/filesystem/process reads a frontend must not
+# make; the pathspec excludes the service side and the documented exemptions.
+api_bypass_pat := 'with_db\(|(^|[^A-Za-z_:])Db([^A-Za-z0-9_ ]|$)|(^|[^A-Za-z_])Db::|db::Db([^A-Za-z0-9_ ]|$)|db_task::|rusqlite|git_handle::|forge_handle::|gitmut::|git_worktree::|thegn_core::(repo|worktree|git_run)::|thegn_svc::(git::backend_for|forge::|ci::(provider|cache_context|validate)|issue::block_on|calendar::|weather::|provider::|revtunnel::|push::|host::|vps::|fly::|machine0::|lsp::diagnostics_channel)|Command::new\(|thegn_proc::|portable_pty::|read_dir\(|WalkBuilder|File::create\(|notify::(Recommended|Recursive|Event|Config|Result|Watcher)|reqwest|TcpStream::connect|config_write::|keyring_available|secret_store::|CliGit|GitBackend|PlumbingOps|RebaseOps|IssueRouter|ForgeSet|CiProvider'
+api_bypass_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!crates/thegn-host/src/platform' ':!crates/thegn-host/src/testkit' ':!*_tests.rs' ':!*/tests.rs' ':!*fixture*' ':!crates/thegn-host/src/testenv.rs' ':!crates/thegn-host/src/perf_workloads.rs' ':!crates/thegn-host/src/perf_workloads_pty.rs' ':!crates/thegn-host/src/proc_workload.rs' ':!crates/thegn-host/src/profile.rs' ':!crates/thegn-host/src/clipboard.rs' ':!crates/thegn-host/src/font.rs' ':!crates/thegn-host/src/desktop_notify.rs' ':!crates/thegn-host/src/notification_sound.rs' ':!crates/thegn-host/src/ide_handoff.rs' ':!crates/thegn-host/src/voice.rs' ':!crates/thegn-host/src/media_art.rs' ':!crates/thegn-host/src/recorder.rs' ':!crates/thegn-host/src/cmd/plugin' ':!crates/thegn-host/src/cmd/doctor.rs' ':!crates/thegn-host/src/cmd/doctor_pins.rs' ':!crates/thegn-host/src/cmd/batteries_doctor.rs' ':!crates/thegn-host/src/cmd/config_health.rs' ':!crates/thegn-host/src/cmd/db.rs' ':!crates/thegn-host/src/cmd/debug.rs' ':!crates/thegn-host/src/cmd/release.rs' ':!crates/thegn-host/src/cmd/voice.rs' ':!crates/thegn-host/src/cmd/mod.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!crates/thegn-host/src/cmd/sandbox_containers.rs' ':!crates/thegn-host/src/cmd/skills_doctor.rs' ':!crates/thegn-host/src/cmd/env_image.rs' ':!crates/thegn-host/src/machine0_bridge.rs' ':!crates/thegn-host/src/vps_bridge.rs' ':!crates/thegn-host/src/sprite_bridge.rs' ':!crates/thegn-host/src/complete.rs' ':!crates/thegn-host/src/gate_capture.rs' ':!crates/thegn-host/src/handlers/status.rs' ':!crates/thegn-host/src/help/pages.rs' ':!crates/thegn-host/src/panel/sections/merge_queue.rs' ':!crates/thegn-host/src/plugin_stats.rs' ':!crates/thegn-host/src/plugins.rs' ':!crates/thegn-host/src/pool_lease.rs' ':!crates/thegn-host/src/remote_sync.rs' ':!crates/thegn-host/src/secret.rs' ':!crates/thegn-host/src/theme_rename.rs' ':!crates/thegn-host/src/handlers/daemon_lifecycle.rs' ':!crates/thegn-host/src/perf_lsp.rs'"
+
+# The paths scanned by the `daemon-import` ratchet: non-test frontend files that
+# import the service's own modules. The service side (`daemon/`) and the handle
+# itself (`control_handle*`) are the only places that may. Rule and burn-down in
+# test/daemon-import-ratchet.txt.
+daemon_import_pat := '(crate|super)::daemon\b'
+daemon_import_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!crates/thegn-host/src/control_handle*' ':!*_tests.rs' ':!*/tests.rs' ':!*fixture*' ':!crates/thegn-host/src/testenv.rs' ':!crates/thegn-host/src/testkit'"
+
+# Thin frontends use the control API for state, git and providers. These typed
+# scans separate DB access from git/provider access; daemon-import above already
+# covers every frontend `use crate::daemon::` and remains its single ratchet.
+frontend_db_pat := 'rusqlite|\bDb::|\bwith_db\(|db_task::|state_db\(|open_state_db|Connection::open'
+frontend_db_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!crates/thegn-host/src/cmd/daemon' ':!crates/thegn-host/src/cmd/db.rs' ':!crates/thegn-host/src/db' ':!crates/thegn-host/src/db_maintain.rs' ':!crates/thegn-host/src/db_task.rs' ':!crates/thegn-host/src/control_handle*' ':!*_tests.rs' ':!*/tests.rs' ':!*fixture*' ':!crates/thegn-host/src/testkit'"
+frontend_git_pat := 'Command::new\("git"\)|git2::|gix::|git_handle::|gitmut::|git_worktree::|CliGit::|GitBackend::|PlumbingOps|RebaseOps|thegn_core::(repo|worktree|git_run)::|thegn_svc::(git|forge|ci|issue|calendar|weather|provider)::'
+frontend_git_paths := "crates/thegn-host/src ':!crates/thegn-host/src/daemon' ':!crates/thegn-host/src/cmd/daemon' ':!crates/thegn-host/src/git_handle.rs' ':!crates/thegn-host/src/gitmut.rs' ':!crates/thegn-host/src/git_worktree.rs' ':!crates/thegn-host/src/control_handle*' ':!*_tests.rs' ':!*/tests.rs' ':!*fixture*' ':!crates/thegn-host/src/testkit'"
+gui_direct_io_pat := 'std::(fs|process|net)::|Tcp(Stream|Listener)|Udp(Socket|Socket)|Unix(Stream|Datagram)|socket2::|libc::socket|socket\(|reqwest|ureq|web_sys::(Request|WebSocket|XmlHttpRequest|Storage)|\.fetch\('
+gui_direct_io_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/shell' ':!gui/thegn-gui/src/shell.rs' ':!gui/thegn-gui/src/web.rs' ':!gui/thegn-gui/src/live' ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
+gui_purity_pat := 'Instant::now|SystemTime::now|std::env|rand::|thread_rng|random\('
+gui_purity_paths := "gui/thegn-gui/src/app.rs gui/thegn-gui/src/app gui/thegn-gui/src/view gui/thegn-gui/src/surfaces gui/thegn-gui/src/ui ':!*_tests.rs' ':!*/tests.rs' ':!*/tests/*'"
+gui_route_literal_pat := '"/v1/'
+gui_route_literal_paths := "gui/thegn-gui/src ':!gui/thegn-gui/src/net'"
+cli_direct_connect_pat := 'cmd::session::connect\(|connect_daemon\(|ControlClient::new\('
+cli_direct_connect_paths := "crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/session.rs' ':!crates/thegn-host/src/cmd/daemon.rs' ':!*_tests.rs' ':!*/tests.rs'"
+shared_frontend_io_pat := 'rusqlite|std::(fs|process)::|\btokio::|\b(tokio|rusqlite)\s*='
+shared_frontend_io_paths := "crates/thegn-proto/src crates/thegn-ui-core/src crates/thegn-term/src crates/thegn-client/src ':!crates/thegn-client/src/platform/native.rs' ':!crates/thegn-client/src/tests.rs'"
 
 # --- quality --------------------------------------------------------------
 
@@ -908,7 +979,9 @@ coverage-html:
 # It still gates: `just lint` runs it last, and `just ci` depends on `just lint`.
 ratchets:
     python3 -B test/reqwest-provider-ratchet.py
+    python3 -B test/treefmt-cache-guard.py
     bash test/blocking-handler-ratchet.sh
+    bash test/client-caps-boundary-ratchet.sh
     # User-facing error emitters must never format values with Rust Debug.
     python3 -B test/user-error-format-ratchet.py
     # Guardrail: all git must route through util::git_cmd / GitLoc so GIT_ENV_VARS
@@ -944,12 +1017,33 @@ ratchets:
     # its line, expression on the next) — how a swallowed budget-enforcement write
     # sat unpinned in thegn-proxy for a whole release.
     bash test/ratchet.sh ignored-result 'let _ = |let _ =[[:space:]]*$|\.ok\(\);' crates
+    bash test/ratchet.sh db-open 'Db::open\(' crates/thegn-host/src ':!crates/thegn-host/src/daemon/**' ':!crates/thegn-host/src/cmd/**'
     bash test/ratchet.sh json-emit 'serde_json::to_string(_pretty)?\(' crates/thegn-host/src/cmd ':!crates/thegn-host/src/cmd/mod.rs'
     bash test/ratchet.sh i18n-literal 'jump|type to filter|matches|dismiss|offline|VIM NORMAL|VIM INSERT|NORMAL|EMACS|LOC|New terminal|New folder|Move to folder' crates/thegn-host/src/chrome.rs crates/thegn-host/src/statusbar_left.rs crates/thegn-host/src/statusbar_badges.rs crates/thegn-host/src/run.rs crates/thegn-host/src/handlers/status_line.rs crates/thegn-host/src/palette.rs crates/thegn-host/src/keymap_specs.rs
     # Element contract: no NEW interactive chrome painted with raw `draw_text` +
     # a hand-built hit table — build it through `crate::element` instead (see
     # test/element-ratchet.txt for the rule + burn-down).
     bash test/ratchet.sh element 'draw_text\(' crates/thegn-host/src ':!crates/thegn-host/src/logotype.rs' ':!crates/thegn-host/src/loading/screen.rs' ':!crates/thegn-host/src/chrome_tests.rs'
+    # One API for every interface: no NEW frontend code that opens the state
+    # database, runs git, calls a forge, scans the filesystem or spawns a process
+    # on its own behalf (see test/api-bypass-ratchet.txt and
+    # openspec/changes/add-native-client/api-bypass-inventory.md).
+    bash test/ratchet.sh api-bypass '{{api_bypass_pat}}' {{api_bypass_paths}}
+    # Frontend code reaches the service only through ControlHandle: no new
+    # `crate::daemon::` import outside the service and the handle (see
+    # test/daemon-import-ratchet.txt).
+    bash test/ratchet.sh daemon-import '{{daemon_import_pat}}' {{daemon_import_paths}}
+    # View builders never poll on their own; timed refresh is registry-pacer owned.
+    bash test/ratchet.sh daemon-view-timer 'tokio::time::(interval|sleep)|time::(interval|sleep)|tokio::spawn' crates/thegn-host/src/daemon/view*.rs ':!crates/thegn-host/src/daemon/views.rs' ':!*_tests.rs' ':!*/tests.rs'
+    # Frontend isolation: typed state DB/git gates, GUI direct-I/O and pure
+    # update/view gates, route-literal guard, and CLI connection chokepoint.
+    bash test/ratchet.sh frontend-db '{{frontend_db_pat}}' {{frontend_db_paths}}
+    bash test/ratchet.sh frontend-git '{{frontend_git_pat}}' {{frontend_git_paths}}
+    bash test/ratchet.sh gui-direct-io '{{gui_direct_io_pat}}' {{gui_direct_io_paths}}
+    bash test/ratchet.sh gui-purity '{{gui_purity_pat}}' {{gui_purity_paths}}
+    bash test/ratchet.sh gui-route-literal '{{gui_route_literal_pat}}' {{gui_route_literal_paths}}
+    bash test/ratchet.sh cli-direct-connect '{{cli_direct_connect_pat}}' {{cli_direct_connect_paths}}
+    bash test/ratchet.sh shared-frontend-io '{{shared_frontend_io_pat}}' {{shared_frontend_io_paths}}
     # NOTE: the host-key policy-chokepoint ratchet (THE-66) is enforced as a Rust
     # test in each crate's `platform_ratchet_tests.rs`
     # (`host_key_literals_stay_in_the_chokepoint`, allowlists
@@ -1001,7 +1095,7 @@ lint: ratchets perf-selftest check-wasm-test
     # the clippy compile. This is what makes `just lint` (and thus the merge-queue
     # `gate_command`) reject unformatted code: the fold-actor lands via plumbing
     # commits, so git's pre-commit/treefmt hook never fires on that path. `--ci`
-    # formats in place then exits nonzero on any change (mirrors `just fmt-check`).
+    # disables treefmt's cache, formats in place, then exits nonzero on any change.
     treefmt --ci
     cargo clippy --workspace --all-targets -- -D warnings
     # Every tracked shell script, not a hand-kept list — the list had drifted to
@@ -1086,7 +1180,10 @@ fmt-check:
 # `cargo test`. This recipe is the single source of truth shared by the CI
 # `test` job and the pre-push hook. Doctests are `test-doc` (CI-only) — see
 # the note there.
-test: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
+_test-shell: test-bootstrap test-dev-live test-heredoc-guard test-build-metadata test-the429 test-the3201 test-action-pins test-apply-backend test-nix-metadata test-nextest-setup test-packaging test-cargo-provenance test-third-party-notices test-changelog-lint demo-script-check demo-media-check test-net-trace test-devel-launch test-sprites-exec-repro test-remote-parity-selftest test-remote-parity-tui test-update-instance serve-tcp-release test-mobile-tools test-justfile-bin
+    @echo "test shell checks passed"
+
+test: _test-shell
     #!/usr/bin/env bash
     set -euo pipefail
     if ! cargo nextest run --workspace; then
@@ -1178,8 +1275,15 @@ test-mobile-tools:
 macos-ondevice-selftest:
     bash test/macos/selftest.sh
 
-macos-ondevice outdir:
-    bash test/macos/on-device.sh "{{outdir}}"
+[positional-arguments]
+macos-ondevice *args:
+    bash test/macos/on-device.sh "$@"
+
+# Ship this worktree to an owner-provided Mac and run the native OCI capture
+# into a new, timestamped private directory under that user's home.
+[positional-arguments]
+macos-ondevice-remote host:
+    THEGN_REMOTE_CMD='nix develop --command just macos-ondevice "$HOME/spike-evidence/WS05-P0-01-$(date +%F-%H%M%S)"' scripts/test-remote.sh "$@"
 
 # Opt-in local Windows 11 VM (KVM + quickemu from the flake's nixpkgs, state
 # under $XDG_DATA_HOME/thegn-dev/windows-vm, never in the repo). `setup`
@@ -1221,21 +1325,15 @@ test-windows-sandbox-selftest:
     bash test/windows-device-runner-selftest.sh
 
 # Formal verification (bounded model checking, CBMC via Kani) of the pure
-# color-quantization math in `thegn-core::termcaps` (the `#[cfg(kani)]`
+# color-quantization math in `thegn-proto::termcaps` (the `#[cfg(kani)]`
 # proofs). Opt-in and machine-local: needs a one-time `cargo install --locked
 # kani-verifier && cargo kani setup`. Deliberately NOT part of `just ci` — Kani's
 # bundled CBMC toolchain is non-hermetic and the solve is slow.
 #
-# KNOWN BLOCKER (spike finding, 2026-07-07, kani 0.67.0): this does not currently
-# compile. Kani must build all of `thegn-core`, and its transitive dep
-# `libsqlite3-sys` (via `rusqlite`) uses the unstable `cfg_select!` in its build
-# script, which Kani's pinned `nightly-2025-11-21` rejects. The 5 harnesses WERE
-# verified (all SUCCESSFUL, ~1.2s) by extracting the color fns verbatim into a
-# standalone dep-free crate. To run in-tree, either Kani's toolchain must advance
-# past that dep, or the pure-math module must be split into a leaf crate with no
-# heavy deps. Until then, treat the `#[cfg(kani)]` proofs as documentation.
+# The proofs now live in the portable leaf crate, so Kani no longer has to
+# build the core's sqlite dependency graph.
 verify-kani:
-    cargo kani -p thegn-core
+    cargo kani -p thegn-proto
 
 # Live integration tests against the REAL Sprites API (creates + destroys throwaway
 # sprites — real cloud spend). Sources SPRITES_TOKEN from .envrc.local. Validates
@@ -1272,10 +1370,15 @@ smoke: build
 # Release-only first-run gate. Supply the release-configured candidate binary;
 # Linux runs it in the release workflow's Ubuntu image, while Darwin runs as the
 # unprivileged nobody account so leak cleanup cannot signal unrelated jobs.
+[positional-arguments]
 release-smoke binary:
     #!/usr/bin/env bash
     set -euo pipefail
-    candidate="{{binary}}"
+    candidate="$1"
+    candidate="$(python3 -c 'import os, sys; print(os.path.relpath(os.path.realpath(sys.argv[1]), os.getcwd()))' "$candidate")"
+    case "$candidate" in
+      /*|..|../*|*/../*|*/..) echo "release-smoke: candidate must be inside the checkout: $candidate" >&2; exit 1 ;;
+    esac
     [ -x "$candidate" ] || { echo "release-smoke: candidate is missing or not executable: $candidate" >&2; exit 1; }
     case "$(uname -s)" in
       Linux)
@@ -1343,6 +1446,7 @@ sandbox-e2e-full: build
 # The sealed-home bwrap tests are required too.
 security-e2e:
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-host --test security_e2e --test stage_worker_commit_e2e
+    THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-host --test lead_native_acceptance_process -E 'test(lead_wake_guest_hides_both_state_roots_and_keeps_registered_repo_read_only)'
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_sealed_home -E 'test(real_bwrap_sealed_) | test(user_gnupg_mount_never_reaches_a_sealed_argv)'
     THEGN_REQUIRE_SECURITY_TESTS=1 cargo nextest run -p thegn-core --test sandbox_audit -E 'test(sealed_bwrap_)'
 
@@ -1352,6 +1456,35 @@ security-e2e:
 # THEGN_REQUIRE_SECURITY_TESTS=1 to make a skip fail.
 sandbox-userns-e2e:
     ./test/userns-e2e.sh
+
+# Opt-in adversarial runtime probes for the local bwrap and OCI backends.
+# TMPDIR must be outside /tmp because the sandboxes mount a private /tmp.
+# THEGN_REQUIRE_SECURITY_TESTS makes an absent required backend fail the run.
+sandbox-redteam:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    : "${TMPDIR:?set TMPDIR to a writable directory outside /tmp}"
+    image='docker.io/alpine/git@sha256:e4b3f90659bd0bb4f68a3ebbefe976ec5d7b65e9297ec7f11448ecb876b719ec'
+    # Pull during setup, outside the network-none probes. Tests then exercise policy against a cached digest.
+    setup_status=0
+    docker pull "$image" || setup_status=1
+    if [[ "$(uname -s)" == Darwin ]]; then
+      podman pull "$image" || setup_status=1
+      if command -v colima >/dev/null 2>&1; then
+        export THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET="unix://$HOME/.colima/default/docker.sock"
+        colima status || setup_status=1
+        docker -H "$THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET" pull "$image" || setup_status=1
+      fi
+    fi
+    printf 'attack\tbackend\tprofile\texpected\tactual\tresult\n'
+    THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_bwrap -- --nocapture
+    bwrap_status=$?
+    THEGN_SANDBOX_REDTEAM=1 THEGN_REQUIRE_SECURITY_TESTS=1 cargo test -p thegn-host --test sandbox_redteam_oci -- --nocapture
+    oci_status=$?
+    printf 'target\tbwrap\t%s\n' "$bwrap_status"
+    printf 'target\toci\t%s\n' "$oci_status"
+    printf 'setup\timage-pull\t%s\n' "$setup_status"
+    [[ "$setup_status" -eq 0 && "$bwrap_status" -eq 0 && "$oci_status" -eq 0 ]]
 
 # Same, but against the built Nix package (verifies the wrapper + injected deps).
 smoke-pkg:
@@ -1646,7 +1779,8 @@ live-plan level="info" size_mb="20" files="5" *flags:
 # schema can migrate. `just update dev [release[=VERSION]|main|checkout|<branch>]` installs via
 # scripts/dev_live.py --prebuilt; source targets build on the remote Mac first
 # (THEGN_REMOTE_BUILD) and compile locally only after an explicit yes. Extra
-# args (--level debug ...) pass through to dev_live.py --install-only.
+# args (--level debug ...) pass through to dev_live.py --install-only. Release
+# updates reuse verified archives; --from-file accepts an archive with its sidecar.
 # See docs/just-recipes.md.
 [positional-arguments]
 update target="" *args:
@@ -1729,6 +1863,10 @@ test-packaging:
 # and uses only throwaway repositories, isolated Git config, and XDG state.
 test-the429:
     binary="${THEGN_TEST_BINARY:-}"; if [ -z "$binary" ] && [ -x "${CARGO_TARGET_DIR:-target}/release/thegn" ]; then binary="${CARGO_TARGET_DIR:-target}/release/thegn"; fi; if [ -z "$binary" ]; then echo "THE-429 native fixture: missing compiled binary; set THEGN_TEST_BINARY for the final native gate" >&2; else binary="$(realpath -- "$binary")"; echo "THE-429 native fixture: selected $binary"; fi; THEGN_TEST_BINARY="$binary" python3 -B test/the429_checkout_hooks.py
+
+# Merge-base pre-push guard integration fixtures using temporary Git repositories.
+test-the3201:
+    python3 -B test/the3201_pre_push_guard.py
 
 # Regenerate THIRD_PARTY_NOTICES.md from `cargo metadata --locked --offline`
 # (commit the result; the release workflow copies it into the release assets).
@@ -2052,6 +2190,17 @@ fly-image-publish registry tag="v1":
     echo "  [env.fly.provider]"
     echo "  template = \"image:$ref\"   # boots from the baked image (fast path)"
 
+# Build and smoke the host-neutral server image with an isolated /data mount.
+server-image-smoke:
+    bash test/server-image-smoke.sh
+
+# Publish a release-train artifact selected by its admitted tag. Download the
+# `server-image-<tag>` artifact from the release run first; add `--dry-run` to
+# load and tag it without pushing.
+[positional-arguments]
+server-image-publish *args:
+    bash test/server-image-publish.sh "$@"
+
 # Live Sprites run (real spend; plan-only without `--env <name> --i-accept-spend`
 # and THEGN_CHANNEL=dev). Not part of ci/ci-local/smoke.
 [positional-arguments]
@@ -2069,3 +2218,45 @@ remote-parity *args:
 [positional-arguments]
 remote-daily *args:
     bash test/remote-daily.sh "$@"
+
+# ---- gui/ (the GPU client; its own cargo workspace, not part of `just ci`) ----
+# See gui/TESTING.md. These compile a wgpu/winit/cosmic-text graph: on the build
+# box (`target/tools/bx run 'just gui-test'`), not on a busy laptop.
+
+# Every test of the GUI workspace: unit, property (PROPTEST_CASES=n for more
+# cases), scene-dump and CPU pixel goldens, input vectors. GPU tests skip loudly
+# without an adapter (see gui-gpu-test).
+gui-test *args:
+    cd gui && cargo test --workspace {{args}}
+
+# Only the pixel goldens (app + renderer), compare mode. A mismatch writes
+# <name>.actual.png and <name>.diff.png beside the golden; every run copies the
+# frames to target/gui-shots/.
+gui-golden *args:
+    cd gui && cargo test -p thegn-gui --test pixels {{args}}
+    cd gui && cargo test -p thegn-gfx --features cpu --test golden_png {{args}}
+
+# Native visual comparison with retained logs and mismatch images. On the
+# managed Mac route, assert Darwin/arm64 and Apple Metal in both GPU logs. The
+# receipt directory must be outside the disposable checkout; quote paths with
+# spaces, e.g. `just gui-visual-gate "$HOME/.cache/thegn-remote/thegn/artifacts/gui visual"`.
+gui-visual-gate output="":
+    bash test/gui/visual-regression.sh {{quote(output)}}
+
+# Re-record every golden after an intended change — then LOOK at the images and
+# review the text diffs (the scene dumps) in git.
+gui-golden-update:
+    cd gui && THEGN_GUI_UPDATE_GOLDEN=1 cargo test -p thegn-gui --test pixels
+    cd gui && THEGN_GFX_UPDATE_GOLDEN=1 cargo test -p thegn-gfx --features cpu --test golden_png
+    cd gui && THEGN_GUI_UPDATE_GOLDEN=1 cargo test -p thegn-gui --lib golden
+
+# The renderer's shaders for real, on lavapipe (Mesa software Vulkan): no GPU,
+# no sudo. THEGN_GFX_REQUIRE_ADAPTER=1 so a missing adapter FAILS. Also compares
+# GPU pixels with the CPU renderer's.
+gui-gpu-test *args:
+    test/gui/gpu-test.sh {{args}}
+
+# The browser build: clippy for wasm32 (-D warnings) and the bundle size budget
+# (test/gui/wasm-size-budget.txt).
+gui-check-wasm *args:
+    test/gui/check-wasm.sh {{args}}

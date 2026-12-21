@@ -697,7 +697,7 @@ pub(crate) fn build_workspace_switch_palette(
             }
         }
     }
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     crate::palette::order_by_frecency(items, &usage)
 }
 
@@ -848,7 +848,7 @@ pub(crate) fn build_palette(
 
     // Recent files surfaced in All mode via frecency. Keys: "open-file:{path}:1".
     // We surface up to 10 recently opened files so they appear immediately.
-    let usage = db.palette_usage().unwrap_or_default();
+    let usage = crate::client_prefs::read(|prefs| prefs.palette.ranked());
     let now = thegn_core::util::now();
     let recent_files = thegn_core::frecency::rank(
         usage
@@ -1215,16 +1215,21 @@ pub(crate) fn build_agent_palette_for(
         .collect()
 }
 
-/// Build the runtime **launch menu** palette: every `[[presets]]` entry (name +
-/// description) first, then the agent picker's choices (agents, tools, `shell`).
-/// Preset rows key on `launch-preset:<name>` and choice rows on `launch:<name>`,
-/// so the Enter handler's pending-selection gate routes them to a launch rather
-/// than an action dispatch — the main command palette's rows-are-actions
-/// invariant is untouched.
+/// Build the runtime **launch menu** palette: the theme-builder action first,
+/// then every `[[presets]]` entry (name + description), then the agent picker's
+/// choices (agents, tools, `shell`). Preset rows key on `launch-preset:<name>`
+/// and choice rows on `launch:<name>`, so the Enter handler's pending-selection
+/// gate routes them to a launch rather than an action dispatch — the main
+/// command palette's rows-are-actions invariant is untouched.
 pub(crate) fn build_launch_palette(
     cfg: &thegn_core::config::Config,
 ) -> Vec<crate::palette::PaletteItem> {
-    let mut items = Vec::new();
+    // Keep the builder reachable from the launch menu and route it through the
+    // same action dispatcher as the command palette.
+    let mut items = vec![
+        crate::palette::PaletteItem::new("theme-builder-open", "Theme…")
+            .with_search("appearance colors palette customize"),
+    ];
     for p in &cfg.presets {
         let name = p.name.trim();
         if name.is_empty() {
@@ -1303,12 +1308,20 @@ pub(crate) fn build_account_palette(
     use thegn_core::account;
     let mut items = Vec::new();
     for p in account::providers() {
-        for a in account::list(cfg, db, p.id) {
-            let mark = if a.authed { "✓" } else { "• needs login" };
-            items.push(PaletteItem::new(
-                format!("account:{}:{}", p.id, a.name),
-                format!("◈ {} · {} {mark}", p.id, a.name),
-            ));
+        match account::list_checked(cfg, db, p.id) {
+            Ok(accounts) => {
+                for a in accounts {
+                    let mark = if a.authed { "✓" } else { "• needs login" };
+                    items.push(PaletteItem::new(
+                        format!("account:{}:{}", p.id, a.name),
+                        format!("◈ {} · {} {mark}", p.id, a.name),
+                    ));
+                }
+            }
+            Err(error) => items.push(PaletteItem::new(
+                format!("account-error:{}", p.id),
+                format!("◈ {} accounts unavailable: {error:#}", p.id),
+            )),
         }
         items.push(PaletteItem::new(
             format!("account-add:{}", p.id),
@@ -1477,6 +1490,19 @@ mod tests {
             assert_eq!(rows[0].key, key);
             assert!(rows[0].label.ends_with("default"));
         }
+    }
+
+    #[test]
+    fn launch_menu_theme_entry_dispatches_to_the_theme_builder() {
+        let items = build_launch_palette(&thegn_core::config::Config::default());
+        let theme = items.first().expect("launch menu theme entry");
+
+        assert_eq!(theme.key, "theme-builder-open");
+        assert_eq!(theme.label, "Theme…");
+        assert_eq!(
+            crate::keymap::Action::from_key(&theme.key),
+            Some(crate::keymap::Action::ThemeBuilderOpen)
+        );
     }
 
     #[test]
@@ -1663,6 +1689,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     id: "s-123".into(),
                     ..Default::default()
@@ -1688,6 +1715,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -2116,6 +2144,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn command_palette_search_terms_include_cli_aliases_for_mapped_actions() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.merge_queue.enabled = true;
+        cfg.pr_queue.enabled = true;
+        let items = build_command_palette_items(&cfg);
+        for (key, alias) in [
+            ("open-ci", "thegn ci"),
+            ("open-merge-queue", "thegn merge list"),
+            ("open-pr-queue", "pr queue"),
+            ("show-diff", "thegn diff"),
+        ] {
+            let item = items
+                .iter()
+                .find(|item| item.key == key)
+                .unwrap_or_else(|| panic!("palette missing mapped action {key}"));
+            assert!(item.search.contains(alias), "{key} missing {alias}");
+        }
+        let mut palette = crate::palette::Palette::new(items);
+        palette.set_query("thegn diff");
+        assert_eq!(
+            palette.selected_item().map(|item| item.key.as_str()),
+            Some("show-diff"),
+            "a CLI path filters to the mapped action"
+        );
+    }
+
     /// Every palette row is either an `Action` (by `ACTION_SPECS` id) or a
     /// user `[[actions]]` entry — no string-keyed back door that bypasses the
     /// keymap registry, `thegn keys list`, the help ratchet and rebinding.
@@ -2225,8 +2280,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: Some("tests".into()),
-            floating: true,
-            close_on_exit: true,
         });
         let items = build_command_palette_items(&cfg);
         let custom = items
@@ -2253,8 +2306,6 @@ mod tests {
                     .collect(),
                 menu: false,
                 hint: None,
-                floating: true,
-                close_on_exit: true,
             });
         }
         cfg
@@ -2277,8 +2328,6 @@ mod tests {
             params: Default::default(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         assert_eq!(
             configured_file_worktree_folders(&cfg),
@@ -2561,12 +2610,11 @@ mod tests {
     fn recent_files_are_capped_to_ten() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for index in 0..25 {
-            db.bump_palette_usage(&format!("open-file:src/f{index}.rs:1"))
-                .unwrap();
+            crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/f{index}.rs:1"), thegn_core::util::now()));
         }
         // The heaviest-used file must survive the cap.
         for _ in 0..3 {
-            db.bump_palette_usage("open-file:src/f24.rs:1").unwrap();
+            crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/f24.rs:1", thegn_core::util::now()));
         }
         let items = build_palette(
             &crate::session::Session::default(),
@@ -2588,11 +2636,10 @@ mod tests {
         let db = thegn_core::db::Db::open_memory().unwrap();
         for line in 1..=10 {
             for _ in 0..3 {
-                db.bump_palette_usage(&format!("open-file:src/lib.rs:{line}"))
-                    .unwrap();
+                crate::client_prefs::update(|prefs| prefs.palette.bump(&format!("open-file:src/lib.rs:{line}"), thegn_core::util::now()));
             }
         }
-        db.bump_palette_usage("open-file:src/main.rs:1").unwrap();
+        crate::client_prefs::update(|prefs| prefs.palette.bump("open-file:src/main.rs:1", thegn_core::util::now()));
 
         let items = build_palette(
             &crate::session::Session::default(),

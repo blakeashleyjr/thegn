@@ -281,6 +281,14 @@ mod tests {
             [0x03]
         );
         assert_eq!(
+            encode_keys(&[parse_key("ctrl+d").unwrap()], false).unwrap(),
+            [0x04]
+        );
+        assert_eq!(
+            encode_keys(&[parse_key("esc").unwrap()], false).unwrap(),
+            b"\x1b"
+        );
+        assert_eq!(
             encode_keys(&[parse_key("shift+tab").unwrap()], false).unwrap(),
             b"\x1b[Z"
         );
@@ -320,6 +328,11 @@ mod tests {
             modify_other_keys: 0,
             mouse: 1002,
             sgr_mouse: true,
+            utf8_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
             title: "test title".into(),
             history_tail: String::new(),
             cells: vec![SnapCell::default(); rows as usize * cols as usize],

@@ -163,9 +163,9 @@ fn validate_trigger_url(raw: &str, allow_loopback_http: bool) -> Result<reqwest:
     let provider_host = url
         .host_str()
         .is_some_and(|host| host.eq_ignore_ascii_case("api.anthropic.com"));
-    if !(provider_host && url.scheme() == "https")
-        && !(allow_loopback_http && url.scheme() == "http" && loopback)
-    {
+    let https_provider = provider_host && url.scheme() == "https";
+    let loopback_http = allow_loopback_http && url.scheme() == "http" && loopback;
+    if !https_provider && !loopback_http {
         return Err("routine_endpoint_invalid: trigger URL must use HTTPS".into());
     }
     if url.username() != "" || url.password().is_some() || url.fragment().is_some() {

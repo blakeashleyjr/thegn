@@ -211,6 +211,28 @@ supervisor closes it — exiting is not the same as being reconciled.
 - **AND** the row continues occupying its stage slot until a later reap pass
   can establish the artifact state or a supervisor reconciles it
 
+#### Scenario: A daemon-parked worker can be closed after a host restart
+
+- **GIVEN** the daemon reaper parked a dispatch in `waiting_human` with its
+  `reaped (daemon):` note
+- **WHEN** `thegn dispatch reap --apply` can reach the daemon and the recorded
+  session is absent from its live-session snapshot
+- **THEN** the CLI marks the row `failed` and records why in its note
+- **AND** ordinary human-parked rows, live sessions, and unavailable liveness
+  remain unchanged
+- **AND** the park reason is taken from the latest dispatch note and apply is
+  fenced on the observed run and that note, so an older park cannot close a
+  replacement run
+
+#### Scenario: A park outside automatic reap policy names manual recovery
+
+- **WHEN** a duplicate tracking attempt is blocked by an active row that reap
+  cannot safely close, such as an unknown worker exit or a stale spawning row
+  without a session id
+- **THEN** the refusal names `thegn dispatch set-status <id> abandoned --why
+'worker session is gone'` for an operator who has confirmed the session is
+  gone
+
 ### Requirement: Creating a dispatch is one atomic, checkable step
 
 thegn SHALL offer a claim operation that decides whether a dispatch may be
@@ -448,6 +470,44 @@ and transport retry SHALL emit the same envelope.
 - **THEN** it includes the versioned `thegn.pipeline-handoff/v1` envelope and
   the dispatch row id, regardless of the configured task prose
 
+### Requirement: A stage launch intent is durable before session open
+
+Before opening a stage session, the host SHALL persist a unique client launch id
+on the roster row with the row's exact `run_gen`, worktree, stage, effective
+config digest, and stable issuing authority. The worker identity SHALL still
+match the agent recorded on the roster row. The claim SHALL serialize with
+competing claims and SHALL only authorize an unbound `queued` reservation with
+no session id. An exact retry SHALL return the same stored intent only while the
+row remains at that generation and is still an unbound `queued` reservation;
+closed, session-bound, or advanced rows SHALL refuse permission to open. Reuse
+with a changed launch id binding or authority SHALL be refused. The open request
+SHALL carry the persisted launch id, run generation, row id, and config digest.
+
+#### Scenario: A stage launch intent is retried exactly
+
+- **WHEN** the same launch id is claimed again with the same row, generation,
+  worktree, stage, config digest, and authority while the reservation is still
+  queued and unbound
+- **THEN** the database returns the same durable intent
+
+#### Scenario: A retry cannot open a reservation after it has advanced or closed
+
+- **WHEN** an exact historical intent is retried after the row generation
+  advances, the row closes, or a session becomes bound
+- **THEN** the claim is refused as permission to open; historical intent
+  data, if read for reconciliation, does not authorize another open
+
+#### Scenario: A launch id is reused with changed authority or configuration
+
+- **WHEN** a launch id is claimed again with a changed generation, authority, or
+  config digest
+- **THEN** the claim is refused and the stored intent remains unchanged
+
+#### Scenario: Concurrent claimants present the same stage intent
+
+- **WHEN** concurrent transactions claim the same launch id and row identity
+- **THEN** they observe one identical persisted intent
+
 ### Requirement: Reclaiming build output never fights a running build
 
 thegn SHALL NOT reclaim a worktree's build output when that worktree still
@@ -656,6 +716,29 @@ change.
   the row's `next` stage, and the child shares the lane worktree
 - **THEN** the row is left alone, so it cannot validate the child's live tree;
   same-stage chunk and retry children do not count as stage handoffs
+
+### Requirement: Legacy pipeline policy survives workflow normalization
+
+When a legacy `[[pipeline.stages]]` chart is lowered into the reserved
+`pipeline` workflow, the normalized chart MUST preserve stage declaration order,
+entry, trimmed edges and requirements, named validations, blocked policy,
+concurrency, timeout, and effective execution environment. It MUST retain the
+legacy supervisor switches and terminal requirements as planner inputs, and
+resolve stage launch data with the same agent, harness, model, environment and
+permission precedence as legacy launches. An empty legacy chart MUST NOT carry
+legacy stage or supervisor policy into the reserved workflow.
+
+#### Scenario: A legacy stage is lowered without losing launch policy
+
+- **WHEN** a legacy chart has stage overrides and pipeline defaults
+- **THEN** the reserved workflow carries the same effective launch values and
+  stage policy, with stage execution environment taking precedence over the
+  pipeline default
+
+#### Scenario: An empty legacy chart has no legacy policy inputs
+
+- **WHEN** the legacy chart contains no stages
+- **THEN** the reserved workflow contains no legacy stage or supervisor policy
 
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 

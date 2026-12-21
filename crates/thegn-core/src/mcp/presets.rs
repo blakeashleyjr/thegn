@@ -82,10 +82,11 @@ scope = "uvx"
     Preset {
         name: "filesystem",
         category: "dev",
-        description: "Sandboxed filesystem access rooted at the worktree \
+        description: "Sandboxed filesystem access rooted at the agent's worktree \
                       (@modelcontextprotocol/server-filesystem). Local, no API key.",
         requires: &[],
-        toml: r#"# Filesystem tools rooted at the current worktree. Local; no API key.
+        toml: r#"# Filesystem tools rooted at the agent's worktree, even when the proxy starts
+# from a nested directory. Local; no API key.
 # Default-deny keeps writes off unless you list them — start read-only.
 [mcp_servers.filesystem]
 command = ["npx", "-y", "@modelcontextprotocol/server-filesystem", "{worktree_root}"]
@@ -199,6 +200,43 @@ mod tests {
         };
         let spec = expand_spec("filesystem", &servers["filesystem"], &ctx).unwrap();
         assert_eq!(spec.argv.last().unwrap(), "/repos/acme-wt/feature-x");
+    }
+
+    #[test]
+    fn no_preset_uses_a_bare_name_placeholder_as_a_path() {
+        // `{workspace}` / `{worktree}` expand to directory *names* (basenames),
+        // not paths: a launch argument that is nothing but one of them is a
+        // relative path resolved against the proxy's cwd, which points nowhere.
+        use crate::mcp::proxy::partition::{WorktreeContext, expand_spec};
+        let ctx = WorktreeContext {
+            workspace: Some("acme".into()),
+            worktree: Some("feature-x".into()),
+            repo_root: Some("/repos/acme".into()),
+            worktree_root: Some("/repos/acme/.worktrees/feature-x".into()),
+            branch: Some("tg/feature-x".into()),
+            repo_common_dir: Some("/repos/acme/.git".into()),
+        };
+        for p in PRESETS {
+            for (name, srv) in parse(p) {
+                let spec = expand_spec(&name, &srv, &ctx)
+                    .unwrap_or_else(|w| panic!("preset `{}` withheld: {w}", p.name));
+                for arg in &spec.argv {
+                    assert!(
+                        arg != "acme" && arg != "feature-x",
+                        "preset `{}` passes a bare name placeholder as a path argument: {:?}",
+                        p.name,
+                        spec.argv
+                    );
+                }
+                if p.name == "filesystem" {
+                    assert_eq!(
+                        spec.argv.last().map(String::as_str),
+                        Some("/repos/acme/.worktrees/feature-x"),
+                        "filesystem root must be the worktree root, not the shim's nested cwd"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

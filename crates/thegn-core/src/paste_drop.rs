@@ -88,12 +88,13 @@ pub fn remote_dir_expr(dir: &str) -> String {
 /// 2. sweeps stale `img-*.png` files older than `keep_hours` (delete confined to
 ///    the dir, `maxdepth 1`, regular files only),
 /// 3. only after setup and path resolution succeed, writes stdin to the
-///    generated-name file under `umask 077` (⇒ 0600), and
+///    generated-name file under `umask 077` (⇒ 0600), checks the received byte
+///    count against the payload size, and
 /// 4. prints the resolved absolute path on stdout (so the host learns the exact
 ///    remote path to paste, without a second round-trip to resolve `$HOME`).
 ///
 /// `name` is thegn-generated (safe charset), but it is shell-quoted regardless.
-pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64) -> String {
+pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64, expected_bytes: usize) -> String {
     let dir_expr = remote_dir_expr(dir);
     let name_q = util::sh_quote(name);
     let glob_q = util::sh_quote(sweep_glob());
@@ -106,7 +107,9 @@ pub fn remote_drop_script(dir: &str, name: &str, keep_hours: u64) -> String {
         "d={dir_expr} && mkdir -p \"$d\" && chmod 700 \"$d\" && \
          d=$(CDPATH= cd -P -- \"$d\" && pwd -P) && \
          {{ find \"$d\" -maxdepth 1 -type f -name {glob_q} -mmin +{mins} -delete 2>/dev/null || :; }} && \
-         umask 077 && cat > \"$d\"/{name_q} && printf '%s\\n' \"$d\"/{name_q}"
+         umask 077 && cat > \"$d\"/{name_q} && \
+         [ \"$(wc -c < \"$d\"/{name_q})\" -eq {expected_bytes} ] && \
+         printf '%s\\n' \"$d\"/{name_q}"
     )
 }
 
@@ -128,6 +131,7 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn generated_name_is_img_ms_token_png() {
@@ -177,11 +181,13 @@ mod tests {
 
     #[test]
     fn remote_script_confines_the_sweep_and_prints_the_path() {
-        let s = remote_drop_script("~/.cache/thegn/paste", "img-1-ab.png", 24);
+        let s = remote_drop_script("~/.cache/thegn/paste", "img-1-ab.png", 24, 123);
         assert!(s.contains("mkdir -p \"$d\""));
         assert!(s.contains("chmod 700 \"$d\""));
+        assert!(s.contains("|| :; } &&"), "sweep errors stay best-effort");
         assert!(s.contains("umask 077"));
         assert!(s.contains("cat > \"$d\"/img-1-ab.png"));
+        assert!(s.contains("-eq 123"));
         // Sweep is confined: maxdepth 1, regular files, the img-*.png glob only.
         assert!(s.contains("-maxdepth 1 -type f -name 'img-*.png' -mmin +1440 -delete"));
         // The path is echoed so the host can paste the resolved absolute path.
@@ -206,7 +212,7 @@ mod tests {
         std::fs::create_dir_all(&physical).unwrap();
         std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
         symlink(&physical, worktree.join("link")).unwrap();
-        let script = remote_drop_script("link/../paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("link/../paste", "img-1-ab.png", 24, 3);
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(&script)
@@ -221,7 +227,11 @@ mod tests {
         let printed = String::from_utf8(out.stdout).unwrap();
         let printed = std::path::Path::new(printed.trim_end());
         assert!(printed.is_absolute(), "{printed:?}");
-        let expected = login_dir.path().canonicalize().unwrap().join("paste/img-1-ab.png");
+        let expected = login_dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("paste/img-1-ab.png");
         assert_eq!(printed, expected);
         assert_eq!(std::fs::read(printed).unwrap(), b"png");
     }
@@ -238,7 +248,7 @@ mod tests {
         let worktree = login_dir.path().join("repo");
         std::fs::create_dir_all(worktree.join("paste")).unwrap();
         std::fs::create_dir_all(login_dir.path().join("paste")).unwrap();
-        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("paste", "img-1-ab.png", 24, 3);
         let command = format!(
             "CDPATH={}; export CDPATH; {script}",
             util::sh_quote(login_dir.path().to_str().unwrap())
@@ -266,7 +276,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         let worktree = tempfile::tempdir().unwrap();
-        let script = remote_drop_script("paste", "img-1-ab.png", 24);
+        let script = remote_drop_script("paste", "img-1-ab.png", 24, 3);
         let command = format!("cd() {{ return 1; }}; {script}");
         let out = Command::new("sh")
             .arg("-c")
@@ -286,7 +296,7 @@ mod tests {
     fn remote_script_quotes_a_hostile_name() {
         // Defense in depth: even though names are thegn-generated, a crafted one
         // is shell-quoted, never interpolated.
-        let s = remote_drop_script("/d", "a b;rm.png", 1);
+        let s = remote_drop_script("/d", "a b;rm.png", 1, 4);
         assert!(s.contains("cat > \"$d\"/'a b;rm.png'"));
     }
 
@@ -295,5 +305,29 @@ mod tests {
         assert_eq!(human_bytes(3), "3 B");
         assert_eq!(human_bytes(2048), "2 KiB");
         assert_eq!(human_bytes(10 * 1024 * 1024), "10.0 MiB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_script_stops_when_directory_permission_setup_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let drop_dir = dir.path().join("drop");
+        let script = remote_drop_script(&drop_dir.to_string_lossy(), "img-test.png", 24, 4);
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("chmod() { return 1; }; eval \"$1\"")
+            .arg("test")
+            .arg(script)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"data").unwrap();
+        let output = child.wait_with_output().unwrap();
+
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).trim().is_empty());
+        assert!(!drop_dir.join("img-test.png").exists());
     }
 }

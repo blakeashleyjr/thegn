@@ -103,6 +103,16 @@ Windows assigns the child to a kill-on-close Job Object
 and a failed job assignment MUST degrade to direct-child termination rather
 than failing the spawn. Termination on Windows is hard (no SIGTERM window);
 call sites that rely on child-side cleanup are cancel-and-discard paths.
+When the bounded runner's spawn fails, `Run.containment` SHALL report the
+platform's configured containment mode (`Containment::ProcessGroup` on
+Windows); the spawn error and the group and leader state describe the failed
+spawn.
+
+#### Scenario: Bounded runner reports containment on a spawn error
+
+- **WHEN** the bounded runner cannot spawn the command on native Windows
+- **THEN** `Run.containment` is `Containment::ProcessGroup`, while the spawn
+  error and the unknown group and not-spawned leader describe the failed spawn
 
 #### Scenario: Superseded test run is reaped whole
 
@@ -123,6 +133,19 @@ call sites that rely on child-side cleanup are cancel-and-discard paths.
 - **WHEN** the console window closes or Ctrl+C is delivered to the compositor
 - **THEN** the shutdown flag is set and the terminal waker is pulsed — the same
   contract as SIGTERM/SIGHUP on unix — so session state persists before exit
+
+#### Scenario: One console signal registration fails
+
+- **WHEN** Windows refuses to register one compositor shutdown signal
+- **THEN** the host logs a warning for that event and continues listening for
+  every event that registered successfully
+
+#### Scenario: The shared console registration call fails
+
+- **WHEN** Windows refuses the shared console-control handler registration
+  used by the compositor's Ctrl+C, close, and shutdown receivers
+- **THEN** the compositor logs a warning for each event and continues with no
+  receiver registered
 
 ### Requirement: Long-lived process owners fail closed and verify job quiescence
 

@@ -22,11 +22,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc as tokio_mpsc;
 
 use thegn_core::control_wire::{
-    EventDecoder, EventFrame, FeedFilter, Hello, MAX_WIRE_FRAME, PROTO_VERSION,
+    ApplyLayoutRequest, EventDecoder, EventFrame, FeedFilter, Hello, LayoutApplyReply,
+    MAX_WIRE_FRAME, PROTO_VERSION, SessionModel,
 };
 use thegn_core::store::ControlStore;
 
 use super::ControlErrorCode;
+#[cfg(feature = "iroh")]
+use super::iroh::RelayPolicy;
 use super::{
     CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, OpenSpec, RecordStatus,
     SessionInfo,
@@ -80,14 +83,47 @@ pub enum ControlAddr {
     /// ordinary WebPKI certificate verification; WebSockets derive `ws`/`wss`
     /// from the same origin.
     HttpOrigin { origin: String, token: String },
-    /// Direct-only authenticated Iroh control endpoint. The address is
-    /// validated again at connect time: relay and custom transports are
-    /// refused even if a caller constructs this variant directly.
+    /// Authenticated Iroh endpoint. `Disabled` is direct-only and refuses
+    /// relay addresses. `Custom` and `N0` may dial relay URLs in the address;
+    /// `Custom` permits only its listed URLs. Custom and unknown transports
+    /// are always refused, and address lookup is always cleared.
     #[cfg(feature = "iroh")]
     Iroh {
         endpoint: iroh::EndpointAddr,
+        relay: RelayPolicy,
         token: String,
     },
+}
+
+/// The network path an Iroh control connection had selected when its reply arrived.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", content = "addr", rename_all = "lowercase")]
+pub enum ControlPath {
+    /// A direct IP connection.
+    Direct(std::net::SocketAddr),
+    /// A connection through the named relay URL.
+    Relay(String),
+}
+
+#[cfg(feature = "iroh")]
+impl std::fmt::Display for ControlPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Direct(addr) => write!(f, "direct {addr}"),
+            Self::Relay(url) => write!(f, "relay {url}"),
+        }
+    }
+}
+
+/// A `/v1/me` reply together with the selected Iroh path, when available.
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone)]
+pub struct MeWithPath {
+    /// The identity and scopes returned by `/v1/me`.
+    pub me: Value,
+    /// The selected connection path; absent when no path was open at reply time.
+    pub path: Option<ControlPath>,
 }
 
 impl std::fmt::Debug for ControlAddr {
@@ -105,10 +141,13 @@ impl std::fmt::Debug for ControlAddr {
                 .field("token", &"[REDACTED]")
                 .finish(),
             #[cfg(feature = "iroh")]
-            Self::Iroh { endpoint, .. } => f
+            Self::Iroh {
+                endpoint, relay, ..
+            } => f
                 .debug_struct("Iroh")
                 .field("endpoint_id", &endpoint.id)
                 .field("addresses", &endpoint.ip_addrs().collect::<Vec<_>>())
+                .field("relay", &relay.describe_relays())
                 .field("token", &"[REDACTED]")
                 .finish(),
         }
@@ -209,6 +248,7 @@ pub struct ControlRequestError {
     status: u16,
     message: String,
     code: Option<ControlErrorCode>,
+    request_id: Option<String>,
 }
 
 impl ControlRequestError {
@@ -217,6 +257,7 @@ impl ControlRequestError {
             status,
             message: message.into(),
             code: None,
+            request_id: None,
         }
     }
 
@@ -225,10 +266,21 @@ impl ControlRequestError {
         message: impl Into<String>,
         code: Option<ControlErrorCode>,
     ) -> Self {
+        Self::with_code_and_request_id(status, message, code, None)
+    }
+
+    /// Construct an HTTP error with its machine-readable code and correlation ID.
+    pub fn with_code_and_request_id(
+        status: u16,
+        message: impl Into<String>,
+        code: Option<ControlErrorCode>,
+        request_id: Option<String>,
+    ) -> Self {
         Self {
             status,
             message: message.into(),
             code,
+            request_id,
         }
     }
 
@@ -237,16 +289,32 @@ impl ControlRequestError {
     }
 
     /// The server's stable error code, when supplied by a current server.
-    /// `None` means the response came from an older server (or used an
-    /// unrecognized future code) and remains readable via status/message.
+    /// `None` means the response came from an older server that sent none.
+    /// `Some(ControlErrorCode::Unknown)` is a code a newer server added; both
+    /// remain readable via status/message.
     pub fn code(&self) -> Option<ControlErrorCode> {
         self.code
+    }
+
+    /// The server's message. Callers should use this only for explicitly
+    /// recognized protocol responses; arbitrary remote text is untrusted.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The daemon's correlation id for an internal error, when supplied.
+    pub fn request_id(&self) -> Option<&str> {
+        self.request_id.as_deref()
     }
 }
 
 impl std::fmt::Display for ControlRequestError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} (http {})", self.message, self.status)
+        write!(f, "{} (http {})", self.message, self.status)?;
+        if let Some(request_id) = &self.request_id {
+            write!(f, " [request id: {request_id}]")?;
+        }
+        Ok(())
     }
 }
 
@@ -285,7 +353,28 @@ fn request_error(status: u16, value: &Value) -> ControlRequestError {
     let code = value
         .get("code")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
-    ControlRequestError::with_code(status, message, code)
+    let request_id = value
+        .get("request_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    ControlRequestError::with_code_and_request_id(status, message, code, request_id)
+}
+
+fn check_status(status: u16, value: Value) -> Result<Value> {
+    if (200..300).contains(&status) {
+        Ok(value)
+    } else if (300..400).contains(&status) {
+        // Redirects are never part of the control endpoint contract. Keep the
+        // response body and Location header out of the error: both can be
+        // attacker-controlled and state-changing requests must not be replayed
+        // at a new destination.
+        Err(anyhow::Error::new(ControlRequestError::new(
+            status,
+            "control endpoint redirect refused",
+        )))
+    } else {
+        Err(anyhow::Error::new(request_error(status, &value)))
+    }
 }
 
 fn required_field<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
@@ -456,7 +545,12 @@ where
 /// Control messages for an attached session stream.
 pub enum AttachControl {
     Input(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
+    Resize {
+        rows: u16,
+        cols: u16,
+    },
+    /// A JSON text command: how a view stream chooses its topics.
+    Command(String),
     Close,
 }
 
@@ -475,6 +569,7 @@ pub enum StreamEnd {
     Protocol(String),
     IdentityMismatch { expected: String, got: String },
     SequenceGap { expected: u64, got: u64 },
+    RevisionGap { expected: u64, got: u64 },
     ConsumerGone,
 }
 
@@ -482,7 +577,10 @@ impl StreamEnd {
     pub fn reconnects(&self) -> bool {
         matches!(
             self,
-            Self::TransportLost(_) | Self::LivenessTimeout | Self::SequenceGap { .. }
+            Self::TransportLost(_)
+                | Self::LivenessTimeout
+                | Self::SequenceGap { .. }
+                | Self::RevisionGap { .. }
         )
     }
 }
@@ -491,11 +589,14 @@ impl StreamEnd {
 enum StreamMode {
     Events { filter: FeedFilter },
     Attach { session: String },
+    Layout { session: String },
+    Views,
 }
 
 struct StreamGuard {
     mode: StreamMode,
     last_seq: Option<u64>,
+    layout_revision: Option<u64>,
 }
 
 impl StreamGuard {
@@ -503,6 +604,7 @@ impl StreamGuard {
         Self {
             mode,
             last_seq: None,
+            layout_revision: None,
         }
     }
 
@@ -512,10 +614,26 @@ impl StreamGuard {
             return Err(StreamEnd::Protocol("duplicate Hello".into()));
         }
         match (mode, frame) {
+            (_, EventFrame::Unknown { .. }) => Ok(()),
             (
                 StreamMode::Events { .. },
                 EventFrame::PaneSnapshot { .. } | EventFrame::PaneDelta { .. },
             ) => Err(StreamEnd::Protocol("pane frame on events stream".into())),
+            (
+                StreamMode::Views,
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Ok(()),
+            (StreamMode::Views, _) => {
+                Err(StreamEnd::Protocol("non-view frame on view stream".into()))
+            }
+            (
+                StreamMode::Events { .. },
+                EventFrame::ViewSnapshot { .. }
+                | EventFrame::ViewDelta { .. }
+                | EventFrame::ViewGone { .. },
+            ) => Err(StreamEnd::Protocol("view frame on events stream".into())),
             (StreamMode::Events { .. }, EventFrame::Lagged { .. }) => Ok(()),
             (StreamMode::Events { filter }, frame) if filter.matches(frame) => Ok(()),
             (StreamMode::Events { filter }, frame) => {
@@ -534,6 +652,45 @@ impl StreamGuard {
             (StreamMode::Attach { .. }, EventFrame::PaneSnapshot { session, seq, .. }) => {
                 self.check_identity(session)?;
                 self.last_seq = Some(*seq);
+                Ok(())
+            }
+            (StreamMode::Layout { session }, EventFrame::SessionModel(model)) => {
+                self.check_identity_for(session, &model.session_id)?;
+                self.layout_revision = Some(model.revision);
+                Ok(())
+            }
+            (StreamMode::Layout { session }, EventFrame::LayoutDelta(delta)) => {
+                self.check_identity_for(session, &delta.session_id)?;
+                let Some(revision) = self.layout_revision else {
+                    return Err(StreamEnd::Protocol(
+                        "layout delta before model snapshot".into(),
+                    ));
+                };
+                if delta.base_revision != revision {
+                    return Err(StreamEnd::RevisionGap {
+                        expected: revision,
+                        got: delta.base_revision,
+                    });
+                }
+                if delta.revision <= delta.base_revision {
+                    return Err(StreamEnd::Protocol(
+                        "layout delta revision must advance its base".into(),
+                    ));
+                }
+                self.layout_revision = Some(delta.revision);
+                Ok(())
+            }
+            (StreamMode::Layout { session }, EventFrame::FocusChanged(focus)) => {
+                self.check_identity_for(session, &focus.session_id)?;
+                if self.layout_revision.is_none() {
+                    return Err(StreamEnd::Protocol("focus before model snapshot".into()));
+                }
+                Ok(())
+            }
+            (StreamMode::Layout { .. }, _) => Err(StreamEnd::Protocol(
+                "frame outside semantic layout stream vocabulary".into(),
+            )),
+            (StreamMode::Attach { .. }, EventFrame::InputAck { .. }) if self.last_seq.is_some() => {
                 Ok(())
             }
             (StreamMode::Attach { .. }, EventFrame::PaneDelta { session, seq, .. }) => {
@@ -566,11 +723,17 @@ impl StreamGuard {
     }
 
     fn check_identity(&self, got: &str) -> Result<(), StreamEnd> {
-        if let StreamMode::Attach { session: expected } = &self.mode
-            && got != expected
-        {
+        let expected = match &self.mode {
+            StreamMode::Attach { session } | StreamMode::Layout { session } => session,
+            StreamMode::Events { .. } | StreamMode::Views => return Ok(()),
+        };
+        self.check_identity_for(expected, got)
+    }
+
+    fn check_identity_for(&self, expected: &str, got: &str) -> Result<(), StreamEnd> {
+        if got != expected {
             return Err(StreamEnd::IdentityMismatch {
-                expected: expected.clone(),
+                expected: expected.to_owned(),
                 got: got.to_owned(),
             });
         }
@@ -597,7 +760,18 @@ const REMOTE_LIVENESS: Liveness = Liveness {
 pub fn frame_json(frame: &EventFrame) -> Value {
     let mut value = match frame {
         EventFrame::Hello(h) => json!({
-            "proto": h.proto, "server": h.server, "scopes": h.scopes,
+            "proto": h.proto, "proto_min": h.proto_min, "proto_max": h.proto_max,
+            "server": h.server, "scopes": h.scopes, "features": h.features,
+        }),
+        EventFrame::SessionModel(model) => json!({
+            "session_id": model.session_id, "revision": model.revision, "model": model.model,
+        }),
+        EventFrame::LayoutDelta(delta) => json!({
+            "session_id": delta.session_id, "base_revision": delta.base_revision,
+            "revision": delta.revision, "operations": delta.operations,
+        }),
+        EventFrame::FocusChanged(focus) => json!({
+            "session_id": focus.session_id, "pane": focus.pane,
         }),
         EventFrame::PaneSnapshot {
             session,
@@ -646,11 +820,68 @@ pub fn frame_json(frame: &EventFrame) -> Value {
             "event": serde_json::from_str::<Value>(j)
                 .unwrap_or_else(|_| Value::String(j.clone())),
         }),
+        EventFrame::InputAck { seq } => json!({ "seq": seq }),
+        EventFrame::ViewSnapshot {
+            topic,
+            epoch,
+            incarnation,
+            rev,
+            schema,
+            stale,
+            stale_since_ms,
+            body,
+        } => {
+            let mut frame = json!({
+                "topic": topic, "epoch": epoch, "incarnation": incarnation, "rev": rev,
+                "schema": schema, "stale": stale, "body": view_body_json(body),
+            });
+            if let Some(since) = stale_since_ms {
+                frame["stale_since_ms"] = json!(since);
+            }
+            frame
+        }
+        EventFrame::ViewDelta {
+            topic,
+            epoch,
+            incarnation,
+            base_rev,
+            rev,
+            body,
+        } => json!({
+            "topic": topic, "epoch": epoch, "incarnation": incarnation,
+            "base_rev": base_rev, "rev": rev, "body": view_body_json(body),
+        }),
+        EventFrame::ViewGone {
+            topic,
+            epoch,
+            incarnation,
+        } => json!({ "topic": topic, "epoch": epoch, "incarnation": incarnation }),
+        EventFrame::Unknown { tag, len } => json!({ "tag": tag, "len": len }),
     };
     if let Value::Object(fields) = &mut value {
         fields.insert("kind".into(), Value::String(frame.kind().into()));
     }
     value
+}
+
+/// A view body as embedded JSON (falling back to the raw text if it is not).
+/// A topic's wire form as one URL path segment. The wire form already
+/// percent-encodes an embedded worktree path, so its `%` is encoded again here:
+/// the router decodes the segment once and must recover the wire form.
+fn topic_path_segment(topic: &thegn_core::view::TopicId) -> String {
+    let mut out = String::new();
+    for byte in topic.wire().bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn view_body_json(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
 }
 
 fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
@@ -752,20 +983,7 @@ impl ControlClient {
             Some(total) => bounded(total, ControlBoundError::RequestTimeout, exchange).await?,
             None => exchange.await?,
         };
-        if (200..300).contains(&status) {
-            Ok(value)
-        } else if (300..400).contains(&status) {
-            // Redirects are never part of the control endpoint contract. Keep
-            // the response body and Location header out of the error: both
-            // can be attacker-controlled and state-changing requests must not
-            // be replayed at a new destination.
-            Err(anyhow::Error::new(ControlRequestError::new(
-                status,
-                "control endpoint redirect refused",
-            )))
-        } else {
-            Err(anyhow::Error::new(request_error(status, &value)))
-        }
+        check_status(status, value)
     }
 
     fn body_cap(&self, large: bool) -> usize {
@@ -794,7 +1012,12 @@ impl ControlClient {
                         .with_context(|| format!("connect control endpoint {}", ep.display()))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // The unix listener has no Host policy; any fixed name will do.
+                let peer = RequestPeer {
+                    host: "thegn-daemon",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::Tcp { addr, .. } => {
                 let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
@@ -803,7 +1026,15 @@ impl ControlClient {
                         .with_context(|| format!("connect control addr {addr}"))
                 })
                 .await?;
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                // Name what was dialled, like any HTTP client: the TCP
+                // listener's Host policy (DNS-rebinding defence) admits an IP
+                // literal, `localhost`, or the host the daemon advertises, and
+                // refuses a Host it does not serve.
+                let peer = RequestPeer {
+                    host: addr,
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
             ControlAddr::HttpOrigin { origin, token } => {
                 let client = self
@@ -816,13 +1047,17 @@ impl ControlClient {
                 send_origin_request(client, origin, token, method, path, body, max).await
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 // Bind, QUIC connect and the first bidirectional stream all
                 // sit under the connect bound, even for an unbounded wait.
-                let stream = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    iroh_control_stream(endpoint).await
-                })
-                .await?;
+                let (stream, snapshot_tx, _path) =
+                    bounded(connect, ControlBoundError::ConnectTimeout, async {
+                        iroh_control_stream(endpoint, relay).await
+                    })
+                    .await?;
+                drop(snapshot_tx);
                 send_request(stream, method, path, self.token(), body, connect, max).await
             }
         }
@@ -873,6 +1108,69 @@ impl ControlClient {
         self.request("GET", "/v1/me", None).await
     }
 
+    /// `GET /v1/me` over Iroh, including the selected network path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client is not using Iroh or when the request fails due to
+    /// transport failure, a connect or request deadline, an over-cap response, or a non-2xx
+    /// status; redirects are refused.
+    #[cfg(feature = "iroh")]
+    pub async fn me_with_path(&self) -> Result<MeWithPath> {
+        let ControlAddr::Iroh {
+            endpoint, relay, ..
+        } = &self.addr
+        else {
+            anyhow::bail!("connection path is only reported for Iroh control addresses");
+        };
+        let connect = self.limits.connect_timeout;
+        let (status, value, path) = bounded(
+            self.limits.request_timeout,
+            ControlBoundError::RequestTimeout,
+            async {
+                let (stream, snapshot_tx, path_rx) = bounded(
+                    connect,
+                    ControlBoundError::ConnectTimeout,
+                    iroh_control_stream(endpoint, relay),
+                )
+                .await?;
+                let (status, value) = send_request(
+                    stream,
+                    "GET",
+                    "/v1/me",
+                    self.token(),
+                    None,
+                    connect,
+                    self.body_cap(false),
+                )
+                .await?;
+                drop(snapshot_tx.send(()));
+                let path = path_rx.await.ok().flatten();
+                Ok((status, value, path))
+            },
+        )
+        .await?;
+        Ok(MeWithPath {
+            me: check_status(status, value)?,
+            path,
+        })
+    }
+
+    /// `GET /v1/hello` — the greeting a stream opens with (protocol version,
+    /// server label, features, the caller's scopes) as one call. A daemon that
+    /// predates the route answers `404`, which callers treat as "ask a stream".
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the request fails: transport failure, a connect or request deadline
+    /// ([`ControlBoundError`]), an over-cap response, or a non-2xx status
+    /// ([`ControlRequestError`]; redirects are refused); or the reply does not decode as a
+    /// greeting.
+    pub async fn hello(&self) -> Result<Hello> {
+        let v = self.request("GET", "/v1/hello", None).await?;
+        serde_json::from_value(v).context("decode the daemon's hello")
+    }
+
     /// `GET /v1/sessions` — the session roster.
     ///
     /// # Errors
@@ -883,6 +1181,23 @@ impl ControlClient {
     pub async fn sessions(&self) -> Result<Vec<SessionInfo>> {
         let v = self.request("GET", "/v1/sessions", None).await?;
         parse_session_roster(v)
+    }
+
+    /// Read the semantic session model snapshot for `session`.
+    pub async fn session_model(&self, session: &str) -> Result<SessionModel> {
+        let v = self
+            .request("GET", &session_path(session, "/model")?, None)
+            .await?;
+        Ok(serde_json::from_value(v)?)
+    }
+
+    /// Apply an ordered semantic layout operation batch.
+    pub async fn apply_layout(&self, request: &ApplyLayoutRequest) -> Result<LayoutApplyReply> {
+        let path = session_path(&request.session_id, "/layout/apply")?;
+        let v = self
+            .request("POST", &path, Some(serde_json::to_value(request)?))
+            .await?;
+        Ok(serde_json::from_value(v)?)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -943,7 +1258,8 @@ impl ControlClient {
             .request_long("POST", "/v1/sessions", Some(serde_json::to_value(spec)?))
             .await?;
         let info: SessionInfo = serde_json::from_value(v)?;
-        self.refuse_on_skew(&spec.security_fields(), info).await
+        let sent = super::open_fields::OpenSpecSecurity::security_fields(spec);
+        self.refuse_on_skew(&sent, info).await
     }
 
     /// Return `info` when the daemon echoed every field in `sent`; otherwise
@@ -1718,7 +2034,69 @@ impl ControlClient {
     /// or the connect deadline elapses, the request cannot be built, the origin URL is invalid,
     /// or the server refuses the upgrade (for example a bad token or an unknown session).
     pub async fn subscribe_events_opts(&self, filter: &FeedFilter) -> Result<AttachStream> {
-        let path = events_path(filter);
+        self.subscribe_path(
+            events_path(filter),
+            StreamMode::Events {
+                filter: filter.clone(),
+            },
+        )
+        .await
+    }
+
+    /// Subscribe to one session's semantic model, layout deltas and focus
+    /// notifications over its scoped WebSocket route.
+    pub async fn subscribe_layout(&self, session: &str) -> Result<AttachStream> {
+        self.subscribe_path(
+            session_path(session, "/layout/subscribe")?,
+            StreamMode::Layout {
+                session: session.to_owned(),
+            },
+        )
+        .await
+    }
+
+    /// Follow view topics (`GET /v1/views`): the daemon greets with `Hello`,
+    /// then every topic arrives as a `ViewSnapshot` followed by `ViewDelta`s.
+    /// Further topics are chosen with [`Self::view_command`] on the returned
+    /// stream's `control`. Read scope.
+    pub async fn subscribe_views(
+        &self,
+        topics: &[thegn_core::view::TopicId],
+    ) -> Result<AttachStream> {
+        let stream = self
+            .subscribe_path("/v1/views".to_owned(), StreamMode::Views)
+            .await?;
+        if !topics.is_empty() {
+            stream
+                .control
+                .send(AttachControl::Command(Self::view_command(
+                    &thegn_core::view::ViewCommand::Subscribe {
+                        topics: topics.to_vec(),
+                    },
+                )))
+                .await
+                .context("send view subscribe")?;
+        }
+        Ok(stream)
+    }
+
+    /// The control message that carries `command` on a view stream.
+    pub fn view_command(command: &thegn_core::view::ViewCommand) -> String {
+        serde_json::to_string(command).expect("view command serializes")
+    }
+
+    /// `GET /v1/views/{topic}` — one topic's current body.
+    pub async fn view_get(
+        &self,
+        topic: &thegn_core::view::TopicId,
+    ) -> Result<thegn_core::view::ViewReply> {
+        let path = format!("/v1/views/{}", topic_path_segment(topic));
+        Ok(serde_json::from_value(
+            self.request("GET", &path, None).await?,
+        )?)
+    }
+
+    async fn subscribe_path(&self, path: String, mode: StreamMode) -> Result<AttachStream> {
         let (host, token, uri) = match &self.addr {
             ControlAddr::Unix(_) => (
                 "localhost".to_string(),
@@ -1760,9 +2138,6 @@ impl ControlClient {
         let connect = self.limits.connect_timeout;
         let (frame_tx, frame_rx) = tokio_mpsc::channel::<EventFrame>(256);
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<AttachControl>(1);
-        let mode = StreamMode::Events {
-            filter: filter.clone(),
-        };
         let liveness = match &self.addr {
             ControlAddr::Unix(_) => None,
             _ => Some(REMOTE_LIVENESS),
@@ -1819,9 +2194,12 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -1892,8 +2270,10 @@ impl ControlClient {
         observer: bool,
         include_history: bool,
     ) -> Result<AttachStream> {
+        // A reconnect (no history) must not resize the shared PTY.
+        let keep = if include_history { "" } else { "&resize=keep" };
         let path = format!(
-            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}",
+            "{}?client_id={}&rows={rows}&cols={cols}&observer={observer}&history={include_history}{keep}",
             session_path(session, "/attach")?,
             percent_encode(client_id),
         );
@@ -1998,9 +2378,12 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh { endpoint, .. } => {
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let stream = iroh_control_stream(endpoint).await?;
+                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
+                    drop(snapshot_tx);
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2236,6 +2619,59 @@ impl ByteBudget {
     }
 }
 
+/// The HTTP status a [`ControlErrorCode`] is served with, so an attach refusal
+/// received as a socket text frame (which carries no status) classifies the
+/// same as the same refusal from an HTTP route.
+fn status_for_code(code: ControlErrorCode) -> u16 {
+    match code {
+        ControlErrorCode::NotFound => 404,
+        ControlErrorCode::NoScope => 403,
+        ControlErrorCode::ForbiddenTopic => 403,
+        ControlErrorCode::Conflict => 409,
+        ControlErrorCode::InProgress | ControlErrorCode::AlreadyApplied => 409,
+        ControlErrorCode::Gone => 410,
+        ControlErrorCode::RateLimited => 429,
+        ControlErrorCode::Unimplemented
+        | ControlErrorCode::ActionLocal
+        | ControlErrorCode::ActionHostOnly
+        | ControlErrorCode::ActionCatalogMissing => 501,
+        ControlErrorCode::Internal => 500,
+        ControlErrorCode::Unknown => 500,
+        ControlErrorCode::Unauthorized | ControlErrorCode::PendingApproval => 401,
+        ControlErrorCode::BadRequest => 400,
+        ControlErrorCode::FailedPrecondition => 412,
+        ControlErrorCode::ResourceExhausted => 413,
+        ControlErrorCode::Unavailable => 503,
+        ControlErrorCode::OutcomeUnknown => 503,
+    }
+}
+
+/// The error for the server's attach-failure envelope (a JSON text frame sent
+/// instead of the greeting). A current server sends `{"error","code"}` and the
+/// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
+/// produces, so the in-process and socket transports agree. An older server
+/// sends `{"error"}` alone; that stays an untyped error.
+fn attach_refusal(text: &str) -> anyhow::Error {
+    // best-effort: malformed refusal envelopes stay readable as raw text.
+    let body = serde_json::from_str::<Value>(text).ok();
+    let message = body
+        .as_ref()
+        .and_then(|v| v.get("error").and_then(Value::as_str))
+        .map_or_else(|| text.to_string(), str::to_string);
+    let code = body
+        .as_ref()
+        .and_then(|v| v.get("code"))
+        .and_then(|c| serde_json::from_value::<ControlErrorCode>(c.clone()).ok());
+    match code {
+        Some(code) => anyhow::Error::new(ControlRequestError::with_code(
+            status_for_code(code),
+            message,
+            Some(code),
+        )),
+        None => anyhow!("attach refused: {message}"),
+    }
+}
+
 /// Read the daemon's greeting, enforce protocol compatibility, forward the
 /// initial frame(s), then hand the socket to the long-lived pump.
 ///
@@ -2271,27 +2707,25 @@ where
                          quit stale daemons"
                     )))
                 })?;
-                let EventFrame::Hello(hello) = frame else {
-                    return Err(anyhow::Error::new(BootstrapError::Protocol(
-                        "expected Hello as the first control frame from the pane daemon".into(),
-                    )));
-                };
-                break hello;
+                match frame {
+                    EventFrame::Unknown { .. } => continue,
+                    EventFrame::Hello(hello) => break hello,
+                    _ => {
+                        return Err(anyhow::Error::new(BootstrapError::Protocol(
+                            "expected Hello as the first control frame from the pane daemon".into(),
+                        )));
+                    }
+                }
             }
             // The server's attach-failure envelope (a JSON text frame).
-            Some(Ok(Message::Text(text))) => {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or_else(|| text.to_string());
-                return Err(anyhow!("attach refused: {msg}"));
-            }
+            Some(Ok(Message::Text(text))) => return Err(attach_refusal(&text)),
             Some(Ok(_)) => continue, // ping/pong
             Some(Err(e)) => return Err(anyhow!("attach websocket error: {e}")),
             None => return Err(anyhow!("attach stream closed before the daemon's greeting")),
         }
     };
-    if hello.proto != PROTO_VERSION {
+    let (proto_min, proto_max) = hello.version_range();
+    if !(proto_min..=proto_max).contains(&PROTO_VERSION) {
         return Err(anyhow::Error::new(BootstrapError::VersionSkew {
             server: hello.server,
             daemon_proto: hello.proto,
@@ -2351,6 +2785,7 @@ where
                     let charge = bytes.len();
                     match EventDecoder::decode_message(&bytes) {
                         Ok(frame) => {
+                            if matches!(&frame, EventFrame::Unknown { .. }) { continue; }
                             if let Err(end) = guard.admit(&frame) { return end; }
                             match send_frame_while_servicing_control(
                                 frames,
@@ -2474,6 +2909,7 @@ where
                 .await
                 .is_ok()
         }
+        Some(AttachControl::Command(text)) => ws.send(Message::Text(text.into())).await.is_ok(),
         Some(AttachControl::Close) | None => {
             let _ = ws.send(Message::Close(None)).await; // best-effort: peer may be gone
             false
@@ -2631,60 +3067,160 @@ async fn send_origin_request(
     Ok((status, value))
 }
 
+/// Who one raw request is addressed to: the `Host` it names and the bearer
+/// token it carries.
+struct RequestPeer<'a> {
+    host: &'a str,
+    token: Option<&'a str>,
+}
+
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
 #[cfg(feature = "iroh")]
-async fn iroh_control_stream(addr: &iroh::EndpointAddr) -> Result<tokio::io::DuplexStream> {
-    use iroh::TransportAddr;
-    use iroh::endpoint::RelayMode;
+async fn iroh_control_stream(
+    addr: &iroh::EndpointAddr,
+    policy: &RelayPolicy,
+) -> Result<(
+    tokio::io::DuplexStream,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<Option<ControlPath>>,
+)> {
     use iroh::endpoint::presets::Minimal;
 
-    let mut direct = 0usize;
+    let mut dialable = 0usize;
     for address in &addr.addrs {
         match address {
             TransportAddr::Ip(socket) if !socket.ip().is_unspecified() && socket.port() != 0 => {
-                direct += 1
+                dialable += 1
             }
             TransportAddr::Ip(_) => {
                 anyhow::bail!("Iroh direct address must have a concrete IP and port")
             }
-            TransportAddr::Relay(_) => anyhow::bail!("Iroh direct control refuses relay addresses"),
+            TransportAddr::Relay(url) => match policy {
+                RelayPolicy::Disabled => {
+                    anyhow::bail!("Iroh direct control refuses relay addresses")
+                }
+                RelayPolicy::Custom(urls) => {
+                    anyhow::ensure!(
+                        urls.contains(url),
+                        "Iroh control relay {} is not in the custom relay policy ({})",
+                        super::iroh::describe_relay_urls([url]),
+                        policy.describe_relays()
+                    );
+                    dialable += 1;
+                }
+                RelayPolicy::N0 => dialable += 1,
+            },
             TransportAddr::Custom(_) => {
                 anyhow::bail!("Iroh direct control refuses custom addresses")
             }
             _ => anyhow::bail!("Iroh direct control refuses unknown address transports"),
         }
     }
-    anyhow::ensure!(
-        direct > 0,
-        "Iroh direct control needs an explicit IP socket address"
-    );
+    if *policy == RelayPolicy::Disabled {
+        anyhow::ensure!(
+            dialable > 0,
+            "Iroh direct control needs an explicit IP socket address"
+        );
+    } else {
+        anyhow::ensure!(
+            dialable > 0,
+            "Iroh control address needs a direct IP socket address or a relay URL"
+        );
+    }
 
-    let endpoint = iroh::Endpoint::builder(Minimal)
-        .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-        .relay_mode(RelayMode::Disabled)
-        .clear_address_lookup()
-        .bind()
-        .await
-        .context("bind direct Iroh control endpoint")?;
+    // Iroh probes every relay in its configured map, even when the peer
+    // address has no relay entry. Keep the client map scoped to this address.
+    for url in addr.relay_urls() {
+        anyhow::ensure!(
+            !relay_url_has_credentials(url),
+            "Iroh control relay URLs must not contain credentials"
+        );
+    }
+    if let RelayPolicy::Custom(urls) = policy {
+        for url in urls {
+            anyhow::ensure!(
+                !relay_url_has_credentials(url),
+                "Iroh control relay URLs must not contain credentials"
+            );
+        }
+    }
+    let relay_mode = client_relay_mode(policy, addr)?;
+
+    let endpoint = super::iroh::relay_tls(
+        iroh::Endpoint::builder(Minimal)
+            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
+            .relay_mode(relay_mode),
+        policy,
+    )
+    .clear_address_lookup()
+    .bind()
+    .await
+    .context("bind Iroh control client endpoint")?;
     let connection = endpoint
         .connect(addr.clone(), IROH_CONTROL_ALPN)
         .await
-        .context("connect to direct Iroh control endpoint")?;
+        .context("connect to Iroh control endpoint")?;
     let (mut send, mut recv) = connection
         .open_bi()
         .await
-        .context("open direct Iroh control stream")?;
+        .context("open Iroh control stream")?;
     let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
+    let (path_tx, path_rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
         tokio::select! {
             _ = tokio::io::copy(&mut client_read, &mut send) => {}
             _ = tokio::io::copy(&mut recv, &mut client_write) => {}
         }
+        if snapshot_rx.await.is_ok() {
+            let paths = connection.paths();
+            let path = selected_control_path(
+                paths
+                    .iter()
+                    .map(|path| (path.is_selected(), path.remote_addr())),
+            );
+            let _ = path_tx.send(path);
+        }
         connection.close(0u32.into(), b"request complete");
         endpoint.close().await;
     });
-    Ok(client_io)
+    Ok((client_io, snapshot_tx, path_rx))
+}
+
+#[cfg(feature = "iroh")]
+fn selected_control_path<'a>(
+    paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
+) -> Option<ControlPath> {
+    let (_, address) = paths.find(|(selected, _)| *selected)?;
+    match address {
+        iroh::TransportAddr::Ip(addr) => Some(ControlPath::Direct(*addr)),
+        iroh::TransportAddr::Relay(url) => Some(ControlPath::Relay(url.to_string())),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn relay_url_has_credentials(url: &iroh::RelayUrl) -> bool {
+    !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+}
+
+#[cfg(feature = "iroh")]
+fn client_relay_mode(
+    policy: &RelayPolicy,
+    addr: &iroh::EndpointAddr,
+) -> Result<iroh::endpoint::RelayMode> {
+    use iroh::endpoint::RelayMode;
+
+    if *policy == RelayPolicy::Disabled {
+        return super::iroh::relay_mode(policy);
+    }
+    let relays = addr.relay_urls().cloned().collect::<iroh::RelayMap>();
+    if relays.is_empty() {
+        Ok(RelayMode::Disabled)
+    } else {
+        Ok(RelayMode::Custom(relays))
+    }
 }
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
@@ -2692,7 +3228,7 @@ async fn send_request<S>(
     stream: S,
     method: &str,
     path: &str,
-    token: Option<&str>,
+    peer: RequestPeer<'_>,
     body: Option<Value>,
     handshake_timeout: Duration,
     max_body: usize,
@@ -2720,8 +3256,8 @@ where
     let mut req = hyper::Request::builder()
         .method(method)
         .uri(path)
-        .header(hyper::header::HOST, "thegn-daemon");
-    if let Some(t) = token {
+        .header(hyper::header::HOST, peer.host);
+    if let Some(t) = peer.token {
         req = req.header(hyper::header::AUTHORIZATION, format!("Bearer {t}"));
     }
     let req = match body {
@@ -2753,9 +3289,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use thegn_core::control_wire::MAX_WIRE_PAYLOAD;
+    use thegn_core::control_wire::{LayoutDelta, MAX_WIRE_PAYLOAD};
     use thegn_core::db::Db;
     use thegn_core::store::DaemonRow;
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn selected_control_path_ignores_open_unselected_paths() {
+        let paths = [
+            (
+                false,
+                iroh::TransportAddr::Ip("192.0.2.10:4000".parse().unwrap()),
+            ),
+            (
+                true,
+                iroh::TransportAddr::Ip("192.0.2.20:5000".parse().unwrap()),
+            ),
+        ];
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(selected, addr)| (*selected, addr))),
+            Some(ControlPath::Direct("192.0.2.20:5000".parse().unwrap()))
+        );
+        assert_eq!(
+            selected_control_path(paths.iter().map(|(_, addr)| (false, addr))),
+            None
+        );
+    }
 
     #[test]
     fn issue_list_path_preserves_linear_team_and_label_filters() {
@@ -2772,6 +3331,39 @@ mod tests {
         assert!(path.contains("label=Dogfood%2Cneeds%20review"), "{path}");
     }
 
+    /// The attach-failure envelope keeps its stable code across the socket, and
+    /// an older server's code-less envelope stays untyped.
+    #[test]
+    fn attach_refusal_envelope_is_typed_when_it_carries_a_code() {
+        let typed = attach_refusal(r#"{"error":"not found: session nope","code":"not_found"}"#);
+        let refusal = typed
+            .downcast_ref::<ControlRequestError>()
+            .expect("a coded envelope is a typed refusal");
+        assert_eq!(refusal.code(), Some(ControlErrorCode::NotFound));
+        assert_eq!(refusal.status(), 404);
+        assert_eq!(
+            refusal.to_string(),
+            "not found: session nope (http 404)",
+            "the message is the server's, unprefixed"
+        );
+        for code in ControlErrorCode::ALL {
+            let body = serde_json::json!({ "error": "x", "code": code }).to_string();
+            let err = attach_refusal(&body);
+            assert_eq!(
+                err.downcast_ref::<ControlRequestError>().unwrap().code(),
+                Some(*code)
+            );
+        }
+        let future = attach_refusal(r#"{"error":"future refusal","code":"future_code"}"#);
+        let future = future.downcast_ref::<ControlRequestError>().unwrap();
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
+        assert_eq!(future.status(), 500);
+        let old = attach_refusal(r#"{"error":"no such session"}"#);
+        assert!(old.downcast_ref::<ControlRequestError>().is_none());
+        assert_eq!(old.to_string(), "attach refused: no such session");
+        assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
     #[tokio::test]
     async fn start_attach_publishes_hello_before_buffered_snapshot() {
         use tokio_tungstenite::tungstenite::Message;
@@ -2783,7 +3375,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let snapshot = EventFrame::PaneSnapshot {
@@ -2837,7 +3432,10 @@ mod tests {
         let (frames, mut receiver) = tokio_mpsc::channel(1);
         let hello = Hello {
             proto: PROTO_VERSION,
+            proto_min: PROTO_VERSION,
+            proto_max: PROTO_VERSION,
             server: "test daemon".into(),
+            features: Vec::new(),
             scopes: vec![],
         };
         let publisher_tx = frames.clone();
@@ -3073,7 +3671,10 @@ mod tests {
         assert!(matches!(
             attach.admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "d".into(),
+                features: Vec::new(),
                 scopes: vec![]
             })),
             Err(StreamEnd::Protocol(_))
@@ -3140,6 +3741,73 @@ mod tests {
     }
 
     #[test]
+    fn layout_stream_accepts_only_its_session_model_vocabulary() {
+        let mut stream = StreamGuard::new(StreamMode::Layout {
+            session: "s1".into(),
+        });
+        let model = EventFrame::SessionModel(SessionModel {
+            session_id: "s1".into(),
+            revision: 1,
+            model: serde_json::json!({"groups": []}),
+        });
+        assert!(stream.admit(&model).is_ok());
+        assert!(matches!(
+            stream.admit(&EventFrame::FocusChanged(
+                thegn_core::control_wire::FocusChanged {
+                    session_id: "s2".into(),
+                    pane: Some(3),
+                }
+            )),
+            Err(StreamEnd::IdentityMismatch { .. })
+        ));
+        assert!(matches!(
+            stream.admit(&EventFrame::Sessions),
+            Err(StreamEnd::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn layout_stream_requires_a_snapshot_and_contiguous_delta_revisions() {
+        let delta = EventFrame::LayoutDelta(LayoutDelta {
+            session_id: "s1".into(),
+            base_revision: 3,
+            revision: 4,
+            operations: vec![],
+        });
+        let mut stream = StreamGuard::new(StreamMode::Layout {
+            session: "s1".into(),
+        });
+        assert!(matches!(
+            stream.admit(&delta),
+            Err(StreamEnd::Protocol(message)) if message == "layout delta before model snapshot"
+        ));
+        stream
+            .admit(&EventFrame::SessionModel(SessionModel {
+                session_id: "s1".into(),
+                revision: 2,
+                model: serde_json::json!({}),
+            }))
+            .unwrap();
+        assert!(matches!(
+            stream.admit(&delta),
+            Err(StreamEnd::RevisionGap {
+                expected: 2,
+                got: 3
+            })
+        ));
+        assert!(matches!(
+            stream.admit(&EventFrame::LayoutDelta(LayoutDelta {
+                session_id: "s1".into(),
+                base_revision: 2,
+                revision: 2,
+                operations: vec![],
+            })),
+            Err(StreamEnd::Protocol(message))
+                if message == "layout delta revision must advance its base"
+        ));
+    }
+
+    #[test]
     fn events_stream_rejects_a_hello_after_bootstrap_without_reconnecting() {
         let mut events = StreamGuard::new(StreamMode::Events {
             filter: FeedFilter::default(),
@@ -3147,7 +3815,10 @@ mod tests {
         let end = events
             .admit(&EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "test daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             }))
             .unwrap_err();
@@ -3212,7 +3883,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::Lease {
@@ -3301,7 +3975,10 @@ mod tests {
             for frame in [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 largest,
@@ -3357,7 +4034,10 @@ mod tests {
             ws.send(Message::Binary(
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 })
                 .encode()
@@ -3435,7 +4115,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(Hello {
                 proto: PROTO_VERSION,
+                proto_min: PROTO_VERSION,
+                proto_max: PROTO_VERSION,
                 server: "daemon".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             ws.send(Message::Binary(hello.encode().into()))
@@ -3487,7 +4170,10 @@ mod tests {
             let frames = [
                 EventFrame::Hello(Hello {
                     proto: PROTO_VERSION,
+                    proto_min: PROTO_VERSION,
+                    proto_max: PROTO_VERSION,
                     server: "daemon".into(),
+                    features: Vec::new(),
                     scopes: vec![],
                 }),
                 EventFrame::PaneSnapshot {
@@ -3653,6 +4339,8 @@ mod tests {
                     body: String::new(),
                     urgency: None,
                     source: None,
+                    kind: None,
+                    worktree: None,
                     automation_origin: None,
                 })
                 .await
@@ -4539,11 +5227,24 @@ mod tests {
         );
         assert_eq!(current.code(), Some(ControlErrorCode::NotFound));
 
+        let internal = request_error(
+            500,
+            &serde_json::json!({
+                "error": "internal failure",
+                "code": "internal",
+                "request_id": "abc-123"
+            }),
+        );
+        assert_eq!(internal.request_id(), Some("abc-123"));
+        assert!(internal.to_string().contains("request id: abc-123"));
+
         let future = request_error(
             500,
             &serde_json::json!({ "error": "failure", "code": "future_code" }),
         );
-        assert_eq!(future.code(), None);
+        // A code a newer server added is "supplied but not understood", which
+        // is different from no code at all.
+        assert_eq!(future.code(), Some(ControlErrorCode::Unknown));
     }
 
     #[test]
@@ -4779,6 +5480,78 @@ mod tests {
         assert!(discover(&db, "/scope/a", now).is_none());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn phone_code_over_unix_is_401_and_ordinary_code_still_redeems() {
+        use crate::control::tests::rig;
+        use crate::ipc::IpcListener;
+        use thegn_core::control::{ScopeSet, TokenKind};
+        use thegn_core::store::ControlStore;
+
+        let r = rig(false);
+        let phone_code = super::super::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let mut phone_row = phone_code.row.clone();
+        phone_row.device_kind = Some("phone".into());
+        phone_row.device_policy =
+            Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+        let ordinary_code = super::super::auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        {
+            let db = r.db.lock().unwrap();
+            db.put_pairing(&phone_row).unwrap();
+            db.put_pairing(&ordinary_code.row).unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let unix_listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let listener = IpcListener::Unix(unix_listener);
+        let app = super::super::http::router(r.state.clone())
+            .into_make_service_with_connect_info::<crate::ipc::IpcConnectInfo>();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ControlClient::new(ControlAddr::Unix(socket));
+
+        let error = client
+            .pair(&phone_code.token, "phone")
+            .await
+            .expect_err("Unix cannot redeem a phone code");
+        assert_eq!(
+            error
+                .downcast_ref::<ControlRequestError>()
+                .map(ControlRequestError::status),
+            Some(401)
+        );
+        assert_eq!(
+            r.db.lock()
+                .unwrap()
+                .pairing_by_id(&phone_code.row.pairing_id)
+                .unwrap()
+                .unwrap()
+                .redeemed_at,
+            None
+        );
+
+        let ordinary_reply = client
+            .pair(&ordinary_code.token, "desktop")
+            .await
+            .expect("Unix ordinary code redeems");
+        assert_eq!(ordinary_reply["approved"], true);
+        server.abort();
+    }
+
     #[test]
     #[cfg(unix)]
     fn discover_ignores_a_symlinked_registry_endpoint() {
@@ -4897,7 +5670,10 @@ mod tests {
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             let hello = EventFrame::Hello(thegn_core::control_wire::Hello {
                 proto: PROTO_VERSION + 1,
+                proto_min: PROTO_VERSION + 1,
+                proto_max: PROTO_VERSION + 1,
                 server: "oldhost thegn 0.0".into(),
+                features: Vec::new(),
                 scopes: vec![],
             });
             let _ = ws.send(Message::Binary(hello.encode().into())).await; // best-effort: test fixture; client may be gone
@@ -5067,7 +5843,7 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(
             task.await.unwrap(),
-            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false HTTP/1.1"
+            "GET /v1/sessions/session%2Fname%3Fx/attach?client_id=client%2B%26observer%3Dtrue&rows=31&cols=97&observer=true&history=false&resize=keep HTTP/1.1"
         );
     }
 
@@ -5373,6 +6149,7 @@ mod tests {
 
         let client = ControlClient::new(ControlAddr::Iroh {
             endpoint: address,
+            relay: RelayPolicy::Disabled,
             token: "t".into(),
         })
         .with_limits(tiny_limits());
@@ -5428,6 +6205,8 @@ mod tests {
                         body: String::new(),
                         urgency: None,
                         source: None,
+                        kind: None,
+                        worktree: None,
                         automation_origin: None,
                     })
                     .await

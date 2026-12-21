@@ -10,6 +10,7 @@
 
 use crate::config::SandboxProfile;
 use crate::sandbox::{Backend, BackendFamily, Mount, SandboxSpec};
+use sha2::Digest as _;
 use std::path::{Path, PathBuf};
 
 /// Mounts that bring the host toolchain into an OCI container so the user's
@@ -217,7 +218,7 @@ pub fn auto_cache_mounts() -> Vec<Mount> {
 /// `/tmp` is intentionally absent — it is already writable on every backend
 /// (bwrap `--tmpfs /tmp`, OCI `--tmpfs /tmp`, systemd `PrivateTmp=yes`). Users
 /// extend this via `[sandbox] mounts` (e.g. `~/.gnupg`, a custom history file);
-/// the resolve-time covered-check ([`keep_cfg_mount`]) lets a read-write
+/// the resolve-time covered-check (`keep_cfg_mount`) lets a read-write
 /// directory *or* existing file overmount the read-only `$HOME`.
 ///
 /// `~/.keychain` (shell scripts host login shells later *source*) and
@@ -401,18 +402,10 @@ pub fn xdg_carveout_report_at(
         let protected_state = state_home.join("thegn");
         for (root, leaves) in [
             (state_root.as_ref(), &["bash", "zsh"][..]),
-            (data_root.as_ref(), &["fish", "zoxide", "atuin"][..]),
+            (data_root.as_ref(), &["fish", "zoxide"][..]),
         ] {
             if let Some((root, namespace_root)) = root {
                 for leaf in leaves {
-                    if *leaf == "atuin"
-                        && matches!(
-                            profile,
-                            SandboxProfile::Sealed | SandboxProfile::SealedTunnel
-                        )
-                    {
-                        continue;
-                    }
                     let destination = namespace_root.join(leaf);
                     let source_path = root.join(leaf);
                     let Ok(source) = source_path.canonicalize() else {
@@ -471,6 +464,23 @@ pub fn xdg_carveout_report_at(
                 }
             }
         }
+        if !matches!(
+            profile,
+            SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+        ) && let Some(atuin) = atuin_data_dir(home, env)
+            && let Some(mount) = approved_atuin_mount(&atuin, home, false, &mut omissions)
+        {
+            mounts.push(mount);
+        }
+        if !matches!(
+            profile,
+            SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+        ) && let Some(database_dir) = atuin_database_dir(home, env)
+            && let Some(mount) = approved_atuin_mount(&database_dir, home, false, &mut omissions)
+            && !mounts.iter().any(|existing| existing.dest == mount.dest)
+        {
+            mounts.push(mount);
+        }
     }
     // Coding-agent config dirs (Claude Code's `CLAUDE_CONFIG_DIR` / `~/.claude`,
     // Codex's `CODEX_HOME` / `~/.codex`): the agent CLI writes runtime state
@@ -513,6 +523,273 @@ pub fn xdg_carveout_report_at(
         }
     }
     (mounts, omissions)
+}
+
+/// Resolve Atuin's writable data directory. Atuin 18.26 uses
+/// `$ATUIN_HOME/data`, falling back to the legacy XDG location when the new
+/// default is absent. The optional `ATUIN_DATA_DIR` is honored for wrappers
+/// that explicitly relocate the data directory.
+pub(crate) fn atuin_data_dir(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    // A relative override is ignored, like a relative ATUIN_HOME below: it
+    // would resolve against whatever directory the launch happens to use.
+    if let Some(path) = env("ATUIN_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(path);
+    }
+    if let Some(path) = atuin_config_data_dir(home, env) {
+        return Some(path);
+    }
+    if let Some(raw) = env("ATUIN_HOME") {
+        let root = PathBuf::from(raw);
+        if root.is_absolute() {
+            return Some(root.join("data"));
+        }
+    }
+    let modern = home.join(".atuin/data");
+    if modern.exists() {
+        return Some(modern);
+    }
+    if let Some(root) = env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Some(root.join("atuin"));
+    }
+    let legacy = home.join(".local/share/atuin");
+    Some(if legacy.exists() { legacy } else { modern })
+}
+
+pub(crate) fn atuin_config_path(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(raw) = env("ATUIN_CONFIG_DIR") {
+        let dir = PathBuf::from(raw);
+        let dir = if dir.is_absolute() {
+            dir
+        } else {
+            std::env::current_dir().ok()?.join(dir)
+        };
+        return Some(dir.join("config.toml"));
+    }
+    if let Some(raw) = env("ATUIN_HOME") {
+        let dir = PathBuf::from(raw);
+        if dir.is_absolute() {
+            return Some(dir.join("config.toml"));
+        }
+    }
+    let modern = home.join(".atuin/config.toml");
+    if modern.exists() {
+        return Some(modern);
+    }
+    let xdg = env("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let legacy = xdg.join("atuin/config.toml");
+    Some(if legacy.exists() { legacy } else { modern })
+}
+
+fn atuin_config_data_dir(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let config = atuin_config_path(home, env)?;
+    let contents = std::fs::read_to_string(&config).ok()?;
+    let value = toml::from_str::<toml::Value>(&contents).ok()?;
+    let raw = value.get("data_dir").and_then(toml::Value::as_str)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw == "~" {
+        return Some(home.to_path_buf());
+    }
+    if let Some(rel) = raw.strip_prefix("~/") {
+        return Some(home.join(rel));
+    }
+    let expanded = if let Some(var) = raw.strip_prefix('$') {
+        let (name, suffix) = if let Some(braced) = var.strip_prefix('{') {
+            let end = braced.find('}')?;
+            (&braced[..end], &braced[end + 1..])
+        } else {
+            let end = var.find('/').unwrap_or(var.len());
+            (&var[..end], &var[end..])
+        };
+        env(name)
+            .and_then(|value| value.into_string().ok())
+            .map(|value| PathBuf::from(value).join(suffix.trim_start_matches('/')))
+    } else {
+        None
+    };
+    let path = expanded.unwrap_or_else(|| PathBuf::from(raw));
+    Some(if path.is_absolute() {
+        path
+    } else {
+        config.parent()?.join(path)
+    })
+}
+
+pub(crate) fn atuin_database_dir(
+    home: &Path,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let raw = if let Some(raw) = env("ATUIN_DB_PATH") {
+        raw.into_string().ok()?
+    } else {
+        let config_path = atuin_config_path(home, env)?;
+        let contents = std::fs::read_to_string(&config_path).ok()?;
+        let config = toml::from_str::<toml::Value>(&contents).ok()?;
+        config.get("db_path")?.as_str()?.to_owned()
+    };
+    let path = PathBuf::from(raw);
+    let path = if path == Path::new("~") {
+        home.to_path_buf()
+    } else if let Ok(relative) = path.strip_prefix("~/") {
+        home.join(relative)
+    } else if path.is_absolute() {
+        path
+    } else {
+        atuin_config_path(home, env)?.parent()?.join(path)
+    };
+    Some(path.parent()?.to_path_buf())
+}
+
+fn approved_atuin_mount(
+    path: &Path,
+    home: &Path,
+    create_missing: bool,
+    omissions: &mut Vec<XdgOmissionEntry>,
+) -> Option<Mount> {
+    if std::fs::symlink_metadata(path).is_err() {
+        if path.is_symlink() {
+            omissions.push(XdgOmissionEntry {
+                path: path.to_path_buf(),
+                reason: XdgOmission::UnresolvableLeaf,
+            });
+            return None;
+        }
+        if !create_missing {
+            return None;
+        }
+        let home_canon = home.canonicalize().ok()?;
+        let existing_parent = path
+            .ancestors()
+            .skip(1)
+            .find(|ancestor| ancestor.exists())?;
+        let approved_parent = if path.starts_with(home) {
+            link_free_below_home(existing_parent, home, Some(&home_canon))
+        } else {
+            existing_parent
+                .canonicalize()
+                .is_ok_and(|canonical| canonical == existing_parent)
+        };
+        if !approved_parent {
+            return None;
+        }
+        if let Err(error) = std::fs::create_dir_all(path) {
+            tracing::warn!(target: "thegn::sandbox", path = %path.display(), %error, "could not create Atuin data directory");
+            return None;
+        }
+    }
+    let Ok(source) = path.canonicalize() else {
+        omissions.push(XdgOmissionEntry {
+            path: path.to_path_buf(),
+            reason: XdgOmission::UnresolvableLeaf,
+        });
+        return None;
+    };
+    let Ok(home_canon) = home.canonicalize() else {
+        return None;
+    };
+    let source_inside_home = source.starts_with(&home_canon);
+    let forbidden = [
+        ".config",
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".secrets",
+        ".password-store",
+        ".local/state/thegn",
+        ".local/share/thegn",
+        ".local/share/keyrings",
+        ".claude",
+        ".codex",
+    ]
+    .iter()
+    .map(|relative| home_canon.join(relative))
+    .any(|protected| source.starts_with(&protected) || protected.starts_with(&source));
+    let forbidden = forbidden || source == home_canon;
+    if (!source_inside_home && source.as_path() != path) || forbidden {
+        omissions.push(XdgOmissionEntry {
+            path: path.to_path_buf(),
+            reason: XdgOmission::LeafEscapesRoot,
+        });
+        return None;
+    }
+    if !source.is_dir() {
+        omissions.push(XdgOmissionEntry {
+            path: path.to_path_buf(),
+            reason: XdgOmission::LeafNotDirectory,
+        });
+        return None;
+    }
+    Some(Mount {
+        host: source.to_string_lossy().into_owned(),
+        // Preserve the namespace spelling for aliased homes and data symlinks.
+        dest: path.to_string_lossy().into_owned(),
+        ro: false,
+        cache: false,
+    })
+}
+
+/// Create a private, per-worktree Atuin home for sealed panes. Its config keeps
+/// automatic sync disabled and its data directory is separate from host history.
+pub(crate) fn sealed_atuin_store(home: &Path, worktree: &Path) -> Option<Mount> {
+    sealed_atuin_store_at(&crate::util::xdg_state_home(), home, worktree)
+}
+
+fn sealed_atuin_store_at(state_home: &Path, home: &Path, worktree: &Path) -> Option<Mount> {
+    if !state_home.is_absolute() || !home.is_absolute() || !worktree.is_absolute() {
+        return None;
+    }
+    let worktree_text = worktree.to_string_lossy();
+    let store = state_home
+        .join("thegn/atuin")
+        .join(crate::util::short_hash(worktree_text.as_ref(), 12));
+    let state_parent = state_home.parent()?;
+    let state_name = state_home.file_name()?.to_str()?;
+    let _state_dir = crate::fsperm::ensure_private_dir_beneath(state_parent, Path::new(state_name))
+        .map_err(|error| {
+            tracing::warn!(target: "thegn::sandbox", path = %state_home.display(), %error, "could not prepare Atuin state anchor");
+        })
+        .ok()?;
+    let relative =
+        Path::new("thegn/atuin").join(crate::util::short_hash(worktree_text.as_ref(), 12));
+    let private = match crate::fsperm::ensure_private_dir_beneath(state_home, &relative) {
+        Ok(private) => private,
+        Err(error) => {
+            tracing::warn!(target: "thegn::sandbox", path = %store.display(), %error, "could not prepare private Atuin store");
+            return None;
+        }
+    };
+    if let Err(error) =
+        private.write_owner_only_atomic("config.toml", b"auto_sync = false\nupdate_check = false\n")
+    {
+        tracing::warn!(target: "thegn::sandbox", path = %store.display(), %error, "could not configure private Atuin store");
+        return None;
+    }
+    Some(Mount {
+        host: store.to_string_lossy().into_owned(),
+        dest: home.join(".atuin").to_string_lossy().into_owned(),
+        ro: false,
+        cache: false,
+    })
 }
 
 /// Runtime-state entries of Claude Code's config dir that the agent writes
@@ -778,7 +1055,25 @@ fn default_writable_carveouts_at(
     home: &Path,
     env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Vec<Mount> {
-    let (mounts, _) = xdg_carveout_report_at(profile, home, env);
+    let (mut mounts, mut omissions) = xdg_carveout_report_at(profile, home, env);
+    if !matches!(
+        profile,
+        SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+    ) && let Some(path) = atuin_data_dir(home, env)
+        && let Some(mount) = approved_atuin_mount(&path, home, true, &mut omissions)
+        && !mounts.iter().any(|existing| existing.dest == mount.dest)
+    {
+        mounts.push(mount);
+    }
+    if !matches!(
+        profile,
+        SandboxProfile::Sealed | SandboxProfile::SealedTunnel
+    ) && let Some(path) = atuin_database_dir(home, env)
+        && let Some(mount) = approved_atuin_mount(&path, home, true, &mut omissions)
+        && !mounts.iter().any(|existing| existing.dest == mount.dest)
+    {
+        mounts.push(mount);
+    }
     mounts
 }
 
@@ -901,13 +1196,22 @@ fn xdg_mount_root(
 ///   bwrap can't create it inside the ro parent) → drop.
 pub fn keep_cfg_mount(existing: &[Mount], m: &Mount) -> bool {
     let mpath = std::path::Path::new(&m.host);
+    let m_dest = std::path::Path::new(&m.dest);
+    // An explicit remap of a source already mounted elsewhere is distinct: it
+    // may expose the same host path at a different guest destination. Compare
+    // both paths before selecting the covering host mount by raw string length.
+    if existing
+        .iter()
+        .any(|e| std::path::Path::new(&e.host) == mpath && std::path::Path::new(&e.dest) == m_dest)
+    {
+        return false;
+    }
     let parent = existing
         .iter()
         .filter(|e| mpath.starts_with(&e.host))
         .max_by_key(|e| e.host.len());
     match parent {
         None => true,
-        Some(p) if p.host == m.host => false,
         Some(p) => !m.ro && p.ro && (mpath.is_dir() || mpath.is_file()),
     }
 }
@@ -1122,7 +1426,7 @@ fn systemd_protect_home_covers(home: &Path) -> bool {
 }
 
 /// What a *planned* launch under `profile` on `backend` shows of `$HOME` (doctor,
-/// before any spec exists). Mirrors [`home_view`], which answers for a real spec.
+/// before any spec exists). Mirrors `home_view`, which answers for a real spec.
 pub fn planned_home_view(profile: SandboxProfile, backend: Backend) -> HomeView {
     let family = backend.profile().family;
     if profile.hides_home() && backend_can_hide_home(backend) {
@@ -1227,6 +1531,8 @@ const SEALED_HOME_DENY: &[&str] = &[
     ".config/google-chrome",
     ".config/chromium",
     ".mozilla",
+    ".atuin",
+    ".config/atuin",
     ".local/share/keyrings",
     ".local/share/atuin",
     ".local/state/thegn",
@@ -1331,12 +1637,51 @@ fn deny_homes(home: &Path) -> Vec<PathBuf> {
 /// Every deny entry (absolute) for the given home spellings, including thegn's
 /// own state dir wherever `XDG_STATE_HOME` puts it.
 fn deny_entries(homes: &[PathBuf]) -> Vec<PathBuf> {
-    homes
+    let mut entries = homes
         .iter()
         .flat_map(|h| SEALED_HOME_DENY.iter().map(move |d| h.join(d)))
         .chain(SEALED_ABS_DENY.iter().map(PathBuf::from))
-        .chain(std::iter::once(crate::util::xdg_state_home().join("thegn")))
-        .collect()
+        .chain(std::iter::once(absolute_state_home().join("thegn")))
+        .collect::<Vec<_>>();
+    if let Some(home) = homes.first() {
+        let env = |key: &str| std::env::var_os(key);
+        if let Some(data) = atuin_data_dir(home, &env) {
+            for name in ["key", "session", "meta.db", "records.db"] {
+                entries.push(data.join(name));
+            }
+        }
+        for variable in ["ATUIN_KEY_PATH", "ATUIN_DB_PATH"] {
+            if let Some(path) = env(variable).map(PathBuf::from) {
+                entries.push(path);
+            }
+        }
+        if let Some(meta) = env("ATUIN_META__DB_PATH").map(PathBuf::from) {
+            entries.push(meta);
+        }
+        if let Some(config_path) = atuin_config_path(home, &env)
+            && let Ok(contents) = std::fs::read_to_string(config_path)
+            && let Ok(config) = toml::from_str::<toml::Value>(&contents)
+        {
+            for raw in [
+                config.get("key_path").and_then(toml::Value::as_str),
+                config
+                    .get("meta")
+                    .and_then(|meta| meta.get("db_path"))
+                    .and_then(toml::Value::as_str),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let path = PathBuf::from(raw);
+                entries.push(if path.is_absolute() {
+                    path
+                } else {
+                    home.join(path)
+                });
+            }
+        }
+    }
+    entries
 }
 
 /// The one named exception to the deny list: the MANAGED per-account credential
@@ -1352,6 +1697,8 @@ fn managed_account_exempt(target: &Path) -> bool {
     roots.iter().any(|r| target != r && target.starts_with(r))
 }
 
+/// The private local-only Atuin store exposed to sealed panes. The per-worktree
+/// leaf is owner-only and contains no host history, credentials, or sync config.
 /// `target` is, or is under, a deny entry.
 fn deny_inside(target: &Path, entries: &[PathBuf]) -> bool {
     !managed_account_exempt(target) && entries.iter().any(|d| target.starts_with(d))
@@ -1509,7 +1856,10 @@ fn normalize_path_lexically(path: &Path) -> PathBuf {
 fn spellings(p: &str) -> [PathBuf; 2] {
     let raw = PathBuf::from(p);
     let resolved = resolve_lenient(&raw);
-    [normalize_path_lexically(&raw), normalize_path_lexically(&resolved)]
+    [
+        normalize_path_lexically(&raw),
+        normalize_path_lexically(&resolved),
+    ]
 }
 
 /// Whether a path reaches any protected host path, either by residing inside
@@ -1526,9 +1876,9 @@ pub(crate) fn path_reaches_protected(path: &Path, protected: &[PathBuf]) -> bool
                 normalize_path_lexically(entry),
                 normalize_path_lexically(&entry_canonical),
             ];
-            entry_spellings.iter().any(|candidate| {
-                spelling.starts_with(candidate) || candidate.starts_with(spelling)
-            })
+            entry_spellings
+                .iter()
+                .any(|candidate| spelling.starts_with(candidate) || candidate.starts_with(spelling))
         })
     })
 }
@@ -1556,8 +1906,43 @@ pub fn sealed_mount_inside_deny(m: &Mount, home: &Path) -> bool {
 /// A mount whose HOST path is, or is an ancestor of, a deny entry — the whole
 /// tree (secrets included) would be exposed. The gate refuses these launches.
 pub fn sealed_mount_covers_deny(m: &Mount, home: &Path) -> bool {
+    sealed_mount_covers_deny_for(m, home, None)
+}
+
+pub(crate) fn sealed_mount_covers_deny_for(
+    m: &Mount,
+    home: &Path,
+    worktree: Option<&Path>,
+) -> bool {
+    if worktree.is_some_and(|worktree| verified_private_atuin_mount(m, home, worktree)) {
+        return false;
+    }
     let e = deny_entries(&deny_homes(home));
     spellings(&m.host).iter().any(|s| deny_covers(s, &e))
+}
+
+fn verified_private_atuin_mount(m: &Mount, home: &Path, worktree: &Path) -> bool {
+    verified_private_atuin_mount_at(&crate::util::xdg_state_home(), m, home, worktree)
+}
+
+fn verified_private_atuin_mount_at(
+    state_home: &Path,
+    m: &Mount,
+    home: &Path,
+    worktree: &Path,
+) -> bool {
+    let expected = state_home.join("thegn/atuin").join(crate::util::short_hash(
+        worktree.to_string_lossy().as_ref(),
+        12,
+    ));
+    let source = Path::new(&m.host);
+    !m.ro
+        && !m.cache
+        && source == expected
+        && Path::new(&m.dest) == home.join(".atuin")
+        && std::fs::symlink_metadata(source)
+            .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        && source.join("config.toml").is_file()
 }
 
 /// The `[sandbox] mounts` entries a sealed launch drops, as host paths (never
@@ -1575,8 +1960,23 @@ pub fn sealed_dropped_cfg_mounts(cfg_mounts: &[String], home: &Path) -> Vec<Stri
 /// the argv is built, that a mount still resolves outside the deny list, and
 /// that an allowlist-shaped mount (read-only, destined under the sealed `$HOME`)
 /// still resolves into an approved root. Fail-safe (the mount is omitted).
-pub fn sealed_mount_still_ok(m: &Mount, home: &Path) -> bool {
-    if sealed_mount_inside_deny(m, home) {
+pub fn sealed_mount_still_ok(m: &Mount, home: &Path, worktree: &Path) -> bool {
+    sealed_mount_still_ok_for_worktree(m, home, worktree, false)
+}
+
+pub(crate) fn sealed_mount_still_ok_for_worktree(
+    m: &Mount,
+    home: &Path,
+    worktree: &Path,
+    allow_issue_handoff: bool,
+) -> bool {
+    // Pipeline handoffs live below thegn's state root, which is otherwise
+    // denied to sealed agents. Admit only the path-preserving directory whose
+    // hash matches this worktree and whose leaf is a valid Linear issue key.
+    if allow_issue_handoff && scoped_issue_handoff_mount(m, home, worktree) {
+        return true;
+    }
+    if !verified_private_atuin_mount(m, home, worktree) && sealed_mount_inside_deny(m, home) {
         return false;
     }
     // Only mounts that ORIGINATE from `sealed_home_allowlist` (read-only, destined
@@ -1592,6 +1992,139 @@ pub fn sealed_mount_still_ok(m: &Mount, home: &Path) -> bool {
         return sealed_target_ok(&resolve_lenient(Path::new(&m.host)), &canon_home);
     }
     true
+}
+
+fn scoped_issue_handoff_mount(mount: &Mount, home: &Path, worktree: &Path) -> bool {
+    if mount.ro || mount.cache || mount.host != mount.dest {
+        return false;
+    }
+    let Ok(worktree) = worktree.canonicalize() else {
+        return false;
+    };
+    #[cfg(unix)]
+    let root_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        worktree.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let root_bytes = worktree.to_string_lossy().into_owned().into_bytes();
+    let hash = crate::util::hex_lower(sha2::Sha256::digest(root_bytes));
+    let state_root = absolute_state_home().join("thegn");
+    let destination = Path::new(&mount.dest);
+    if deny_entries(&deny_homes(home)).iter().any(|denied| {
+        denied != &state_root
+            && (destination.starts_with(denied) || denied.starts_with(destination))
+    }) {
+        return false;
+    }
+    let handoff_root = state_root.join("worktrees").join(hash).join("pipeline");
+    let Ok(relative) = destination.strip_prefix(&handoff_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let Some(issue) = components.next().and_then(|part| part.as_os_str().to_str()) else {
+        return false;
+    };
+    if components.next().is_some() || !valid_linear_issue(issue) {
+        return false;
+    }
+    let expected = handoff_root.join(issue);
+    if destination != expected.as_path() || Path::new(&mount.host) != expected.as_path() {
+        return false;
+    }
+    // The bind source was created on the host. Reject symlink aliases in the
+    // worktree hash, state path, or issue leaf, then reject symlink escapes
+    // added below the issue directory.
+    let (Ok(resolved_source), Ok(resolved_expected)) = (
+        Path::new(&mount.host).canonicalize(),
+        expected.canonicalize(),
+    ) else {
+        return false;
+    };
+    if !expected.is_dir()
+        || resolved_source != resolved_expected
+        || handoff_path_contains_symlink(&expected, &state_root)
+        || handoff_tree_contains_symlink(&expected)
+    {
+        return false;
+    }
+    !deny_entries(&deny_homes(home)).iter().any(|denied| {
+        denied != &state_root && (expected.starts_with(denied) || denied.starts_with(&expected))
+    })
+}
+
+fn handoff_path_contains_symlink(path: &Path, state_root: &Path) -> bool {
+    let stop = state_root.parent().unwrap_or(state_root);
+    let mut current = path;
+    loop {
+        let Ok(metadata) = std::fs::symlink_metadata(current) else {
+            return true;
+        };
+        if metadata.file_type().is_symlink() {
+            return true;
+        }
+        if current == stop {
+            return false;
+        }
+        let Some(parent) = current.parent() else {
+            return true;
+        };
+        current = parent;
+    }
+}
+
+fn handoff_tree_contains_symlink(root: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return true;
+        };
+        if file_type.is_symlink()
+            || (file_type.is_dir() && handoff_tree_contains_symlink(&entry.path()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn absolute_state_home() -> PathBuf {
+    let xdg = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty());
+    let configured = if cfg!(windows) {
+        xdg.or_else(|| std::env::var_os("LOCALAPPDATA"))
+    } else {
+        xdg
+    };
+    if let Some(path) = configured
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return path;
+    }
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:/" } else { "/" }));
+    if cfg!(windows) {
+        home.join("AppData/Local")
+    } else {
+        home.join(".local/state")
+    }
+}
+
+fn valid_linear_issue(issue: &str) -> bool {
+    let Some(suffix) = issue.strip_prefix("THE-") else {
+        return false;
+    };
+    suffix
+        .as_bytes()
+        .first()
+        .is_some_and(|first| (b'1'..=b'9').contains(first))
+        && suffix.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 /// Whether `host` is one of the built-in agent config dirs (`~/.claude`,
@@ -2003,6 +2536,9 @@ mod tests {
         let home = base.join("home");
         let state = base.join("state");
         let data = base.join("data");
+        // The Atuin carve-out checks its source against the canonical home,
+        // so the home must exist, as a real one does.
+        std::fs::create_dir_all(&home).unwrap();
         for path in [
             state.join("bash"),
             state.join("zsh"),
@@ -2094,6 +2630,179 @@ mod tests {
                 !mount.dest.ends_with("/bash") && !mount.dest.ends_with("/zoxide")
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atuin_data_dir_prefers_modern_then_falls_back_to_legacy_and_resolves_leaf_links() {
+        use std::os::unix::fs::symlink;
+
+        let td = private_tempdir();
+        let base = td.path().canonicalize().unwrap();
+        let home = base.join("home");
+        let modern = home.join(".atuin/data");
+        let legacy = home.join(".local/share/atuin");
+        let no_env = |_key: &str| None;
+
+        std::fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(atuin_data_dir(&home, &no_env), Some(legacy.clone()));
+
+        std::fs::create_dir_all(&modern).unwrap();
+        assert_eq!(atuin_data_dir(&home, &no_env), Some(modern.clone()));
+
+        let target = home.join("private-atuin-data");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::remove_dir_all(&modern).unwrap();
+        symlink(&target, &modern).unwrap();
+        let mut omissions = Vec::new();
+        let mount = approved_atuin_mount(&modern, &home, false, &mut omissions).unwrap();
+        assert_eq!(mount.host, target.to_string_lossy());
+        assert_eq!(mount.dest, modern.to_string_lossy());
+        assert!(omissions.is_empty());
+
+        let real_home = base.join("real-home");
+        let home_alias = base.join("home-alias");
+        std::fs::create_dir_all(real_home.join(".atuin/data")).unwrap();
+        symlink(&real_home, &home_alias).unwrap();
+        let alias_path = home_alias.join(".atuin/data");
+        let alias_mount =
+            approved_atuin_mount(&alias_path, &home_alias, false, &mut omissions).unwrap();
+        assert_eq!(alias_mount.dest, alias_path.to_string_lossy());
+        assert_eq!(
+            alias_mount.host,
+            real_home.join(".atuin/data").to_string_lossy()
+        );
+
+        let forbidden = real_home.join(".config");
+        std::fs::create_dir_all(&forbidden).unwrap();
+        let forbidden_leaf = home_alias.join("forbidden-data");
+        symlink(&forbidden, &forbidden_leaf).unwrap();
+        assert!(
+            approved_atuin_mount(&forbidden_leaf, &home_alias, false, &mut omissions).is_none()
+        );
+
+        let override_root = home.join("atuin-custom");
+        std::fs::create_dir_all(override_root.join("data")).unwrap();
+        let atuin_home_env =
+            |key: &str| (key == "ATUIN_HOME").then(|| override_root.as_os_str().to_owned());
+        assert_eq!(
+            atuin_data_dir(&home, &atuin_home_env),
+            Some(override_root.join("data"))
+        );
+        let relative_home = |_key: &str| Some("relative".into());
+        assert!(atuin_data_dir(&home, &relative_home).is_some_and(|path| path.is_absolute()));
+        let data_override = override_root.join("custom-data");
+        let data_env =
+            |key: &str| (key == "ATUIN_DATA_DIR").then(|| data_override.as_os_str().to_owned());
+        assert_eq!(atuin_data_dir(&home, &data_env), Some(data_override));
+
+        let configured = home.join("configured-atuin-data");
+        std::fs::write(
+            home.join(".atuin/config.toml"),
+            "data_dir = \"~/configured-atuin-data\"\n",
+        )
+        .unwrap();
+        assert_eq!(atuin_data_dir(&home, &no_env), Some(configured.clone()));
+
+        let legacy_config = home.join("legacy-config/atuin/config.toml");
+        std::fs::create_dir_all(legacy_config.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_config, "data_dir = \"~/lower-priority\"\n").unwrap();
+        std::fs::write(home.join(".atuin/config.toml"), "update_check = false\n").unwrap();
+        let legacy_config_env = |key: &str| {
+            (key == "XDG_CONFIG_HOME").then(|| home.join("legacy-config").into_os_string())
+        };
+        assert_eq!(
+            atuin_data_dir(&home, &legacy_config_env),
+            Some(modern.clone())
+        );
+        std::fs::write(
+            home.join(".atuin/config.toml"),
+            "db_path = \"~/separate-history/history.db\"\n",
+        )
+        .unwrap();
+        let database_dir = home.join("separate-history");
+        std::fs::create_dir_all(&database_dir).unwrap();
+        assert_eq!(
+            atuin_database_dir(&home, &no_env),
+            Some(database_dir.clone())
+        );
+        let database_mounts =
+            default_writable_carveouts_at(SandboxProfile::Hardened, &home, &no_env);
+        assert!(
+            database_mounts
+                .iter()
+                .any(|mount| mount.dest == database_dir.to_string_lossy())
+        );
+
+        let xdg_home = base.join("xdg-home");
+        std::fs::create_dir_all(xdg_home.join(".local/share/atuin")).unwrap();
+        let xdg_data = base.join("xdg-data");
+        let xdg_data_env =
+            |key: &str| (key == "XDG_DATA_HOME").then(|| xdg_data.as_os_str().to_owned());
+        assert_eq!(
+            atuin_data_dir(&xdg_home, &xdg_data_env),
+            Some(xdg_data.join("atuin"))
+        );
+        let xdg_mounts =
+            default_writable_carveouts_at(SandboxProfile::Hardened, &xdg_home, &xdg_data_env);
+        assert!(xdg_data.join("atuin").is_dir());
+        assert!(
+            xdg_mounts
+                .iter()
+                .any(|mount| mount.dest == xdg_data.join("atuin").to_string_lossy())
+        );
+
+        let fresh_home = base.join("fresh-home");
+        std::fs::create_dir_all(&fresh_home).unwrap();
+        let fresh = fresh_home.join(".atuin/data");
+        let mut omissions = Vec::new();
+        let fresh_mount = approved_atuin_mount(&fresh, &fresh_home, true, &mut omissions).unwrap();
+        assert!(Path::new(&fresh_mount.host).is_dir());
+        assert_eq!(fresh_mount.dest, fresh.to_string_lossy());
+        let untouched = home.join("doctor-missing-data");
+        let report_env =
+            |key: &str| (key == "ATUIN_DATA_DIR").then(|| untouched.as_os_str().to_owned());
+        let _ = xdg_carveout_report_at(SandboxProfile::Hardened, &home, &report_env);
+        assert!(
+            !untouched.exists(),
+            "reporting must not create selected data paths"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sealed_atuin_store_is_private_per_worktree_and_local_only() {
+        let td = private_tempdir();
+        let base = td.path().canonicalize().unwrap();
+        let state = base.join("state");
+        let home = base.join("sealed-home");
+        let worktree = base.join("repo/worktree");
+        let mount = sealed_atuin_store_at(&state, &home, &worktree).unwrap();
+        assert!(!mount.ro);
+        assert_eq!(mount.dest, home.join(".atuin").to_string_lossy());
+        assert!(!Path::new(&mount.host).join("data/history.db").exists());
+        assert_eq!(
+            std::fs::read_to_string(Path::new(&mount.host).join("config.toml")).unwrap(),
+            "auto_sync = false\nupdate_check = false\n"
+        );
+        assert!(verified_private_atuin_mount_at(
+            &state, &mount, &home, &worktree
+        ));
+        assert!(!verified_private_atuin_mount_at(
+            &state,
+            &mount,
+            &home,
+            &base.join("repo/other")
+        ));
+        let host_store = Mount {
+            host: home.join(".atuin/data").to_string_lossy().into_owned(),
+            dest: home.join(".atuin/data").to_string_lossy().into_owned(),
+            ro: false,
+            cache: false,
+        };
+        assert!(sealed_denies_mount(&host_store, &home));
+        let other = sealed_atuin_store_at(&state, &home, &base.join("repo/other")).unwrap();
+        assert_ne!(mount.host, other.host);
     }
 
     #[cfg(unix)]
@@ -2695,6 +3404,61 @@ mod tests {
     }
 
     #[test]
+    fn keep_cfg_mount_trailing_slash_is_an_exact_duplicate() {
+        // `[sandbox] mounts = ["~/"]` expands to `$HOME/`; it names the same
+        // directory as the read-only `$HOME` mount and must be dropped like
+        // `"~"`, not kept as a read-write overmount of the whole home.
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let slashed = Mount {
+            host: format!("{home}/"),
+            dest: format!("{home}/"),
+            ro: false,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing, &slashed));
+        // And the reverse spelling: existing mount with the slash.
+        let existing_slashed = [Mount {
+            host: format!("{home}/"),
+            dest: format!("{home}/"),
+            ro: true,
+            cache: false,
+        }];
+        let plain = Mount {
+            host: home.clone(),
+            dest: home,
+            ro: false,
+            cache: false,
+        };
+        assert!(!keep_cfg_mount(&existing_slashed, &plain));
+    }
+
+    #[test]
+    fn keep_cfg_mount_keeps_explicit_remap_of_ro_home() {
+        let td = tempfile::tempdir().unwrap();
+        let home = td.path().to_string_lossy().into_owned();
+        let existing = [Mount {
+            host: home.clone(),
+            dest: home.clone(),
+            ro: true,
+            cache: false,
+        }];
+        let remap = Mount {
+            host: format!("{home}/"),
+            dest: "/tmp/host-home".into(),
+            ro: false,
+            cache: false,
+        };
+        assert!(keep_cfg_mount(&existing, &remap));
+    }
+
+    #[test]
     fn keep_cfg_mount_rw_file_overmounts_ro_parent() {
         // A read-write *existing file* strictly under a read-only parent is kept
         // (bwrap overmounts the existing inode). Use a real file under a
@@ -2845,7 +3609,10 @@ mod tests {
                 cache: false,
             };
             assert!(sealed_denies_mount(&mount, home.path()), "{rel}");
-            assert!(!sealed_mount_still_ok(&mount, home.path()), "{rel}");
+            assert!(
+                !sealed_mount_still_ok(&mount, home.path(), Path::new("")),
+                "{rel}"
+            );
         }
     }
 
@@ -2861,7 +3628,7 @@ mod tests {
             cache: false,
         };
         assert!(sealed_denies_mount(&mount, home.path()));
-        assert!(!sealed_mount_still_ok(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path(), Path::new("")));
     }
 
     #[cfg(unix)]
@@ -2880,7 +3647,7 @@ mod tests {
             cache: false,
         };
         assert!(sealed_denies_mount(&mount, home.path()));
-        assert!(!sealed_mount_still_ok(&mount, home.path()));
+        assert!(!sealed_mount_still_ok(&mount, home.path(), Path::new("")));
     }
 
     #[cfg(unix)]
@@ -2890,5 +3657,73 @@ mod tests {
         let malformed_denied_host = format!("{}:relative", home.path().join(".ssh").display());
         let specs = [malformed_denied_host];
         assert!(sealed_dropped_cfg_mounts(&specs, home.path()).is_empty());
+    }
+
+    #[test]
+    fn sealed_view_admits_only_the_current_worktrees_linear_handoff_mount() {
+        use sha2::Digest;
+
+        let first = tempfile::tempdir().expect("first worktree");
+        let second = tempfile::tempdir().expect("second worktree");
+        let first_root = first.path().canonicalize().expect("canonical worktree");
+        let first_hash = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                crate::util::hex_lower(sha2::Sha256::digest(first_root.as_os_str().as_bytes()))
+            }
+            #[cfg(not(unix))]
+            {
+                crate::util::hex_lower(sha2::Sha256::digest(
+                    first_root.to_string_lossy().as_bytes().to_vec(),
+                ))
+            }
+        };
+        let path = absolute_state_home()
+            .join("thegn/worktrees")
+            .join(first_hash)
+            .join("pipeline/THE-3117")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(&path).expect("host-provisioned handoff");
+        let handoff = Mount {
+            host: path.clone(),
+            dest: path.clone(),
+            ro: false,
+            cache: false,
+        };
+
+        assert!(sealed_mount_still_ok_for_worktree(
+            &handoff,
+            Path::new("/home/test"),
+            &first_root,
+            true,
+        ));
+        assert!(!sealed_mount_still_ok_for_worktree(
+            &handoff,
+            Path::new("/home/test"),
+            second.path(),
+            true,
+        ));
+        #[cfg(unix)]
+        {
+            let alias = Path::new(&path).join("other-worktree");
+            std::os::unix::fs::symlink(second.path(), &alias).expect("handoff symlink");
+            assert!(!sealed_mount_still_ok_for_worktree(
+                &handoff,
+                Path::new("/home/test"),
+                &first_root,
+                true,
+            ));
+        }
+        assert!(!sealed_mount_still_ok_for_worktree(
+            &Mount {
+                dest: format!("{path}/nested"),
+                ..handoff
+            },
+            Path::new("/home/test"),
+            first.path(),
+            true,
+        ));
     }
 }

@@ -76,12 +76,20 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
     "-U3",
 ];
 
-/// F18 audit: UI Git reads must not invoke repository-configured hooks. Local
+/// F18 audit: UI Git reads must not invoke repository-configured hooks or
+/// inherit automatic submodule recursion from repository config. Local
 /// commands get the shared fsmonitor override from `util::git_cmd`; remote
 /// commands preserve this runner's existing argv contract.
-const READ_ONLY_CONFIG: &[&str] = &["-c", "core.hooksPath=/dev/null"];
+const READ_ONLY_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "submodule.recurse=false",
+];
 
-fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Remote and provider locations run git on the remote host through their
     // own exec contract, which expects the caller's argv unchanged; the fence
     // protects the local host's git, so it applies to local locations only.
@@ -91,6 +99,44 @@ fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     let mut argv: Vec<&'a str> = Vec::with_capacity(READ_ONLY_CONFIG.len() + args.len());
     argv.extend(READ_ONLY_CONFIG.iter().copied());
     argv.extend(args.iter().copied());
+    // Git may inspect a gitlink's worktree while collecting status/diff data,
+    // which can start nested Git and load sandbox-controlled config. Status
+    // keeps recorded pointer changes; worktree diffs ignore all submodule
+    // state. Cached and tree-to-tree diffs (two revisions, or `A..B`) read only
+    // superproject objects and the index, never a submodule worktree, so they
+    // need no filter and keep their gitlink rows.
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let diff_args = || {
+            args.iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+        };
+        let cached_diff = command == "diff" && diff_args().any(|arg| *arg == "--cached");
+        let revisions: Vec<&str> = diff_args()
+            .filter(|arg| !arg.starts_with('-'))
+            .copied()
+            .collect();
+        let tree_diff = command == "diff"
+            && (revisions.len() >= 2 || revisions.iter().any(|rev| rev.contains("..")));
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff || tree_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = argv
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(argv.len());
+            argv.insert(end, policy);
+        }
+    }
     argv
 }
 
@@ -483,16 +529,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn glyph_reads(&self, loc: &GitLoc) -> GlyphReads {
         self.glyph_reads_with_submodules(loc, true)
     }
-    /// Sidebar reads with an explicit submodule-state policy.  The ordinary
-    /// `glyph_reads` API keeps its historical behavior for callers that do not
-    /// have config context; host hydration uses this switch so `[git]
-    /// submodules = "off"` really avoids the recursive status read.
+    /// Sidebar reads with an explicit submodule-state policy. Host hydration
+    /// uses this switch so `[git] submodules = "off"` avoids the additional
+    /// gitlink metadata read.
     fn glyph_reads_with_submodules(&self, loc: &GitLoc, include_submodules: bool) -> GlyphReads {
         local_glyph_reads(self, loc, include_submodules)
     }
-    /// Recursive gitlink state plus targeted dirty/untracked evidence. The
-    /// default is the bounded CLI provider; native backends may override it
-    /// without changing callers.
+    /// Top-level gitlink state from superproject metadata. Nested worktree
+    /// cleanliness is unknown unless an authorized sandbox read supplies it.
     fn submodule_states(&self, loc: &GitLoc) -> Result<Vec<thegn_core::submodule::SubmoduleState>> {
         submodule::states(loc)
     }
@@ -585,23 +629,22 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // On a local loc keep the cheap `std::fs` read.
         let rebasing = if let Some(gd) = &local_gitdir {
             let merge = probe_file(&gd.join("rebase-merge/onto"))?;
-            if merge {
-                true
-            } else {
-                probe_file(&gd.join("rebase-apply/onto"))?
-            }
+            let apply = probe_file(&gd.join("rebase-apply/onto"))?;
+            merge || apply
         } else if crate::bridge::for_loc(loc).is_some() {
             bridged_rebase_in_progress(loc)?
         } else {
             remote_rebase_marker(|rel| loc.read_git_path_checked(rel))?
         };
+        let cherry_pick_in_progress = exists("CHERRY_PICK_HEAD")?;
+        let revert_in_progress = exists("REVERT_HEAD")?;
         let kind = if merge_in_progress {
             Some((MergeKind::Merge, "MERGE_HEAD"))
         } else if rebasing {
             Some((MergeKind::Rebase, "REBASE_HEAD"))
-        } else if exists("CHERRY_PICK_HEAD")? {
+        } else if cherry_pick_in_progress {
             Some((MergeKind::CherryPick, "CHERRY_PICK_HEAD"))
-        } else if exists("REVERT_HEAD")? {
+        } else if revert_in_progress {
             Some((MergeKind::Revert, "REVERT_HEAD"))
         } else {
             None
@@ -1212,9 +1255,10 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
 }
 
 fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>) -> Result<bool> {
+    let mut present = false;
     for rel in ["rebase-merge/onto", "rebase-apply/onto"] {
         match read(rel) {
-            Ok(Some(_)) => return Ok(true),
+            Ok(Some(_)) => present = true,
             Ok(None) => {}
             Err(error) => {
                 return Err(
@@ -1223,7 +1267,7 @@ fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>)
             }
         }
     }
-    Ok(false)
+    Ok(present)
 }
 
 /// Classify Git's expected absence exit (1) separately from transport,
@@ -1238,8 +1282,9 @@ fn classify_presence_exit(exit: i32, probe: &str) -> Result<bool> {
 
 /// Test for a state file while preserving filesystem errors other than absence.
 fn probe_file(path: &Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => anyhow::bail!("git state marker is not a regular file: {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("stat git state file {}", path.display())),
     }
@@ -1637,10 +1682,19 @@ fn worktree_head_oid(s: &str) -> bool {
 ///
 /// Every field ends with NUL and every record ends with an empty field, so a complete listing ends with two NULs.
 /// A record opens with `worktree <path>`; `HEAD <oid>`, `branch <ref>`, `detached`, `bare`, `locked[ <reason>]` and
-/// `prunable[ <reason>]` follow. Unknown field labels are accepted and ignored for forward compatibility with newer git.
+/// `prunable[ <reason>]` follow. Unknown labels are rejected so a changed
+/// grammar cannot be mistaken for a complete record.
 /// The head maps as the line parser did: `branch` -> Branch (refs/heads/ stripped), `detached` -> Detached, otherwise
 /// Unborn (including a bare entry).
 pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 10_000;
+    const MAX_RECORD_BYTES: usize = 64 * 1024;
+    const MAX_PATH_BYTES: usize = 32 * 1024;
+    anyhow::ensure!(
+        out.len() <= MAX_OUTPUT_BYTES,
+        "worktree list exceeds byte limit"
+    );
     if out.is_empty() {
         return Ok(Vec::new());
     }
@@ -1651,16 +1705,38 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     let mut has_head = false;
     let mut has_branch = false;
     let mut has_detached = false;
+    let mut has_bare = false;
+    let mut has_locked = false;
+    let mut has_prunable = false;
+    let mut record_bytes = 0usize;
+    let mut paths = std::collections::HashSet::new();
     for field in out[..out.len() - 1].split(|byte| *byte == 0) {
+        record_bytes = record_bytes.saturating_add(field.len() + 1);
+        anyhow::ensure!(
+            record_bytes <= MAX_RECORD_BYTES,
+            "worktree record exceeds byte limit"
+        );
         let field = std::str::from_utf8(field).context("worktree list contains non-UTF-8 field")?;
         if field.is_empty() {
             let worktree = current
                 .take()
                 .context("malformed worktree list: empty record")?;
+            anyhow::ensure!(
+                (has_head && !has_bare) || (!has_head && has_bare),
+                "worktree record has neither HEAD nor bare, or has inconsistent attributes"
+            );
+            anyhow::ensure!(
+                worktrees.len() < MAX_RECORDS,
+                "worktree list has too many records"
+            );
             worktrees.push(worktree);
             has_head = false;
             has_branch = false;
             has_detached = false;
+            has_bare = false;
+            has_locked = false;
+            has_prunable = false;
+            record_bytes = 0;
             continue;
         }
         if let Some(path) = field.strip_prefix("worktree ") {
@@ -1669,6 +1745,11 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
                 "malformed worktree list: nested worktree record"
             );
             anyhow::ensure!(!path.is_empty(), "malformed worktree list: empty path");
+            anyhow::ensure!(
+                path.len() <= MAX_PATH_BYTES,
+                "worktree path exceeds byte limit"
+            );
+            anyhow::ensure!(paths.insert(path.to_owned()), "duplicate worktree path");
             current = Some(WorktreeInfo {
                 path: path.to_string(),
                 head: WorktreeHead::Unborn,
@@ -1688,6 +1769,7 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::ensure!(worktree_head_oid(oid), "malformed worktree HEAD object id");
             has_head = true;
         } else if let Some(branch) = field.strip_prefix("branch ") {
+            anyhow::ensure!(has_head && !has_bare, "worktree branch before HEAD");
             anyhow::ensure!(
                 !has_branch && !has_detached,
                 "duplicate worktree head field"
@@ -1701,11 +1783,34 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::bail!("malformed worktree branch field");
         } else if field == "detached" {
             anyhow::ensure!(
+                has_head && !has_bare,
+                "worktree detached marker before HEAD"
+            );
+            anyhow::ensure!(
                 !has_detached && !has_branch,
                 "duplicate worktree head field"
             );
             worktree.head = WorktreeHead::Detached;
             has_detached = true;
+        } else if field == "bare" {
+            anyhow::ensure!(!has_bare && !has_head, "inconsistent worktree bare field");
+            has_bare = true;
+        } else if field == "locked" || field.starts_with("locked ") {
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree locked field before HEAD or bare"
+            );
+            anyhow::ensure!(!has_locked, "duplicate worktree locked field");
+            has_locked = true;
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree prunable field before HEAD or bare"
+            );
+            anyhow::ensure!(!has_prunable, "duplicate worktree prunable field");
+            has_prunable = true;
+        } else {
+            anyhow::bail!("unknown worktree field");
         }
     }
     anyhow::ensure!(current.is_none(), "truncated worktree record");
@@ -1713,7 +1818,8 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     Ok(worktrees)
 }
 
-/// Strictly parse `git worktree list --porcelain` without `-z` (remote and bridge gits; THE-376 slice e).
+/// Strictly parse the legacy line-framed worktree format for compatibility tests.
+#[cfg(test)]
 pub(crate) fn parse_worktrees_lines(out: &str) -> Result<Vec<WorktreeInfo>> {
     if out.trim().is_empty() {
         return Ok(Vec::new());
@@ -2478,12 +2584,19 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
     if let Some(b) = crate::bridge::for_loc(loc) {
         let branch_range = base.as_ref().map(|b| format!("{b}...HEAD"));
         let mut specs: Vec<Vec<&str>> = vec![
-            vec!["status", "--porcelain=v1", "-z", "--no-renames"],
+            vec![
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+            ],
             vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
             GLYPH_BRANCH_ARGV.to_vec(),
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
             vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2499,6 +2612,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             let idx = specs.len();
             specs.push(vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2521,10 +2635,13 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             specs.push(vec!["log", "-1", "--format=%ct%x00%an%x00%s", "HEAD"]);
             idx
         };
-        let submodule_status_idx = include_submodules.then_some(specs.len());
-        if include_submodules {
-            specs.push(vec!["submodule", "status", "--recursive"]);
-        }
+        let gitlinks_idx = if include_submodules {
+            let idx = specs.len();
+            specs.push(vec!["ls-files", "--stage", "-z", "--"]);
+            Some(idx)
+        } else {
+            None
+        };
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
             .iter()
@@ -2551,25 +2668,20 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 } else {
                     Ok(None)
                 };
-                let submodule_dirty = if let Some(idx) = submodule_status_idx {
-                    match r.get(idx) {
-                        Some(res) if res.exit == 0 && r[0].exit == 0 => {
-                            submodule::dirty_from_outputs(&res.stdout, &r[0].stdout)
-                                .map_err(|e| anyhow::anyhow!(e))
-                        }
-                        Some(res) if res.exit != 0 => Err(anyhow::anyhow!(
-                            "git submodule status failed: {}",
+                let submodule_dirty = match gitlinks_idx {
+                    None => Ok(false),
+                    Some(idx) => match r.get(idx) {
+                        Some(res) if res.exit == 0 => submodule::parse_stage_gitlinks(&res.stdout)
+                            .map(|gitlinks| !gitlinks.is_empty())
+                            .map_err(|error| anyhow::anyhow!(error)),
+                        Some(res) => Err(anyhow::anyhow!(
+                            "git ls-files --stage failed: {}",
                             res.stderr.trim()
                         )),
-                        Some(_) => {
-                            Err(anyhow::anyhow!("git status failed: {}", r[0].stderr.trim()))
-                        }
                         None => Err(anyhow::anyhow!(
-                            "git submodule status result missing from batch"
+                            "git ls-files --stage result missing from batch"
                         )),
-                    }
-                } else {
-                    Ok(false)
+                    },
                 };
                 let status = if r[0].exit == 0 {
                     parse_status_porcelain(&r[0].stdout)
@@ -3280,7 +3392,22 @@ impl GitBackend for CliGit {
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
-        let loc = GitLoc::for_worktree(root);
+        let loc = GitLoc::for_worktree_checked(root).map_err(anyhow::Error::msg)?;
+        if let Some(bridge) = crate::bridge::for_loc(&loc) {
+            let argv = bridge_git_argv(&loc, &["worktree", "list", "--porcelain", "-z"]);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let output = bridge.exec_read(&refs, None, &[])?;
+            anyhow::ensure!(
+                !output.stdout_truncated,
+                "git worktree list -z exceeded the bridge output limit"
+            );
+            anyhow::ensure!(
+                output.exit == 0,
+                "git worktree list -z failed: {}",
+                output.stderr.trim()
+            );
+            return parse_worktrees_z(&output.stdout_bytes()?);
+        }
         if local_cli(&loc) {
             let out = run_status_bytes(&loc, &["worktree", "list", "--porcelain", "-z"], true)?;
             anyhow::ensure!(
@@ -3290,16 +3417,31 @@ impl GitBackend for CliGit {
             );
             return parse_worktrees_z(&out.stdout);
         }
-        parse_worktrees_lines(&run(&loc, &["worktree", "list", "--porcelain"])?)
+        let output = loc.git_run(
+            &["worktree", "list", "--porcelain", "-z"],
+            &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let stdout = match output {
+            thegn_core::git_run::GitOutcome::Ok(stdout) => stdout,
+            thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+            outcome => anyhow::bail!("git worktree list -z failed: {outcome}"),
+        };
+        parse_worktrees_z(&stdout)
     }
 
     fn add_worktree(&self, root: &Path, branch: &str, base: &str, path: &Path) -> Result<()> {
         let (branch, base) = (op::branch_name(branch)?, op::revision(base)?);
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "add", "-b", branch, &p, base])
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
+        run_root(root, &["worktree", "add", "-b", branch, p, base])
     }
 
     fn remove_worktree(&self, root: &Path, path: &Path, delete_branch: bool) -> Result<()> {
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
         // Resolve the branch name *before* removal — `git branch -D` needs the
         // branch, not the worktree filesystem path (passing the path just fails,
         // silently no-op'ing the delete). Match the worktree entry by canonical
@@ -3324,8 +3466,7 @@ impl GitBackend for CliGit {
         // Compute before removal: after the directory disappears, local
         // identity resolution can no longer follow its `.git` pointer.
         let removed_identity = repo_execution_identity(&GitLoc::Local(path.to_path_buf()));
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "remove", "--force", &p])?;
+        run_root(root, &["worktree", "remove", "--force", p])?;
         invalidate_glyph_base_identity(removed_identity);
         if let Some(branch) = branch {
             // Best-effort: the branch may still be checked out elsewhere.
@@ -4000,9 +4141,100 @@ mod tests {
                 &GitLoc::Local(std::path::PathBuf::from("/tmp/repo")),
                 &["status", "--porcelain=v1"]
             ),
-            // `util::git_cmd` adds the fsmonitor override for every local
-            // command, so the read fence only carries the hooks guard.
-            vec!["-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1"]
+            // Read-side Git must not invoke repo-configured hooks, fsmonitor,
+            // or recursive submodule commands.
+            vec![
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
+                "status",
+                "--porcelain=v1",
+                "--ignore-submodules=dirty",
+            ]
+        );
+    }
+
+    #[test]
+    fn status_does_not_run_clean_filters_from_a_submodule_config() {
+        let dir = tempfile::tempdir().unwrap();
+        super::testutil::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        let loc = GitLoc::for_worktree(dir.path());
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        super::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        super::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        super::testutil::git_in(
+            &sub,
+            &[
+                "config",
+                "filter.canary.clean",
+                &format!("sh '{}'", filter.display()),
+            ],
+        );
+        std::fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        super::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        super::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+        std::fs::write(sub.join("pointer-change.txt"), "new commit\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "pointer-change.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "advance pointer"]);
+        let next_sha = super::run(&GitLoc::Local(sub.clone()), &["rev-parse", "HEAD"]).unwrap();
+        super::testutil::git_in(
+            dir.path(),
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},sub", next_sha.trim()),
+            ],
+        );
+
+        // Setting up the fixture runs Git inside the submodule, which may run
+        // its clean filter itself; only the host reads below are under test.
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        CliGit.status(&loc).unwrap();
+        CliGit.submodule_diffs(&loc, "HEAD").unwrap();
+        let states = CliGit.submodule_states(&loc).unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(
+            states[0].dirty,
+            "uninspected nested state must be conservative"
+        );
+        assert_eq!(
+            states[0].pointer,
+            thegn_core::submodule::SubmodulePointer::Moved,
+            "staged gitlink pointer changes must survive the read fence"
+        );
+        let glyphs = CliGit.glyph_reads_with_submodules(&loc, true);
+        assert!(
+            glyphs.uncommitted.is_ok(),
+            "working-tree numstat should remain readable"
+        );
+
+        assert!(
+            !marker.exists(),
+            "host Git reads must not run nested clean filters"
         );
     }
 
@@ -5705,6 +5937,35 @@ mod tests {
     }
 
     #[test]
+    fn worktree_list_z_requires_complete_unique_bounded_records() {
+        let oid = "a".repeat(40);
+        for malformed in [
+            "worktree /incomplete\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0bare\0\0"),
+            "worktree /r\0bare\0bare\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0unknown value\0\0"),
+            format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0prunable\0prunable again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
+            "worktree /r\0bare\0\0worktree /r\0bare\0\0".to_string(),
+        ] {
+            assert!(
+                parse_worktrees_z(malformed.as_bytes()).is_err(),
+                "{malformed:?}"
+            );
+        }
+
+        let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));
+        assert!(parse_worktrees_z(long_path.as_bytes()).is_err());
+        let too_many: String = (0..10_001)
+            .map(|index| format!("worktree /w{index}\0bare\0\0"))
+            .collect();
+        assert!(parse_worktrees_z(too_many.as_bytes()).is_err());
+        let oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
+        assert!(parse_worktrees_z(&oversized).is_err());
+    }
+
+    #[test]
     fn worktree_list_lines_parses_every_real_record_shape() {
         let sha1 = "a".repeat(40);
         let sha256 = "b".repeat(64);
@@ -6809,6 +7070,16 @@ mod tests {
             }
         });
         assert!(result.unwrap());
+    }
+
+    #[test]
+    fn remote_rebase_marker_reads_second_candidate_after_first_is_present() {
+        let result = super::remote_rebase_marker(|rel| match rel {
+            "rebase-merge/onto" => Ok(Some(b"abc".to_vec())),
+            "rebase-apply/onto" => Err(std::io::Error::other("injected read failure")),
+            _ => unreachable!(),
+        });
+        assert!(result.is_err());
     }
 }
 

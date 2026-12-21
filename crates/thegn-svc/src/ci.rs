@@ -124,11 +124,21 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
         inputs: &[(String, String)],
     ) -> Result<(), CiError>;
 
-    /// Re-run a run (all jobs or only the failed ones). Phase B.
-    fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError>;
+    /// Re-run a run. The default is the seam's unsupported optional operation;
+    /// providers set the matching `CiCaps` flags only when they override it.
+    fn rerun(&self, _loc: &GitLoc, _run_id: &str, _scope: RerunScope) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support rerun".to_owned(),
+        ))
+    }
 
-    /// Cancel an in-flight run. Phase B.
-    fn cancel(&self, loc: &GitLoc, run_id: &str) -> Result<(), CiError>;
+    /// Cancel an in-flight run. Providers without the matching cap inherit an
+    /// explicit unsupported response.
+    fn cancel(&self, _loc: &GitLoc, _run_id: &str) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support cancel".to_owned(),
+        ))
+    }
 
     fn caps(&self) -> CiCaps;
 }
@@ -819,6 +829,7 @@ struct LogCollector {
     discard_line: bool,
     discard_line_last_marker: Option<bool>,
     in_pem: bool,
+    quoted_secret: Option<char>,
     seen_begin: bool,
     unmatched_end_redacted: bool,
     marker_tail: Vec<u8>,
@@ -834,6 +845,7 @@ impl LogCollector {
             discard_line: false,
             discard_line_last_marker: None,
             in_pem: false,
+            quoted_secret: None,
             seen_begin: false,
             unmatched_end_redacted: false,
             marker_tail: Vec::with_capacity(b"-----BEGIN ".len()),
@@ -907,6 +919,7 @@ impl LogCollector {
                     &self.line,
                     &mut self.truncated,
                     &mut self.in_pem,
+                    &mut self.quoted_secret,
                     &mut self.seen_begin,
                     &mut self.unmatched_end_redacted,
                 );
@@ -928,6 +941,7 @@ impl LogCollector {
                 &self.line,
                 &mut self.truncated,
                 &mut self.in_pem,
+                &mut self.quoted_secret,
                 &mut self.seen_begin,
                 &mut self.unmatched_end_redacted,
             );
@@ -952,12 +966,14 @@ fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_log_line(
     lines: &mut VecDeque<String>,
     kept_bytes: &mut usize,
     line: &[u8],
     truncated: &mut bool,
     in_pem: &mut bool,
+    quoted_secret: &mut Option<char>,
     seen_begin: &mut bool,
     unmatched_end_redacted: &mut bool,
 ) {
@@ -966,6 +982,11 @@ fn push_log_line(
         return;
     };
     let (line, marker) = thegn_core::ci_log::redact_stream_line_tracked(line.as_bytes(), in_pem);
+    let line = thegn_core::ci_log::redact_stream_line_with_quote_state(
+        line.as_bytes(),
+        in_pem,
+        quoted_secret,
+    );
     if marker == Some(true) {
         *seen_begin = true;
     } else if marker == Some(false) && !*seen_begin && !*unmatched_end_redacted {
@@ -1614,19 +1635,113 @@ fn ci_backoff_gate(
     }
 }
 
+/// How long a resolved GitHub account is reused before `gh api user` runs again.
+const GITHUB_ACCOUNT_TTL: Duration = Duration::from_secs(600);
+/// How long a failed lookup is reused, so a failing or rate-limited `gh` is
+/// not retried by every cache reader.
+const GITHUB_ACCOUNT_MISS_TTL: Duration = Duration::from_secs(60);
+
+/// A fingerprint of what decides `gh`'s login: its config dir, the
+/// `hosts.yml` that `gh auth login`/`switch` rewrite, and the token variables
+/// that override it. A change re-runs the account lookup at once, so cache
+/// rows from one account are never shown under another.
+fn gh_credential_fingerprint() -> String {
+    let dir = std::env::var_os("GH_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| thegn_core::util::xdg_config_home().join("gh"));
+    let mut hash = Sha256::new();
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(std::fs::read(dir.join("hosts.yml")).unwrap_or_default());
+    for var in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        hash.update([0]);
+        if let Some(value) = std::env::var_os(var) {
+            hash.update(value.as_encoded_bytes());
+        }
+    }
+    hash.finalize()[..8]
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+type AccountCache = std::collections::HashMap<String, (Instant, Option<String>)>;
+
+static GITHUB_ACCOUNTS: std::sync::LazyLock<std::sync::Mutex<AccountCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The authenticated GitHub account for `host`, memoised per process. Cache
+/// readers resolve it for every worktree on every refresh; without the memo
+/// each one spawned `gh api user`, which used up the account's whole API
+/// quota with many worktrees open. While the forge backoff is active the last
+/// known value is served without probing. A lookup cut short by cancellation
+/// is not remembered.
+fn cached_github_account(
+    host: &str,
+    now: Instant,
+    backed_off: impl FnOnce() -> bool,
+    cancelled: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let previous = GITHUB_ACCOUNTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(host)
+        .cloned();
+    if let Some((at, account)) = &previous {
+        let ttl = if account.is_some() {
+            GITHUB_ACCOUNT_TTL
+        } else {
+            GITHUB_ACCOUNT_MISS_TTL
+        };
+        if now.saturating_duration_since(*at) < ttl {
+            return account.clone();
+        }
+    }
+    if backed_off() {
+        return previous.and_then(|(_, account)| account);
+    }
+    let account = probe();
+    if account.is_some() || !cancelled() {
+        GITHUB_ACCOUNTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(host.to_owned(), (now, account.clone()));
+    }
+    account
+}
+
 impl CiProvider for GithubCi {
     fn system(&self) -> CiSystem {
         CiSystem::GithubActions
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
-        let output = run_account_probe(
-            self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
-            &self.cancel,
-            self.deadline,
-        )?;
-        let account = output.trim();
-        (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| account.to_owned())
+        let probe = || {
+            let output = run_account_probe(
+                self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
+                &self.cancel,
+                self.deadline,
+            )?;
+            let account = output.trim();
+            (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| account.to_owned())
+        };
+        // A remote worktree runs `gh` on its own host, under its own login.
+        if loc.is_remote() {
+            return probe();
+        }
+        let host = self.remote(loc).ok()?.host.to_ascii_lowercase();
+        let key = format!("{host}#{}", gh_credential_fingerprint());
+        let backed_off = || crate::forge::native::poll_backoff_error().is_some();
+        let cancelled = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        cached_github_account(&key, Instant::now(), backed_off, cancelled, probe)
     }
 
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
@@ -1663,12 +1778,11 @@ impl CiProvider for GithubCi {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
-        let observed = value
-            .get("databaseId")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let run = gh_run_from_value(&value)
-            .ok_or_else(|| CiError::Other(format!("invalid provider run identifier {observed}")))?;
+        let run = gh_run_from_value(&value).ok_or_else(|| {
+            CiError::Malformed(
+                "malformed GitHub run response: missing or invalid run identifier".into(),
+            )
+        })?;
         let jobs = value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
@@ -2201,11 +2315,13 @@ impl CiProvider for GitlabCi {
             self.deadline,
         )?;
         let value: serde_json::Value = decode_provider_json(&pipe_json, "provider pipeline")?;
-        let observed = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let mut run = gitlab_pipeline_from_value(&value)
             .filter(|_| nonempty(&value, "status").is_some())
             .ok_or_else(|| {
-                CiError::Other(format!("invalid provider pipeline identifier {observed}"))
+                CiError::Malformed(
+                    "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+                        .into(),
+                )
             })?;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
@@ -2763,6 +2879,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn github_account_lookup_is_memoised_and_backs_off() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let t0 = Instant::now();
+        let host = "memo-test.example";
+        let get = |now, backed_off: bool, value: Option<&'static str>| {
+            cached_github_account(
+                host,
+                now,
+                || backed_off,
+                || false,
+                || {
+                    calls.set(calls.get() + 1);
+                    value.map(str::to_owned)
+                },
+            )
+        };
+        // A hit is reused for the TTL, then probed again.
+        assert_eq!(get(t0, false, Some("7")).as_deref(), Some("7"));
+        assert_eq!(
+            get(t0 + Duration::from_secs(599), false, Some("8")).as_deref(),
+            Some("7")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(get(t0 + GITHUB_ACCOUNT_TTL, false, None), None);
+        assert_eq!(calls.get(), 2);
+        // A miss is reused for the shorter miss TTL.
+        let t1 = t0 + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t1 + Duration::from_secs(59), false, Some("9")), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            get(t1 + GITHUB_ACCOUNT_MISS_TTL, false, Some("9")).as_deref(),
+            Some("9")
+        );
+        assert_eq!(calls.get(), 3);
+        // While backed off, an expired value is served without probing.
+        let t2 = t1 + GITHUB_ACCOUNT_MISS_TTL + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t2, true, Some("10")).as_deref(), Some("9"));
+        assert_eq!(calls.get(), 3);
+        // A cancelled miss is not remembered.
+        let host = "memo-cancel.example";
+        assert_eq!(
+            cached_github_account(host, t0, || false, || true, || None),
+            None
+        );
+        assert_eq!(
+            cached_github_account(host, t0, || false, || false, || Some("1".into())).as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn only_typed_spawn_failure_maps_to_not_installed() {
         use crate::issue::gh_run::RunError;
 
@@ -2893,7 +3061,15 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let gh_config = temp.path().join("gh-config");
+        std::fs::create_dir(&gh_config).unwrap();
+        let gh_config_s = gh_config.display().to_string();
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("GH_CONFIG_DIR", Some(&gh_config_s)),
+            ("GH_TOKEN", None),
+            ("GITHUB_TOKEN", None),
+        ]);
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(
@@ -2912,9 +3088,12 @@ mod tests {
         );
         let loc = GitLoc::Local(repo);
         let cfg = CiConfig::default();
+        // `gh auth switch` rewrites hosts.yml; the memoised account follows it.
         std::fs::write(&account_file, "101\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: a\n").unwrap();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         std::fs::write(&account_file, "202\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: b\n").unwrap();
         let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
 
         assert_eq!(
@@ -4613,7 +4792,20 @@ esac
             if matches!(loc, GitLoc::Local(_)) {
                 assert_eq!(probe, expected);
             } else {
-                let command = probe.join(" ");
+                // The SSH wrapper base64-encodes the remote script.
+                use base64::Engine as _;
+                let wrapped = probe.join(" ");
+                let payload = wrapped
+                    .split_once("decoded=$(printf %s ")
+                    .and_then(|(_, rest)| rest.split_once(' '))
+                    .map(|(payload, _)| payload)
+                    .unwrap_or_else(|| panic!("fixed SSH wrapper: {wrapped}"));
+                let command = String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(payload)
+                        .expect("decode SSH command"),
+                )
+                .expect("SSH command is UTF-8");
                 assert!(command.contains("ghe.example.test:8443"), "{command}");
                 assert!(command.contains("--hostname ghe.example.test"), "{command}");
             }
@@ -5429,6 +5621,93 @@ esac
     }
 
     #[test]
+    fn github_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' '{"databaseId":"ghp_fakefixturetoken1234567890"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(GithubRemote {
+                host: "github.com".into(),
+                repository: "owner/repo".into(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitHub run response"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ghp_fakefixturetoken1234567890"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+printf '%s\n' '{"id":"fixture-secret-token"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            binding: GitlabBinding::Bound(GitlabRemote {
+                host: "gitlab.example.test".into(),
+                project: "group/repo".into(),
+            }),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitLab pipeline response"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fixture-secret-token"), "{rendered}");
+    }
+
+    #[test]
     fn gitlab_config_token_is_in_child_environment_never_argv() {
         let mut cfg = CiConfig::default();
         cfg.gitlab.token = "fixture-secret-token".into();
@@ -5466,6 +5745,37 @@ esac
         );
     }
 
+    fn decoded_ssh_payloads(command: &Command) -> Vec<String> {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let decoded = command
+            .get_args()
+            .filter_map(|arg| {
+                let wrapper = arg.to_string_lossy();
+                let payload = wrapper
+                    .strip_prefix(PREFIX)?
+                    .split_once(" | base64 -d 2>/dev/null)")?
+                    .0;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .expect("decode SSH script");
+                Some(String::from_utf8(bytes).expect("SSH script is UTF-8"))
+            })
+            .collect::<Vec<_>>();
+        if decoded.is_empty() {
+            vec![
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ]
+        } else {
+            decoded
+        }
+    }
+
     #[test]
     fn gitlab_authority_is_pinned_in_argv_for_ssh_remote_worktrees() {
         let client = GitlabCi {
@@ -5489,9 +5799,14 @@ esac
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(args.contains("--hostname=gitlab.example.test"), "{args}");
+        let decoded = decoded_ssh_payloads(&command).join("\n");
+        assert!(
+            decoded.contains("--hostname=gitlab.example.test"),
+            "{decoded}"
+        );
         assert!(!args.contains("GITLAB_TOKEN"), "{args}");
         assert!(!args.contains("fixture-secret-token"), "{args}");
+        assert!(!decoded.contains("fixture-secret-token"), "{decoded}");
     }
 
     #[test]
@@ -6746,6 +7061,7 @@ esac
                             .map(|arg| arg.to_string_lossy().into_owned())
                             .collect::<Vec<_>>()
                             .join(" ");
+                        let decoded = decoded_ssh_payloads(&command).join("\n");
                         let debug = format!("{command:?}");
                         let env = command
                             .get_envs()
@@ -6781,8 +7097,8 @@ esac
                         assert_eq!(host, Some(gitlab_remote.host.as_str()));
                         if loc.is_remote() {
                             assert!(
-                                text.contains(&format!("--hostname={}", gitlab_remote.host)),
-                                "{location_name}/{mode_name}: {text}"
+                                decoded.contains(&format!("--hostname={}", gitlab_remote.host)),
+                                "{location_name}/{mode_name}: {decoded}"
                             );
                             assert!(
                                 !text.contains(SECRET),
@@ -6793,6 +7109,10 @@ esac
                                 "{location_name}/{mode_name}: {text}"
                             );
                             assert!(!has_token_key);
+                            assert!(
+                                !decoded.contains(SECRET) && !decoded.contains(AMBIENT),
+                                "{location_name}/{mode_name}: {decoded}"
+                            );
                         } else if token_in_local {
                             assert_eq!(token, Some(SECRET));
                         } else {

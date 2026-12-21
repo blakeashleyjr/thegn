@@ -10,6 +10,25 @@ self: {
 }: let
   cfg = config.programs.thegn;
 
+  # Keep the newly exposed notification containers within config_budget.rs.
+  # The Rust scanner permits 16,384 members per array and 4,096 tables and
+  # decoded strings up to 64 KiB. Notification rules and modes each add tables
+  # beneath the notifications table, so leave room for their parent tables.
+  configBudget = {
+    maxMembers = 16384;
+    maxTables = 4096;
+    maxStringBytes = 65536;
+    maxNotificationTables = 4094;
+  };
+  boundedString = lib.types.addCheck lib.types.str (value: builtins.stringLength value <= configBudget.maxStringBytes);
+  boundedList = max: itemType:
+    lib.types.addCheck (lib.types.listOf itemType) (values: builtins.length values <= max);
+  boundedAttrsOf = max: itemType:
+    lib.types.addCheck (lib.types.attrsOf itemType) (values: let
+      names = builtins.attrNames values;
+    in
+      builtins.length names <= max && builtins.all (name: builtins.stringLength name <= configBudget.maxStringBytes) names);
+
   agentSubmodule = lib.types.submodule {
     options = {
       name = lib.mkOption {
@@ -345,16 +364,107 @@ self: {
     };
   };
 
+  # Rule sound overrides are omitted because legacy values can contain shell
+  # commands that would be copied into the Nix store.
+  notificationRuleSubmodule = lib.types.submodule {
+    options = {
+      name = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Optional rule label.";
+      };
+      kind = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Match one notification kind.";
+      };
+      kinds = lib.mkOption {
+        type = lib.types.nullOr (boundedList configBudget.maxMembers boundedString);
+        default = null;
+        description = "Match any listed notification kind.";
+      };
+      worktree = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Match a glob over the worktree path.";
+      };
+      source = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Match a notification source prefix.";
+      };
+      message = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Match a regular expression against the notification message.";
+      };
+      min_priority = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum ["info" "notice" "alert"]);
+        default = null;
+        description = "Minimum notification priority for this rule.";
+      };
+      modes = lib.mkOption {
+        type = lib.types.nullOr (boundedList configBudget.maxMembers boundedString);
+        default = null;
+        description = "Limit the rule to these named notification modes.";
+      };
+      profile = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Match a notification profile.";
+      };
+      set_priority = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum ["info" "notice" "alert"]);
+        default = null;
+        description = "Set the matching notification priority.";
+      };
+      route = lib.mkOption {
+        type = lib.types.nullOr (boundedList configBudget.maxMembers (lib.types.enum ["inbox" "desktop" "toast" "sound"]));
+        default = null;
+        description = "Replace delivery channels with local channels. An empty list disables delivery.";
+      };
+      mute = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Suppress desktop, toast, push, and sound delivery for matching notifications.";
+      };
+      drop = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Drop matching notifications.";
+      };
+      stop = lib.mkOption {
+        type = lib.types.nullOr lib.types.bool;
+        default = null;
+        description = "Stop evaluating later rules after this match.";
+      };
+    };
+  };
+
+  notificationModeSubmodule = lib.types.submodule {
+    options = {
+      label = lib.mkOption {
+        type = lib.types.nullOr boundedString;
+        default = null;
+        description = "Display label for this user-named notification mode.";
+      };
+    };
+  };
+
   tomlFormat = pkgs.formats.toml {};
 
   pruneNulls = lib.filterAttrsRecursive (_: v: v != null);
-  pruneEmpty = value:
-    if builtins.isAttrs value
-    then let
-      pruned = lib.mapAttrs (_: pruneEmpty) value;
-    in
-      lib.filterAttrs (_: v: v != {}) pruned
-    else value;
+  pruneEmpty = let
+    # A mode without a label is still defined by its name.
+    modesPath = ["notifications" "modes"];
+    prune = path: value:
+      if builtins.isAttrs value && path != modesPath
+      then
+        lib.filterAttrs (name: v: v != {} || path ++ [name] == modesPath)
+        (lib.mapAttrs (name: prune (path ++ [name])) value)
+      else value;
+  in
+    prune [];
 
   # Rendered to ~/.config/thegn/config.toml; keys match the Rust serde struct.
   configFile = tomlFormat.generate "thegn-config.toml" (pruneEmpty (pruneNulls {
@@ -442,6 +552,7 @@ self: {
     palette.file_max_results = cfg.paletteFileMaxResults;
     palette.symbol_max_results = cfg.paletteSymbolMaxResults;
     palette.content_search_hidden = cfg.paletteContentSearchHidden;
+    palette.atuin_history = cfg.paletteAtuinHistory;
     session.scrollback_lines = cfg.sessionScrollbackLines;
     session.restore_grace_secs = cfg.sessionRestoreGraceSecs;
     session.focus_on_create = cfg.sessionFocusOnCreate;
@@ -564,6 +675,11 @@ self: {
     notifications.desktop_min_urgency = cfg.notificationsDesktopMinUrgency;
     notifications.process_exit = cfg.notificationsProcessExit;
     notifications.priority = cfg.notificationsPriority;
+    notifications.rules =
+      if cfg.notificationsRules == null
+      then null
+      else map (rule: lib.filterAttrs (_: value: value != null) rule) cfg.notificationsRules;
+    notifications.modes = cfg.notificationsModes;
     notifications.active_mode = cfg.notificationsActiveMode;
     notifications.agent_error_signatures = cfg.notificationsAgentErrorSignatures;
     notifications.sound.mode = cfg.notificationsSoundMode;
@@ -1147,6 +1263,12 @@ in {
       description = "Include dotfiles in content search while honoring ignore rules. Unset (null) = the binary's default.";
     };
 
+    paletteAtuinHistory = lib.mkOption {
+      type = lib.types.nullOr (lib.types.bool);
+      default = null;
+      description = "Enable the local Atuin history source in Search Everywhere. Unset (null) = the binary's default.";
+    };
+
     sessionScrollbackLines = lib.mkOption {
       type = lib.types.nullOr (lib.types.ints.u32);
       default = null;
@@ -1571,6 +1693,18 @@ in {
       description = "Per-kind attention priority overrides. Keys are notification kind names; unknown kinds are reported by `thegn config validate`. Unset (null) = the binary's default.";
     };
 
+    notificationsRules = lib.mkOption {
+      type = lib.types.nullOr (boundedList configBudget.maxNotificationTables notificationRuleSubmodule);
+      default = null;
+      description = "Ordered notification routing rules. Rule sound overrides are omitted because they may contain shell commands.";
+    };
+
+    notificationsModes = lib.mkOption {
+      type = lib.types.nullOr (boundedAttrsOf configBudget.maxNotificationTables notificationModeSubmodule);
+      default = null;
+      description = "Named notification modes; each optional label is keyed by the mode name.";
+    };
+
     notificationsActiveMode = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
@@ -1586,7 +1720,7 @@ in {
     notificationsSoundMode = lib.mkOption {
       type = lib.types.nullOr (lib.types.enum ["off" "chime" "bell" "command"]);
       default = null;
-      description = "Notification sound mode. `command` also needs `notifications.sound.command`, which is set in TOML. Unset (null) = the binary's default.";
+      description = "Notification sound mode. For shell commands, use a private config.toml with manageConfig disabled. Unset (null) = the binary's default.";
     };
 
     notificationsSoundAlwaysKinds = lib.mkOption {
@@ -2306,6 +2440,23 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          (
+            if cfg.notificationsRules == null
+            then 0
+            else builtins.length cfg.notificationsRules
+          )
+          + (
+            if cfg.notificationsModes == null
+            then 0
+            else builtins.length (builtins.attrNames cfg.notificationsModes)
+          )
+          <= configBudget.maxNotificationTables;
+        message = "programs.thegn notification rules and modes exceed the TOML table admission budget";
+      }
+    ];
     home.packages = [cfg.package];
 
     # thegn reads this TOML config. The native host owns its own chrome

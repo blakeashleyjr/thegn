@@ -17,6 +17,7 @@ fn run_args(args: &[&str]) -> RunArgs {
 
 fn result(completion: SelectedCompletion, log_tail: &str, truncated: bool) -> SelectedJobResult {
     SelectedJobResult {
+        attempt_id: None,
         runner: "sprites-ci".into(),
         recipe: Recipe::CargoTest,
         source: Digest::of(b"tree"),
@@ -53,6 +54,17 @@ fn job_run_parses_the_runner_and_deadline_flags() {
 }
 
 #[test]
+fn job_run_parses_clippy_and_nextest_recipes() {
+    for (recipe, expected) in [
+        ("cargo-clippy", Recipe::CargoClippy),
+        ("cargo-nextest", Recipe::CargoNextest),
+    ] {
+        let args = run_args(&["job", "run", recipe]);
+        assert_eq!(args.recipe.recipe(), expected);
+    }
+}
+
+#[test]
 fn job_run_accepts_only_the_closed_recipe_set() {
     for argv in [
         &["job", "run"][..],
@@ -68,8 +80,28 @@ fn job_run_accepts_only_the_closed_recipe_set() {
 }
 
 #[test]
+fn job_route_reports_valid_and_invalid_ssh_bindings_without_building_a_runner() {
+    let mut cfg = thegn_core::config::Config::default();
+    cfg.jobs.runner = "builder".into();
+    let mut env = thegn_core::config::EnvConfig {
+        placement: thegn_core::config::PlacementMode::Ssh,
+        ..Default::default()
+    };
+    env.ssh.host = "build-host-1".into();
+    cfg.env.insert("builder".into(), env);
+    let valid = route_report(&cfg, std::path::Path::new("/"), "demo");
+    assert_eq!(valid.destination, "ssh");
+    assert_eq!(valid.status, "ready");
+
+    cfg.env.get_mut("builder").unwrap().ssh.host.clear();
+    let invalid = route_report(&cfg, std::path::Path::new("/"), "demo");
+    assert_eq!(invalid.destination, "ssh");
+    assert!(invalid.status.starts_with("invalid:"), "{invalid:?}");
+}
+
+#[test]
 fn job_is_a_stable_channel_verb() {
-    // Selected runners are Sprites and Vercel only, both stable-channel.
+    // Sprites, Vercel and SSH selected runners are stable-channel.
     let cli = parse(&["job", "run", "cargo-build"]).unwrap();
     assert_eq!(
         crate::experimental_command(cli.command.as_ref().unwrap()),
@@ -107,6 +139,7 @@ fn agent_only_runner_admission_returns_the_transport_refusal() {
         EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "claude-cloud".into(),
                 ..Default::default()
             },
@@ -160,6 +193,19 @@ fn the_receipt_names_completion_duration_cost_and_log() {
     assert!(text.contains("cost: ~$0.001234 (estimate)"), "{text}");
     assert!(text.ends_with("log:\nlast line"), "{text}");
     assert!(text.contains(&format!("source: {}", &Digest::of(b"tree").hash()[..12])));
+}
+
+#[test]
+fn the_receipt_shows_the_runner_attempt_id_for_recovery() {
+    let mut pending = result(
+        SelectedCompletion::Indeterminate,
+        "recovery pending\n",
+        false,
+    );
+    pending.attempt_id = Some("attempt-42".into());
+    let text = render_receipt("ci", "ssh-ci", 60, &pending, None);
+    assert!(text.contains("attempt id: attempt-42"), "{text}");
+    assert!(text.contains("completion: indeterminate"), "{text}");
 }
 
 #[test]
@@ -251,6 +297,7 @@ fn the_route_report_reads_project_then_global_then_local() {
         "sp".into(),
         EnvConfig {
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "sprites".into(),
                 ..Default::default()
             },

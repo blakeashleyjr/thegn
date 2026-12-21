@@ -9,6 +9,41 @@ worktrees.
 
 ## Requirements
 
+### Requirement: Cancellable bridge reads acknowledge remote cleanup
+
+The bridge SHALL provide an opt-in cancellable read request scoped to its RPC
+request ID. The remote agent SHALL own and terminate the command's complete
+process tree on cancellation, timeout, output exhaustion, and connection loss,
+including descendants that leave the initial process group. It SHALL send the
+final typed outcome only after bounded leader reaping, descendant cleanup, and
+output relay settlement. A platform that cannot prove that cleanup SHALL report
+the operation unavailable.
+A client whose transport closes before that response MUST report an error,
+never successful cleanup. Older agents SHALL report this operation unavailable
+while continuing to serve existing bridge methods.
+
+#### Scenario: Cancel a queued or running read
+
+- **WHEN** a caller cancels one cancellable read
+- **THEN** only that request is canceled and its final response follows remote
+  process cleanup
+
+#### Scenario: Read ends by timeout or output exhaustion
+
+- **WHEN** a cancellable read reaches its deadline or capture limit
+- **THEN** it returns a typed timeout or truncation outcome after remote cleanup
+
+#### Scenario: The transport is lost during cleanup
+
+- **WHEN** the connection closes before cleanup acknowledgement arrives
+- **THEN** the caller receives a transport error and no successful outcome
+
+#### Scenario: A descendant leaves the initial process group
+
+- **WHEN** a cancellable read starts a descendant that changes process group
+- **THEN** the remote agent terminates and reaps the descendant before its final
+  outcome, or reports the operation unavailable
+
 ### Requirement: Bounded Git reads use shared capture budgets
 
 Git identity probes SHALL cap stdout at 16 KiB and finish within 2 seconds.
@@ -302,6 +337,22 @@ unbounded subprocess response before checking the limit.
 
 The set of worktrees SHALL be derived from git, and the SQLite DB MUST act only as a cache/resurrection layer that never overrides what git reports.
 
+Worktree listings SHALL use `git worktree list --porcelain -z` and parse its
+NUL-framed fields on local, remote, provider, and bridge transports. A transport
+that cannot deliver the bounded byte stream intact SHALL return an explicit
+error instead of parsing delimiter-bearing path text.
+
+#### Scenario: Worktree paths contain line delimiters
+
+- **WHEN** Git lists a registered worktree whose path contains a newline
+- **THEN** the listing retains the complete path as one worktree record
+
+#### Scenario: A transport cannot carry the byte stream intact
+
+- **WHEN** a bridge response is missing byte-exact stdout or truncates the
+  listing
+- **THEN** worktree discovery fails without returning a partial listing
+
 #### Scenario: DB disagrees with git
 
 - **WHEN** the DB's cached worktree list differs from git's actual worktrees
@@ -463,10 +514,40 @@ unreadable or failed HEAD probe.
 ### Requirement: Submodule state is a bounded provider read
 
 When strict `.gitmodules` metadata is present, the service Git adapter SHALL
-derive registered/initialized/dirty/conflicted gitlink state, recorded pointer
-changes, and direction/summary facts from bounded local Git operations. The
+derive registered/initialized top-level gitlink state, recorded pointer
+changes, and direction/summary facts from bounded local Git operations. It
+SHALL NOT inspect nested submodule worktrees for dirty or untracked state. The
 read MUST be skipped when metadata is absent and MUST NOT fetch missing
 submodule commits.
+
+Host Git reads of a sandbox-writable worktree SHALL disable automatic
+submodule recursion and ignore submodule worktree dirtiness for status and diff
+collection, while preserving staged gitlink pointer changes. Submodule state
+scans SHALL use superproject gitlinks and registration metadata without
+launching nested Git. Because nested worktree cleanliness and checked-out
+revisions are not inspected, the service SHALL report that state conservatively
+as dirty or unknown; callers that authorize teardown or attest cleanliness
+SHALL refuse to treat uninspected gitlinks as clean.
+
+#### Scenario: Sandboxed submodule filters do not run on the host
+
+- **WHEN** a sandbox plants a submodule with a configured clean filter and the
+  host refreshes status or submodule state
+- **THEN** neither read executes the nested clean filter
+
+#### Scenario: Recorded pointer changes survive the worktree-state fence
+
+- **WHEN** a registered gitlink's index pointer differs from the superproject
+  commit
+- **THEN** the service reports the pointer change even though nested worktree
+  dirtiness is not inspected
+
+#### Scenario: Uninspected submodule state cannot authorize cleanup
+
+- **WHEN** a worktree contains a registered gitlink whose nested state was not
+  inspected in the sandbox
+- **THEN** cleanup and cleanliness attestations treat the worktree as dirty or
+  unknown
 
 #### Scenario: Metadata-free repositories pay no submodule read
 
@@ -482,22 +563,43 @@ submodule commits.
 ### Requirement: Panel Git reads are cancellable and cleanup-confirmed
 
 The service panel hunk, submodule preview, and submodule scan reads SHALL use
-bounded local Git execution and the caller's shared cancellation flag. Each
-command SHALL check cancellation before dispatch, and a successful operation
-SHALL check it again before returning. The service SHALL preserve unavailable,
-truncated, timed-out, cancelled, invalid-output, and Git failure outcomes; it
-MUST NOT turn an unexpected command or filesystem failure into empty success.
-An ordinary result SHALL be returned only after the process leader is reaped
-and its contained process group is observed drained or terminated. Authorities
-without a verified process-containment contract SHALL return unavailable before
-dispatch. Preview object probes SHALL disable promisor lazy fetching and
-signature display.
+bounded execution under the repository's exact execution authority and workdir,
+and SHALL carry the caller's shared cancellation flag. Each command SHALL check
+cancellation before dispatch, and a successful operation SHALL check it again
+before returning. The service SHALL preserve unavailable, truncated, timed-out,
+cancelled, invalid-output, Git failure, and supervision failure outcomes; it
+MUST NOT turn an unexpected command, filesystem, or transport failure into
+empty success. An ordinary result SHALL be returned only after the process
+leader is reaped and the authority confirms cleanup of the complete process
+tree. A failed or lost cleanup acknowledgement SHALL remain a supervision
+failure and SHALL NOT release the host's job capacity. Authorities without a
+verified whole-tree process-containment contract SHALL return unavailable before
+dispatch. Provider execution SHALL apply the same `core.fsmonitor=false`
+safeguard and caller deadline/capture limits as local execution, within the
+bridge's hard ceilings. A submodule scan SHALL preserve each successfully read
+field alongside a typed failure for the other field, and SHALL be considered
+complete only when both fields are authoritative. It SHALL establish that
+`.gitmodules` is absent from repository metadata before treating a failed
+content read as absence. Preview object probes SHALL disable promisor lazy
+fetching and signature display.
 
 #### Scenario: Unsupported authority is refused before dispatch
 
 - **WHEN** a panel read targets an authority without confirmed process
   containment
 - **THEN** it returns unavailable without starting a command
+
+#### Scenario: Provider execution requires whole-tree containment
+
+- **WHEN** a registered provider bridge can only confirm cleanup of the initial
+  process group
+- **THEN** panel reads return unavailable without dispatching Git
+
+#### Scenario: Scan fields degrade independently
+
+- **WHEN** pointer diffs succeed but `.gitmodules` or index state reading fails
+- **THEN** the pointer diffs remain visible, the state failure stays typed, and
+  the scan is not marked complete
 
 #### Scenario: Cancellation between scan commands stops the scan
 

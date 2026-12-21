@@ -283,9 +283,12 @@ fn half(ctx: &SectionCtx) -> Vec<PanelRow> {
     let mut rows: Vec<PanelRow> = Vec::new();
     let gw = ctx.cols.saturating_sub(8).clamp(12, 64);
 
+    let cpu_label = s
+        .cpu_pct
+        .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
     rows.push(PanelRow::plain(Line::split(
         vec![seg(g2(), "CPU").bold()],
-        vec![seg(d(), format!("{}%", s.cpu_pct.unwrap_or(0))).bold()],
+        vec![seg(d(), cpu_label).bold()],
     )));
     for row in viz::braille_graph(&h.cpu_series(gw * 2), gw, 3) {
         rows.push(PanelRow::plain(Line::segs(vec![
@@ -342,14 +345,16 @@ fn full(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     // CPU: headline + 5-row braille area (top teal, mid accent, low ghost).
     let cores = &s.cpu_cores;
-    let cur = s.cpu_pct.unwrap_or(0);
+    let cpu_label = s
+        .cpu_pct
+        .map_or_else(|| "—".to_string(), |pct| format!("{pct}%"));
     let mut head = vec![seg(g2(), "CPU").bold()];
     if !cores.is_empty() {
         head.push(seg(g3(), format!(" · {} cores", cores.len())));
     }
     rows.push(PanelRow::plain(Line::split(
         head,
-        vec![seg(d(), format!("{cur}%")).bold()],
+        vec![seg(d(), cpu_label).bold()],
     )));
     let axis = ["100", "", " 50", "", "  0"];
     for (i, row) in viz::braille_graph(&h.cpu_series(gw * 2), gw, 5)
@@ -706,6 +711,26 @@ mod tests {
         (model, ui)
     }
 
+    #[test]
+    fn half_and_full_views_do_not_render_missing_cpu_as_zero() {
+        let (mut model, mut ui) = fixture(0);
+        model.stats.cpu_pct = None;
+        model.stats.mem_gib = Some((4.0, 8.0));
+
+        for (width, cols) in [(PanelWidth::Half, 75), (PanelWidth::Full, 150)] {
+            ui.width = width;
+            let rendered = text(&content(&SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols,
+                rows: 30,
+            }));
+            assert!(rendered.contains("CPU—"), "{rendered}");
+            assert!(!rendered.contains("CPU0%"), "{rendered}");
+        }
+    }
+
     fn text(rows: &[PanelRow]) -> String {
         rows.iter()
             .map(|row| match &row.line {
@@ -752,6 +777,7 @@ mod tests {
         ]
         .into();
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -784,6 +810,7 @@ mod tests {
         .into();
         let rows = disk_rows(
             &SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 80,
@@ -802,6 +829,7 @@ mod tests {
     fn telemetry_scroll_drops_the_first_three_rows() {
         let (model, ui) = fixture(0);
         let all = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -809,6 +837,7 @@ mod tests {
         });
         let scrolled_ui = PanelUi { scroll: 3, ..ui };
         let scrolled = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &scrolled_ui,
             cols: 80,
@@ -830,6 +859,7 @@ mod tests {
             .expect("Telemetry is scrollable");
         assert!(extent.owns_nav);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -857,6 +887,7 @@ mod tests {
         });
         model.stats.disks = disks.into();
         let rendered = text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -911,6 +942,7 @@ mod tests {
         let (model, mut ui) = fixture(0);
         ui.docs.loop_perf.push(&snap);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -1060,6 +1092,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,

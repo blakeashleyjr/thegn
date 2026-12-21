@@ -75,42 +75,12 @@ fn is_decoration(w: &str) -> bool {
 fn passthrough_flag_takes_value(wrapper: &str, flag: &str) -> bool {
     matches!(
         (wrapper, flag),
-        ("sudo", "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from")
-            | ("nice", "-n" | "--adjustment")
+        (
+            "sudo",
+            "-u" | "--user" | "-g" | "--group" | "-C" | "--close-from"
+        ) | ("nice", "-n" | "--adjustment")
             | ("env", "-u" | "--unset" | "-C" | "--chdir")
     )
-}
-
-fn shell_words(script: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-    for ch in script.chars() {
-        if escaped {
-            word.push(ch);
-            escaped = false;
-        } else if ch == '\\' && quote != Some('\'') {
-            word.push(ch);
-            escaped = true;
-        } else if quote == Some(ch) {
-            word.push(ch);
-            quote = None;
-        } else if quote.is_none() && matches!(ch, '\'' | '"') {
-            word.push(ch);
-            quote = Some(ch);
-        } else if quote.is_none() && ch.is_whitespace() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(ch);
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
 }
 
 /// The command words of a shell script body: the first real word of each
@@ -122,18 +92,16 @@ fn shell_words(script: &str) -> Vec<String> {
 /// command, so it can never be read as "this pane is in Docker".
 fn script_command_words(script: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for part in script
-        .split([';', '\n'])
-        .flat_map(|p| p.split("&&"))
-        .flat_map(|p| p.split("||"))
-        .flat_map(|p| p.split('|'))
-    {
+    for part in split_commands(script) {
+        let words = shell_words(part);
         let mut passthrough: Option<String> = None;
         let mut skip_value = false;
-        for tok in shell_words(part) {
-            let tok = tok.as_str();
+        let mut index = 0;
+        while index < words.len() {
+            let tok = &words[index];
             if skip_value {
                 skip_value = false;
+                index += 1;
                 continue;
             }
             if is_decoration(tok) {
@@ -142,10 +110,12 @@ fn script_command_words(script: &str) -> Vec<String> {
                 {
                     skip_value = true;
                 }
+                index += 1;
                 continue;
             }
             let w = command_word(tok);
             if w.is_empty() {
+                index += 1;
                 continue;
             }
             let is_passthrough = PASSTHROUGH.contains(&w.as_str());
@@ -154,12 +124,135 @@ fn script_command_words(script: &str) -> Vec<String> {
             }
             out.push(w);
             if !is_passthrough {
+                if is_shell_command(tok)
+                    && let Some(body) = shell_command_body(&words[index + 1..])
+                {
+                    out.extend(script_command_words(body));
+                }
                 // The command for this part is named; the rest are its arguments.
                 break;
             }
+            index += 1;
         }
     }
     out
+}
+
+/// Split one shell command into words, removing quoting and honoring escaped
+/// characters. Operators inside a quoted word remain data for a nested shell.
+fn shell_words(command: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut started = false;
+    for ch in command.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            started = true;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('\''), _) => word.push(ch),
+            (_, '\\') => escaped = true,
+            (Some(_), _) => word.push(ch),
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, _) => {
+                word.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    words
+}
+
+fn is_shell_command(command: &str) -> bool {
+    matches!(
+        command_word(command).as_str(),
+        "sh" | "bash" | "dash" | "ksh" | "zsh"
+    )
+}
+
+fn shell_command_body(args: &[String]) -> Option<&str> {
+    for (index, arg) in args.iter().enumerate() {
+        if arg == "--command" || (arg.starts_with('-') && arg[1..].contains('c')) {
+            return args.get(index + 1).map(String::as_str);
+        }
+    }
+    None
+}
+
+/// Split a script body into its list/pipeline commands at `;`, newline, `&&`,
+/// `||` and `|` — but only outside shell quotes. A quoted worktree path such
+/// as `cd '/srv/a;docker' && exec zsh` stays one command, so its tail can never
+/// be read as a runtime in command position.
+fn split_commands(script: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut comment = false;
+    let mut chars = script.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if comment {
+            if ch == '\n' {
+                parts.push(&script[start..index]);
+                start = index + 1;
+                comment = false;
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, ch) {
+            (Some('\''), '\'') => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => escaped = true,
+            (Some('"'), '"') => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '#')
+                if index == 0
+                    || script[..index].chars().next_back().is_some_and(|prev| {
+                        prev.is_whitespace() || matches!(prev, ';' | '|' | '&')
+                    }) =>
+            {
+                comment = true;
+            }
+            (None, ';' | '\n' | '|' | '&') => {
+                let doubled = chars.peek().map(|(_, next)| *next) == Some(ch);
+                if ch == '&' && !doubled {
+                    continue;
+                }
+                parts.push(&script[start..index]);
+                if doubled {
+                    chars.next();
+                    start = index + 2;
+                } else {
+                    start = index + 1;
+                }
+            }
+            (None, _) => {}
+        }
+    }
+    parts.push(&script[start..]);
+    parts
 }
 
 /// Every word of `argv` that sits in command position — `argv[0]`, whatever a
@@ -201,9 +294,10 @@ fn command_words(argv: &[String]) -> Vec<String> {
             continue;
         }
         if is_decoration(el) {
-            if passthrough.as_deref().is_some_and(|wrapper| {
-                passthrough_flag_takes_value(wrapper, el)
-            }) {
+            if passthrough
+                .as_deref()
+                .is_some_and(|wrapper| passthrough_flag_takes_value(wrapper, el))
+            {
                 skip_value = true;
             }
             continue;

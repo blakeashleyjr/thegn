@@ -15,6 +15,7 @@
 use anyhow::{Context, Result};
 use portable_pty::{MasterPty, PtySize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -34,6 +35,11 @@ const STREAM_STDIN_CHUNK: usize = 32 << 10;
 const STREAM_STDIN_MAX_CHUNKS: usize = 64;
 const COMMAND_HISTORY_CAPACITY: usize = 1_000;
 const MAX_CAPTURED_COMMAND_BYTES: usize = 4096;
+static NEXT_PANE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_pane_instance_id() -> u64 {
+    NEXT_PANE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Osc133Mark {
@@ -241,6 +247,8 @@ fn decode_edited_command(bytes: &[u8]) -> String {
 pub struct CommandRecord {
     #[allow(dead_code)]
     pub command: String,
+    /// Monotonic identity assigned to this captured run, independent of its row.
+    pub run_id: u64,
     pub history_position: u64,
     /// True when capture stopped at the configured byte limit.
     pub truncated: bool,
@@ -248,6 +256,7 @@ pub struct CommandRecord {
 
 #[derive(Default)]
 struct CommandCapture {
+    run_id: u64,
     history_position: u64,
     bytes: Vec<u8>,
     truncated: bool,
@@ -348,6 +357,8 @@ pub struct FallbackRestore {
 }
 
 pub struct PtyPane {
+    /// Process-local identity that changes when a numeric pane id is reused.
+    instance_id: u64,
     io: PaneIo,
     emulator: Box<dyn PaneEmulator>,
     rows: u16,
@@ -371,7 +382,9 @@ pub struct PtyPane {
     command_capture_stripper: AnsiStripper,
     command_capture: Option<CommandCapture>,
     command_history: VecDeque<CommandRecord>,
+    next_command_run_id: u64,
     command_integration_seen: bool,
+    command_prompt_ready: bool,
     /// The child process id, captured before the child handle moves into the
     /// reader thread. Used to read the live working directory (see
     /// `crate::platform::proc::cwd_of`) at persist time so a resurrected pane
@@ -543,7 +556,21 @@ pub fn program_name(argv: &[String]) -> String {
             // carrying shell metacharacters (e.g. the `${SHELL:-/bin/sh}`
             // login-shell placeholder) is not a path; stemming it yields
             // garbage like `sh}`, so fall back to the outer shell name.
-            if !word.contains(['$', '{', '}', '(', ')', '`']) {
+            //
+            // Likewise an inline SCRIPT rather than a command: a first word
+            // that is an assignment (`i=0;`), carries a separator or
+            // redirection, or is a shell keyword/builtin (`while`, `cd`, …)
+            // names no program. Those sessions are the shell's.
+            const NOT_A_PROGRAM: &[&str] = &[
+                "while", "until", "for", "if", "case", "do", "then", "else", "function", "time",
+                "!", "[", "[[", ":", ".", "cd", "export", "set", "unset", "trap", "source", "eval",
+                "local", "readonly", "declare", "typeset", "umask", "ulimit", "wait", "true",
+                "false", "test", "printf", "echo", "read",
+            ];
+            let scripty = word.contains([
+                '$', '{', '}', '(', ')', '`', ';', '=', '|', '&', '<', '>', '"', '\'', '\\',
+            ]) || NOT_A_PROGRAM.contains(&word);
+            if !scripty {
                 return stem(word);
             }
         }
@@ -628,6 +655,7 @@ impl PtyPane {
     /// blocking `poll_input(None)` returns immediately to drain PTY output — this
     /// is what makes the loop event-driven (zero idle wakeups) rather than polled.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn spawn_with_env(
         id: u32,
         argv: &[String],
@@ -637,6 +665,21 @@ impl PtyPane {
         cols: u16,
         tx: tokio_mpsc::Sender<PaneEvent>,
         waker: Option<TerminalWaker>,
+    ) -> Result<Self> {
+        Self::spawn_with_env_and_secret(id, argv, cwd, env, rows, cols, tx, waker, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_env_and_secret(
+        id: u32,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        tx: tokio_mpsc::Sender<PaneEvent>,
+        waker: Option<TerminalWaker>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     ) -> Result<Self> {
         // Off-thread grid feed: the reader thread owns a FeedSink (the shared
         // FairMutex<Term> + its own Processor — alacritty's shipped
@@ -662,9 +705,11 @@ impl PtyPane {
             tx,
             waker,
             feeder.map(|f| (f, Arc::clone(&loop_fed))),
+            secret_env_file,
         )?;
 
         Ok(Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Pty {
                 master: Some(pty.master),
                 stdin: crate::pane_writer::spawn_stdin_writer(
@@ -685,7 +730,9 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
+            command_prompt_ready: false,
             pid: pty.pid,
             child_process: Some(pty.process),
             pending_relaunch: None,
@@ -729,6 +776,39 @@ impl PtyPane {
         rt: &tokio::runtime::Handle,
         request_id: Option<crate::perf_timing::PaneRequestId>,
     ) -> Self {
+        Self::spawn_stream_with_secret(
+            id,
+            source,
+            provider_name,
+            sandbox_id,
+            open,
+            program,
+            rows,
+            cols,
+            tx,
+            waker,
+            rt,
+            request_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_stream_with_secret(
+        id: u32,
+        source: Arc<dyn crate::pane_source::ExecSource>,
+        provider_name: String,
+        sandbox_id: String,
+        open: ExecOpen,
+        program: String,
+        rows: u16,
+        cols: u16,
+        tx: tokio_mpsc::Sender<PaneEvent>,
+        waker: Option<TerminalWaker>,
+        rt: &tokio::runtime::Handle,
+        request_id: Option<crate::perf_timing::PaneRequestId>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+    ) -> Self {
         let (ctrl_tx, ctrl_rx) = tokio_mpsc::channel::<ExecControl>(256);
         let session_cell: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         // An ATTACH pane already knows its session id — seed the cell NOW, not
@@ -748,7 +828,7 @@ impl PtyPane {
         let pid_cell = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let (lifetime, owner_gone) = tokio::sync::oneshot::channel();
         let spawn_phase = crate::perf_timing::LaunchPhase::start("pane.stream_relay_schedule");
-        rt.spawn(relay_exec_owned(
+        rt.spawn(relay_exec_owned_with_secret(
             id,
             source,
             provider_name.clone(),
@@ -762,9 +842,11 @@ impl PtyPane {
             pid_cell.clone(),
             request_id,
             Some(owner_gone),
+            secret_env_file,
         ));
         spawn_phase.finish();
         Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Stream {
                 control: ctrl_tx,
                 provider: provider_name,
@@ -783,7 +865,9 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
+            command_prompt_ready: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -870,29 +954,16 @@ impl PtyPane {
     /// typing `claude` at a shell prompt, where the spawn argv says `zsh` — be
     /// recognized at all.
     pub fn foreground_program(&self) -> Option<String> {
-        /// Deep enough for `shell → wrapper → shell → agent` with room to spare;
-        /// shallow enough that a runaway tree can't cost a visible pause, and a
-        /// bound rather than a `while` so a pathological tree can't spin.
-        const MAX_DEPTH: usize = 8;
-
-        let mut pid = self.live_pid()?;
-        for _ in 0..MAX_DEPTH {
-            let child = proc::foreground_child(pid)?;
-            let name = program_stem(&proc::cmdline(child)?)?;
-            // Keep descending past a nested shell or a runtime shim: neither is
-            // the program the user is actually running.
-            if is_interactive_shell(&name) || is_runtime_wrapper(&name) {
-                pid = child;
-                continue;
-            }
-            return Some(name);
-        }
-        None
+        foreground_program_for_pid(self.live_pid()?)
     }
 
     /// The launched program's short name (keys per-program keybind overlays).
     pub fn program(&self) -> &str {
         &self.program
+    }
+
+    pub(crate) fn is_stream(&self) -> bool {
+        matches!(&self.io, PaneIo::Stream { .. })
     }
 
     /// Mark the output that is about to arrive as *solicited* — a repaint the
@@ -1092,6 +1163,7 @@ impl PtyPane {
         match mark {
             Osc133Mark::PromptEnd => {
                 self.command_integration_seen = true;
+                self.command_prompt_ready = true;
                 let continuation = self
                     .command_capture
                     .as_ref()
@@ -1101,7 +1173,10 @@ impl PtyPane {
                         capture.ignore_prompt = false;
                     }
                 } else {
+                    let run_id = self.next_command_run_id;
+                    self.next_command_run_id = self.next_command_run_id.wrapping_add(1);
                     self.command_capture = Some(CommandCapture {
+                        run_id,
                         history_position: self
                             .history_stripper
                             .current_line_position(&self.history),
@@ -1111,6 +1186,7 @@ impl PtyPane {
                 }
             }
             Osc133Mark::CommandStart => {
+                self.command_prompt_ready = false;
                 if let Some(capture) = self.command_capture.take() {
                     let command = decode_edited_command(&capture.bytes);
                     if !command.is_empty() {
@@ -1119,6 +1195,7 @@ impl PtyPane {
                         }
                         self.command_history.push_back(CommandRecord {
                             command,
+                            run_id: capture.run_id,
                             history_position: capture.history_position,
                             truncated: capture.truncated,
                         });
@@ -1126,11 +1203,13 @@ impl PtyPane {
                 }
             }
             Osc133Mark::SecondaryPrompt => {
+                self.command_prompt_ready = false;
                 if let Some(capture) = &mut self.command_capture {
                     capture.ignore_prompt = true;
                 }
             }
             Osc133Mark::PromptStart | Osc133Mark::CommandFinished => {
+                self.command_prompt_ready = false;
                 self.command_capture = None;
             }
         }
@@ -1142,6 +1221,8 @@ impl PtyPane {
         self.command_capture_stripper = AnsiStripper::default();
         if reset_availability {
             self.command_integration_seen = false;
+            self.command_prompt_ready = false;
+            self.command_history.clear();
         }
     }
 
@@ -1162,10 +1243,20 @@ impl PtyPane {
         self.command_integration_seen
     }
 
+    /// Whether OSC 133 currently says the shell is at an untouched prompt.
+    pub(crate) fn command_prompt_ready(&self) -> bool {
+        self.command_prompt_ready && self.command_integration_seen
+    }
+
     /// Completed command records still covered by the pane's retained history.
     #[allow(dead_code)]
     pub fn command_history(&self) -> &VecDeque<CommandRecord> {
         &self.command_history
+    }
+
+    /// Process-local incarnation identity for stale command-result checks.
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Route this pane's grid parsing back onto the event loop (the corner
@@ -1272,6 +1363,7 @@ impl PtyPane {
     /// must not copy it a second time on the way into the queue.
     pub fn write_input_owned(&mut self, bytes: Vec<u8>) -> Result<(), StdinSendError> {
         let now = std::time::Instant::now();
+        self.command_prompt_ready = false;
         self.last_input_at = Some(now);
         self.last_user_input_at = Some(now);
         if self.emulator.scrollback() > 0 {
@@ -1454,6 +1546,7 @@ impl PtyPane {
         cols: u16,
     ) -> Self {
         Self {
+            instance_id: next_pane_instance_id(),
             io: PaneIo::Stream {
                 control,
                 provider: "sprites".into(),
@@ -1472,7 +1565,9 @@ impl PtyPane {
             command_capture_stripper: AnsiStripper::default(),
             command_capture: None,
             command_history: VecDeque::new(),
+            next_command_run_id: 1,
             command_integration_seen: false,
+            command_prompt_ready: false,
             pid: None,
             child_process: None,
             pending_relaunch: None,
@@ -1574,6 +1669,25 @@ impl PtyPane {
     pub fn scroll_down(&mut self, n: usize) {
         self.emulator.scroll_down(n);
     }
+}
+
+/// Inspect a pane foreground process away from the event loop when possible.
+pub(crate) fn foreground_program_for_pid(mut pid: u32) -> Option<String> {
+    /// Deep enough for `shell → wrapper → shell → agent` with room to spare;
+    /// shallow enough that a runaway tree can't cost a visible pause, and a
+    /// bound rather than a `while` so a pathological tree can't spin.
+    const MAX_DEPTH: usize = 8;
+
+    for _ in 0..MAX_DEPTH {
+        let child = proc::foreground_child(pid)?;
+        let name = program_stem(&proc::cmdline(child)?)?;
+        if is_interactive_shell(&name) || is_runtime_wrapper(&name) {
+            pid = child;
+            continue;
+        }
+        return Some(name);
+    }
+    None
 }
 
 /// The `Stream` pane's relay task (runs on the host runtime): open or reattach the
@@ -2023,6 +2137,22 @@ async fn relay_exec_owned(
                                 "re-opened a FRESH exec session (resumed the sandbox)"
                             );
                             source.report_health(true);
+                            // A rerun queued during recovery belongs to the
+                            // dead shell. Never replay it into this fresh one.
+                            if !discard_recovery_stdin(
+                                &mut pending_control,
+                                &mut ctrl_rx,
+                                &mut current_size,
+                            ) {
+                                let sid = s.session_id.borrow().clone();
+                                crate::pane_recovery::close_owned(
+                                    source.as_ref(),
+                                    sid,
+                                    detach_on_drop.load(std::sync::atomic::Ordering::Relaxed),
+                                )
+                                .await;
+                                return;
+                            }
                             // The reopen is a DEGRADE, not a resume: the fresh
                             // session is a new shell process that may print
                             // nothing forever (cold rc eval / rc hang). Announce
@@ -2073,6 +2203,42 @@ async fn relay_exec_owned(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn relay_exec_owned_with_secret(
+    id: u32,
+    source: Arc<dyn crate::pane_source::ExecSource>,
+    provider_name: String,
+    sandbox_id: String,
+    open: ExecOpen,
+    tx: tokio_mpsc::Sender<PaneEvent>,
+    waker: Option<TerminalWaker>,
+    ctrl_rx: tokio_mpsc::Receiver<ExecControl>,
+    session_cell: Arc<Mutex<Option<String>>>,
+    detach_on_drop: Arc<std::sync::atomic::AtomicBool>,
+    pid_cell: Arc<std::sync::atomic::AtomicU32>,
+    request_id: Option<crate::perf_timing::PaneRequestId>,
+    owner_gone: Option<tokio::sync::oneshot::Receiver<()>>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+) {
+    relay_exec_owned(
+        id,
+        source,
+        provider_name,
+        sandbox_id,
+        open,
+        tx,
+        waker,
+        ctrl_rx,
+        session_cell,
+        detach_on_drop,
+        pid_cell,
+        request_id,
+        owner_gone,
+    )
+    .await;
+    drop(secret_env_file);
+}
+
 /// Bridge an already-open [`ExecSession`] to the pane's `PaneEvent` channel until
 /// it exits/closes or the pane is dropped, returning *why* it ended (so the
 /// caller can reconnect on a transient drop). Split out from [`relay_exec`] so
@@ -2110,6 +2276,31 @@ async fn pane_owner_gone(owner: &mut Option<tokio::sync::oneshot::Receiver<()>>)
             receiver.await.ok(); // best-effort: both an explicit signal and sender drop mean the pane owner is gone
         }
         None => std::future::pending().await,
+    }
+}
+
+/// Drop input queued for the dead shell before a fresh shell is installed.
+/// Resize is retained as pane state so the next session can be sized normally.
+fn discard_recovery_stdin(
+    pending: &mut Option<ExecControl>,
+    controls: &mut tokio_mpsc::Receiver<ExecControl>,
+    current_size: &mut (u16, u16),
+) -> bool {
+    if matches!(pending.as_ref(), Some(ExecControl::Stdin(_))) {
+        *pending = None;
+    }
+    loop {
+        match controls.try_recv() {
+            Ok(ExecControl::Resize { cols, rows }) => {
+                *current_size = (cols, rows);
+                *pending = Some(ExecControl::Resize { cols, rows });
+            }
+            Ok(ExecControl::Stdin(_)) => {}
+            Ok(ExecControl::Close) | Err(tokio_mpsc::error::TryRecvError::Disconnected) => {
+                return false;
+            }
+            Err(tokio_mpsc::error::TryRecvError::Empty) => return true,
+        }
     }
 }
 
@@ -2488,6 +2679,17 @@ mod tests {
             ]),
             "sh"
         );
+        // An inline script names no program: the session is the shell's.
+        for script in [
+            "i=0; while :; do echo $i; done",
+            "while :; do date; sleep 1; done",
+            "cd /tmp && ls",
+            "FOO=1 make",
+            "echo hi | cat",
+            "'quoted prog' --flag",
+        ] {
+            assert_eq!(program_name(&sh(script)), "sh", "{script}");
+        }
         // A login shell with no inline command is just the shell.
         assert_eq!(program_name(&["/bin/zsh".into(), "-i".into()]), "zsh");
         // Regression: the `${SHELL:-/bin/sh} -l` login-shell placeholder must
@@ -2732,6 +2934,49 @@ mod tests {
     }
 
     #[test]
+    fn rerun_requires_an_untouched_prompt_and_fresh_fallback_clears_history() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel(4);
+        let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
+        pane.feed(b"\x1b]133;B\x07");
+        assert!(pane.command_prompt_ready());
+        pane.write_input(b"draft").unwrap();
+        assert!(!pane.command_prompt_ready());
+
+        pane.feed(b"\x1b]133;B\x07old command\x1b]133;C\x07");
+        assert!(!pane.command_prompt_ready());
+        assert_eq!(pane.command_history().len(), 1);
+        pane.reset_command_capture(true);
+        assert!(!pane.command_capture_available());
+        assert!(!pane.command_prompt_ready());
+        assert!(pane.command_history().is_empty());
+    }
+
+    #[test]
+    fn fresh_session_discards_queued_stdin_but_keeps_latest_resize() {
+        let (controls_tx, mut controls_rx) = tokio_mpsc::channel(4);
+        controls_tx
+            .try_send(ExecControl::Stdin(b"old rerun".to_vec()))
+            .unwrap();
+        controls_tx
+            .try_send(ExecControl::Resize { cols: 90, rows: 30 })
+            .unwrap();
+        controls_tx
+            .try_send(ExecControl::Stdin(b"old enter".to_vec()))
+            .unwrap();
+        let mut pending = Some(ExecControl::Stdin(b"pending rerun".to_vec()));
+        let mut size = (80, 24);
+
+        assert!(discard_recovery_stdin(
+            &mut pending,
+            &mut controls_rx,
+            &mut size
+        ));
+        assert_eq!(size, (90, 30));
+        assert_eq!(pending, Some(ExecControl::Resize { cols: 90, rows: 30 }));
+        assert!(controls_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn stream_large_input_is_sent_as_ordered_chunks() {
         let (ctrl_tx, mut ctrl_rx) = tokio_mpsc::channel(4);
         let mut pane = PtyPane::test_stream(ctrl_tx, 24, 80);
@@ -2830,6 +3075,88 @@ mod tests {
                 .map(|r| r.trim_end().to_string()),
             Some("hello-pty".to_string())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_pty_releases_private_secret_after_exit_and_pre_exec_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = crate::testenv::IsolatedState::new();
+        let secret_dir = state.state_home().join("thegn/sandbox-env");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dropped_path = secret_dir.join("pane-dropped-plan.env");
+        std::fs::write(&dropped_path, "API_KEY=dropped-plan-sentinel\n").unwrap();
+        std::fs::set_permissions(&dropped_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let dropped_owner =
+            thegn_core::sandbox::SecretEnvFile::adopt_private_path(dropped_path.clone())
+                .expect("private state file is adoptable");
+        let plan = crate::agent::LaunchSpec {
+            argv: vec!["/bin/sh".into()],
+            cwd: None,
+            env: Vec::new(),
+            secret_env_file: Some(dropped_owner),
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: false,
+            provider_sandbox: false,
+        };
+        drop(plan);
+        wait_secret_file_removed(&dropped_path);
+
+        let path = secret_dir.join("pane-sentinel.env");
+        std::fs::write(&path, "API_KEY=local-pane-sentinel\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = thegn_core::sandbox::SecretEnvFile::adopt_private_path(path.clone())
+            .expect("private state file is adoptable");
+
+        let argv = sh(&format!("cat '{}'", path.display()));
+        assert!(!argv.iter().any(|arg| arg.contains("local-pane-sentinel")));
+        let (tx, mut rx) = tokio_mpsc::channel(128);
+        let mut pane =
+            PtyPane::spawn_with_env_and_secret(31, &argv, None, &[], 24, 80, tx, None, Some(owner))
+                .unwrap();
+        assert!(drain_until_exit(&mut pane, &mut rx, 5000));
+        assert!(
+            pane.emulator()
+                .row_text(0)
+                .is_some_and(|row| row.contains("local-pane-sentinel")),
+            "the child reads the secret env file"
+        );
+        wait_secret_file_removed(&path);
+
+        std::fs::write(&path, "API_KEY=pre-exec-sentinel\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let owner = thegn_core::sandbox::SecretEnvFile::adopt_private_path(path.clone())
+            .expect("private state file is adoptable");
+        let (tx, _rx) = tokio_mpsc::channel(1);
+        let error = match PtyPane::spawn_with_env_and_secret(
+            32,
+            &["/no/such/thegn-test-program".into()],
+            None,
+            &[],
+            24,
+            80,
+            tx,
+            None,
+            Some(owner),
+        ) {
+            Ok(_) => panic!("missing executable unexpectedly spawned"),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("pre-exec-sentinel"));
+        wait_secret_file_removed(&path);
+    }
+
+    #[cfg(unix)]
+    fn wait_secret_file_removed(path: &std::path::Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while path.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!path.exists(), "secret env file cleanup did not complete");
     }
 
     #[test]

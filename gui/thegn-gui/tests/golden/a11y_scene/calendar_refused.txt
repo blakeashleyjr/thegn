@@ -1,0 +1,8 @@
+window "thegn"
+  dialog "Calendar and world clocks" [modal]
+    button "Close" (actionable)
+    text "Refused: The daemon refused calendar:2027-03; pair with --allow-topic calendar:2027-03."
+    text "The daemon refused calendar:2027-03; pair with --allow-topic calendar:2027-03."
+  status "Notifications"
+    status "Error notification: refused (forbidden_topic:calendar:2027-03): denied" [live] (actionable)
+    button "Dismiss notification: refused (forbidden_topic:calendar:2027-03): denied" (actionable)

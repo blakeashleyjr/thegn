@@ -49,6 +49,9 @@ fn managed_key_scope() -> thegn_core::config::ManagedKeyScope {
 pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
     use thegn_core::config::EnvProviderKind as K;
     let kind = K::of(&pc.provider);
+    if matches!(kind, K::CodexCloud | K::OpenaiAgents) {
+        return "agent-only".to_string();
+    }
     let raw = if kind == K::ClaudeCloud {
         // Do not derive sandbox key custody from a worker's dispatch secret.
         "default"
@@ -66,11 +69,33 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
             K::ClaudeManaged => "claude-managed",
             // Agent-only worker providers do not use managed sandbox keys.
             K::ClaudeCloud => "default",
+            K::CodexCloud | K::OpenaiAgents => "agent-only",
             K::Custom => "default",
         }
     };
-    thegn_core::secretref::SecretRef::parse(raw, thegn_core::secretref::BareAs::EnvName)
+    let credential =
+        thegn_core::secretref::SecretRef::parse(raw, thegn_core::secretref::BareAs::EnvName)
+            .audit_name();
+    let api_base = if !pc.api_base.trim().is_empty() {
+        pc.api_base.trim()
+    } else if let Some(vps) = thegn_svc::vps::VpsKind::from_kind(kind) {
+        vps.api_base_default()
+    } else if kind == K::Fly {
+        thegn_svc::fly::machines::DEFAULT_API_BASE
+    } else {
+        ""
+    };
+    if api_base.is_empty() {
+        credential
+    } else {
+        let authority =
+            thegn_svc::provider::authority_key(api_base).unwrap_or_else(|_| api_base.to_string());
+        thegn_core::secretref::SecretRef::parse(
+            &format!("{credential}@{authority}"),
+            thegn_core::secretref::BareAs::EnvName,
+        )
         .audit_name()
+    }
 }
 
 /// Exact value-free custody namespace written by the service layer. This is
@@ -80,6 +105,12 @@ pub(crate) fn managed_key_account(pc: &thegn_core::config::EnvProviderConfig) ->
 pub(crate) fn managed_custody_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
     let basename =
         managed_key_scope().managed_key_basename(pc.provider.trim(), &managed_key_account(pc));
+    thegn_core::managed_ssh::account_label(std::path::Path::new(&basename))
+}
+
+fn bridge_custody_account(pc: &thegn_core::config::EnvProviderConfig) -> String {
+    let basename = thegn_core::config::ManagedKeyScope::PerAccount
+        .managed_key_basename(pc.provider.trim(), &managed_key_account(pc));
     thegn_core::managed_ssh::account_label(std::path::Path::new(&basename))
 }
 
@@ -145,6 +176,34 @@ pub(crate) fn managed_custody_record(
     );
     // Every match names the same custody; prefer the canonical kind's record.
     Ok(matches.into_iter().next())
+}
+
+/// Read only the custody namespace selected for this configured environment.
+/// The bridge has an explicit provider identity and must not search aliases
+/// that could belong to a different configured account.
+pub(crate) fn managed_custody_record_for_bridge(
+    pc: &thegn_core::config::EnvProviderConfig,
+    name: &str,
+) -> anyhow::Result<Option<thegn_core::managed_ssh::AuthorizedKeyRecord>> {
+    let provider = thegn_core::config::EnvProviderKind::of(&pc.provider).as_str();
+    thegn_core::managed_ssh::read(provider, &bridge_custody_account(pc), name)
+}
+
+/// Resolve bridge custody from the configured namespace, or create the
+/// managed keypair using that provider account's configured key scope.
+pub(crate) fn managed_keypair_for_bridge(
+    pc: &thegn_core::config::EnvProviderConfig,
+    name: &str,
+) -> anyhow::Result<(std::path::PathBuf, String)> {
+    let provider = pc.provider.trim();
+    if let Some(record) = managed_custody_record_for_bridge(pc, name)? {
+        return crate::agent_ssh::existing_managed_ssh_keypair(&record.key_path);
+    }
+    crate::agent::managed_ssh_keypair(
+        thegn_core::config::ManagedKeyScope::PerAccount,
+        provider,
+        &managed_key_account(pc),
+    )
 }
 
 fn same_custody_identity(
@@ -261,6 +320,7 @@ pub(crate) fn provider_for_inventory(
                 .ok_or_else(|| format!("API token {key} could not be resolved"))?;
             Ok(Provider::Sprites(sprites_policy(
                 SpritesProvider::new(&pc.api_base, &token, "")
+                    .with_api_version(pc.api_version.unwrap_or(1))
                     .with_custody_accounts(managed_custody_accounts(pc)),
                 pc,
                 key,
@@ -354,6 +414,9 @@ pub(crate) fn provider_for_inventory(
         }
         // Agent-only workers are not sandbox inventory providers.
         K::ClaudeCloud => Err("claude-cloud is an agent-only worker provider".to_string()),
+        K::CodexCloud | K::OpenaiAgents => {
+            Err("agent-only cloud workers do not have a sandbox inventory API".to_string())
+        }
         K::Custom => Err("custom provider has no inventory API".to_string()),
         K::ClaudeManaged => Err("claude-managed is an agent-only worker provider".to_string()),
     }
@@ -380,6 +443,7 @@ pub(crate) fn provider_for_named_with_key(
             let token = crate::secret::resolve_for(key, "provider:sprites")?;
             Some(Provider::Sprites(sprites_policy(
                 SpritesProvider::new(&pc.api_base, &token, name)
+                    .with_api_version(pc.api_version.unwrap_or(1))
                     .with_custody_accounts(managed_custody_accounts(pc)),
                 pc,
                 key,
@@ -406,6 +470,8 @@ pub(crate) fn provider_for_named_with_key(
         K::ClaudeCloud => None,
         // exec_command-driven: no lifecycle API to build a provider for.
         K::Custom | K::ClaudeManaged => None,
+        // Agent-only workers do not construct managed sandbox adapters.
+        K::CodexCloud | K::OpenaiAgents => None,
     }
 }
 
@@ -463,6 +529,7 @@ pub(crate) fn token_ref(pc: &thegn_core::config::EnvProviderConfig) -> Option<St
         K::ClaudeManaged => return None,
         // Worker credentials are resolved by the worker adapter, not sandbox token lookup.
         K::ClaudeCloud => return None,
+        K::CodexCloud | K::OpenaiAgents => return None,
         K::Custom => return None,
     };
     Some(
@@ -1204,6 +1271,7 @@ mod tests {
         let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_INV_TOKEN", "tok")]);
         for kind in ["fly", "hetzner", "machine0"] {
             let pc = thegn_core::config::EnvProviderConfig {
+                api_version: None,
                 provider: kind.into(),
                 api_key_env: "TG_TEST_INV_TOKEN".into(),
                 ..Default::default()
@@ -1214,6 +1282,7 @@ mod tests {
         // `teamId` and `projectId`, so listing sandboxes needs both ids as
         // well as the token, and a token alone is refused.
         let vercel = |team_id: &str, project_id: &str| thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "TG_TEST_INV_TOKEN".into(),
             team_id: team_id.into(),
@@ -1224,6 +1293,7 @@ mod tests {
         assert!(provider_for_inventory(&vercel("", "")).is_err());
 
         let managed = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "claude-managed".into(),
             api_key_env: "TG_TEST_INV_TOKEN".into(),
             ..Default::default()
@@ -1236,6 +1306,7 @@ mod tests {
     #[test]
     fn claude_cloud_is_excluded_from_sandbox_provider_paths() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "claude-cloud".into(),
             api_key_env: "ROUTINE_TOKEN".into(),
             exec_command: vec!["sh".into(), "-lc".into(), "echo unsafe".into()],
@@ -1252,6 +1323,7 @@ mod tests {
         let _state =
             crate::testenv::IsolatedState::with_env(&[("TG_TEST_SPRITES_SCOPE_TOKEN", "tok")]);
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             api_key_env: "TG_TEST_SPRITES_SCOPE_TOKEN".into(),
             min_ram_gb: 2,
@@ -1287,6 +1359,7 @@ mod tests {
     fn inventory_provider_error_names_the_cause() {
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "fly".into(),
             api_key_env: "TG_TEST_INV_NO_SUCH_TOKEN".into(),
             ..Default::default()
@@ -1294,6 +1367,7 @@ mod tests {
         let err = provider_for_inventory(&pc).err().expect("no token");
         assert!(err.contains("TG_TEST_INV_NO_SUCH_TOKEN"), "{err}");
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "nope".into(),
             ..Default::default()
         };
@@ -1307,6 +1381,7 @@ mod tests {
     #[test]
     fn token_ref_matches_each_factory_arm() {
         let pc = |provider: &str, key: &str| thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: provider.into(),
             api_key_env: key.into(),
             ..Default::default()
@@ -1342,8 +1417,25 @@ mod tests {
     }
 
     #[test]
+    fn cloud_worker_kinds_never_use_sandbox_factory_credentials() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("TG_TEST_CLOUD_TOKEN", "tok")]);
+        for kind in ["codex-cloud", "openai-agents"] {
+            let pc = thegn_core::config::EnvProviderConfig {
+                provider: kind.into(),
+                api_key_env: "TG_TEST_CLOUD_TOKEN".into(),
+                ..Default::default()
+            };
+            assert_eq!(managed_key_account(&pc), "agent-only", "{kind}");
+            assert_eq!(token_ref(&pc), None, "{kind}");
+            assert!(provider_for_named(&pc, "worker").is_none(), "{kind}");
+            assert!(provider_for_inventory(&pc).is_err(), "{kind}");
+        }
+    }
+
+    #[test]
     fn vercel_token_ref_and_key_account_default_to_vercel_token() {
         let pc = |key: &str| thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: key.into(),
             ..Default::default()
@@ -1360,6 +1452,7 @@ mod tests {
     fn vercel_unresolved_token_names_the_ref_only() {
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "TG_TEST_VERCEL_NO_SUCH_TOKEN".into(),
             ..Default::default()
@@ -1373,6 +1466,7 @@ mod tests {
     fn provider_unavailable_reason_names_the_ref_and_paths() {
         let state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             api_key_env: "file:~/.secrets/tg-b145-none".into(),
             ..Default::default()
@@ -1388,6 +1482,7 @@ mod tests {
         assert!(reason.contains(&*expanded.to_string_lossy()), "{reason}");
 
         let env = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "fly".into(),
             api_key_env: "TG_B145_NO_SUCH_FLY_TOKEN".into(),
             ..Default::default()
@@ -1397,6 +1492,7 @@ mod tests {
             "env 'f': API token TG_B145_NO_SUCH_FLY_TOKEN could not be resolved: environment variable TG_B145_NO_SUCH_FLY_TOKEN is not set in this process"
         );
         let daytona = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "daytona".into(),
             ..Default::default()
         };
@@ -1405,6 +1501,7 @@ mod tests {
                 .contains("no API token reference configured"),
         );
         let custom = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "custom".into(),
             ..Default::default()
         };
@@ -1417,12 +1514,14 @@ mod tests {
     #[test]
     fn unknown_provider_and_missing_token_yield_none() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "nope".into(),
             ..Default::default()
         };
         assert!(provider_for_named(&pc, "x").is_none());
         // A VPS kind without its token env set is None (best-effort launch path).
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "hetzner".into(),
             api_key_env: "TG_TEST_NO_SUCH_HCLOUD_TOKEN".into(),
             ..Default::default()
@@ -1430,6 +1529,7 @@ mod tests {
         assert!(provider_for_named(&pc, "x").is_none());
         // machine0 without its api key env set is None (best-effort launch path).
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             api_key_env: "TG_TEST_NO_SUCH_MACHINE0_KEY".into(),
             ..Default::default()
@@ -1452,6 +1552,7 @@ mod tests {
                 "remote".into(),
                 thegn_core::config::EnvConfig {
                     provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
                         id: "{repo}-{worktree}-{hash}".into(),
                         ..Default::default()
                     },
@@ -1469,6 +1570,7 @@ mod tests {
     #[test]
     fn generated_identity_scope_includes_machine0() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             api_key_env: "MACHINE0_WORK_KEY".into(),
             ..Default::default()
@@ -1532,6 +1634,7 @@ mod tests {
         // The config accepts any casing; the service layer records custody
         // under the canonical kind name.
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: " Fly ".into(),
             api_key_env: "FLY_WORK_TOKEN".into(),
             ..Default::default()
@@ -1560,6 +1663,7 @@ mod tests {
         assert_eq!(record.provider, "fly");
         assert_eq!(record.account, account);
         let custom = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "my-cloud".into(),
             ..Default::default()
         };

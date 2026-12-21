@@ -75,6 +75,7 @@ fn forget_engine_host_def(db: &Db, name: &str) {
     }
 }
 
+#[cfg(test)]
 fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig) -> Result<bool> {
     use thegn_core::host_config::same_host_authority;
     let Some((_, actual)) = db
@@ -96,6 +97,7 @@ fn forget_engine_host_def_if_matches(db: &Db, name: &str, expected: &HostConfig)
     Ok(true)
 }
 
+#[cfg(test)]
 fn destroy_orphan_and_cleanup(
     name: &str,
     cleanup: impl FnOnce() -> Result<()>,
@@ -125,6 +127,7 @@ fn is_definitive_provider_cap_refusal(error: &anyhow::Error) -> bool {
 /// lane carries everything the VPS driver needs).
 fn lane_provider_config(t: &ManagedTemplate) -> EnvProviderConfig {
     EnvProviderConfig {
+        api_version: None,
         provider: t.provider.clone(),
         region: t.region.clone(),
         size: t.size.clone(),
@@ -536,6 +539,20 @@ fn destroy_engine_host(db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
         );
         return;
     };
+    // The victim list was planned from an earlier capacity snapshot. A host
+    // that was replaced or reclassified since then must not inherit that plan.
+    let current = db.capacity_get(host);
+    if !capacity_plan_unchanged(row, current) {
+        report_scale_down_blocked(
+            name,
+            &scale_down_blocked_message(
+                name,
+                &row.provider,
+                "its capacity ownership record changed during this scale-down pass",
+            ),
+        );
+        return;
+    }
     match crate::agent::block_on_provider(|| async {
         use thegn_svc::provider::RemoteProvider;
         provider.destroy(name).await
@@ -580,6 +597,13 @@ fn destroy_engine_host(db: &Db, host: &HostId, rows: &[HostCapacityRow]) {
             &scale_down_blocked_message(name, &row.provider, &format!("the destroy failed ({e})")),
         ),
     }
+}
+
+fn capacity_plan_unchanged(
+    planned: &HostCapacityRow,
+    current: anyhow::Result<Option<HostCapacityRow>>,
+) -> bool {
+    matches!(current, Ok(Some(ref row)) if row == planned)
 }
 
 fn scale_down_blocked_message(name: &str, provider: &str, why: &str) -> String {
@@ -634,14 +658,13 @@ fn auto_host_name(size: &str, nonce: [u8; 8]) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AutoOrphan {
-    Reap,
     Quarantine(&'static str),
     Skip,
 }
 
 /// Pure ownership/orphan classification for an old, unregistered `tg-auto-*`
-/// engine host. The exact `tg-ctl` id is the ownership proof; `tg-host` alone
-/// no longer is.
+/// engine host. Labels locate candidates only. Without a readable capacity
+/// ownership record and an exact-object mutation fence, candidates quarantine.
 fn classify_auto_orphan(
     inst: &thegn_svc::vps::VpsInstance,
     ours_ctl: &str,
@@ -659,7 +682,9 @@ fn classify_auto_orphan(
         return AutoOrphan::Skip;
     }
     match thegn_svc::vps::controller::classify_ownership(&inst.labels, ours_ctl, ours_host) {
-        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Reap,
+        thegn_svc::vps::controller::Ownership::Ours => AutoOrphan::Quarantine(
+            "matching controller label has no capacity ownership record; reconcile the provider ledger before cleanup",
+        ),
         thegn_svc::vps::controller::Ownership::LegacyHost => AutoOrphan::Quarantine(
             "legacy tg-host label without a controller id; ownership is ambiguous",
         ),
@@ -692,10 +717,9 @@ fn canonical_vps_provider(provider: &str) -> Option<&'static str> {
     }
 }
 
-/// Destroy `tg-auto-*` instances that exist at the vendor but have no
-/// capacity row and are older than the orphan threshold (a crash between
-/// create and register). Only an exact `tg-ctl` match authorizes destruction.
-fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
+/// Quarantine old `tg-auto-*` candidates without a capacity row. Labels
+/// locate candidates only; they do not authorize a provider mutation.
+fn reap_unregistered(cfg: &Config, _db: &Db, rows: &[HostCapacityRow]) {
     let ours_ctl = match thegn_svc::vps::controller::controller_id() {
         Ok(id) => id,
         Err(error) => {
@@ -713,12 +737,37 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
             pc.provider = provider.to_string();
         }
         let Some(provider) = crate::provider_factory::vps_provider_for(&pc, "reap-probe") else {
+            thegn_core::msg::warn(&format!(
+                "placement: autoscale orphan scan for {}/{} skipped: provider credentials or managed identity unavailable; no candidates changed",
+                t.provider, t.size
+            ));
             continue;
         };
-        let Ok(instances) =
-            crate::agent::block_on_provider(|| async { provider.list_detailed_priority().await })
-        else {
-            continue;
+        let instances = match crate::agent::block_on_provider(|| async {
+            Ok(provider.list_detailed_inventory(true).await)
+        }) {
+            Ok(thegn_svc::vps::Inventory::Complete(instances)) => instances,
+            Ok(thegn_svc::vps::Inventory::Partial { reason, .. }) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} incomplete ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Ok(thegn_svc::vps::Inventory::Unknown(reason)) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} unavailable ({reason}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
+            Ok(thegn_svc::vps::Inventory::UnknownError(error)) | Err(error) => {
+                thegn_core::msg::warn(&format!(
+                    "placement: autoscale orphan scan for {}/{} failed ({error:#}); no candidates changed",
+                    t.provider, t.size
+                ));
+                continue;
+            }
         };
         for inst in instances {
             match classify_auto_orphan(&inst, &ours_ctl, &ours, rows, now) {
@@ -727,47 +776,6 @@ fn reap_unregistered(cfg: &Config, db: &Db, rows: &[HostCapacityRow]) {
                     "placement: quarantined unregistered engine host {}: {reason}; not destroyed",
                     inst.name
                 )),
-                AutoOrphan::Reap => {
-                    let name = inst.name.clone();
-                    let Some(ip) = inst.ip.as_deref() else {
-                        thegn_core::msg::warn(&format!(
-                            "placement: cannot reap unregistered engine host {name}: provider did not report its address; will retry next scan"
-                        ));
-                        continue;
-                    };
-                    let expected = match engine_host_config(&name, ip) {
-                        Ok(expected) => expected,
-                        Err(error) => {
-                            thegn_core::msg::warn(&format!(
-                                "placement: cannot reap unregistered engine host {name}: could not verify its host definition ({error:#}); will retry next scan"
-                            ));
-                            continue;
-                        }
-                    };
-                    let destroy = || {
-                        crate::agent::block_on_provider(|| async {
-                            use thegn_svc::provider::RemoteProvider;
-                            provider.destroy(&name).await
-                        })
-                    };
-                    match destroy_orphan_and_cleanup(
-                        &name,
-                        || forget_engine_host_def_if_matches(db, &name, &expected).map(|_| ()),
-                        destroy,
-                    ) {
-                        Ok(()) => match db.stop_compute_meter(&name, thegn_core::util::now_ms()) {
-                            Ok(_) => thegn_core::msg::warn(&format!(
-                                "placement: reaped unregistered engine host {name} (crashed create?)"
-                            )),
-                            Err(error) => thegn_core::msg::warn(&format!(
-                                "placement: destroyed unregistered engine host {name}, but could not finalize its meter: {error:#}; its admission remains live and continues counting controller capacity"
-                            )),
-                        },
-                        Err(error) => thegn_core::msg::warn(&format!(
-                            "placement: destroy or cleanup of unregistered engine host {name} failed: {error:#}; will retry next scan"
-                        )),
-                    }
-                }
             }
         }
     }
@@ -977,17 +985,18 @@ mod tests {
             AutoOrphan::Skip,
             "a different controller label decides ownership alone"
         );
-        // Same shape but with our exact controller identity ⇒ reapable orphan.
+        // A matching controller label locates it, but cannot authorize a
+        // destroy without a readable fenced ownership record.
         let ours = auto_inst(
             "tg-auto-cx32-abc123",
             Some("other-host-xyz"),
             Some(&"a".repeat(32)),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &"a".repeat(32), "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
     }
 
     #[test]
@@ -1058,10 +1067,10 @@ mod tests {
             Some(&ours_ctl),
             1_000_000,
         );
-        assert_eq!(
+        assert!(matches!(
             classify_auto_orphan(&ours, &ours_ctl, "our-host-abc", &rows, now),
-            AutoOrphan::Reap
-        );
+            AutoOrphan::Quarantine(_)
+        ));
         let foreign_ctl = "b".repeat(32);
         let foreign = auto_inst(
             "tg-auto-cx32-0000000000000002",
@@ -1272,6 +1281,21 @@ mod tests {
         report_scale_down_blocked_with(name, "t", true, |_| toasts += 1);
         assert_eq!(toasts, 2);
         rearm_scale_down_report(name);
+    }
+
+    #[test]
+    fn scale_down_stale_capacity_plan_is_rejected() {
+        let planned = managed_row("tg-auto-small-0000000000000000", 10);
+        assert!(capacity_plan_unchanged(&planned, Ok(Some(planned.clone()))));
+
+        let mut replaced = planned.clone();
+        replaced.updated_at += 1;
+        assert!(!capacity_plan_unchanged(&planned, Ok(Some(replaced))));
+        assert!(!capacity_plan_unchanged(&planned, Ok(None)));
+        assert!(!capacity_plan_unchanged(
+            &planned,
+            Err(anyhow::anyhow!("db unavailable"))
+        ));
     }
 
     #[test]

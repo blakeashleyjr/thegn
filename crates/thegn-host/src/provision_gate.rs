@@ -792,8 +792,9 @@ pub fn claim_spare(
             return None;
         }
     };
-    let (name, checkpoint) = claim_ledger_pick(
-        db.begin_pool_spare_claim(&repo, env_name),
+    let (name, checkpoint, _spare_lease) = claim_ready_spare_with_lease(
+        &db,
+        &repo,
         env_name,
         worktree,
         crate::close_teardown::warn_visible,
@@ -807,27 +808,6 @@ pub fn claim_spare(
         );
         return None;
     }
-    let _spare_lease = {
-        let mut retries = 0;
-        loop {
-            match crate::pool_lease::spare_lease(&name) {
-                Ok(lease) => break lease,
-                Err(crate::pool_lease::LeaseError::Busy) if retries < 3 => {
-                    retries += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(error) => {
-                    quarantine_claim_failure(
-                        &db,
-                        &name,
-                        worktree,
-                        &format!("could not acquire spare lease: {error}"),
-                    );
-                    return None;
-                }
-            }
-        }
-    };
     let egress_loc = thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(worktree));
     let mut egress_selection = selection.clone();
     egress_selection.name = Some(env_name.to_string());
@@ -958,7 +938,7 @@ pub fn claim_spare(
     // prefix is the implicit `thegn vps-ssh` self-bridge — rebind too.
     let prefix: Vec<String> = env
         .provider
-        .control_command_template()
+        .control_command_template_for_env(env_name)
         .iter()
         .map(|s| s.replace("{id}", &name))
         .collect();
@@ -1356,9 +1336,19 @@ pub(crate) fn destroy_spare(
     expected: &thegn_core::db::PoolSpare,
 ) -> anyhow::Result<()> {
     let name = expected.sandbox_name.as_str();
-    let _lease = crate::pool_lease::spare_lease(name).map_err(|error| {
+    let lease = crate::pool_lease::spare_lease(name).map_err(|error| {
         anyhow::anyhow!("warm pool: cannot lease spare {name} for destroy: {error}")
     })?;
+    destroy_spare_with_lease(cfg, env_name, expected, &lease)
+}
+
+pub(crate) fn destroy_spare_with_lease(
+    cfg: &thegn_core::config::Config,
+    env_name: &str,
+    expected: &thegn_core::db::PoolSpare,
+    _lease: &crate::pool_lease::Lease,
+) -> anyhow::Result<()> {
+    let name = expected.sandbox_name.as_str();
     anyhow::ensure!(
         expected.env_name == env_name,
         "refusing to destroy spare {name}: environment changed"
@@ -1487,6 +1477,7 @@ fn spare_ledger_unreadable_warning(
     )
 }
 
+#[cfg(test)]
 fn claim_ledger_pick(
     read: anyhow::Result<Option<(String, Option<String>)>>,
     env_name: &str,
@@ -1500,6 +1491,48 @@ fn claim_ledger_pick(
             None
         }
     }
+}
+
+fn claim_ready_spare_with_lease(
+    db: &thegn_core::db::Db,
+    repo: &str,
+    env_name: &str,
+    worktree: &str,
+    mut warn: impl FnMut(&str),
+) -> Option<(String, Option<String>, crate::pool_lease::Lease)> {
+    let candidates = match db.pool_spares_for(repo, env_name) {
+        Ok(spares) => spares,
+        Err(error) => {
+            warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+            return None;
+        }
+    };
+    for candidate in candidates
+        .into_iter()
+        .rev()
+        .filter(|spare| spare.state == "ready")
+    {
+        let lease = match crate::pool_lease::spare_lease(&candidate.sandbox_name) {
+            Ok(lease) => lease,
+            Err(crate::pool_lease::LeaseError::Busy) => continue,
+            Err(error) => {
+                warn(&format!(
+                    "warm pool: cannot acquire lease for spare {} while opening {worktree}: {error}",
+                    candidate.sandbox_name
+                ));
+                continue;
+            }
+        };
+        match db.begin_pool_spare_claim(repo, env_name, &candidate.sandbox_name) {
+            Ok(Some((name, checkpoint))) => return Some((name, checkpoint, lease)),
+            Ok(None) => drop(lease),
+            Err(error) => {
+                warn(&spare_ledger_unreadable_warning(env_name, worktree, &error));
+                return None;
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1517,6 +1550,43 @@ mod tests {
             Err(crate::pool_lease::LeaseError::Busy)
         ));
         assert!(crate::pool_lease::pool_lease("/other", "\u{0}worktree-claim").is_ok());
+    }
+
+    #[test]
+    fn claim_skips_spare_until_reconcile_releases_lease() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.insert_pool_spare("claim-reconcile-boundary", "/repo", "sprites")
+            .unwrap();
+        db.set_pool_spare_ready("claim-reconcile-boundary", Some("cp-1"), "lock")
+            .unwrap();
+        let reconcile_snapshot = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        let reconcile_lease = crate::pool_lease::spare_lease("claim-reconcile-boundary").unwrap();
+
+        // A claimant arrives after reconcile's final ledger read. It cannot
+        // transition the row while reconcile owns the lease for provider work.
+        assert!(claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {}).is_none());
+        let current = db
+            .pool_spare_by_name("claim-reconcile-boundary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.state, "ready");
+        assert_eq!(current.checkpoint_id, reconcile_snapshot.checkpoint_id);
+        assert_eq!(current.updated_at, reconcile_snapshot.updated_at);
+
+        drop(reconcile_lease);
+        let claimed = claim_ready_spare_with_lease(&db, "/repo", "sprites", "/wt/x", |_| {})
+            .expect("claim can begin after reconcile releases its lease");
+        assert_eq!(claimed.0, "claim-reconcile-boundary");
+        assert_eq!(
+            db.pool_spare_by_name("claim-reconcile-boundary")
+                .unwrap()
+                .unwrap()
+                .state,
+            "claiming"
+        );
     }
 
     fn argv(parts: &[&str]) -> Vec<String> {
@@ -1563,6 +1633,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     exec: ProviderExecMode::Auto,
                     exec_command: argv(&["sprite", "exec", "-s", "{id}", "--"]),
@@ -1854,6 +1925,7 @@ mod tests {
                 thegn_core::config::EnvConfig {
                     placement: thegn_core::config::PlacementMode::Provider,
                     provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
                         provider: "sprites".into(),
                         api_base: format!("http://{address}/v1"),
                         api_key_env: "TG_TEST_SPRITES_CLAIM_TOKEN".into(),
@@ -2082,6 +2154,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -2178,6 +2251,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_NO_SUCH_TOKEN_VAR".into(),
                     ..Default::default()
@@ -2290,6 +2364,7 @@ mod tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     api_key_env: "TG_TEST_SPARE_LEDGER_NO_TOKEN".into(),
                     ..Default::default()
@@ -2658,6 +2733,7 @@ mod tests {
         // The host crate's guard: the same lock `provider_workdir`'s tests hold.
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         };
@@ -2670,6 +2746,7 @@ mod tests {
         );
         // An explicit workdir still wins for both.
         let pinned = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             workdir: "/srv/code".into(),
             ..pc
         };
@@ -2683,6 +2760,7 @@ mod tests {
     fn derived_cleanup_rechecks_home_after_listing_and_preserves_indeterminate_marker() {
         let _state = crate::testenv::IsolatedState::new();
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "machine0".into(),
             ..Default::default()
         };

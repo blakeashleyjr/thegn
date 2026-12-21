@@ -461,6 +461,11 @@ mod tests {
             note: note.map(str::to_string),
             created_ms: 1,
             updated_ms: 2,
+            billing: crate::worker::BillingClass::Metered,
+            budget_usd: None,
+            max_turns: None,
+            timeout_ms: None,
+            cost_reported_ms: None,
         }
     }
 

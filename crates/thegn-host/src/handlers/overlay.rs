@@ -200,7 +200,7 @@ pub(crate) fn pre_dispatch(
                     } else {
                         1
                     };
-                    d.handle_wheel(delta)
+                    d.handle_wheel(delta, screen)
                 } else if left && !*mouse_left_down {
                     d.handle_click(mx, my, screen)
                 } else {
@@ -366,6 +366,9 @@ pub(crate) fn focus_mouse_pane(
     if drawer != Some(id)
         && let Some(tab) = session.active_tab_mut()
     {
+        // Like the content-click path (`SessionOp::FocusPane`), a clicked
+        // member of a real stack is expanded (HUNT-host-70).
+        tab.center.activate_stack_member(id);
         tab.focus_pane(id);
     }
 }
@@ -442,8 +445,12 @@ pub(crate) fn forward_pane_mouse(
         return false;
     }
     use crate::input::{PaneMouse, encode_mouse};
-    let col = mx.saturating_sub(content.x).min(content.cols.saturating_sub(1)) as u16;
-    let row = my.saturating_sub(content.y).min(content.rows.saturating_sub(1)) as u16;
+    let col = mx
+        .saturating_sub(content.x)
+        .min(content.cols.saturating_sub(1)) as u16;
+    let row = my
+        .saturating_sub(content.y)
+        .min(content.rows.saturating_sub(1)) as u16;
     let ev = if m.mouse_buttons.contains(MouseButtons::VERT_WHEEL) {
         if m.mouse_buttons.contains(MouseButtons::WHEEL_POSITIVE) {
             Some(PaneMouse::WheelUp)

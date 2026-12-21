@@ -83,7 +83,7 @@ pub enum ValidationClass {
     EnvironmentError,
 }
 
-/// Stable condition tokens accepted by workflow validation.
+/// Stable tokens accepted by recorded validation facts and workflow conditions.
 pub const VALIDATION_CLASS_TOKENS: [&str; 6] = [
     "green",
     "compile-error",

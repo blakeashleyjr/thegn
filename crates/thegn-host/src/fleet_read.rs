@@ -39,19 +39,25 @@ pub(crate) struct FleetSnapshot {
     /// Metered AI spend from the model proxy's audit rows. Default (all zero)
     /// when the proxy has recorded nothing or its database cannot be read.
     pub(crate) ai: thegn_core::proxy::stats::AiSpend,
+    /// Cloud-worker spend recorded today from provider cost reports
+    /// (THE-2879). Already folded into `cost.today`.
+    pub(crate) workers: thegn_core::worker_budget::WorkerSpend,
 }
 
 /// Inventory every provider env and price the result at "now".
 pub(crate) fn read(cfg: &Config) -> Result<FleetSnapshot> {
     let view = gather(cfg, None)?;
     let generated_ms = thegn_core::util::now_ms();
-    let cost = priced_with_sprites(cfg, &view, generated_ms);
+    let mut cost = priced_with_sprites(cfg, &view, generated_ms);
     let ai = ai_spend_now(generated_ms);
+    let workers = worker_spend_now(generated_ms);
+    cost.today += workers.today_usd;
     Ok(FleetSnapshot {
         generated_ms,
         view,
         cost,
         ai,
+        workers,
     })
 }
 
@@ -104,9 +110,8 @@ fn sprites_account_usage(
         };
         let account = crate::provider_factory::token_ref(&envc.provider)
             .and_then(|reference| {
-                crate::secret::resolve_for(&reference, "provider:sprites").and_then(|token| {
-                    sprites_usage_account_key(&provider, &reference, &token).ok()
-                })
+                crate::secret::resolve_for(&reference, "provider:sprites")
+                    .and_then(|token| sprites_usage_account_key(&provider, &reference, &token).ok())
             })
             .unwrap_or_else(|| format!("env:{name}"));
         if !seen.insert(account) {
@@ -223,6 +228,17 @@ fn ai_spend_now(now_ms: i64) -> thegn_core::proxy::stats::AiSpend {
         })
         .unwrap_or_default();
     thegn_core::proxy::stats::ai_spend(&rows, now_ms, fleet_cost::utc_day_start_ms(now_ms), month)
+}
+
+/// Today's cloud-worker spend from the worker ledger. Zero when the database
+/// is missing or unreadable.
+fn worker_spend_now(now_ms: i64) -> thegn_core::worker_budget::WorkerSpend {
+    thegn_core::db::Db::open_read_only_current()
+        .and_then(|db| match db {
+            Some(db) => db.cloud_worker_spend_today(now_ms),
+            None => Ok(Default::default()),
+        })
+        .unwrap_or_default()
 }
 
 /// Price a view at `now_ms` (no Sprites usage) and record its
@@ -648,6 +664,7 @@ mod tests {
                 thegn_core::config::EnvConfig {
                     placement: thegn_core::config::PlacementMode::AgentOnly,
                     provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-managed".into(),
                         ..Default::default()
                     },
@@ -1019,6 +1036,9 @@ mod tests {
             .expect("valid Sprites authority");
         let mut seen = BTreeSet::new();
         assert!(seen.insert(left_key));
-        assert!(!seen.insert(right_key), "aliases to one token are one account");
+        assert!(
+            !seen.insert(right_key),
+            "aliases to one token are one account"
+        );
     }
 }

@@ -157,7 +157,8 @@ pub enum Action {
     Create {
         /// The env name (e.g. `fly-dev`).
         name: String,
-        /// Kind: local | ssh | fly | digitalocean | hetzner | daytona | sprites.
+        /// Kind: local | ssh | fly | digitalocean | hetzner | daytona | sprites |
+        /// machine0 | vercel.
         #[arg(long)]
         provider: String,
         #[arg(long)]
@@ -239,6 +240,11 @@ pub enum Action {
     },
     /// Record an existing sprite as thegn's so thegn may delete it later (asks for confirmation)
     Adopt(super::env_adopt::AdoptArgs),
+    /// Relinquish this controller's Sprites ownership without contacting Sprites.
+    Disown {
+        /// The sprite name as recorded in the ledger.
+        name: String,
+    },
     /// Retry failed pull-backs of `data = "sync"` sandboxes (never destroys a sandbox).
     SyncRetry {
         #[arg(long)]
@@ -370,6 +376,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             }
         }
         Action::Adopt(args) => super::env_adopt::run(cfg, args),
+        Action::Disown { name } => super::env_disown::run(&name),
         Action::SyncRetry { json } => super::env_sync_retry::run(json),
         Action::PoolFill(args) => super::env_pool::run(cfg, args),
     }
@@ -425,18 +432,36 @@ fn create_env_with(
 }
 
 fn create_env_with_ops(
-    a: CreateArgs,
+    mut a: CreateArgs,
     store: impl FnOnce(&str, &str) -> Result<String>,
     forget: impl FnOnce(&str),
     upsert: impl FnOnce(&Path, &thegn_core::config_write::EnvSpec) -> Result<()>,
 ) -> Result<()> {
     use thegn_core::config_write::{EnvSpec, env_in_file};
+    // Match `env set`'s raw and normalized checks before any credential/config
+    // write. The raw check catches controls and oversized padded input.
+    thegn_core::identity::validate_path_identity_name(&a.name, "execution env name", false)
+        .map_err(anyhow::Error::new)?;
+    let raw_name = a.name.clone();
+    a.name = a.name.trim().to_string();
+    thegn_core::identity::validate_path_identity_name(&a.name, "execution env name", false)
+        .map_err(anyhow::Error::new)?;
+    if raw_name != a.name {
+        let cfg = Config::load_layered(&thegn_core::config::ProcessEnv, &[], None);
+        if cfg.env.contains_key(&a.name) {
+            anyhow::bail!(
+                "execution env name {:?} must match the existing name exactly",
+                raw_name
+            );
+        }
+    }
     let kind = a.provider.trim().to_lowercase();
     let placement = match kind.as_str() {
         "local" => "local",
         "ssh" => "ssh",
-        "fly" | "digitalocean" | "hetzner" | "vultr" | "daytona" | "sprites" | "machine0"
-        | "vercel" => "provider",
+        "fly" | "digitalocean" | "hetzner" | "daytona" | "sprites" | "machine0" | "vercel" => {
+            "provider"
+        }
         other => anyhow::bail!(
             "unknown --provider {other:?} \
              (local|ssh|fly|digitalocean|hetzner|daytona|sprites|machine0|vercel)"
@@ -909,11 +934,46 @@ fn test(cfg: &Config, name: &str) -> Result<()> {
                 name
             ))
         })?;
-    let n = crate::agent::block_on_provider(|| async { provider.list().await })
-        .map_err(|e| anyhow::anyhow!("provider check failed: {e}"))?
-        .len();
+    let inventory = crate::agent::block_on_provider(|| async { provider.list().await })
+        .map(|sandboxes| sandboxes.len())
+        .map_err(|error| anyhow::anyhow!("provider check failed: {error}"));
+    if let thegn_svc::provider::Provider::Machine0(machine0) = &provider {
+        let listed = crate::agent::block_on_provider(|| async { machine0.list_tools().await })
+            .map_err(|error| anyhow::anyhow!("machine0 tools/list failed: {error}"));
+        return finish_machine0_env_test(name, inventory, listed);
+    }
+
+    let n = inventory?;
     outln!("✓ env '{name}' reachable — {n} managed sandbox(es) visible");
     Ok(())
+}
+
+fn finish_machine0_env_test(
+    name: &str,
+    inventory: Result<usize>,
+    listed: Result<Vec<String>>,
+) -> Result<()> {
+    if let Ok(n) = &inventory {
+        outln!("✓ env '{name}' reachable — {n} managed sandbox(es) visible");
+    }
+
+    let listed = match listed {
+        Ok(listed) => listed,
+        Err(list_error) => match inventory {
+            Err(inventory_error) => return Err(inventory_error),
+            Ok(_) => return Err(list_error),
+        },
+    };
+    let missing = thegn_svc::machine0::tool_drift(&listed);
+    for tool in &missing {
+        msg::error(&format!(
+            "error: machine0 MCP tool '{tool}' not found in tools/list"
+        ));
+    }
+    if !missing.is_empty() {
+        anyhow::bail!("machine0 MCP tool drift detected: {}", missing.join(", "));
+    }
+    inventory.map(|_| ())
 }
 
 /// Build the generic API provider ([`thegn_svc::provider::Provider`]) for a
@@ -963,6 +1023,7 @@ fn api_provider(cfg: &Config, worktree: Option<String>) -> Result<thegn_svc::pro
             })?;
             Ok(Provider::Sprites(crate::provider_factory::sprites_policy(
                 SpritesProvider::new(&pc.api_base, &token, &pc.id)
+                    .with_api_version(pc.api_version.unwrap_or(1))
                     .with_custody_accounts(crate::provider_factory::managed_custody_accounts(pc)),
                 pc,
                 key_env,
@@ -1487,7 +1548,7 @@ fn resume_parked_sandbox(cfg: &Config, env: &thegn_core::env::Environment, wt: &
 }
 
 /// `env down` for a provider env: build the real steps and run
-/// [`destroy_provider_sandbox`].
+/// `destroy_provider_sandbox`.
 fn down_provider(
     cfg: &Config,
     env: &thegn_core::env::Environment,
@@ -1510,13 +1571,6 @@ fn down_provider(
     if opts.mode == DownMode::Stop && !provider_has_stop(&kind) {
         anyhow::bail!(no_stop_message(&kind));
     }
-    if opts.mode == DownMode::Destroy
-        && let Err(error) = thegn_core::provision_journal::cancel(id)
-    {
-        msg::warn(&format!(
-            "could not mark deferred provider setup cancelled for {id}: {error}"
-        ));
-    }
     let provider_config = cfg
         .env
         .get(env_name)
@@ -1525,6 +1579,16 @@ fn down_provider(
         .clone();
     let provider = api_provider(cfg, Some(wt.to_string()))?;
     let provider = &provider;
+    // Cancel deferred setup only once nothing before the destroy path can bail:
+    // an early `?` above would skip `resume_cancelled` below and leave the
+    // journal cancelled for a sandbox that was never touched.
+    if opts.mode == DownMode::Destroy
+        && let Err(error) = thegn_core::provision_journal::cancel(id)
+    {
+        msg::warn(&format!(
+            "could not mark deferred provider setup cancelled for {id}: {error}"
+        ));
+    }
     let mut pull = || crate::provider_git::pull_back_counted(cfg, wt, env_name);
     let mut teardown = || {
         env.placement
@@ -1762,7 +1826,7 @@ fn destroy_provider_sandbox(
     Ok(())
 }
 
-/// Poll `list` until it no longer reports `id`, sleeping [`DOWN_VERIFY_POLL`]
+/// Poll `list` until it no longer reports `id`, sleeping `DOWN_VERIFY_POLL`
 /// (capped at the time left) between asks. A `list` error before `deadline` is
 /// retried; at the deadline a still-listed id, or a failing list, is an error.
 fn wait_until_gone(
@@ -2066,7 +2130,7 @@ impl HeadlessProvision {
 /// steps to stderr. Without this the daemon's attach gate refuses forever —
 /// only the TUI loading screen ever provisions. A no-op for every other env and
 /// for an already-provisioned sandbox. Runs on a named worker thread, off the
-/// async runtime, bounded by [`HEADLESS_PROVISION_DEADLINE`]; past the deadline
+/// async runtime, bounded by `HEADLESS_PROVISION_DEADLINE`; past the deadline
 /// the worker is abandoned (it dies with the process) and the open fails.
 pub(crate) async fn provision_for_headless_open(
     cfg: &Config,
@@ -3378,6 +3442,7 @@ mod vercel_surface_tests {
     #[test]
     fn vercel_token_error_names_the_ref_never_a_value() {
         let pc = thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "vercel".into(),
             api_key_env: "env:MY_VERCEL_REF".into(),
             ..Default::default()
@@ -4421,7 +4486,7 @@ mod down_tests {
 
 #[cfg(test)]
 mod env_safety_tests {
-    use super::{env_changed, owner_of, rm_refusal, set, set_notice};
+    use super::{env_changed, finish_machine0_env_test, owner_of, rm_refusal, set, set_notice};
     use crate::provider_git::OfflineBinding;
 
     #[test]
@@ -4448,6 +4513,21 @@ mod env_safety_tests {
             ),
         ];
         assert_eq!(owner_of("sbx-2", &unknown), Err("/unknown".into()));
+    }
+
+    #[test]
+    fn machine0_vm_list_failure_reports_missing_tool_from_tools_list() {
+        let error = finish_machine0_env_test(
+            "machine0",
+            Err(anyhow::anyhow!(
+                "provider check failed: vm_list business error"
+            )),
+            Ok(Vec::new()),
+        )
+        .expect_err("missing vm_list must make env test fail");
+
+        assert!(error.to_string().contains("vm_list"));
+        assert!(error.to_string().contains("tool drift detected"));
     }
 
     #[test]
@@ -4871,6 +4951,19 @@ mod b162_cli_tests {
     }
 
     #[test]
+    fn env_disown_parses_a_sprite_name() {
+        let Ok(cli) = parse(&["thegn", "env", "disown", "foo"]) else {
+            panic!("env disown must parse");
+        };
+        assert!(matches!(
+            cli.command,
+            Some(crate::Command::Env {
+                action: super::Action::Disown { name }
+            }) if name == "foo"
+        ));
+    }
+
+    #[test]
     fn up_wait_picks_detach_only_for_a_bare_terminal_run() {
         assert_eq!(UpWait::pick(false, false, true), UpWait::Detach);
         assert_eq!(UpWait::pick(false, false, false), UpWait::All);
@@ -5089,6 +5182,7 @@ mod hunt_host_26_tests {
             EnvConfig {
                 placement: PlacementMode::Provider,
                 provider: thegn_core::config::EnvProviderConfig {
+                    api_version: None,
                     provider: "sprites".into(),
                     ..Default::default()
                 },
@@ -5350,5 +5444,293 @@ mod hunt_host_26_tests {
         assert_eq!(*forgotten.borrow(), vec![attempted_account]);
         assert!(!forgotten.borrow().contains(&winning_account));
         assert!(credentials.borrow().contains(&winning_account));
+    }
+}
+
+#[cfg(test)]
+mod sprites_api_version_tests {
+    use super::*;
+
+    #[test]
+    fn normal_api_provider_path_keeps_the_selected_sprites_generation() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "test-token")]);
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "sprites".into();
+        cfg.env.insert(
+            "sprites".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: "http://127.0.0.1:1/v1".into(),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let provider = api_provider(&cfg, None).expect("selected Sprites provider");
+        let thegn_svc::provider::Provider::Sprites(provider) = provider else {
+            panic!("expected Sprites provider");
+        };
+        assert_eq!(provider.api_version(), 2);
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_26_preflight_tests {
+    use super::*;
+    use thegn_core::placement::{Placement, ProviderPlacement};
+    use thegn_core::provision_journal::{self, Journal};
+
+    #[test]
+    fn env_down_provider_preflight_failure_preserves_the_deferred_journal() {
+        let _state = crate::testenv::IsolatedState::new();
+        let id = "sbx-journal-1";
+        let wt = std::env::current_dir().expect("worktree cwd");
+        let wt = wt.to_string_lossy().into_owned();
+        let seeded = Journal::pending(&wt, "sprites-test");
+        provision_journal::write(id, &seeded).expect("seed journal");
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "sprites-test".into();
+        cfg.env.insert(
+            "sprites-test".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_key_env: "THEGN_HUNT_HOST_26_MISSING_TOKEN".into(),
+                    exec_command: vec!["sprite-exec".into(), "{id}".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let env = thegn_core::env::Environment {
+            name: "sprites-test".into(),
+            placement: Placement::Provider(ProviderPlacement {
+                provider: "sprites".into(),
+                id: id.into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            sandbox: Default::default(),
+            data: thegn_core::config::DataMode::InEnv,
+            unresolved_selection: false,
+        };
+        let error = down_provider(
+            &cfg,
+            &env,
+            id,
+            &wt,
+            DownOpts {
+                mode: DownMode::Destroy,
+                force: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Sprites API token"),
+            "{error:#}"
+        );
+        let journal = provision_journal::read(id).expect("journal kept");
+        assert_eq!(journal, seeded);
+    }
+
+    #[test]
+    fn env_create_refuses_a_name_env_set_would_refuse() {
+        let _state = crate::testenv::IsolatedState::new();
+        let overlong_padded_name = format!(" {}", "x".repeat(1024));
+        for name in [
+            "../build",
+            "-evil",
+            " ",
+            "a/b",
+            "\tprod",
+            &overlong_padded_name,
+        ] {
+            let error = create_env(CreateArgs {
+                name: name.into(),
+                provider: "fly".into(),
+                token: Some("must-not-be-stored".into()),
+                ..Default::default()
+            })
+            .expect_err(name);
+            assert!(
+                error.to_string().contains("execution env name"),
+                "{name:?}: {error:#}"
+            );
+            let stored_ref = format!("keyring:{}", name.trim());
+            assert!(
+                crate::secret::resolve(&stored_ref).is_none(),
+                "invalid name {name:?} stored a token"
+            );
+        }
+        assert!(!Config::path().exists(), "nothing was written");
+    }
+
+    #[test]
+    fn env_create_trims_the_name_like_env_set() {
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name: " fly-dev ".into(),
+            provider: "fly".into(),
+            token_env: Some("FLY_API_TOKEN".into()),
+            ..Default::default()
+        })
+        .expect("create");
+        let text = std::fs::read_to_string(Config::path()).unwrap();
+        assert!(text.contains("[env.fly-dev]"), "{text}");
+    }
+
+    #[test]
+    fn env_create_rejects_padded_alias_without_changing_definition_or_credential() {
+        let _state = crate::testenv::IsolatedState::new();
+        create_env(CreateArgs {
+            name: "prod".into(),
+            provider: "fly".into(),
+            token: Some("old-token".into()),
+            ..Default::default()
+        })
+        .expect("create prod");
+        let before = std::fs::read_to_string(Config::path()).expect("read config");
+        let previous = Config::load_layered(&thegn_core::config::ProcessEnv, &[], None)
+            .env
+            .get("prod")
+            .expect("prod env")
+            .provider
+            .api_key_env
+            .clone();
+
+        let error = create_env(CreateArgs {
+            name: " prod ".into(),
+            provider: "local".into(),
+            token: Some("new-token".into()),
+            ..Default::default()
+        })
+        .expect_err("padded alias must not update prod");
+        assert!(
+            error
+                .to_string()
+                .contains("must match the existing name exactly")
+        );
+        assert_eq!(
+            std::fs::read_to_string(Config::path()).expect("read config"),
+            before
+        );
+        assert_eq!(
+            crate::secret::resolve(&previous).as_deref(),
+            Some("old-token")
+        );
+
+        create_env(CreateArgs {
+            name: "prod".into(),
+            provider: "local".into(),
+            ..Default::default()
+        })
+        .expect("exact name retains upsert behavior");
+        let after = std::fs::read_to_string(Config::path()).expect("read updated config");
+        assert!(after.contains("[env.prod]"), "{after}");
+        assert!(!after.contains("[env. prod ]"), "{after}");
+    }
+
+    #[test]
+    fn env_create_refuses_vultr_before_writing_or_storing_a_token() {
+        let _state = crate::testenv::IsolatedState::new();
+        let error = create_env(CreateArgs {
+            name: "vultr-test".into(),
+            provider: "vultr".into(),
+            token: Some("must-not-be-stored".into()),
+            ..Default::default()
+        })
+        .expect_err("Vultr has no supported provider kind");
+        assert!(
+            error.to_string().contains("unknown --provider"),
+            "{error:#}"
+        );
+        assert!(
+            !error.to_string().contains("hetzner|vultr")
+                && !error.to_string().contains("digitalocean, vultr"),
+            "{error:#}"
+        );
+        assert!(!Config::path().exists(), "config was not written");
+        assert!(crate::secret::resolve("keyring:vultr-test").is_none());
+    }
+
+    #[test]
+    fn env_create_help_and_provider_errors_only_list_supported_kinds() {
+        let mut command = <crate::Cli as clap::CommandFactory>::command();
+        let create = command
+            .find_subcommand_mut("env")
+            .and_then(|env| env.find_subcommand_mut("create"))
+            .expect("env create subcommand");
+        let help = create.render_long_help().to_string();
+        assert!(!help.contains("vultr"), "{help}");
+        for kind in [
+            "local",
+            "ssh",
+            "fly",
+            "digitalocean",
+            "hetzner",
+            "daytona",
+            "sprites",
+            "machine0",
+            "vercel",
+        ] {
+            assert!(help.contains(kind), "{kind} missing from {help}");
+        }
+
+        let _state = crate::testenv::IsolatedState::new();
+        let error = create_env(CreateArgs {
+            name: "x".into(),
+            provider: "bogus".into(),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+        for kind in [
+            "local",
+            "ssh",
+            "fly",
+            "digitalocean",
+            "hetzner",
+            "daytona",
+            "sprites",
+            "machine0",
+            "vercel",
+        ] {
+            assert!(error.contains(kind), "{kind} missing from {error}");
+        }
+        assert!(!error.contains("vultr"), "{error}");
+    }
+
+    #[test]
+    fn api_provider_refuses_manually_configured_vultr() {
+        let _state = crate::testenv::IsolatedState::new();
+        let wt = std::env::current_dir().expect("worktree cwd");
+        let mut cfg = Config::default();
+        cfg.sandbox.default_env = "vultr-test".into();
+        cfg.env.insert(
+            "vultr-test".into(),
+            thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Provider,
+                provider: thegn_core::config::EnvProviderConfig {
+                    provider: "vultr".into(),
+                    exec_command: vec!["vultr-ssh".into(), "{id}".into()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let error = api_provider(&cfg, Some(wt.to_string_lossy().into_owned()))
+            .err()
+            .expect("unsupported Vultr API provider");
+        assert_eq!(
+            error.to_string(),
+            "API provisioning supports 'daytona', 'sprites', 'fly', 'machine0', 'vercel', and VPS kinds (hetzner, digitalocean); env vultr-test uses \"vultr\""
+        );
     }
 }

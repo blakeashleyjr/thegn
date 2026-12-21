@@ -1,6 +1,26 @@
 use super::*;
 use crate::sandbox_mounts::{host_toolchain_mounts, parse_mount};
 
+fn decode_ssh_remote_command(command: &str) -> String {
+    use base64::Engine as _;
+
+    const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+    let payload = command
+        .strip_prefix(PREFIX)
+        .and_then(|command| {
+            command
+                .split_once(" | base64 -d 2>/dev/null)")
+                .map(|(payload, _)| payload)
+        })
+        .expect("fixed SSH wrapper");
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .expect("decode SSH command"),
+    )
+    .expect("SSH command is UTF-8")
+}
+
 #[test]
 fn transportless_build_refuses_before_any_provisioning_runner_call() {
     let placements = [
@@ -34,6 +54,40 @@ fn transportless_build_refuses_before_any_provisioning_runner_call() {
         assert!(result.is_err(), "transportless build must be refused");
         assert_eq!(runner_calls, 0, "refusal must precede provisioning");
     }
+}
+
+#[test]
+fn remote_ssh_and_kubernetes_placements_reject_provider_home_passthrough() {
+    let ssh = Placement::Ssh(crate::placement::SshPlacement::plain(
+        "build-host-1".into(),
+        22,
+        false,
+        crate::placement::TransportKind::Ssh,
+    ));
+    let kubernetes = Placement::K8s(crate::placement::K8sPlacement {
+        kubectl: "kubectl".into(),
+        context: None,
+        namespace: None,
+        pod: "build-pod".into(),
+        container: None,
+        pod_template: None,
+        image: None,
+    });
+
+    for placement in [&ssh, &kubernetes] {
+        assert!(!passthrough_key_allowed_for_placement(
+            placement,
+            "CODEX_HOME"
+        ));
+        assert!(passthrough_key_allowed_for_placement(
+            placement,
+            "ANTHROPIC_API_KEY"
+        ));
+    }
+    assert!(passthrough_key_allowed_for_placement(
+        &Placement::Local,
+        "CODEX_HOME"
+    ));
 }
 
 #[test]
@@ -911,11 +965,8 @@ fn compose_target_selects_runtime_connection_and_placement() {
     );
     let routed_up = target.control_argv(&local_up);
     assert!(routed_up.first().is_some_and(|arg| arg == "ssh"));
-    assert!(
-        routed_up
-            .last()
-            .is_some_and(|arg| arg.contains("docker compose"))
-    );
+    let decoded = decode_ssh_remote_command(routed_up.last().unwrap());
+    assert!(decoded.contains("docker compose"), "{decoded}");
 }
 
 #[test]
@@ -2047,7 +2098,9 @@ fn mosh_wraps_backend_over_ssh() {
     assert!(argv.iter().any(|a| a.contains("-p 2222")));
     assert!(argv.contains(&"user@box".to_string()));
     // The remote sh body re-runs the podman exec.
-    assert!(argv.last().unwrap().contains("podman exec"));
+    // mosh passes the wrapper body as its own server argument.
+    let body = decode_ssh_remote_command(&format!("/bin/sh -c '{}'", argv.last().unwrap()));
+    assert!(body.contains("podman exec"));
 }
 
 #[test]
@@ -2063,7 +2116,7 @@ fn ssh_transport_uses_tty() {
     let argv = enter_argv(&s, "claude").expect("valid volume names");
     assert_eq!(argv[0], "ssh");
     assert!(argv.contains(&"-t".to_string()));
-    assert!(argv.last().unwrap().contains("bwrap"));
+    assert!(decode_ssh_remote_command(argv.last().unwrap()).contains("bwrap"));
 }
 
 #[test]
@@ -2097,13 +2150,18 @@ fn bwrap_local_keeps_host_matching_env_off_argv() {
     ));
     let entered = enter_argv_guarded(&s, "true").expect("valid volume names");
     let remote = entered.argv().join(" ");
+    let decoded = decode_ssh_remote_command(entered.argv().last().unwrap());
     let path_value = std::env::var("PATH").unwrap();
     assert!(!remote.contains("--setenv PATH"), "remote argv: {remote}");
     assert!(
         !remote.contains(&path_value),
         "remote argv leaked PATH: {remote}"
     );
-    assert!(remote.contains("--setenv THEGN_SANDBOX 1"), "{remote}");
+    assert!(
+        !decoded.contains(&path_value),
+        "decoded command leaked PATH: {decoded}"
+    );
+    assert!(decoded.contains("--setenv THEGN_SANDBOX 1"), "{decoded}");
     let warning = entered
         .omitted_secrets_warning()
         .expect("omitted remote secret should warn");
@@ -3503,7 +3561,7 @@ fn remote_none_bare_shell_cds_and_moshes() {
         argv[4], "mosh",
         "mosh argv rides the fallback wrapper: {argv:?}"
     );
-    let body = argv.last().unwrap();
+    let body = decode_ssh_remote_command(&format!("/bin/sh -c '{}'", argv.last().unwrap()));
     assert!(body.contains("cd /wt/feat"));
     assert!(body.contains("exec ${SHELL:-/bin/sh} -l"));
 }
@@ -4928,7 +4986,82 @@ fn secret_env_guard_drop_unlinks_unspawned_systemd_env_file() {
     let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
     assert!(path.is_file());
     drop(guarded);
-    assert!(!path.exists());
+    assert_secret_env_file_removed(&path);
+}
+
+#[test]
+fn secret_env_guard_from_parts_lives_until_the_backend_owner_drops() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-lifecycle-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-owner-transfer".into();
+    s.env = vec![("API_KEY".into(), "sentinel-lifecycle-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (argv, owner) = guarded.into_parts();
+    assert!(argv.iter().any(|arg| arg == &property));
+    assert!(
+        argv.iter()
+            .all(|arg| !arg.contains("sentinel-lifecycle-value")),
+        "the sentinel stays out of backend argv"
+    );
+    let owner = owner.expect("host secret owner");
+    let backend_owner = SecretEnvFile::adopt_private_path(path.clone())
+        .expect("backend validates and adopts the private path");
+    owner.clone().disarm();
+    drop(owner);
+    assert!(path.is_file(), "the backend owner retains the launch input");
+    drop(backend_owner);
+    assert_secret_env_file_removed(&path);
+}
+
+#[test]
+fn secret_env_guard_from_parts_cleans_up_after_pre_exec_failure() {
+    let state = tempfile::tempdir().unwrap();
+    let state_home = state.path().to_string_lossy().into_owned();
+    let _env = crate::testenv::EnvGuard::mutate_pairs(&[
+        ("API_KEY", Some("sentinel-preexec-value")),
+        ("THEGN_SANDBOX", None),
+        ("XDG_STATE_HOME", Some(&state_home)),
+    ]);
+    let mut s = spec(Backend::Systemd);
+    s.image = None;
+    s.name = "thegn-test-envfile-preexec-failure".into();
+    s.env = vec![("API_KEY".into(), "sentinel-preexec-value".into())];
+
+    let guarded = backend_enter_argv_guarded(&s, "exec true").unwrap();
+    let property = guarded
+        .argv()
+        .iter()
+        .find(|arg| arg.starts_with("EnvironmentFile="))
+        .expect("EnvironmentFile property")
+        .clone();
+    let path = std::path::PathBuf::from(property.trim_start_matches("EnvironmentFile="));
+    let (_, owner) = guarded.into_parts();
+    assert!(path.is_file());
+    drop(owner);
+    assert_secret_env_file_removed(&path);
+}
+
+fn assert_secret_env_file_removed(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while path.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!path.exists(), "secret env file cleanup did not complete");
 }
 
 #[test]
@@ -5106,16 +5239,24 @@ fn remote_oci_sends_host_secrets_on_stdin_and_keeps_synthetic_env_inline() {
     let opts = oci_create_opts_with_stdin_secrets(&s, &secret_env).unwrap();
     let (argv, input) = oci_create_argv_and_stdin(&s, opts, &secret_env).unwrap();
     let j = argv.join(" ");
+    let decoded = decode_ssh_remote_command(argv.last().unwrap());
     assert!(!j.contains("ghp_secret"), "remote argv leaked secret: {j}");
-    assert!(j.contains("--env-file /dev/stdin"), "stdin env-file: {j}");
-    assert_eq!(
-        j.matches("--env-file").count(),
-        1,
-        "one remote env-file: {j}"
+    assert!(
+        !decoded.contains("ghp_secret"),
+        "decoded command leaked secret: {decoded}"
     );
     assert!(
-        j.contains("-e THEGN_SANDBOX=1"),
-        "synthetic env inline: {j}"
+        decoded.contains("--env-file /dev/stdin"),
+        "stdin env-file: {decoded}"
+    );
+    assert_eq!(
+        decoded.matches("--env-file").count(),
+        1,
+        "one remote env-file: {decoded}"
+    );
+    assert!(
+        decoded.contains("-e THEGN_SANDBOX=1"),
+        "synthetic env inline: {decoded}"
     );
     let input = String::from_utf8(input.expect("SSH host secret stdin")).unwrap();
     assert_eq!(input, "GH_TOKEN=ghp_secret\n");
@@ -5482,12 +5623,27 @@ fn remote_oci_create_keeps_canary_out_of_live_process_argv() {
         .expect("process listing completes");
 
     assert!(success, "process listing failed: {stderr}");
+    // The SSH wrapper base64-encodes the remote script, so decode the
+    // payload ps printed and check the script itself too.
+    let payload = stderr
+        .split_once("decoded=$(printf %s ")
+        .and_then(|(_, rest)| rest.split_once(' '))
+        .map(|(payload, _)| payload)
+        .unwrap_or_else(|| panic!("ps must print the live create argv: {stderr}"));
+    let script = decode_ssh_remote_command(&format!(
+        "/bin/sh -c 'if decoded=$(printf %s {payload} | base64 -d 2>/dev/null)"
+    ));
     assert!(
-        stderr.contains("/dev/stdin"),
-        "ps must print the live create argv: {stderr}"
+        script.contains("/dev/stdin") && !script.contains("live-process-canary"),
+        "the live create script reads secrets from stdin only: {script}"
     );
+    use base64::Engine as _;
+    let encoded_canary = base64::engine::general_purpose::STANDARD.encode("live-process-canary");
     assert!(
-        !stderr.contains("live-process-canary") && !stderr.contains("[REDACTED]"),
+        stderr.contains("ssh")
+            && !stderr.contains("live-process-canary")
+            && !stderr.contains(&encoded_canary)
+            && !stderr.contains("[REDACTED]"),
         "secret appeared in live process argv: {stderr}"
     );
 }
@@ -9856,8 +10012,8 @@ fn remote_fence_probe_uses_explicit_posix_shell_over_ssh() {
         .last()
         .and_then(|arg| arg.to_str())
         .expect("SSH command has a UTF-8 remote command");
-
-    assert!(remote_command.contains(" && sh -c "), "{remote_command}");
+    let decoded = decode_ssh_remote_command(remote_command);
+    assert!(decoded.contains(" && sh -c "), "{decoded}");
 }
 
 #[cfg(unix)]

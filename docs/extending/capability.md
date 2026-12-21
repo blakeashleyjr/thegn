@@ -44,6 +44,11 @@ control_schema`). Changes are additive within `/v1` unless an accepted
 6. **Scope test** in `control/tests.rs`: under-scoped calls are rejected
    before the API runs.
 7. **Docs**: the route table in `docs/superpowers/specs/control-api.md`.
+8. **GUI action routing**: when a GUI `UiAction` changes daemon state, map it
+   through a typed `NetCmd`/`thegn-client` operation backed by a capability
+   catalog route. Keep `test/action-routes.tsv` in 1:1 correspondence with the
+   action specs; the GUI source ratchet rejects `/v1/` URL literals outside
+   `gui/thegn-gui/src/net/`.
 
 **Gates:** `every_verb_has_exactly_one_row`, `admin_caps_never_reach_mcp_or_plugin`,
 `gaps_are_real_and_unique`, the five per-surface `coverage_problems`

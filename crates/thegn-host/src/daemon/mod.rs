@@ -17,18 +17,29 @@ pub(crate) mod agent_error_cache;
 pub(crate) mod agent_open;
 pub(crate) mod approval_effects;
 pub(crate) mod calendar_api;
+pub(crate) mod ci_control_rows;
 pub(crate) mod client;
 pub(crate) mod control_publish;
+pub(crate) mod cr1_rows;
+pub(crate) mod cr2_rows;
 pub(crate) mod fork;
+mod git_facts_watch;
+pub(crate) mod in_process;
 pub(crate) mod inbox;
+pub(crate) mod info_rows;
+pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
+pub(crate) mod native_actions;
+pub(crate) mod native_rows;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
 pub(crate) mod plugins_status;
+pub(crate) mod pr_queue_rows;
 pub(crate) mod producers;
 pub(crate) mod pty_diagnostics;
 pub(crate) mod record;
 pub(crate) mod seatbelt_log;
+pub(crate) mod search_rows;
 pub(crate) mod service;
 pub(crate) mod session;
 pub(crate) mod stage_executor;
@@ -36,6 +47,18 @@ pub(crate) mod stage_land;
 pub(crate) mod stage_launch;
 pub(crate) mod tombstone;
 pub(crate) mod workers;
+pub(crate) mod tui_seed;
+pub(crate) mod view_calendar;
+pub(crate) mod view_config;
+pub(crate) mod view_db_watch;
+pub(crate) mod view_metrics;
+pub(crate) mod view_notifications;
+pub(crate) mod view_pipeline;
+pub(crate) mod view_review;
+pub(crate) mod view_shares;
+pub(crate) mod view_usage;
+pub(crate) mod view_weather;
+pub(crate) mod views;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -71,6 +94,11 @@ const DAEMON_RUNTIME_WORKERS: usize = 4;
 /// process operations can queue behind this limit instead of creating hundreds
 /// of idle Tokio blocking threads.
 const DAEMON_RUNTIME_BLOCKING_THREADS: usize = 16;
+
+/// How long in-flight control requests get to finish once shutdown fires.
+/// Long enough for a slow Git or provider call to answer; an unresponsive
+/// control peer still cannot hold the daemon open past it (THE-3659).
+const CONTROL_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Maximum registry rows handled per scope during one startup sweep (THE-295).
 const MAX_SCOPE_REGISTRY_ROWS: usize = 256;
@@ -124,9 +152,42 @@ fn scope_router(scope: String, channel: &str) -> axum::Router {
     )
 }
 
+/// The control socket a daemon-hosted `thegn` was handed explicitly: the
+/// daemon exports `THEGN_CONTROL_SOCKET` (with `THEGN_SESSION_ID`) to every
+/// session it hosts, so a `thegn` running in one talks to THAT daemon instead of
+/// re-deriving a socket from inherited `XDG_*` — which only matches by accident
+/// of env inheritance and, when it does not (a sandbox, a different runtime
+/// dir), starts a second daemon. Both variables are required, so a stray
+/// `THEGN_CONTROL_SOCKET` in an interactive shell never redirects a TUI, and
+/// the path must be absolute. Pure for tests.
+pub(crate) fn hosted_control_socket(
+    session_id: Option<&str>,
+    control_socket: Option<&str>,
+) -> Option<PathBuf> {
+    let (session_id, control_socket) = (session_id?, control_socket?);
+    if session_id.is_empty() || control_socket.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(control_socket);
+    path.is_absolute().then_some(path)
+}
+
+fn env_control_socket() -> Option<PathBuf> {
+    hosted_control_socket(
+        std::env::var("THEGN_SESSION_ID").ok().as_deref(),
+        std::env::var("THEGN_CONTROL_SOCKET").ok().as_deref(),
+    )
+}
+
+/// Resolve the control-socket path: the explicit one a hosting daemon handed
+/// this process ([`hosted_control_socket`]), else config + env.
+pub(crate) fn socket_path(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
+    env_control_socket().unwrap_or_else(|| socket_path_derived(dcfg))
+}
+
 /// Resolve the control-socket path from config + env (the pure helper lives in
 /// core; this binds the ambient env).
-pub(crate) fn socket_path(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
+fn socket_path_derived(dcfg: &thegn_core::config::DaemonConfig) -> PathBuf {
     let state_dir = thegn_core::util::xdg_state_home().join("thegn");
     let uid = effective_uid();
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -204,7 +265,8 @@ pub(crate) fn daemon_socket_usable(dcfg: &thegn_core::config::DaemonConfig) -> b
                 &socket,
                 &legacy,
                 &private_tmp,
-                !dcfg.socket.is_empty(),
+                // A socket the hosting daemon named is as explicit as config.
+                !dcfg.socket.is_empty() || env_control_socket().is_some(),
                 &live_dir_meta,
             )
         }
@@ -1418,9 +1480,69 @@ pub(crate) struct ServeOpts {
     pub advertise_host: Option<String>,
     /// Trusted CLI override for the client-facing port.
     pub advertise_port: Option<u16>,
-    /// Start the separate direct-only Iroh control listener.
+    /// Which Iroh control listener to start, if any.
     #[cfg(feature = "iroh")]
-    pub iroh_direct: bool,
+    pub iroh_listen: IrohListen,
+}
+
+#[cfg(feature = "iroh")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum IrohListen {
+    #[default]
+    Off,
+    Direct,
+    Relay,
+}
+
+#[cfg(feature = "iroh")]
+impl IrohListen {
+    pub(crate) fn from_flags(direct: bool, relay: bool) -> Self {
+        if relay {
+            Self::Relay
+        } else if direct {
+            Self::Direct
+        } else {
+            Self::Off
+        }
+    }
+}
+
+#[cfg(feature = "iroh")]
+fn relay_policy_from_config(
+    config: &thegn_core::config_daemon::ServeIrohConfig,
+) -> Result<thegn_svc::control::iroh::RelayPolicy> {
+    use thegn_core::config_daemon::ServeRelayMode;
+    use thegn_svc::control::iroh::RelayPolicy;
+
+    let diagnostics = config.diagnostics();
+    anyhow::ensure!(
+        diagnostics.errors.is_empty(),
+        "{}",
+        diagnostics.errors.join("; ")
+    );
+    match config.relay {
+        ServeRelayMode::Off => Err(anyhow::anyhow!("thegn-refusal:iroh-relay-off").context(
+            "thegn serve --iroh-relay needs a relay policy, but `serve.iroh.relay` is \"off\"; set `serve.iroh.relay` to \"custom\" (with `serve.iroh.relay_urls`) or \"n0\", or use `--iroh-direct` for direct-only",
+        )),
+        ServeRelayMode::Custom => {
+            let urls = config
+                .relay_urls
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    anyhow::ensure!(
+                        thegn_core::control_invite::is_valid_relay_url(value),
+                        "serve.iroh.relay_urls[{index}] must be HTTPS without credentials, query, or fragment"
+                    );
+                    value
+                        .parse::<iroh::RelayUrl>()
+                        .with_context(|| format!("serve.iroh.relay_urls[{index}]"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            Ok(RelayPolicy::Custom(urls))
+        }
+        ServeRelayMode::N0 => Ok(RelayPolicy::N0),
+    }
 }
 
 fn registry_control_origin(
@@ -1436,6 +1558,7 @@ fn direct_invitation_command(
     profile: &str,
     peer_id: &str,
     addresses: &[String],
+    relay_urls: &[String],
 ) -> String {
     let mut command = format!(
         "THEGN_CHANNEL=dev {} --profile {} pair direct new --endpoint-id {}",
@@ -1446,6 +1569,10 @@ fn direct_invitation_command(
     for address in addresses {
         command.push_str(" --address ");
         command.push_str(&shell_quote_arg(address));
+    }
+    for relay_url in relay_urls {
+        command.push_str(" --relay-url ");
+        command.push_str(&shell_quote_arg(relay_url));
     }
     command.push_str(" --scope read --out invite.json");
     command
@@ -1460,6 +1587,13 @@ fn shell_quote_arg(value: &str) -> String {
 /// (no slide) without a configured Lead.
 fn lead_token_ttl_secs(cfg: &Config) -> u64 {
     cfg.lead.as_ref().map_or(0, |lead| lead.token_ttl_secs)
+}
+
+fn device_token_secs(cfg: &Config) -> (u64, u64) {
+    (
+        u64::from(cfg.serve.device_token_idle_days) * 86_400,
+        u64::from(cfg.serve.device_token_max_days) * 86_400,
+    )
 }
 
 fn configured_browser_bundle_dir(configured: &str) -> Result<Option<PathBuf>> {
@@ -1586,6 +1720,16 @@ async fn run(
     // Reject an unservable endpoint before opening the daemon DB or touching
     // the registry. In particular, `--socket` is a lossless PathBuf input.
     validate_startup_socket_path(socket_override.as_deref(), &cfg.daemon)?;
+    #[cfg(feature = "iroh")]
+    let iroh_policy = serve
+        .as_ref()
+        .map(|opts| match opts.iroh_listen {
+            IrohListen::Off => Ok(None),
+            IrohListen::Direct => Ok(Some(thegn_svc::control::iroh::RelayPolicy::Disabled)),
+            IrohListen::Relay => relay_policy_from_config(&cfg.serve.iroh).map(Some),
+        })
+        .transpose()?
+        .flatten();
     let shutdown_signal = crate::platform::register_shutdown_signal();
     // The daemon is its own process: it writes its OWN file (`thegn-daemon.log`,
     // via `Role::Daemon`) so it never shares one rotation state machine with the
@@ -1763,20 +1907,10 @@ async fn run(
             return Ok(());
         }
     };
-
-    #[cfg(unix)]
-    let socket_identity = match std::fs::symlink_metadata(&sock) {
-        Ok(metadata) => Some((
-            std::os::unix::fs::MetadataExt::dev(&metadata),
-            std::os::unix::fs::MetadataExt::ino(&metadata),
-        )),
-        Err(error) => {
-            tracing::warn!(target: "thegn::daemon", %error, path = %sock.display(), "could not capture bound socket identity");
-            None
-        }
-    };
-    #[cfg(not(unix))]
-    let socket_identity = None;
+    // Remember which socket file this daemon bound: once the listener closes,
+    // a client can spawn a successor that rebinds the same path, and teardown
+    // must not unlink that successor's socket.
+    let bound_socket = BoundSocketFile::capture(&sock);
 
     let daemon_id = {
         let mut b = [0u8; 8];
@@ -1850,8 +1984,11 @@ async fn run(
         sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         shared_layouts: Arc::new(std::sync::Mutex::new(HashMap::new())),
         layout_owners: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        layout_admissions: Arc::new(std::sync::Mutex::new(HashMap::new())),
         actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
         shutdown_serial: tokio::sync::Mutex::new(()),
+        launch_admission: tokio::sync::Mutex::new(()),
+        launch_preparations: service::LaunchPreparationLocks::new(),
         accepting: std::sync::atomic::AtomicBool::new(true),
         session_opens: std::sync::atomic::AtomicU64::new(0),
         tombs: Arc::new(tokio::sync::Mutex::new(
@@ -1863,17 +2000,24 @@ async fn run(
         native_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
         spawning_relaunches: Arc::new(std::sync::Mutex::new(HashMap::new())),
         launches: std::sync::Mutex::new(stage_launch::LaunchRegistry::default()),
+        views: views::ViewHub::new(events.clone()),
         events: events.clone(),
         db: db.clone(),
-        grace_ms: thegn_core::time_policy::duration_millis(cfg.daemon.lease_grace_secs),
+        grace_ms: thegn_core::time_policy::duration_millis(effective_lease_grace_secs(
+            cfg.daemon.lease_grace_secs,
+            serve.is_some(),
+        )),
         idle_tx,
         shutdown: shutdown.clone(),
         seatbelt_log,
         config: std::sync::Arc::new(cfg.clone()),
         profile_root: thegn_core::profile::active().root,
-        endpoint: ep.display(),
+        endpoint: std::sync::RwLock::new(ep.display()),
         workers: Default::default(),
     });
+    // The view publisher builds topics through the service it lives in.
+    svc.views
+        .bind(Arc::new(views::ServiceBuilder(Arc::downgrade(&svc))));
 
     // Restore cloud worker drivers from the durable ledger before the daemon
     // begins accepting normal control traffic. Provider construction is gated
@@ -1909,7 +2053,11 @@ async fn run(
             provider,
             environment.clone(),
             provider_account,
-        );
+        )
+        .with_limits(thegn_core::worker_budget::WorkerLimits::from_config(
+            &cfg.workers,
+            env_config.provider.max_active,
+        ));
         if let Err(error) = thegn_svc::worker::driver::reattach_all(
             &runtime,
             thegn_svc::worker::driver::DriverConfig::default(),
@@ -1958,13 +2106,21 @@ async fn run(
         // Heartbeat (registry freshness for discovery).
         tokio::spawn(heartbeat_loop(db.clone(), daemon_id.clone()));
         // Lease bookkeeping: idle/busy transitions + expiry reaping.
-        tokio::spawn(lease_loop(svc.clone(), idle_rx));
+        tokio::spawn(lease_loop(
+            svc.clone(),
+            idle_rx,
+            lease_reaper_enabled(serve.is_some()),
+        ));
         // Idle-exit: leave no orphan daemon behind an unused state dir. `thegn
         // serve` is exempt — its TCP listener exists precisely for thin clients
         // that haven't connected yet, and self-terminating would tear the control
         // plane down under them.
         if let Some(window) = idle_exit_window(cfg.daemon.idle_exit_secs, serve.is_some()) {
             tokio::spawn(idle_exit_loop(svc.clone(), shutdown.clone(), window));
+        }
+        tokio::spawn(server_maintenance(cfg.clone(), shutdown.clone()));
+        if serve.is_some() {
+            tokio::spawn(server_calendar_reminders(cfg.clone(), shutdown.clone()));
         }
 
         // The push command inbox (off by default): a phone-initiated command
@@ -1989,32 +2145,7 @@ async fn run(
         // configured `[jobs] runner`. One pass on the blocking pool; inert (no
         // thread, no I/O) with no runner configured.
         crate::selected_runner::spawn_startup_reconcile(cfg);
-        let live_sessions: crate::automation_runtime::LiveSessions = {
-            let sessions = Arc::clone(&svc.sessions);
-            let tombs = Arc::clone(&svc.tombs);
-            Arc::new(move || {
-                let sessions = Arc::clone(&sessions);
-                let tombs = Arc::clone(&tombs);
-                Box::pin(async move {
-                    let live = sessions.lock().await.keys().cloned().collect();
-                    let exited = tombs
-                        .lock()
-                        .await
-                        .iter(thegn_core::util::now_ms())
-                        .map(|(id, tomb)| {
-                            (
-                                id.to_string(),
-                                crate::automation_runtime::SessionExitFacts {
-                                    code: tomb.exit_code,
-                                    worktree: tomb.meta.worktree.clone(),
-                                },
-                            )
-                        })
-                        .collect();
-                    crate::automation_runtime::SessionLifecycle { live, exited }
-                })
-            })
-        };
+        let live_sessions = automation_live_sessions(&svc);
         crate::automation_runtime::subscribe_daemon_events(
             svc.events.subscribe(),
             cfg,
@@ -2039,6 +2170,7 @@ async fn run(
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: cfg.serve.require_approval,
@@ -2050,12 +2182,17 @@ async fn run(
             input_idempotency: input_idempotency.clone(),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+            device_token_idle_secs: device_token_secs(cfg).0,
+            device_token_max_secs: device_token_secs(cfg).1,
         };
         let local_grpc = thegn_svc::control::grpc::GrpcControl {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: cfg.serve.local_admin,
             daemon_euid: thegn_svc::ipc::effective_uid(),
+            lead_listener: false,
+            lead_token_ttl_secs: lead_token_ttl_secs(cfg),
             server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
         };
         let app = thegn_svc::control::http::router(state)
@@ -2079,10 +2216,16 @@ async fn run(
         if let Some(opts) = serve {
             let transport = serve_transport.expect("serve transport resolved with serve options");
             let bind = transport.bind;
+            use axum::serve::ListenerExt as _;
             let tcp = tokio::net::TcpListener::bind(bind)
                 .await
                 .with_context(|| format!("bind {bind}"))?;
             let actual = tcp.local_addr().context("serve local_addr")?;
+            let tcp = tcp.tap_io(|stream| {
+                if let Err(error) = crate::platform::configure_tcp_stream(stream) {
+                    tracing::warn!(target: "thegn::daemon", %error, "failed to configure accepted control TCP socket");
+                }
+            });
             // Preserve the actual bound socket for status/discovery contracts, and
             // persist the exact client-facing origin after every CLI override has
             // been applied. Route-to-host provisioning runs in another process and
@@ -2096,9 +2239,12 @@ async fn run(
                 db.put_daemon(&daemon_row)
                     .context("record serve addresses in the daemon registry")?;
             }
+            let tcp_host_policy =
+                thegn_svc::control::ws_policy::HostPolicy::new([transport.advertise_host.clone()]);
             let tcp_state = thegn_svc::control::http::ControlState {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 // With `[lead]` configured every code redeemed here parks for
@@ -2111,18 +2257,27 @@ async fn run(
                 // (empty = no cross-origin access; a wildcard is refused at config
                 // validation).
                 cors_origins: cfg.serve.cors_origins.clone(),
-                event_streams: Default::default(),
+                // DNS-rebinding defence: a request's Host must be an IP literal,
+                // localhost, or the host this daemon advertises.
+                event_streams: thegn_svc::control::http::EventStreamMetrics::with_host_policy(
+                    tcp_host_policy.clone(),
+                ),
                 input_idempotency: input_idempotency.clone(),
                 lead_listener: false,
                 lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+                device_token_idle_secs: device_token_secs(cfg).0,
+                device_token_max_secs: device_token_secs(cfg).1,
             };
             #[cfg(feature = "iroh")]
             let direct_state = tcp_state.clone();
             let grpc = thegn_svc::control::grpc::GrpcControl {
                 api: svc.clone(),
                 store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
+                lead_listener: false,
+                lead_token_ttl_secs: lead_token_ttl_secs(cfg),
                 server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
             };
             let tcp_app = thegn_svc::control::http::router(tcp_state).merge(
@@ -2131,33 +2286,51 @@ async fn run(
             );
             let tcp_app = with_browser_bundle(tcp_app, browser_bundle_dir);
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
+            let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
             #[cfg(feature = "iroh")]
-            if opts.iroh_direct {
+            if let Some(policy) = iroh_policy {
                 let endpoint =
-                    thegn_svc::control::iroh::bind_direct(direct_control_secret()?).await?;
-                let direct_addr = thegn_svc::control::iroh::direct_address(&endpoint)?;
-                let addresses: Vec<String> =
-                    direct_addr.ip_addrs().map(ToString::to_string).collect();
-                thegn_core::outln!("direct Iroh control peer: {}", direct_addr.id);
+                    thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
+                        .await?;
+                let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
+                let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
+                let relay_urls: Vec<String> =
+                    address.relay_urls().map(ToString::to_string).collect();
+                if policy == thegn_svc::control::iroh::RelayPolicy::Disabled {
+                    thegn_core::outln!("direct Iroh control peer: {}", address.id);
+                } else {
+                    thegn_core::outln!("Iroh control peer: {} (relay mode)", address.id);
+                }
                 for address in &addresses {
                     thegn_core::outln!("  direct address: {address}");
                 }
-                thegn_core::outln!(
-                    "create a protected direct invitation: {}",
-                    direct_invitation_command(
-                        &std::env::current_exe().context("resolve current CLI executable")?,
-                        &thegn_core::profile::name(),
-                        &direct_addr.id.to_string(),
-                        &addresses,
-                    )
-                );
+                for relay_url in &relay_urls {
+                    thegn_core::outln!("  relay URL: {relay_url}");
+                }
+                if policy == thegn_svc::control::iroh::RelayPolicy::N0 {
+                    thegn_core::outln!(
+                        "WARNING: serve.iroh.relay = \"n0\" uses n0's public third-party relays; they see connection metadata (IP addresses, timing, volume) but not content"
+                    );
+                }
+                if !addresses.is_empty() || !relay_urls.is_empty() {
+                    thegn_core::outln!(
+                        "create a protected direct invitation: {}",
+                        direct_invitation_command(
+                            &std::env::current_exe().context("resolve current CLI executable")?,
+                            &thegn_core::profile::name(),
+                            &address.id.to_string(),
+                            &addresses,
+                            &relay_urls,
+                        )
+                    );
+                }
                 let shutdown_direct = shutdown.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = shutdown_direct.cancelled_owned() => {}
                         result = thegn_svc::control::iroh::serve(endpoint, direct_state) => {
                             if let Err(error) = result {
-                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "direct Iroh control listener exited");
+                                tracing::warn!(target: "thegn::daemon", error = %format!("{error:#}"), "Iroh control listener exited");
                             }
                         }
                     }
@@ -2189,7 +2362,7 @@ async fn run(
                 );
             }
             #[cfg(feature = "iroh")]
-            let print_startup_pair_url = !opts.no_pair_url && !opts.iroh_direct;
+            let print_startup_pair_url = !opts.no_pair_url && opts.iroh_listen == IrohListen::Off;
             #[cfg(not(feature = "iroh"))]
             let print_startup_pair_url = !opts.no_pair_url;
             if print_startup_pair_url {
@@ -2214,6 +2387,7 @@ async fn run(
                     fp: None,
                 };
                 thegn_core::outln!("pair a client (single-use, read scope, 15 min):");
+                thegn_core::outln!("  note: {}", thegn_svc::control::READ_SCOPE_NOTICE);
                 thegn_core::outln!("  {}", url.encode());
                 thegn_core::outln!("  {}", url.web_form());
                 thegn_core::outln!(
@@ -2228,15 +2402,23 @@ async fn run(
         let lead_state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: shutdown.clone(),
             local_admin: false,
             daemon_euid: None,
             require_approval: false,
             server_label: format!("{} thegn {}", hostname(), env!("CARGO_PKG_VERSION")),
             cors_origins: Vec::new(),
-            event_streams: Default::default(),
+            // DNS-rebinding defence: this listener is loopback-only, so a request's
+            // Host must be an IP literal or localhost. No advertised hostname is
+            // added (an empty policy), unlike the TCP listener's.
+            event_streams: thegn_svc::control::http::EventStreamMetrics::with_host_policy(
+                thegn_svc::control::ws_policy::HostPolicy::default(),
+            ),
             input_idempotency: input_idempotency.clone(),
             lead_listener: false,
             lead_token_ttl_secs: lead_token_ttl_secs(cfg),
+            device_token_idle_secs: device_token_secs(cfg).0,
+            device_token_max_secs: device_token_secs(cfg).1,
         };
         lead_caps::listener::spawn(cfg, lead_state);
 
@@ -2245,10 +2427,29 @@ async fn run(
             listener,
             app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
         )
-        .with_graceful_shutdown(shutdown.cancelled_owned());
-        serve.await.context("daemon serve")
+        .with_graceful_shutdown(shutdown.clone().cancelled_owned());
+        let mut serve = std::pin::pin!(std::future::IntoFuture::into_future(serve));
+        // The drain deadline starts at shutdown, not at startup: serving runs
+        // until cancellation, then open control connections get
+        // CONTROL_DRAIN_DEADLINE to finish.
+        tokio::select! {
+            result = &mut serve => result.context("daemon serve"),
+            () = shutdown.cancelled() => {
+                match tokio::time::timeout(CONTROL_DRAIN_DEADLINE, serve).await {
+                    Ok(result) => result.context("daemon serve"),
+                    Err(_) => {
+                        tracing::warn!(
+                            target: "thegn::daemon",
+                            deadline = ?CONTROL_DRAIN_DEADLINE,
+                            "control connections did not drain before shutdown deadline"
+                        );
+                        Ok(())
+                    }
+                }
+            }
+        }
     };
-    with_daemon_teardown(body, &svc, &sock, socket_identity).await
+    with_daemon_teardown(body, &svc, bound_socket).await
 }
 
 /// Run the daemon's post-bind body, then retire everything the daemon
@@ -2257,8 +2458,7 @@ async fn run(
 async fn with_daemon_teardown(
     body: impl std::future::Future<Output = Result<()>>,
     svc: &DaemonService,
-    _sock: &std::path::Path,
-    _socket_identity: Option<(u64, u64)>,
+    bound_socket: BoundSocketFile,
 ) -> Result<()> {
     let result = body.await;
 
@@ -2280,16 +2480,67 @@ async fn with_daemon_teardown(
         let _ = db.clear_daemon_leases(&svc.daemon_id); // best-effort: cache write: the daemon row is bookkeeping; the sweep below derives from live state
         let _ = db.del_daemon(&svc.daemon_id); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
     }
-    // On Unix, unlink only our socket inode while holding the same lock as
-    // binders. On Windows `sock` is a path seed, not a filesystem entry.
-    #[cfg(unix)]
-    if let Some((dev, ino)) = _socket_identity
-        && let Err(error) =
-            thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(_sock, dev, ino).await
-    {
-        tracing::warn!(target: "thegn::daemon", %error, path = %_sock.display(), "could not remove bound control socket during teardown");
-    }
+    // best-effort: unlink the unix socket file, but only while it is still the
+    // one this daemon bound (checked under the binders' lock); on Windows
+    // `sock` is only the pipe-name seed (no fs entry), so there is nothing to
+    // remove.
+    let _ = tokio::task::spawn_blocking(move || bound_socket.remove_if_unchanged()).await;
     result
+}
+
+/// The socket file a daemon bound, identified by inode and change time so
+/// teardown can tell it apart from a successor bound at the same path.
+struct BoundSocketFile {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: Option<(u64, u64, i64, i64)>,
+}
+
+impl BoundSocketFile {
+    fn capture(path: &std::path::Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            #[cfg(unix)]
+            identity: Self::identity_of(path),
+        }
+    }
+
+    #[cfg(unix)]
+    fn identity_of(path: &std::path::Path) -> Option<(u64, u64, i64, i64)> {
+        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+        let metadata = std::fs::symlink_metadata(path).ok()?;
+        metadata.file_type().is_socket().then(|| {
+            (
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            )
+        })
+    }
+
+    /// Unlink the socket only while the path still names the bound file.
+    /// Returns whether it was removed.
+    fn remove_if_unchanged(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(identity) = self.identity else {
+                return false;
+            };
+            match thegn_svc::ipc::remove_bound_unix_socket_if_unchanged(&self.path, identity) {
+                Ok(removed) => removed,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::daemon", path = %self.path.display(), %error, "could not remove control socket under bind lock");
+                    false
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &self.path;
+            false
+        }
+    }
 }
 
 fn control_socket_parent_refusal(parent: &std::path::Path) -> Option<anyhow::Error> {
@@ -2434,6 +2685,136 @@ fn idle_exit_window(idle_exit_secs: u64, serve_mode: bool) -> Option<std::time::
     (!serve_mode && idle_exit_secs > 0).then(|| std::time::Duration::from_secs(idle_exit_secs))
 }
 
+/// A daemon service owns relay-session expiry when running in server mode.
+fn lease_reaper_enabled(serve_mode: bool) -> bool {
+    !serve_mode
+}
+
+fn effective_lease_grace_secs(configured_secs: u64, serve_mode: bool) -> u64 {
+    if serve_mode { 0 } else { configured_secs }
+}
+
+/// Provider maintenance normally starts from UI hydration. A server has no UI,
+/// so it owns the same self-throttled passes while its listener is running.
+async fn server_maintenance(
+    cfg: Config,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut disk_tick = tokio::time::interval(std::time::Duration::from_secs(
+        cfg.disk.scan_interval_secs.max(1),
+    ));
+    let mut loc_tick = tokio::time::interval(std::time::Duration::from_secs(
+        cfg.loc.scan_interval_secs.max(1),
+    ));
+    disk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                let pass_cfg = cfg.clone();
+                let pass = tokio::task::spawn_blocking(move || {
+                    crate::vps_reaper::tick(&pass_cfg);
+                    crate::fly_reaper::tick(&pass_cfg);
+                    crate::vercel_reaper::tick(&pass_cfg);
+                    crate::sprites_reaper::tick(&pass_cfg);
+                    crate::worker_reaper::tick(&pass_cfg);
+                }).await;
+                if let Err(error) = pass {
+                    tracing::warn!(target: "thegn::daemon", %error, "provider maintenance worker failed");
+                }
+            }
+            _ = disk_tick.tick() => {
+                crate::measure::disk::spawn_scan(
+                    cfg.disk.clone(),
+                    thegn_core::disk_reclaim::Policy {
+                        idle_days: cfg.disk.idle_clean_days,
+                        on_low_disk: cfg.disk.reclaim_on_low_disk,
+                        free_warn_pct: cfg.stats.disk_free_warn,
+                        free_critical_pct: cfg.stats.disk_free_critical,
+                    },
+                    None,
+                    None,
+                );
+            }
+            _ = loc_tick.tick() => {
+                crate::measure::loc::spawn_scan(
+                    cfg.loc.clone(),
+                    None,
+                    false,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+async fn server_calendar_reminders(
+    cfg: Config,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_checked_ms = chrono::Utc::now().timestamp_millis();
+    loop {
+        tokio::select! {
+            _ = shutdown.cancelled() => return,
+            _ = tick.tick() => {
+                if !cfg.calendar.reminders_enabled || cfg.calendar.active_accounts().is_empty() {
+                    last_checked_ms = chrono::Utc::now().timestamp_millis();
+                    continue;
+                }
+                let to_ms = chrono::Utc::now().timestamp_millis();
+                let window = crate::hydrate_calendar::ReminderWindow {
+                    generation: 0,
+                    from_ms: last_checked_ms,
+                    to_ms,
+                };
+                let calendar = cfg.calendar.clone();
+                let pass_shutdown = shutdown.clone();
+                let passed = tokio::task::spawn_blocking(move || {
+                    if pass_shutdown.is_cancelled() {
+                        return false;
+                    }
+                    let db = match thegn_core::db::Db::open() {
+                        Ok(db) => db,
+                        Err(error) => {
+                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder database open failed");
+                            return false;
+                        }
+                    };
+                    let due = match crate::hydrate_calendar::due_reminders(&db, &calendar, window) {
+                        Ok(due) => due,
+                        Err(error) => {
+                            tracing::warn!(target: "thegn::calendar", %error, "headless reminder evaluation failed");
+                            return false;
+                        }
+                    };
+                    for reminder in &due.reminders {
+                        if pass_shutdown.is_cancelled() {
+                            return false;
+                        }
+                        crate::handlers::calendar::raise_reminder_headless_on(
+                            &db,
+                            reminder,
+                            to_ms,
+                        );
+                    }
+                    true
+                }).await.unwrap_or_else(|error| {
+                    tracing::warn!(target: "thegn::calendar", %error, "headless reminder worker failed");
+                    false
+                });
+                if passed {
+                    last_checked_ms = to_ms;
+                }
+            }
+        }
+    }
+}
+
 async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2450,10 +2831,54 @@ async fn heartbeat_loop(db: service::SharedDb, daemon_id: String) {
     }
 }
 
+/// Retry delay after a failed lease read or reap. Without it a transient
+/// database error would leave the loop with no wake deadline, so a timed lease
+/// would outlive its grace until some unrelated session transition.
+const LEASE_RETRY_MS: i64 = 5_000;
+
+fn lease_retry_at(failed_at: i64) -> i64 {
+    failed_at.saturating_add(LEASE_RETRY_MS)
+}
+
+/// One lease-supervision pass: reap the relay leases that are due and return
+/// them with the next wake deadline. A store error is logged and turns into a
+/// bounded retry deadline instead of an empty plan.
+fn lease_pass(
+    store: &dyn ControlStore,
+    daemon_id: &str,
+    now: i64,
+    failure_clock: impl Fn() -> i64,
+) -> (Vec<thegn_core::store::LeaseRow>, Option<i64>) {
+    let leases = match store.leases(daemon_id) {
+        Ok(leases) => leases,
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, "could not read relay leases; retrying");
+            return (Vec::new(), Some(lease_retry_at(failure_clock())));
+        }
+    };
+    let plan = plan_leases(&leases, now);
+    if plan.reap.is_empty() {
+        return (Vec::new(), plan.next_wake_at);
+    }
+    match store.reap_expired_leases(daemon_id, now) {
+        Ok(due) => (due, plan.next_wake_at),
+        Err(error) => {
+            tracing::warn!(target: "thegn::daemon", %error, "could not reap expired relay leases; retrying");
+            let retry_at = lease_retry_at(failure_clock());
+            let wake = plan.next_wake_at.map_or(retry_at, |at| at.min(retry_at));
+            (Vec::new(), Some(wake))
+        }
+    }
+}
+
 /// Lease supervision: consume idle/busy transitions from session actors and
 /// reap sessions whose relay grace expired. Event-driven — sleeps until the
 /// earliest pending expiry or the next transition, never polls.
-async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceiver<IdleTransition>) {
+async fn lease_loop(
+    svc: Arc<DaemonService>,
+    mut idle_rx: mpsc::UnboundedReceiver<IdleTransition>,
+    reap_expired: bool,
+) {
     loop {
         // Reclaim expired tombstones here rather than under a janitor of their
         // own. This loop already wakes on every session death — the actor sends
@@ -2463,28 +2888,23 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
         svc.tombs.lock().await.sweep(now_ms());
 
         // Decide: reap what's due, then sleep until the next expiry (if any).
-        // The DB mutex can be held for a long Git/DB operation on the
-        // blocking pool; waiting for it here must not park an async worker
-        // (control requests and session actors share them).
-        let db = svc.db.clone();
-        let daemon_id = svc.daemon_id.clone();
-        let Ok((due, next_wake_at)) = tokio::task::spawn_blocking(move || {
-            let db = db.lock().expect("daemon db lock");
-            let leases = db.leases(&daemon_id).unwrap_or_default();
-            let plan = plan_leases(&leases, now_ms());
-            let due = if plan.reap.is_empty() {
-                Vec::new()
-            } else {
-                db.reap_expired_leases(&daemon_id, now_ms())
-                    .unwrap_or_default()
-            };
-            (due, plan.next_wake_at)
-        })
-        .await
-        else {
-            // The runtime is shutting down (or the pass panicked); nothing
-            // left to supervise.
-            return;
+        let (due, next_wake_at) = if reap_expired {
+            let db = Arc::clone(&svc.db);
+            let daemon_id = svc.daemon_id.clone();
+            let pass = tokio::task::spawn_blocking(move || {
+                let db = db.lock().expect("daemon db lock");
+                lease_pass(&*db, &daemon_id, now_ms(), now_ms)
+            })
+            .await;
+            match pass {
+                Ok(pass) => pass,
+                Err(error) => {
+                    tracing::warn!(target: "thegn::daemon", %error, "lease supervision worker failed; retrying");
+                    (Vec::new(), Some(lease_retry_at(now_ms())))
+                }
+            }
+        } else {
+            (Vec::new(), None)
         };
         for lease in due {
             // Reap the PTY: the grace period ended with no client returning.
@@ -2494,8 +2914,15 @@ async fn lease_loop(svc: Arc<DaemonService>, mut idle_rx: mpsc::UnboundedReceive
                 .await
                 .get(&lease.session_id)
                 .map(|e| e.msg_tx.clone());
-            if let Some(tx) = tx {
-                let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
+            let Some(tx) = tx else { continue };
+            let (reply, result) = tokio::sync::oneshot::channel();
+            if tx
+                .send(SessionMsg::ReapExpiredLease { reply })
+                .await
+                .is_err()
+                || !result.await.unwrap_or(false)
+            {
+                continue;
             }
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = svc.events.send(Arc::new(EventFrame::Lease {
@@ -2598,6 +3025,37 @@ fn daemon_busy(sessions: usize, schedule_or_producer_armed: bool) -> bool {
     sessions > 0 || schedule_or_producer_armed
 }
 
+/// The session lifecycle the automation runtime reads: live session ids and the
+/// exits still held as tombstones. Shared by the daemon and in-process hosts.
+pub(crate) fn automation_live_sessions(
+    svc: &DaemonService,
+) -> crate::automation_runtime::LiveSessions {
+    let sessions = Arc::clone(&svc.sessions);
+    let tombs = Arc::clone(&svc.tombs);
+    Arc::new(move || {
+        let sessions = Arc::clone(&sessions);
+        let tombs = Arc::clone(&tombs);
+        Box::pin(async move {
+            let live = sessions.lock().await.keys().cloned().collect();
+            let exited = tombs
+                .lock()
+                .await
+                .iter(thegn_core::util::now_ms())
+                .map(|(id, tomb)| {
+                    (
+                        id.to_string(),
+                        crate::automation_runtime::SessionExitFacts {
+                            code: tomb.exit_code,
+                            worktree: tomb.meta.worktree.clone(),
+                        },
+                    )
+                })
+                .collect();
+            crate::automation_runtime::SessionLifecycle { live, exited }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -2665,7 +3123,7 @@ mod tests {
                 advertise_host: None,
                 advertise_port: None,
                 #[cfg(feature = "iroh")]
-                iroh_direct: false,
+                iroh_listen: super::IrohListen::Off,
             }),
         )
         .await;
@@ -2746,7 +3204,183 @@ mod tests {
         );
     }
 
+
+    /// Run `body` with the process umask set to `mask`, restoring it after.
+    #[cfg(unix)]
+    fn with_umask<T>(mask: u32, body: impl FnOnce() -> T) -> T {
+        // SAFETY: umask is process-global; the env lock the callers hold keeps
+        // the other ENV_LOCK-respecting tests out for the whole span.
+        let previous = unsafe { libc::umask(mask as libc::mode_t) };
+        let out = body();
+        unsafe { libc::umask(previous) };
+        out
+    }
+
+    /// The runtime socket directories come out `0700` whatever the umask, and
+    /// pass the compositor's own check. Under `umask 002` the intermediate
+    /// `thegn` directory used to be `0775` and the daemon was silently skipped.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_socket_directories_are_private_under_any_umask() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        for mask in [0o022, 0o002, 0o000, 0o077] {
+            let _env = crate::testenv::EnvVarGuard::set(&[]);
+            let root = tempfile::tempdir().unwrap();
+            let runtime = root.path().join("xdg");
+            with_umask(mask, || {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&runtime)
+                    .unwrap();
+            });
+            let parent = runtime.join("thegn").join("scope-key");
+            with_umask(mask, || {
+                thegn_svc::ipc::prepare_control_directory(&parent, true).unwrap();
+            });
+            for dir in [runtime.join("thegn"), parent.clone()] {
+                let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "{} under umask {mask:03o}", dir.display());
+            }
+            assert!(
+                runtime_socket_parent_usable(&parent, &live_dir_meta),
+                "umask {mask:03o}: the compositor must accept the daemon's socket location"
+            );
+        }
+    }
+
+    /// A `thegn` runtime directory an earlier run left group-writable (the
+    /// pre-fix state, so every affected machine has one) is repaired in place.
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_too_open_runtime_directory_is_repaired() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let runtime = root.path().join("xdg");
+        // Only `$XDG_RUNTIME_DIR/thegn` is ever repaired, so the fixture must
+        // be the configured runtime root.
+        let _env =
+            crate::testenv::EnvVarGuard::set(&[("XDG_RUNTIME_DIR", runtime.to_str().unwrap())]);
+        let thegn = runtime.join("thegn");
+        std::fs::create_dir_all(&thegn).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&thegn, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let parent = thegn.join("scope-key");
+        assert!(!runtime_socket_parent_usable(&parent, &live_dir_meta));
+        thegn_svc::ipc::prepare_control_directory(&parent, true).unwrap();
+        assert_eq!(
+            std::fs::metadata(&thegn).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(runtime_socket_parent_usable(&parent, &live_dir_meta));
+        // The runtime root itself is not ours to loosen or tighten here.
+        assert_eq!(
+            std::fs::metadata(&runtime).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    /// A daemon-hosted `thegn` uses the socket the daemon handed it, not one
+    /// re-derived from its own (possibly different) `XDG_RUNTIME_DIR`.
+    #[test]
+    fn a_hosted_thegn_prefers_the_control_socket_it_was_handed() {
+        assert_eq!(
+            hosted_control_socket(Some("s1"), Some("/run/user/1000/thegn/k/daemon.sock")),
+            Some(PathBuf::from("/run/user/1000/thegn/k/daemon.sock"))
+        );
+        // Both variables, and an absolute path, or it is not a hosted session.
+        for (id, sock) in [
+            (None, Some("/x/daemon.sock")),
+            (Some("s1"), None),
+            (Some(""), Some("/x/daemon.sock")),
+            (Some("s1"), Some("")),
+            (Some("s1"), Some("relative/daemon.sock")),
+        ] {
+            assert_eq!(hosted_control_socket(id, sock), None, "{id:?} {sock:?}");
+        }
+
+        let cfg = thegn_core::config::DaemonConfig::default();
+        let other_runtime = tempfile::tempdir().unwrap();
+        let _env = crate::testenv::IsolatedState::with_env(&[
+            ("XDG_RUNTIME_DIR", other_runtime.path().to_str().unwrap()),
+            ("THEGN_SESSION_ID", "s1"),
+            (
+                "THEGN_CONTROL_SOCKET",
+                "/run/user/1000/thegn/hosting/daemon.sock",
+            ),
+        ]);
+        assert_eq!(
+            socket_path(&cfg),
+            PathBuf::from("/run/user/1000/thegn/hosting/daemon.sock"),
+            "a different XDG_RUNTIME_DIR must not redirect a hosted thegn to a second daemon"
+        );
+        assert_ne!(socket_path_derived(&cfg), socket_path(&cfg));
+        assert!(
+            daemon_socket_usable(&cfg),
+            "the named socket is explicit, so the layout check does not veto it"
+        );
+    }
     use super::*;
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn relay_policy_from_config_maps_off_custom_n0() {
+        use thegn_core::config_daemon::{ServeIrohConfig, ServeRelayMode};
+        use thegn_svc::control::iroh::RelayPolicy;
+
+        let off = ServeIrohConfig {
+            relay: ServeRelayMode::Off,
+            relay_urls: Vec::new(),
+        };
+        let error = super::relay_policy_from_config(&off).expect_err("off relay is refused");
+        assert!(error.to_string().contains("serve.iroh.relay"), "{error}");
+        assert!(error.to_string().contains("--iroh-direct"), "{error}");
+
+        let custom = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: vec!["https://relay.example.test:3340".into()],
+        };
+        let RelayPolicy::Custom(urls) =
+            super::relay_policy_from_config(&custom).expect("custom relay maps")
+        else {
+            panic!("custom relay policy expected");
+        };
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].host_str(), Some("relay.example.test"));
+
+        let credentialed = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: vec!["https://user:secret@relay.example.test".into()],
+        };
+        let error = super::relay_policy_from_config(&credentialed)
+            .expect_err("credentials in relay URLs are refused");
+        assert!(error.to_string().contains("relay_urls[0]"));
+        assert!(!error.to_string().contains("secret"));
+
+        let empty_custom = ServeIrohConfig {
+            relay: ServeRelayMode::Custom,
+            relay_urls: Vec::new(),
+        };
+        let error =
+            super::relay_policy_from_config(&empty_custom).expect_err("custom relay requires URLs");
+        assert!(error.to_string().contains("relay_urls"), "{error}");
+
+        let n0 = ServeIrohConfig {
+            relay: ServeRelayMode::N0,
+            relay_urls: Vec::new(),
+        };
+        assert_eq!(
+            super::relay_policy_from_config(&n0).expect("n0 maps"),
+            RelayPolicy::N0
+        );
+
+        let n0_with_url = ServeIrohConfig {
+            relay: ServeRelayMode::N0,
+            relay_urls: vec!["https://relay.example.test".into()],
+        };
+        let error =
+            super::relay_policy_from_config(&n0_with_url).expect_err("n0 rejects custom URLs");
+        assert!(error.to_string().contains("relay_urls"), "{error}");
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2792,11 +3426,132 @@ mod tests {
             "work profile",
             "peer-id",
             &["192.0.2.7:4567".into(), "[fd00::1]:4568".into()],
+            &[],
         );
         assert_eq!(
             command,
             "THEGN_CHANNEL=dev '/nix/store/dev package/bin/thegn-dev' --profile 'work profile' pair direct new --endpoint-id 'peer-id' --address '192.0.2.7:4567' --address '[fd00::1]:4568' --scope read --out invite.json"
         );
+    }
+
+    #[cfg(feature = "iroh")]
+    #[test]
+    fn direct_pair_startup_hint_includes_relays_for_relay_only_and_mixed_addresses() {
+        let relay_urls = ["https://relay.example.com/".into()];
+        let relay_only = direct_invitation_command(
+            std::path::Path::new("thegn"),
+            "default",
+            "peer-id",
+            &[],
+            &relay_urls,
+        );
+        assert!(relay_only.contains("--relay-url 'https://relay.example.com/'"));
+        let mixed = direct_invitation_command(
+            std::path::Path::new("thegn"),
+            "default",
+            "peer-id",
+            &["192.0.2.7:4567".into()],
+            &relay_urls,
+        );
+        assert!(mixed.contains("--address '192.0.2.7:4567'"));
+        assert!(mixed.contains("--relay-url 'https://relay.example.com/'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn teardown_keeps_a_successor_socket_bound_at_the_same_path() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("daemon.sock");
+        let old = UnixListener::bind(&socket).unwrap();
+        let bound = BoundSocketFile::capture(&socket);
+        // The old listener closes; a successor finds the stale file, unlinks
+        // it and binds its own socket at the same path.
+        drop(old);
+        std::fs::remove_file(&socket).unwrap();
+        // A real successor binds well after the old daemon did. The file system
+        // may reuse the inode at once and its ctime is coarse (one clock tick),
+        // so binding within the same tick would make the two files identical.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let successor = UnixListener::bind(&socket).unwrap();
+
+        assert!(!bound.remove_if_unchanged());
+        assert!(
+            std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+            "old daemon teardown must not strand the successor's socket"
+        );
+
+        let own = BoundSocketFile::capture(&socket);
+        drop(successor);
+        assert!(own.remove_if_unchanged());
+        assert!(std::fs::symlink_metadata(&socket).is_err());
+    }
+
+    fn lease_test_db(dir: &std::path::Path) -> (Db, std::path::PathBuf) {
+        let path = dir.join("leases.sqlite");
+        (Db::open_at(&path).unwrap(), path)
+    }
+
+    #[test]
+    fn lease_pass_retries_when_the_lease_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE session_leases")
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
+        assert!(due.is_empty());
+        assert_eq!(
+            wake,
+            Some(15_000 + LEASE_RETRY_MS),
+            "a failed lease read must schedule a retry, not sleep without a deadline"
+        );
+    }
+
+    #[test]
+    fn lease_pass_retries_when_the_reap_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER no_reap BEFORE DELETE ON session_leases \
+                 BEGIN SELECT RAISE(ABORT, 'reap refused'); END",
+            )
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 15_000);
+        assert!(due.is_empty());
+        assert_eq!(wake, Some(15_000 + LEASE_RETRY_MS));
+    }
+
+    #[test]
+    fn lease_pass_reaps_due_leases_and_wakes_for_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _path) = lease_test_db(dir.path());
+        db.put_lease("s1", "d1", None, "relay", Some(2_000), 1_000)
+            .unwrap();
+        db.put_lease("s2", "d1", None, "relay", Some(20_000), 1_000)
+            .unwrap();
+
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
+        assert_eq!(
+            due.iter()
+                .map(|l| l.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s1"]
+        );
+        assert_eq!(wake, Some(20_000));
+        let (due, wake) = lease_pass(&db, "d1", 10_000, || 10_000);
+        assert!(due.is_empty());
+        assert_eq!(wake, Some(20_000));
     }
 
     #[test]
@@ -2916,6 +3671,39 @@ mod tests {
         };
         let server = start_connect_test_daemon(legacy_socket, connect_test_app(None, true));
         assert!(crate::cmd::session::connect(&legacy_cfg).await.is_ok());
+        stop_connect_test_daemon(server).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn roster_verification_rejects_foreign_and_unscoped_daemons() {
+        use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+        let state = crate::testenv::IsolatedState::with_runtime_dir();
+        let foreign_socket = state.root().join("foreign-roster.sock");
+        let server = start_connect_test_daemon(
+            foreign_socket.clone(),
+            connect_test_app(Some("v1-foreign".into()), false),
+        );
+        let client = ControlClient::new(ControlAddr::Unix(foreign_socket));
+        let scopes = scope_aliases();
+        assert!(
+            client::verify_local_daemon_for_roster(client, &scopes)
+                .await
+                .is_err(),
+            "a foreign roster cannot prove local session absence"
+        );
+        stop_connect_test_daemon(server).await;
+
+        let legacy_socket = state.root().join("legacy-roster.sock");
+        let server = start_connect_test_daemon(legacy_socket.clone(), connect_test_app(None, true));
+        let client = ControlClient::new(ControlAddr::Unix(legacy_socket));
+        assert!(
+            client::verify_local_daemon_for_roster(client, &scopes)
+                .await
+                .is_err(),
+            "an unscoped legacy daemon cannot prove local session absence"
+        );
         stop_connect_test_daemon(server).await;
     }
 
@@ -3761,6 +4549,18 @@ mod tests {
         assert_eq!(idle_exit_window(0, false), None, "0 = never");
         assert_eq!(idle_exit_window(1800, true), None, "serve never idle-exits");
         assert_eq!(idle_exit_window(0, true), None);
+    }
+
+    #[test]
+    fn serving_daemon_does_not_reap_relay_leases() {
+        assert!(lease_reaper_enabled(false));
+        assert!(!lease_reaper_enabled(true));
+    }
+
+    #[test]
+    fn server_lease_policy_is_untimed_but_local_grace_is_preserved() {
+        assert_eq!(effective_lease_grace_secs(900, true), 0);
+        assert_eq!(effective_lease_grace_secs(900, false), 900);
     }
 
     #[test]

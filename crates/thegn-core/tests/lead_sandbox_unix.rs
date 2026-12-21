@@ -123,6 +123,69 @@ fn seatbelt_profile_skips_empty_path_rules() {
 }
 
 #[test]
+fn seatbelt_repo_exception_covers_children_but_keeps_nested_denials() {
+    let fixture = tempfile::tempdir().unwrap();
+    let repo = fixture.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let marker = repo.join("approved-marker");
+    std::fs::write(&marker, "approved").unwrap();
+    let private_dir = repo.join("private");
+    std::fs::create_dir(&private_dir).unwrap();
+    let private_file = repo.join("private-file");
+    std::fs::write(&private_file, "private").unwrap();
+    let plan = LeadMountPlan {
+        state_masked: vec![fixture.path().join(".thegn-devel/home"), private_dir],
+        masked_files: vec![private_file],
+        readable: vec![repo.clone(), marker.clone()],
+        ..LeadMountPlan::default()
+    };
+    let runtime_dir = fixture.path().join("runtime");
+    let profile = seatbelt_profile(
+        &plan,
+        &LeadSeatbeltNet {
+            proxy_port: 4567,
+            control_port: 4568,
+            temp_dir: runtime_dir.join("tmp"),
+            runtime_dir,
+        },
+        &LeadSeatbeltAliases::default(),
+        None,
+        &[],
+        false,
+    )
+    .unwrap();
+    lint(&profile).unwrap();
+    let repo_allow = profile
+        .find(&format!(
+            "(allow file-read*\n    (subpath \"{}\")",
+            repo.display()
+        ))
+        .unwrap();
+    let marker_allow = profile
+        .find(&format!("(literal \"{}\")", marker.display()))
+        .unwrap();
+    let nested_dir_deny = profile
+        .rfind(&format!(
+            "(deny file-read* file-write*\n    (subpath \"{}\")",
+            repo.join("private").display()
+        ))
+        .unwrap();
+    let nested_file_deny = profile
+        .rfind(&format!(
+            "(literal \"{}\")",
+            repo.join("private-file").display()
+        ))
+        .unwrap();
+    assert!(
+        repo_allow < nested_dir_deny
+            && repo_allow < nested_file_deny
+            && marker_allow < nested_dir_deny,
+        "{profile}"
+    );
+    assert!(profile.contains(&format!("(literal \"{}\")", marker.display())));
+}
+
+#[test]
 fn bwrap_argv_refuses_non_utf8_paths() {
     let bad = PathBuf::from(OsStr::from_bytes(b"/home/u/.local/state/\xffmask"));
     let cases: [fn(&mut LeadMountPlan, PathBuf); 6] = [
@@ -164,18 +227,20 @@ fn seatbelt_temp_grant_obeys_writable_path_overlaps() {
             temp_dir: runtime_dir.join("tmp"),
             runtime_dir,
         };
-        seatbelt_profile(&plan, &net, &LeadSeatbeltAliases::default(), home, roots, false)
+        seatbelt_profile(
+            &plan,
+            &net,
+            &LeadSeatbeltAliases::default(),
+            home,
+            roots,
+            false,
+        )
     };
 
-    let unrelated_state_descendant =
-        "/home/u/.local/state/thegn/unrelated-temp/launch-1";
-    let error = render(
-        unrelated_state_descendant,
-        Some(Path::new("/home/u")),
-        &[],
-    )
-    .unwrap_err()
-    .to_string();
+    let unrelated_state_descendant = "/home/u/.local/state/thegn/unrelated-temp/launch-1";
+    let error = render(unrelated_state_descendant, Some(Path::new("/home/u")), &[])
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("overlaps masked state"), "{error}");
     let error = render("/home/u", Some(Path::new("/home/u/tmp")), &[])
         .unwrap_err()

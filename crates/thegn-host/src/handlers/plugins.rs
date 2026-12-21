@@ -739,7 +739,11 @@ fn changed_scans<'a>(old: &FrameModel, new: &'a FrameModel) -> Vec<ScannedWorktr
     changed_scan_paths(&old.sidebar_status.git, &new.sidebar_status.git)
         .into_iter()
         .map(|path| {
-            let branch = new.sidebar_status.branches.get(path).map(String::as_str);
+            let branch = new
+                .sidebar_status
+                .observed_branches
+                .get(path)
+                .map(String::as_str);
             (path, branch)
         })
         .collect()
@@ -1450,6 +1454,7 @@ fn handle_exit(
         app.writer = None;
         app.session = None;
         app.ready = false;
+        app.focus_requested = false;
         app.epoch = app.epoch.wrapping_add(1);
         if let Some(view) = &mut app.view {
             view.status = "Plugin unavailable; waiting for restart".into();
@@ -1767,7 +1772,6 @@ fn apply_message_with(
     }
     if verb == HostVerb::Update && params_has_app(&msg.params) {
         let navigation_epoch = state.navigation_epoch;
-        let modal_owns_input = state.modal_owns_input;
         let Some(entry) = state.plugins.get_mut(plugin) else {
             return PluginDamage::None;
         };
@@ -1837,7 +1841,6 @@ fn apply_message_with(
                 && ticket.surface == surface
                 && Some(ticket.session) == entry.session
                 && ticket.epoch == navigation_epoch
-                && !modal_owns_input
                 && ticket.deadline > std::time::Instant::now()
             {
                 app.focus_requested = true;
@@ -2915,6 +2918,25 @@ mod tests {
 
     #[test]
     fn resident_fixture_child() {
+        if std::env::var_os("THEGN_PLUGIN_TEST_ECHO").is_some() {
+            use std::io::{BufRead, Write};
+
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else {
+                    break;
+                };
+                if stdout.write_all(line.as_bytes()).is_err()
+                    || stdout.write_all(b"\n").is_err()
+                    || stdout.flush().is_err()
+                {
+                    break;
+                }
+            }
+            return;
+        }
         if std::env::var_os("THEGN_PLUGIN_TEST_HOLD").is_some() {
             loop {
                 std::thread::park_timeout(std::time::Duration::from_secs(60));
@@ -4003,6 +4025,10 @@ mod tests {
                 r#"{"id":51,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
             ),
             (
+                "row",
+                r#"{"id":53,"method":"subscribe","params":{"events":["Timer"]}}"#,
+            ),
+            (
                 "plain",
                 r#"{"id":52,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
             ),
@@ -4023,18 +4049,98 @@ mod tests {
             responses.push(response)
         });
 
-        assert_eq!(responses.len(), 2);
+        assert_eq!(responses.len(), 3);
         assert_eq!(responses[0].id, 51);
         assert!(responses[0].error.is_none());
         assert!(state.plugins["row"].runtime.subscriptions().contains(&(
             PluginId::new("row"),
             EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
         )));
-        assert_eq!(responses[1].id, 52);
-        let error = responses[1].error.as_ref().expect("typed denial");
+        assert_eq!(responses[1].id, 53);
+        let error = responses[1]
+            .error
+            .as_ref()
+            .expect("typed unsupported event");
+        assert_eq!(error.code, RpcErrorCode::Unsupported);
+        assert!(error.message.contains(WORKTREE_SCANNED_EVENT));
+        assert_eq!(responses[2].id, 52);
+        let error = responses[2].error.as_ref().expect("typed denial");
         assert_eq!(error.code, RpcErrorCode::Denied);
         assert!(error.message.contains("WorktreeField"));
+        assert_eq!(state.plugins["row"].runtime.subscriptions().len(), 1);
         assert!(state.plugins["plain"].runtime.subscriptions().is_empty());
+    }
+
+    #[test]
+    fn public_subscribe_drives_production_scan_to_writer_on_event() {
+        let mut state = state_with(vec![row_spec("row", "branch")]);
+        let (runtime, supervisor, session, events) =
+            super::app_tests::test_session_observing_events();
+        state.plugins.get_mut("row").unwrap().writer = Some(session.writer());
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "row",
+                1,
+                SessionEvent::Message(
+                    serde_json::from_str(
+                        r#"{"id":54,"method":"subscribe","params":{"events":["thegn.worktree_scanned"]}}"#,
+                    )
+                    .expect("public subscribe wire request"),
+                ),
+            ),
+        );
+        assert!(state.plugins["row"].runtime.subscriptions().contains(&(
+            PluginId::new("row"),
+            EventKind::Custom(WORKTREE_SCANNED_EVENT.into())
+        )));
+
+        let old = FrameModel::default();
+        let mut new = FrameModel::default();
+        new.sidebar_status.git.insert(
+            "/wt/changed".into(),
+            crate::sidebar::GitGlyphs {
+                dirty: true,
+                ..Default::default()
+            },
+        );
+        new.sidebar_status
+            .observed_branches
+            .insert("/wt/changed".into(), "feature".into());
+        emit_changed_scans(&mut state, &old, &new);
+
+        let received = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    if let Ok(event) = events.try_recv()
+                        && matches!(
+                            &event,
+                            SessionEvent::Message(frame) if frame.method == "on_event"
+                        )
+                    {
+                        break event;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("production scan sender delivers a writer frame")
+        });
+        let SessionEvent::Message(frame) = received else {
+            panic!("expected echoed on_event message, got {received:?}");
+        };
+        assert_eq!(frame.method, "on_event");
+        assert_eq!(frame.id, None);
+        assert_eq!(
+            frame.params,
+            serde_json::json!({
+                "kind": "thegn.worktree_scanned",
+                "payload": { "path": "/wt/changed", "branch": "feature" },
+            })
+        );
+        stop_test_session(&runtime, &supervisor, session);
     }
 
     /// Models the svc writer's keyed replacement (owned and tested by
@@ -4232,12 +4338,25 @@ mod tests {
         new.sidebar_status.git.insert("/wt/branch".into(), dirty);
         new.sidebar_status.git.insert("/wt/detached".into(), dirty);
         new.sidebar_status
-            .branches
+            .git
+            .insert("/wt/unavailable".into(), dirty);
+        new.sidebar_status
+            .observed_branches
             .insert("/wt/branch".into(), "feat/x".into());
+        new.sidebar_status
+            .branches
+            .insert("/wt/detached".into(), "HEAD".into());
+        new.sidebar_status
+            .branches
+            .insert("/wt/unavailable".into(), "feat/old".into());
         let pairs = changed_scans(&old, &new);
         assert_eq!(
             pairs,
-            [("/wt/branch", Some("feat/x")), ("/wt/detached", None)]
+            [
+                ("/wt/branch", Some("feat/x")),
+                ("/wt/detached", None),
+                ("/wt/unavailable", None),
+            ]
         );
 
         let mut state = state_with(vec![row_spec("p", "review")]);
@@ -4247,7 +4366,7 @@ mod tests {
         let mut queue = KeyedQueue::new(8);
         emit_into(&state, &mut queue, &pairs);
 
-        assert_eq!(queue.frames.len(), 2);
+        assert_eq!(queue.frames.len(), 3);
         assert_eq!(
             queue.frames[0].0,
             format!("{WORKTREE_SCANNED_EVENT}\0/wt/branch")
@@ -6167,7 +6286,8 @@ mod tests {
         let (tx, mut rx) = crate::plugins::plugin_channel();
         for line in [
             r#"{"id":31,"method":"io","params":{"scheme":"network","target":"https://example.com","payload":null}}"#,
-            r#"{"id":32,"method":"host.value","params":{"key":"worktree.path"}}"#,
+            r#"{"id":32,"method":"io","params":{"scheme":"run","target":"example-command","payload":{"args":[]}}}"#,
+            r#"{"id":33,"method":"host.value","params":{"key":"worktree.path"}}"#,
         ] {
             tx.send(PluginMsg::Event {
                 session: 1,
@@ -6185,8 +6305,12 @@ mod tests {
             responses.push(response)
         });
 
-        assert_eq!(responses.len(), 2);
-        for (response, (id, verb)) in responses.iter().zip([(31, "io"), (32, "host.value")]) {
+        assert_eq!(responses.len(), 3);
+        for (response, (id, verb)) in
+            responses
+                .iter()
+                .zip([(31, "io"), (32, "io"), (33, "host.value")])
+        {
             assert_eq!(response.id, id);
             let error = response.error.as_ref().expect("typed unsupported error");
             assert_eq!(error.code, RpcErrorCode::Unsupported);
@@ -6989,23 +7113,47 @@ pub(crate) mod app_tests {
                     deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
                 },
             );
-        apply_message(
+        let mut model = FrameModel::default();
+        drain_one(
             &mut state,
-            "p",
-            RpcMessage {
-                id: None,
-                method: "update".into(),
-                params: serde_json::json!({
-                    "surface":"p/app", "app":app_view(2,"modal"), "focus":true, "focus_ticket":"7:modal"
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(2,"modal"),
+                        "focus":true, "focus_ticket":"7:modal"
+                    }),
                 }),
-            },
+            ),
         );
         assert!(
-            !app.lock()
+            app.lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .focus_requested,
-            "a modal that owns input refuses focus"
+            "the prior turn's modal flag does not reject a reply after its palette closed"
         );
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("plugin:p:app"));
+        // Switching to the app is navigation: it starts a new epoch, so later
+        // tickets are minted for the current one.
+        let navigation_epoch = state.navigation_epoch;
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .focus_requested = false;
         state.modal_owns_input = false;
         state.plugins["p"]
             .focus_tickets
@@ -7062,6 +7210,154 @@ pub(crate) mod app_tests {
                 .unwrap_or_else(|error| error.into_inner())
                 .focus_requested,
             "a used ticket cannot focus twice"
+        );
+        drop(_guard);
+    }
+
+    #[test]
+    fn app_focus_from_update_is_denied_by_overlay_opened_before_sync() {
+        let _guard = channel_guard(Channel::Dev);
+        let mut state = install_app("p");
+        state.plugins.get_mut("p").unwrap().session = Some(7);
+        let navigation_epoch = state.navigation_epoch;
+        let app = state.plugins["p"].apps["app"].clone();
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session = Some(7);
+        state.plugins["p"]
+            .focus_tickets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                "7:overlay".into(),
+                FocusTicket {
+                    surface: "p/app".into(),
+                    session: 7,
+                    epoch: navigation_epoch,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                },
+            );
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(1,"ready"),
+                        "focus":true, "focus_ticket":"7:overlay"
+                    }),
+                }),
+            ),
+        );
+        assert!(
+            app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
+
+        // The run loop applies refresh results before sync; this models a
+        // result that opens a modal after the update drain and before focus.
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            true,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        assert!(
+            !app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        drop(_guard);
+    }
+
+    #[test]
+    fn resident_exit_clears_focus_requested_by_its_last_update() {
+        let _guard = channel_guard(Channel::Dev);
+        let mut state = install_app("p");
+        state.plugins.get_mut("p").unwrap().session = Some(7);
+        let navigation_epoch = state.navigation_epoch;
+        let app = state.plugins["p"].apps["app"].clone();
+        app.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .session = Some(7);
+        state.plugins["p"]
+            .focus_tickets
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(
+                "7:exit".into(),
+                FocusTicket {
+                    surface: "p/app".into(),
+                    session: 7,
+                    epoch: navigation_epoch,
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(5),
+                },
+            );
+        let mut model = FrameModel::default();
+        drain_one(
+            &mut state,
+            &mut model,
+            event(
+                "p",
+                7,
+                SessionEvent::Message(RpcMessage {
+                    id: None,
+                    method: "update".into(),
+                    params: serde_json::json!({
+                        "surface":"p/app", "app":app_view(1,"ready"),
+                        "focus":true, "focus_ticket":"7:exit"
+                    }),
+                }),
+            ),
+        );
+        assert!(
+            app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
+        );
+        drain_one(
+            &mut state,
+            &mut model,
+            event("p", 7, SessionEvent::Exit { code: Some(1) }),
+        );
+
+        let cfg = thegn_core::config::Config::default();
+        let mut app_host = crate::apps::AppHost::from_config(&cfg);
+        let mut keymap = crate::keymap::default_keymap();
+        crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut state,
+            &mut keymap,
+            crate::keymap::Mode::Normal,
+            false,
+            &cfg,
+        );
+        assert_eq!(app_host.active_id(), Some("work"));
+        assert!(
+            !app.lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .focus_requested
         );
         drop(_guard);
     }
@@ -7226,6 +7522,44 @@ pub(crate) mod app_tests {
         )
         .expect("resident fixture starts");
         (runtime, supervisor, session)
+    }
+
+    pub(super) fn test_session_observing_events() -> (
+        tokio::runtime::Runtime,
+        thegn_svc::plugin::ResidentSupervisor,
+        thegn_svc::plugin::ResidentSession,
+        std::sync::mpsc::Receiver<SessionEvent>,
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let supervisor = thegn_svc::plugin::ResidentSupervisor::new(runtime.handle().clone());
+        let executable = std::env::current_exe().expect("test executable");
+        let mut env = BTreeMap::new();
+        env.insert("THEGN_PLUGIN_TEST_ECHO".to_owned(), "1".to_owned());
+        let args = vec![
+            "--exact".to_owned(),
+            "handlers::plugins::tests::resident_fixture_child".to_owned(),
+        ];
+        let argv = std::iter::once(executable.to_string_lossy().into_owned())
+            .chain(args)
+            .collect::<Vec<_>>();
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let session = thegn_svc::plugin::ResidentSession::spawn(
+            &supervisor,
+            "scan-writer-fixture",
+            &argv,
+            &env,
+            None,
+            move |event| {
+                event_tx
+                    .send(event)
+                    .expect("test event receiver remains alive");
+            },
+        )
+        .expect("resident fixture starts");
+        (runtime, supervisor, session, event_rx)
     }
 
     pub(crate) fn stop_test_session(

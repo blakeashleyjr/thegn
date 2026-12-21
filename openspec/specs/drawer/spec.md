@@ -43,9 +43,10 @@ SHALL omit only the invalid occupant and warn.
 The drawer SHALL show one occupant at a time. `files-drawer`, `drawer-cycle`,
 and `drawer-pick` SHALL share one runtime for selection, switching, pooling,
 persistence, async results, process exit, and geometry. Switching SHALL stash
-the outgoing pane under `(scope-key, occupant-id)` rather than creating a
-second lifecycle. A process exit SHALL remove the pane and clear its matching
-state.
+the outgoing pane under its worktree instance, lifecycle epoch, scope, and
+occupant rather than creating a second lifecycle. A process exit SHALL remove
+the pane and clear its matching state only while that same instance and epoch
+still own the desired occupant.
 
 #### Scenario: A visible drawer survives a worktree switch
 
@@ -113,7 +114,9 @@ or the built-in files occupant.
 Every occupant SHALL use the existing drawer argv conversion, containment,
 and local-spawn seams. Cold resolution, environment expansion, and PATH or
 filesystem checks SHALL happen off the event loop through a channel and waker,
-deduplicated by `(scope-key, occupant-id)`; stale results SHALL be dropped.
+deduplicated by `(worktree-instance, lifecycle-epoch, occupant-id)` for
+worktree occupants; stale results SHALL be dropped. Pending work and pooled
+panes SHALL remain within their configured bounds across repeated switches.
 A panic during cold resolution SHALL be reported as an error result so the
 deduplication entry is always cleared.
 
@@ -123,6 +126,14 @@ deduplication entry is always cleared.
   result arrives
 - **THEN** one `(scope-key, occupant-id)` request is in flight and stale
   results cannot open a different selection
+
+#### Scenario: A result from a replaced worktree cannot mutate its replacement
+
+- **WHEN** a drawer result was requested for a captured worktree registration
+  and that checkout is replaced at the same path before the result is drained
+- **THEN** the result is discarded unless its captured registration exactly
+  matches the active worktree instance, and it cannot change the replacement's
+  desired drawer state
 
 ### Requirement: Worktree launches require a captured Git registration
 

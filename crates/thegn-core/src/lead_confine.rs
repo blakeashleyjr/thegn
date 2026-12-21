@@ -105,6 +105,20 @@ const NO_REMOTE_PROBE: &str =
     "a health probe runs a command inside a remote sandbox; ask the operator (`thegn env status`)";
 const NO_DAEMON_NETWORK: &str = "fetches a URL from the daemon host and can reach its loopback services (exec scope); never reachable by the Lead";
 
+const NO_ACTIONS: &str = "the native action palette dispatches host-UI, git and exec capabilities; the Lead uses the specific verbs it is allowed";
+const NO_VIEWS: &str = "view topics carry unredacted pane, notification and share bodies; the Lead reads through events and its own verbs";
+const NO_WS_TICKET: &str = "a WebSocket ticket is a browser credential; the Lead holds a bearer token and reads events over its listener";
+const NO_LAUNCH_MENU: &str = "the launch menu is the operator's; the Lead opens a configured agent by name with sessions.open";
+const NO_FORGE_WRITE: &str =
+    "acts on the forge with the operator's credentials, outside any sandbox";
+const NO_HOST_WORKTREES: &str =
+    "adds, removes or renames workspaces and worktrees on the host, outside any sandbox";
+const NO_OPERATOR_UI: &str = "operator UI state (sidebar order, tray read marks); the Lead acknowledges notifications with notifications.ack";
+const NO_BINDINGS: &str =
+    "account bindings choose which credentials a worktree uses; operator-only";
+const NO_POOL: &str = "resizes the remote pool the operator pays for";
+const NO_INFO: &str = "the Info report describes the effective sandbox, backend and overrides the Lead is confined by; the Lead reads worktrees.list and me";
+
 /// The confinement table: one explicit row per verb. No wildcard arm, so a new
 /// [`Verb`] fails to compile until someone decides its row.
 pub fn rule(verb: Verb) -> Rule {
@@ -157,11 +171,20 @@ pub fn rule(verb: Verb) -> Rule {
         | Verb::ProducersStatus
         | Verb::ZonesList
         | Verb::LayoutRead
+        | Verb::SessionModel
+        | Verb::SubscribeLayout
         // THE-2878: the cloud-worker ledger and recorded (untrusted) events.
         | Verb::WorkersList
         | Verb::WorkersStatus
         | Verb::WorkersTranscript
-        | Verb::Me => Rule::Allow,
+        | Verb::Me
+        // Native-client verbs: read-only, the same data class as the reads
+        // above. `hello` is the greeting with the caller's own scopes (`me`);
+        // the PR queue is cached forge facts (`pr.status`, `merge.list`);
+        // the workspace list is the registry `worktrees.list` already shows.
+        | Verb::Hello
+        | Verb::PrQueueList
+        | Verb::WorkspacesList => Rule::Allow,
 
         // Data-only writes: thegn's own DB rows, tracker writes, owned
         // container lifecycle, the trusted-config MCP reload. None takes an
@@ -222,15 +245,47 @@ pub fn rule(verb: Verb) -> Rule {
         Verb::AgentDispatch | Verb::AgentRun => Rule::Refuse(NO_AGENT_DISPATCH),
         Verb::Split => Rule::Refuse(NO_SPLIT),
         Verb::Attach | Verb::Detach | Verb::Resize => Rule::Refuse(NO_ATTACH),
-        Verb::LayoutWrite => Rule::Refuse(NO_LAYOUT_WRITE),
+        // THE-111: applying a layout rewrites the operator's panes, like
+        // layout.write, so the Lead is refused it.
+        Verb::LayoutWrite | Verb::ApplyLayout => Rule::Refuse(NO_LAYOUT_WRITE),
         Verb::OpenWorktree | Verb::OpenEditor => Rule::Refuse(NO_HOST_UI),
-        Verb::GitStage | Verb::GitCommit | Verb::WorktreeCreate => Rule::Refuse(NO_HOST_GIT),
+        Verb::GitStage
+        | Verb::GitCommit
+        | Verb::WorktreeCreate
+        // Native-client git panel: all run git on the host (hooks, filters,
+        // textconv/external diff drivers) or mutate the index/worktree.
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines
+        | Verb::GitSync => Rule::Refuse(NO_HOST_GIT),
+        // Native-client verbs (WS tickets, action palette, view streams, CI
+        // control, launch menu, workspace and sidebar management, bindings,
+        // pool sizing): refused by default; none is needed by the Lead.
+        Verb::ActionsList | Verb::ActionsInvoke => Rule::Refuse(NO_ACTIONS),
+        Verb::ViewsSubscribe | Verb::ViewsGet => Rule::Refuse(NO_VIEWS),
+        Verb::WsTicket => Rule::Refuse(NO_WS_TICKET),
+        Verb::LaunchCatalog => Rule::Refuse(NO_LAUNCH_MENU),
+        Verb::LaunchOpen => Rule::Refuse(EXEC_ONLY),
+        Verb::CiRerun | Verb::CiCancel | Verb::CiTrigger | Verb::PrQueueAdd | Verb::PrQueueRefresh => {
+            Rule::Refuse(NO_FORGE_WRITE)
+        }
+        Verb::InfoGet => Rule::Refuse(NO_INFO),
+        Verb::WorkspacesAdd
+        | Verb::WorkspacesRemove
+        | Verb::WorktreeRemove
+        | Verb::WorktreeRename => Rule::Refuse(NO_HOST_WORKTREES),
+        Verb::SidebarReorder | Verb::NotifyMarkRead | Verb::NotifyMarkAllRead => {
+            Rule::Refuse(NO_OPERATOR_UI)
+        }
+        Verb::BindingsList | Verb::BindingsSet => Rule::Refuse(NO_BINDINGS),
+        Verb::PoolTargetAdjust => Rule::Refuse(NO_POOL),
         Verb::SearchReplace | Verb::SkillsSeed | Verb::ProjectNewFeature => {
             Rule::Refuse(NO_HOST_WRITE)
         }
         Verb::LaunchPreset | Verb::ToolsRun => Rule::Refuse(EXEC_ONLY),
         Verb::PreviewFetch => Rule::Refuse(NO_DAEMON_NETWORK),
-        Verb::EnvStatus => Rule::Refuse(NO_REMOTE_PROBE),
+        Verb::EnvStatus | Verb::PlacementInspect => Rule::Refuse(NO_REMOTE_PROBE),
         Verb::IssuePairing
         | Verb::WorktreeSandboxProfileSet
         | Verb::ListPairings
@@ -280,6 +335,10 @@ pub struct OpenShape<'a> {
     pub agent: Option<AgentShape<'a>>,
     pub already_capped: bool,
     pub automation_origin: bool,
+    /// `program` was set: a raw program (the TUI) instead of a named agent.
+    pub program_set: bool,
+    /// `parent_session` was set: a lineage hint the Lead does not supply.
+    pub parent_session_set: bool,
 }
 
 /// What a transport knows about a request when it checks confinement.
@@ -447,6 +506,12 @@ fn check_open(open: &OpenShape<'_>) -> Result<(), ConfineRefusal> {
     }
     if open.env_len > 0 {
         return Err(ConfineRefusal::EnvOverride);
+    }
+    if open.program_set {
+        return Err(ConfineRefusal::Field("program"));
+    }
+    if open.parent_session_set {
+        return Err(ConfineRefusal::Field("parent_session"));
     }
     let Some(agent) = open.agent.filter(|a| !a.name.trim().is_empty()) else {
         return Err(ConfineRefusal::NoAgent);
@@ -679,6 +744,7 @@ mod tests {
         (Verb::SearchSessions, Allow),
         (Verb::FleetList, Allow),
         (Verb::EnvStatus, Refuse),
+        (Verb::PlacementInspect, Refuse),
         (Verb::MigrateSession, Refuse),
         (Verb::ListWorktrees, Allow),
         (Verb::OpenSession, AllowIf),
@@ -792,6 +858,9 @@ mod tests {
         (Verb::ZoneAssign, Allow),
         (Verb::LayoutRead, Allow),
         (Verb::LayoutWrite, Refuse),
+        (Verb::SessionModel, Allow),
+        (Verb::ApplyLayout, Refuse),
+        (Verb::SubscribeLayout, Allow),
         (Verb::WorkersSpawn, AllowIf),
         (Verb::WorkersList, Allow),
         (Verb::WorkersStatus, Allow),
@@ -801,6 +870,37 @@ mod tests {
         (Verb::WorkersCollect, AllowIf),
         (Verb::WorkersCancel, AllowIf),
         (Verb::WorkersApprove, Refuse),
+        (Verb::Hello, Allow),
+        (Verb::PrQueueList, Allow),
+        (Verb::WorkspacesList, Allow),
+        (Verb::LaunchCatalog, Refuse),
+        (Verb::LaunchOpen, Refuse),
+        (Verb::ViewsSubscribe, Refuse),
+        (Verb::ViewsGet, Refuse),
+        (Verb::ActionsList, Refuse),
+        (Verb::ActionsInvoke, Refuse),
+        (Verb::WsTicket, Refuse),
+        (Verb::CiRerun, Refuse),
+        (Verb::CiCancel, Refuse),
+        (Verb::CiTrigger, Refuse),
+        (Verb::GitSync, Refuse),
+        (Verb::GitDiff, Refuse),
+        (Verb::GitUnstage, Refuse),
+        (Verb::GitDiscard, Refuse),
+        (Verb::GitStageLines, Refuse),
+        (Verb::BindingsList, Refuse),
+        (Verb::BindingsSet, Refuse),
+        (Verb::WorkspacesAdd, Refuse),
+        (Verb::WorkspacesRemove, Refuse),
+        (Verb::WorktreeRemove, Refuse),
+        (Verb::WorktreeRename, Refuse),
+        (Verb::SidebarReorder, Refuse),
+        (Verb::PoolTargetAdjust, Refuse),
+        (Verb::NotifyMarkRead, Refuse),
+        (Verb::NotifyMarkAllRead, Refuse),
+        (Verb::InfoGet, Refuse),
+        (Verb::PrQueueAdd, Refuse),
+        (Verb::PrQueueRefresh, Refuse),
     ];
 
     fn kind(r: Rule) -> Kind {
@@ -961,6 +1061,11 @@ mod tests {
             modify_other_keys: 0,
             mouse: 0,
             sgr_mouse: false,
+            utf8_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
             title: String::new(),
             history_tail: String::new(),
             cells,
@@ -1119,6 +1224,20 @@ mod tests {
             ..OpenShape::default()
         };
         assert_eq!(open(bare), Err(ConfineRefusal::RawArgv));
+    }
+
+    #[test]
+    fn a_program_or_a_parent_session_is_refused() {
+        let program = OpenShape {
+            program_set: true,
+            ..good_open()
+        };
+        assert_eq!(open(program), Err(ConfineRefusal::Field("program")));
+        let parent = OpenShape {
+            parent_session_set: true,
+            ..good_open()
+        };
+        assert_eq!(open(parent), Err(ConfineRefusal::Field("parent_session")));
     }
 
     #[test]

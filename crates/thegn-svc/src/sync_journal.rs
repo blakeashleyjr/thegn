@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const JOURNAL_VERSION: u32 = 1;
+pub const SSH_STAGING_VERSION: u32 = 1;
 
 const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
@@ -40,6 +41,34 @@ pub struct SyncJournalEntry {
     pub updated_at_ms: i64,
 }
 
+/// Classification retained for an owned SSH staging attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshRetryClass {
+    Retryable,
+    Fatal,
+}
+
+/// Durable identity and retry policy for an SSH worktree staging transfer.
+/// This is stored separately from provider pull-back records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshStagingEntry {
+    pub version: u32,
+    pub transfer_kind: SshTransferKind,
+    pub worktree: String,
+    pub target: String,
+    pub staging_identity: String,
+    pub retry_class: SshRetryClass,
+    pub updated_at_ms: i64,
+}
+
+/// Transfer kind discriminator for versioned SSH journal records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshTransferKind {
+    SshStaging,
+}
+
 /// Every readable journal entry plus the file names of entries that could not
 /// be read (malformed, oversized, unsupported or not regular files).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -56,6 +85,176 @@ pub fn dir() -> PathBuf {
 /// The on-disk path for one worktree's journal entry.
 pub fn entry_path(directory: &Path, worktree: &str) -> PathBuf {
     directory.join(file_name(worktree))
+}
+
+/// Publish one SSH staging record without replacing a provider journal entry.
+pub fn record_ssh_staging_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let bytes = serde_json::to_vec_pretty(entry).context("serialize SSH staging journal")?;
+    root.write_owner_only_atomic(&ssh_file_name(&entry.worktree, &entry.target), &bytes)
+        .context("publish SSH staging journal entry")?;
+    Ok(())
+}
+
+/// Publish an initial staging record only when it does not replace another
+/// attempt that already owns this target.
+pub fn claim_ssh_staging_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    if let Some(current) = load_ssh_staging_in(&root, &name, &entry.worktree, &entry.target)?
+        && current.staging_identity != entry.staging_identity
+    {
+        return Ok(());
+    }
+    write_ssh_staging_locked(&root, entry, &name)
+}
+
+/// Replace a staging owner after its remote destination claim succeeds.
+pub fn record_ssh_staging_after_claim_at(directory: &Path, entry: &SshStagingEntry) -> Result<()> {
+    let root = open_root(directory, true)?.ok_or_else(|| {
+        anyhow::anyhow!("provider sync journal root was not opened after creation")
+    })?;
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    write_ssh_staging_locked(&root, entry, &name)
+}
+
+/// Update retry classification only while this attempt still owns the target.
+pub fn update_ssh_staging_owned_at(directory: &Path, entry: &SshStagingEntry) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(&entry.worktree, &entry.target);
+    let Some(current) = load_ssh_staging_in(&root, &name, &entry.worktree, &entry.target)? else {
+        return Ok(false);
+    };
+    if current.staging_identity != entry.staging_identity {
+        return Ok(false);
+    }
+    write_ssh_staging_locked(&root, entry, &name)?;
+    Ok(true)
+}
+
+fn write_ssh_staging_locked(
+    root: &thegn_core::fsperm::PrivateDir,
+    entry: &SshStagingEntry,
+    name: &str,
+) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(entry).context("serialize SSH staging journal")?;
+    root.write_owner_only_atomic(name, &bytes)
+        .context("publish SSH staging journal entry")?;
+    Ok(())
+}
+
+/// Load one SSH staging record; provider records remain accessible via `load_at`.
+pub fn load_ssh_staging_at(
+    directory: &Path,
+    worktree: &str,
+    target: &str,
+) -> Result<Option<SshStagingEntry>> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(None);
+    };
+    let name = ssh_file_name(worktree, target);
+    let file = match root.open_regular_nofollow(&name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open SSH staging journal {name}"));
+        }
+    };
+    load_ssh_staging_file(file, &name, worktree, target).map(Some)
+}
+
+fn load_ssh_staging_in(
+    root: &thegn_core::fsperm::PrivateDir,
+    name: &str,
+    worktree: &str,
+    target: &str,
+) -> Result<Option<SshStagingEntry>> {
+    let file = match root.open_regular_nofollow(name) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error).with_context(|| format!("open SSH staging journal {name}"));
+        }
+    };
+    load_ssh_staging_file(file, name, worktree, target).map(Some)
+}
+
+fn load_ssh_staging_file(
+    file: std::fs::File,
+    name: &str,
+    worktree: &str,
+    target: &str,
+) -> Result<SshStagingEntry> {
+    let mut bytes = Vec::new();
+    file.take((MAX_ENTRY_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read SSH staging journal entry {name}"))?;
+    anyhow::ensure!(
+        bytes.len() <= MAX_ENTRY_BYTES,
+        "SSH staging journal entry {name} is oversized"
+    );
+    let entry: SshStagingEntry = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse SSH staging journal entry {name}"))?;
+    anyhow::ensure!(
+        entry.version == SSH_STAGING_VERSION,
+        "SSH staging journal entry {name} has unsupported version {}",
+        entry.version
+    );
+    anyhow::ensure!(
+        entry.worktree == worktree,
+        "SSH staging journal entry names another worktree"
+    );
+    anyhow::ensure!(
+        entry.target == target,
+        "SSH staging journal entry names another target"
+    );
+    anyhow::ensure!(
+        entry.transfer_kind == SshTransferKind::SshStaging,
+        "SSH staging journal entry has an unsupported transfer kind"
+    );
+    Ok(entry)
+}
+
+/// Remove one SSH staging record. Removing an absent root or record is successful.
+pub fn remove_ssh_staging_at(directory: &Path, worktree: &str, target: &str) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    root.remove_file(&ssh_file_name(worktree, target))
+        .context("remove SSH staging journal entry")
+}
+
+/// Remove a staging record only while the supplied attempt still owns it.
+pub fn remove_ssh_staging_owned_at(
+    directory: &Path,
+    worktree: &str,
+    target: &str,
+    staging_identity: &str,
+) -> Result<bool> {
+    let Some(root) = open_root(directory, false)? else {
+        return Ok(false);
+    };
+    let _lock = lock_journal(&root)?;
+    let name = ssh_file_name(worktree, target);
+    let Some(current) = load_ssh_staging_in(&root, &name, worktree, target)? else {
+        return Ok(false);
+    };
+    if current.staging_identity != staging_identity {
+        return Ok(false);
+    }
+    root.remove_file(&name)
+        .context("remove SSH staging journal entry")
 }
 
 /// Publish one journal entry atomically beneath an owner-only journal root.
@@ -164,6 +363,9 @@ fn list_with_after_enumeration(
         .into_iter()
         .filter_map(|name| {
             let name = name.to_str()?;
+            if name.starts_with("ssh-") {
+                return None;
+            }
             Path::new(name)
                 .extension()
                 .is_some_and(|extension| extension == "json")
@@ -215,6 +417,11 @@ pub fn baseline_from_hex(
 fn file_name(worktree: &str) -> String {
     let digest = Sha256::digest(worktree.as_bytes());
     format!("{}.json", encode_hex(&digest[..16]))
+}
+
+fn ssh_file_name(worktree: &str, target: &str) -> String {
+    let digest = Sha256::digest([worktree.as_bytes(), b"\0", target.as_bytes()].concat());
+    format!("ssh-{}.json", encode_hex(&digest[..16]))
 }
 
 fn open_root(directory: &Path, create: bool) -> Result<Option<thegn_core::fsperm::PrivateDir>> {
@@ -339,6 +546,54 @@ mod tests {
             load_at(temp.path(), &original.worktree).unwrap(),
             Some(original)
         );
+    }
+
+    #[test]
+    fn sync_journal_reads_a_pre_change_provider_record() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = "/worktrees/legacy";
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        write_raw(
+            temp.path(),
+            worktree,
+            br#"{"version":1,"worktree":"/worktrees/legacy","env_name":"env-a","provider":"sprites","sandbox":"sandbox-a","workdir":"/workspace","baseline":{"src/lib.rs":"0000000000000000000000000000000000000000000000000000000000000000"},"state":{"state":"uploaded"},"uploaded_at_ms":100,"updated_at_ms":100}"#,
+        );
+
+        let loaded = load_at(temp.path(), worktree).unwrap().unwrap();
+        assert_eq!(loaded, entry(worktree));
+    }
+
+    #[test]
+    fn ssh_staging_records_round_trip_without_replacing_provider_records() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().unwrap();
+        let provider = entry("/worktrees/a");
+        record_at(temp.path(), &provider).unwrap();
+
+        for retry_class in [SshRetryClass::Retryable, SshRetryClass::Fatal] {
+            let ssh = SshStagingEntry {
+                version: SSH_STAGING_VERSION,
+                transfer_kind: SshTransferKind::SshStaging,
+                worktree: provider.worktree.clone(),
+                target: "ssh:build-host-1|sandbox-a".to_owned(),
+                staging_identity: "sha256-attempt-identity".to_owned(),
+                retry_class,
+                updated_at_ms: 200,
+            };
+            record_ssh_staging_at(temp.path(), &ssh).unwrap();
+
+            assert_eq!(
+                load_ssh_staging_at(temp.path(), &provider.worktree, &ssh.target).unwrap(),
+                Some(ssh)
+            );
+            assert_eq!(
+                load_at(temp.path(), &provider.worktree).unwrap(),
+                Some(provider.clone())
+            );
+        }
+
+        assert_eq!(list_at(temp.path()).unwrap().entries, vec![provider]);
     }
 
     #[test]

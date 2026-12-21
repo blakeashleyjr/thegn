@@ -31,7 +31,22 @@ fn redacted_text(text: &str, max: usize) -> String {
 }
 
 fn contains_path(root: &Path, path: &Path) -> bool {
-    same_path(root, path) || path.starts_with(root)
+    if same_path(root, path) || path.starts_with(root) {
+        return true;
+    }
+    // A recorded path under a symlinked parent (`/tmp` → `/private/tmp`,
+    // `/home` → `/var/home`) never prefixes the canonical cwd textually.
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(root), Ok(path)) => path.starts_with(root),
+        _ => false,
+    }
+}
+
+fn path_depth(path: &Path) -> usize {
+    path.canonicalize().map_or_else(
+        |_| path.components().count(),
+        |path| path.components().count(),
+    )
 }
 
 fn path_string(path: &Path) -> String {
@@ -97,9 +112,15 @@ pub fn resolve_target(
         }) {
             Some(row)
         } else {
+            // `--workspace` narrows a branch name that several repos share.
             let matches: Vec<_> = worktrees
                 .iter()
                 .filter(|row| row.branch == selector)
+                .filter(|row| {
+                    selected_workspace.as_ref().is_none_or(|workspace| {
+                        same_path(Path::new(&workspace.repo_path), Path::new(&row.repo_root))
+                    })
+                })
                 .collect();
             match matches.as_slice() {
                 [row] => Some(*row),
@@ -138,13 +159,21 @@ pub fn resolve_target(
     }
     if let Some(row) = worktrees
         .iter()
-        .find(|row| contains_path(Path::new(&row.worktree), here))
+        .filter(|row| contains_path(Path::new(&row.worktree), here))
+        .max_by_key(|row| {
+            let root = Path::new(&row.worktree);
+            (same_path(root, here), path_depth(root))
+        })
     {
         return Ok(target_for_worktree(row));
     }
     if let Some(row) = workspaces
         .iter()
-        .find(|row| contains_path(Path::new(&row.repo_path), here))
+        .filter(|row| contains_path(Path::new(&row.repo_path), here))
+        .max_by_key(|row| {
+            let root = Path::new(&row.repo_path);
+            (same_path(root, here), path_depth(root))
+        })
     {
         return Ok(target_for_workspace(row));
     }
@@ -217,7 +246,7 @@ pub fn workspace_identity(cfg: &Config, db: &crate::db::Db, repo_root: &Path) ->
         Some(origin) => fields.push(Field::value(
             keys::WORKSPACE_ORIGIN,
             "Origin",
-            scrub_url(&origin),
+            redacted_text(&origin, 512),
             Source::Git,
         )),
         None => fields.push(Field::unset(keys::WORKSPACE_ORIGIN, "Origin", Source::Git)),
@@ -247,11 +276,29 @@ pub fn workspace_identity(cfg: &Config, db: &crate::db::Db, repo_root: &Path) ->
                 candidate.path.display().to_string(),
                 Source::Repo(candidate.path.display().to_string()),
             );
-            if discovery.shadow_warning().is_some() {
+            if discovery.conflict_message().is_some() {
                 field = field.warned();
             }
             fields.push(field);
         }
+        None if discovery.is_ambiguous() => fields.push(
+            Field::unknown(
+                keys::WORKSPACE_REPO_OVERLAY,
+                "Repo overlay",
+                discovery
+                    .conflict_message()
+                    .unwrap_or_else(|| "ambiguous repo overlay".into()),
+            )
+            .warned(),
+        ),
+        None if let Some(candidate) = discovery.unreadable_candidates().first() => fields.push(
+            Field::unknown(
+                keys::WORKSPACE_REPO_OVERLAY,
+                "Repo overlay",
+                format!("{}: {}", candidate.path.display(), candidate.error),
+            )
+            .warned(),
+        ),
         None => fields.push(Field::unset(
             keys::WORKSPACE_REPO_OVERLAY,
             "Repo overlay",
@@ -440,19 +487,15 @@ fn git_facts(base: std::result::Result<&str, String>, wt: &Path) -> MeasuredGit 
         .map_err(|e| e.to_string())
         .and_then(|text| parse_count(&text))
     });
-    let upstream = match loc.git_text(&[
-        "rev-parse",
-        "--abbrev-ref",
-        "--symbolic-full-name",
-        "@{u}",
-    ]) {
-        Ok(name) => Ok(Some(name)),
-        Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
-            code: Some(128),
-            stderr_tail,
-        })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
-        Err(error) => Err(error.to_string()),
-    };
+    let upstream =
+        match loc.git_text(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]) {
+            Ok(name) => Ok(Some(name)),
+            Err(crate::git_run::GitTextError::Failed(crate::git_run::GitOutcome::Exit {
+                code: Some(128),
+                stderr_tail,
+            })) if stderr_tail.contains("no upstream configured for branch") => Ok(None),
+            Err(error) => Err(error.to_string()),
+        };
     let upstream_counts = matches!(&upstream, Ok(Some(_))).then(|| {
         loc.git_text(&["rev-list", "--left-right", "--count", "@{u}...HEAD"])
             .map_err(|e| e.to_string())
@@ -493,9 +536,7 @@ fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
         Err(error) => Field::unknown(keys::WORKTREE_UPSTREAM, "Upstream", error),
     });
     fields.push(match (&measured.upstream, measured.upstream_counts) {
-        (Err(error), _) => {
-            Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
-        }
+        (Err(error), _) => Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error),
         (_, Some(Ok((_behind, ahead)))) => Field::value(
             keys::WORKTREE_AHEAD_UPSTREAM,
             "Ahead upstream",
@@ -506,9 +547,7 @@ fn add_measured_git_fields(fields: &mut Vec<Field>, measured: MeasuredGit) {
             Field::unknown(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream", error)
         }
         (Ok(None), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
-        (Ok(Some(_)), None) => {
-            Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream")
-        }
+        (Ok(Some(_)), None) => Field::not_measured(keys::WORKTREE_AHEAD_UPSTREAM, "Ahead upstream"),
     });
 }
 
@@ -1077,6 +1116,65 @@ mod tests {
     }
 
     #[test]
+    fn resolve_target_branch_shared_across_repos_is_narrowed_by_workspace() {
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        db.put_workspace("/other", "Other", "repo").unwrap();
+        db.put_worktree("repo/a", "/repo", "/repo/a", "same", None, None)
+            .unwrap();
+        db.put_worktree("other/a", "/other", "/other/a", "same", None, None)
+            .unwrap();
+        let target = resolve_target(&db, Some("/other"), Some("same"), Path::new("/tmp")).unwrap();
+        assert_eq!(target.worktree.as_deref(), Some("/other/a"));
+    }
+
+    #[test]
+    fn resolve_target_prefers_exact_nested_worktree_over_earlier_alias() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let outer = temp.path().join("outer");
+        let worktree = outer.join("inner");
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        let real_outer = temp.real_path().join("outer");
+        let real_worktree = real_outer.join("inner");
+        let recorded_outer = outer.to_string_lossy().into_owned();
+        let recorded_inner = real_worktree.to_string_lossy().into_owned();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "Repo", "repo").unwrap();
+        // The outer alias is inserted first and also contains the cwd.
+        db.put_worktree("repo/outer", "/repo", &recorded_outer, "outer", None, None)
+            .unwrap();
+        db.put_worktree("repo/inner", "/repo", &recorded_inner, "inner", None, None)
+            .unwrap();
+        let here = real_worktree.clone();
+        let target = resolve_target(&db, None, None, &here).unwrap();
+        assert_eq!(target.worktree.as_deref(), Some(recorded_inner.as_str()));
+        let subdir_target = resolve_target(&db, None, None, &here.join("src")).unwrap();
+        assert_eq!(
+            subdir_target.worktree.as_deref(),
+            Some(recorded_inner.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_target_prefers_deepest_workspace_containing_here() {
+        let temp = crate::testenv::symlinked_tempdir();
+        let outer = temp.path().join("outer");
+        let inner = temp.real_path().join("outer").join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        let recorded_outer = outer.to_string_lossy().into_owned();
+        let recorded_inner = inner.to_string_lossy().into_owned();
+
+        let db = crate::db::Db::open_memory().unwrap();
+        db.put_workspace(&recorded_outer, "Outer", "repo").unwrap();
+        db.put_workspace(&recorded_inner, "Inner", "repo").unwrap();
+        let target = resolve_target(&db, None, None, &inner).unwrap();
+
+        assert_eq!(target.repo_root, recorded_inner);
+        assert!(target.worktree.is_none());
+    }
+
+    #[test]
     fn resolve_target_rejects_here_outside_registered_workspaces() {
         let db = crate::db::Db::open_memory().unwrap();
         db.put_workspace("/repo", "Repo", "repo").unwrap();
@@ -1206,10 +1304,7 @@ mod tests {
             .iter()
             .find(|field| field.key == keys::WORKTREE_AHEAD_UPSTREAM)
             .unwrap();
-        assert_eq!(
-            ahead_upstream.shown,
-            crate::info_model::Shown::NotMeasured
-        );
+        assert_eq!(ahead_upstream.shown, crate::info_model::Shown::NotMeasured);
     }
 
     #[test]
@@ -1234,7 +1329,12 @@ mod tests {
         git(dir.path(), &["checkout", "-q", "-b", "feature"]);
         git(
             dir.path(),
-            &["remote", "add", "origin", "https://example.invalid/repo.git"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/repo.git",
+            ],
         );
         git(
             dir.path(),
@@ -1345,7 +1445,12 @@ mod tests {
         git(dir.path(), &["init", "-q", "-b", "main"]);
         git(
             dir.path(),
-            &["remote", "add", "origin", "https://u:t@github.com/a/b"],
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://u:t@example.invalid/repo?access_token=fixture-secret",
+            ],
         );
         let db = crate::db::Db::open_memory().unwrap();
         let path = dir.path().to_string_lossy().into_owned();
@@ -1357,8 +1462,35 @@ mod tests {
             .unwrap();
         assert_eq!(
             origin.shown,
-            crate::info_model::Shown::Value("https://github.com/a/b".to_string())
+            crate::info_model::Shown::Value(
+                "https://example.invalid/repo?access_token=***redacted***".to_string()
+            )
         );
+    }
+
+    #[test]
+    fn workspace_identity_reports_conflicting_repo_overlay_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        let toml_path = dir.path().join(".thegn.toml");
+        let yaml_path = dir.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nenabled = true\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  enabled: true\n").unwrap();
+        let db = crate::db::Db::open_memory().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        db.put_workspace(&path, "Repo", "repo").unwrap();
+
+        let overlay = workspace_identity(&Config::default(), &db, dir.path())
+            .into_iter()
+            .find(|field| field.key == keys::WORKSPACE_REPO_OVERLAY)
+            .unwrap();
+        assert!(overlay.warn);
+        assert!(matches!(
+            overlay.shown,
+            crate::info_model::Shown::Unknown(ref message)
+                if message.contains(&toml_path.display().to_string())
+                    && message.contains(&yaml_path.display().to_string())
+        ));
     }
 
     #[test]

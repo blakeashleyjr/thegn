@@ -1027,8 +1027,17 @@ fn parse_layer(
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
     config_budget::check_toml_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::Oversized))?;
-    let json = serde_json::to_value(raw)
+    let mut json = serde_json::to_value(&raw)
         .map_err(|_| layer_error(layer, ConfigAdmissionError::ParseInvalid))?;
+    if json
+        .get("workflows")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|workflows| workflows.contains_key("pipeline"))
+    {
+        return Err(layer_error(layer, ConfigAdmissionError::SchemaInvalid));
+    }
+    normalize_metrics_aliases(&mut json);
+    replace_non_finite_display_values(&mut json, &raw);
     // One shared config.toml is read by builds of different ages: an unknown
     // key in a security-relevant table refuses (an ignored policy key can
     // mean policy silently not applied), everywhere else it is an ignorable
@@ -1081,9 +1090,245 @@ fn parse_layer(
 }
 
 fn apply_layer_overlay(cfg: &mut Config, normalized: &str) -> Result<(), ConfigAdmissionError> {
-    let value: serde_json::Value =
+    let raw: toml::Value =
         toml::from_str(normalized).map_err(|_| ConfigAdmissionError::ParseInvalid)?;
-    crate::config::apply_json_overlay(cfg, value).map_err(|_| ConfigAdmissionError::SchemaInvalid)
+    let mut value = serde_json::to_value(&raw).map_err(|_| ConfigAdmissionError::ParseInvalid)?;
+    normalize_metrics_aliases(&mut value);
+    replace_non_finite_display_values(&mut value, &raw);
+    // `apply_json_overlay` round-trips the current config through JSON, which
+    // has no NaN/Infinity: park an earlier layer's non-finite display values,
+    // then put back the ones this layer does not set.
+    let inherited = take_inherited_non_finite_display_values(cfg, &raw);
+    let applied = crate::config::apply_json_overlay(cfg, value);
+    restore_non_finite_display_values(cfg, &inherited);
+    applied.map_err(|_| ConfigAdmissionError::SchemaInvalid)?;
+    restore_non_finite_display_values(cfg, &raw);
+    Ok(())
+}
+
+fn carry_non_finite(
+    carry: &mut toml::map::Map<String, toml::Value>,
+    raw: &toml::Value,
+    section: &str,
+    field: &str,
+    value: f64,
+) -> bool {
+    if value.is_finite() {
+        return false;
+    }
+    if raw
+        .get(section)
+        .and_then(|table| table.get(field))
+        .is_none()
+        && let toml::Value::Table(table) = carry
+            .entry(section.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+    {
+        table.insert(field.to_string(), toml::Value::Float(value));
+    }
+    true
+}
+
+/// Zero the non-finite display values already admitted from earlier layers
+/// and return the ones `raw` does not override, in `raw`'s TOML shape.
+fn take_inherited_non_finite_display_values(cfg: &mut Config, raw: &toml::Value) -> toml::Value {
+    let mut carry = toml::map::Map::new();
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "media",
+        "volume_step",
+        cfg.media.volume_step,
+    ) {
+        cfg.media.volume_step = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "usage",
+        "warn_percent",
+        f64::from(cfg.usage.warn_percent),
+    ) {
+        cfg.usage.warn_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "usage",
+        "crit_percent",
+        f64::from(cfg.usage.crit_percent),
+    ) {
+        cfg.usage.crit_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "activity",
+        "cpu_percent",
+        cfg.activity.cpu_percent,
+    ) {
+        cfg.activity.cpu_percent = 0.0;
+    }
+    if carry_non_finite(
+        &mut carry,
+        raw,
+        "activity",
+        "runaway_core_fraction",
+        cfg.activity.runaway_core_fraction,
+    ) {
+        cfg.activity.runaway_core_fraction = 0.0;
+    }
+    if cfg.stats.refresh_rates.iter().any(|rate| !rate.is_finite()) {
+        if raw
+            .get("stats")
+            .and_then(|table| table.get("refresh_rates"))
+            .is_none()
+        {
+            let rates = cfg
+                .stats
+                .refresh_rates
+                .iter()
+                .map(|rate| toml::Value::Float(*rate))
+                .collect();
+            let mut stats = toml::map::Map::new();
+            stats.insert("refresh_rates".to_string(), toml::Value::Array(rates));
+            carry.insert("stats".to_string(), toml::Value::Table(stats));
+        }
+        for rate in cfg
+            .stats
+            .refresh_rates
+            .iter_mut()
+            .filter(|rate| !rate.is_finite())
+        {
+            *rate = 0.0;
+        }
+    }
+    toml::Value::Table(carry)
+}
+
+fn normalize_metrics_aliases(value: &mut serde_json::Value) {
+    let Some(metrics) = value
+        .get_mut("metrics")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return;
+    };
+    for (alias, canonical) in [
+        ("interval-secs", "interval_secs"),
+        ("timeout-ms", "timeout_ms"),
+        ("max-body-bytes", "max_body_bytes"),
+    ] {
+        if let Some(value) = metrics.remove(alias) {
+            metrics.entry(canonical).or_insert(value);
+        }
+    }
+}
+
+pub(crate) fn replace_non_finite_display_values(value: &mut serde_json::Value, raw: &toml::Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    let Some(raw_object) = raw.as_table() else {
+        return;
+    };
+    for (section, fields) in [
+        ("media", &["volume_step"][..]),
+        ("usage", &["warn_percent", "crit_percent"][..]),
+        ("activity", &["cpu_percent", "runaway_core_fraction"][..]),
+    ] {
+        for field in fields {
+            if raw_object
+                .get(section)
+                .and_then(toml::Value::as_table)
+                .and_then(|table| table.get(*field))
+                .and_then(toml::Value::as_float)
+                .is_some_and(|number| !number.is_finite())
+                && let Some(json) = object
+                    .get_mut(section)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|table| table.get_mut(*field))
+            {
+                *json = serde_json::json!(0.0);
+            }
+        }
+    }
+    if let (Some(raw_rates), Some(json_rates)) = (
+        raw_object
+            .get("stats")
+            .and_then(toml::Value::as_table)
+            .and_then(|table| table.get("refresh_rates"))
+            .and_then(toml::Value::as_array),
+        object
+            .get_mut("stats")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|table| table.get_mut("refresh_rates"))
+            .and_then(serde_json::Value::as_array_mut),
+    ) {
+        for (raw, json) in raw_rates.iter().zip(json_rates) {
+            if raw.as_float().is_some_and(|number| !number.is_finite()) {
+                *json = serde_json::json!(0.0);
+            }
+        }
+    }
+}
+
+fn restore_non_finite_display_values(cfg: &mut Config, raw: &toml::Value) {
+    let Some(root) = raw.as_table() else { return };
+    if let Some(value) = root
+        .get("media")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("volume_step"))
+        .and_then(toml::Value::as_float)
+        .filter(|number| !number.is_finite())
+    {
+        cfg.media.volume_step = value;
+    }
+    if let Some(usage) = root.get("usage").and_then(toml::Value::as_table) {
+        if let Some(value) = usage
+            .get("warn_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.usage.warn_percent = value as f32;
+        }
+        if let Some(value) = usage
+            .get("crit_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.usage.crit_percent = value as f32;
+        }
+    }
+    if let Some(activity) = root.get("activity").and_then(toml::Value::as_table) {
+        if let Some(value) = activity
+            .get("cpu_percent")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.activity.cpu_percent = value;
+        }
+        if let Some(value) = activity
+            .get("runaway_core_fraction")
+            .and_then(toml::Value::as_float)
+            .filter(|number| !number.is_finite())
+        {
+            cfg.activity.runaway_core_fraction = value;
+        }
+    }
+    if let Some(values) = root
+        .get("stats")
+        .and_then(toml::Value::as_table)
+        .and_then(|table| table.get("refresh_rates"))
+        .and_then(toml::Value::as_array)
+    {
+        for (index, value) in values.iter().enumerate() {
+            if let Some(number) = value.as_float().filter(|number| !number.is_finite())
+                && let Some(value) = cfg.stats.refresh_rates.get_mut(index)
+            {
+                *value = number;
+            }
+        }
+    }
 }
 
 fn layer_error(layer: LayerKind, error: ConfigAdmissionError) -> ConfigAdmissionError {
@@ -1152,6 +1397,11 @@ fn validate_and_apply_overrides(
         let Some((key, value)) = override_value.split_once('=') else {
             return Err(ConfigAdmissionError::CliInvalid);
         };
+        let canonical_key = crate::config_compat::canonical_key(key);
+        if canonical_key == "workflows.pipeline" || canonical_key.starts_with("workflows.pipeline.")
+        {
+            return Err(ConfigAdmissionError::CliInvalid);
+        }
         if key.is_empty()
             || key.len() > config_budget::MAX_CONTEXT_BYTES
             || key.split('.').count() > config_budget::MAX_DEPTH
@@ -1188,6 +1438,9 @@ fn validate_and_apply_overrides(
             Config::apply_override_str(cfg, key, value)
         });
         if result.is_err() {
+            return Err(ConfigAdmissionError::CliInvalid);
+        }
+        if key == "workflows" && cfg.workflows.contains_key("pipeline") {
             return Err(ConfigAdmissionError::CliInvalid);
         }
         check_config_bounds(cfg)?;

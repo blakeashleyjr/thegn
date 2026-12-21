@@ -1,0 +1,14 @@
+window "thegn"
+  dialog "Pull request" [modal]
+    button "Close" (actionable)
+    button "Open in browser" (actionable)
+    button "All threads" (actionable)
+    text "#2171 feat(gui): native client shell"
+    text "OPEN, tg/merry-stream into main"
+    text "Mergeability: mergeable"
+    text "Labels: gui, ready for review, native-client"
+    text "Reviewer reviewer-one: APPROVED"
+    text "Reviewer reviewer-two: CHANGES_REQUESTED"
+    text "Reviewer reviewer-three: PENDING"
+    text "Adds a native client shell and the read-only review surfaces."
+    ... 6 more text lines

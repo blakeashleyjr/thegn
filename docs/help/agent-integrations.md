@@ -42,6 +42,9 @@ client; `wire` manages its lifecycle extension separately:
 - `thegn` runs `thegn mcp proxy`, the hub for the third-party servers you opt
   in under `[mcp_servers.<name>.proxy]`. See [[cli]].
 
+The filesystem MCP preset uses the connecting worktree's Git toplevel as its
+root, even if the proxy starts from a nested directory inside that worktree.
+
 Both entries hold a command and its arguments only; no secret is ever written
 into an agent's settings. Each is marked as thegn's, running the command again
 changes nothing, and `thegn mcp wire --remove` takes exactly those entries out

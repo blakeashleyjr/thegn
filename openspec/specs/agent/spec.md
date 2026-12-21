@@ -25,6 +25,13 @@ thegn's existing launch settings; Claude user settings may independently
 enable Claude's bash sandbox. Text and JSON launch summaries SHALL report the
 policy applied by daemon-side composition for the session returned to the
 caller, including launch-time fallback and backend retry.
+For `agent run --wait`, thegn SHALL also warn when the bounded output tail
+contains a failed Codex `command_execution` event whose output includes the
+complete diagnostic `bwrap: Unexpected capabilities but not setuid, old file
+caps config?` (`sandbox_warning` in JSON). The warning MUST ignore successful
+command output, generic or partial `bwrap` mentions, and agent prose that quotes
+the diagnostic. It MUST preserve the observed process exit code and explain
+that an exit 0 does not verify task completion.
 
 #### Scenario: Codex launches inside a provider VM
 
@@ -58,6 +65,44 @@ caller, including launch-time fallback and backend retry.
 - **THEN** thegn does not change Claude's launch settings, while Claude user
   settings may still enable its bash sandbox
 
+#### Scenario: A failed Codex sandbox bootstrap is not silent
+
+- **GIVEN** a failed Codex command event's output contains
+  `bwrap: Unexpected capabilities but not setuid, old file caps config?`
+- **WHEN** `agent run --wait` reports the exit
+- **THEN** it prints the warning in human and JSON results, even if the harness
+  exited 0
+- **AND** it preserves the observed process exit code
+
+#### Scenario: Non-diagnostic output does not warn
+
+- **GIVEN** a successful command, a generic `bwrap` mention, quoted agent prose, or
+  a failed command with another error
+- **WHEN** `agent run --wait` reports the exit
+- **THEN** no sandbox bootstrap warning is emitted
+
+### Requirement: Tracked agent-run refusals are machine-readable
+
+`thegn agent run --track ... --json` SHALL emit a structured `status: "refused"`
+result when an active dispatch row prevents launch, and SHALL exit non-zero.
+`thegn dispatch reap` SHALL treat a worker session as gone only when it is
+absent from the verified roster of the daemon serving the local dispatch
+ledger; an unknown or legacy daemon scope reply leaves liveness unknown.
+Interrupted plain `waiting_human` rows are reaped only when the daemon parked
+them (see the daemon-park reap requirement); pipeline `waiting_human` rows
+remain parked for human review.
+
+#### Scenario: Duplicate tracked run reports refusal to a driver
+
+- **WHEN** `agent run --track ... --json` finds an active row for the issue
+- **THEN** it emits JSON with `status: "refused"` and a structured
+  `refused.reason` of `active_dispatch`, then exits non-zero
+
+#### Scenario: An unverified daemon roster proves nothing
+
+- **WHEN** `dispatch reap` reaches a daemon whose state scope cannot be verified
+- **THEN** rows without durable exit evidence stay unknown and unchanged
+
 ### Requirement: Managed coding-agent accounts have a non-empty exact name
 
 The account resolver SHALL reject an empty or whitespace-only account name
@@ -69,6 +114,47 @@ active-account bindings SHALL not make such a name launchable.
 - **WHEN** a coding-agent account has an empty or whitespace-only name
 - **THEN** the account is omitted from selection and no managed credential home
   is created or used
+
+### Requirement: Distinct account names never share a managed credential home
+
+Each managed coding-agent account SHALL map its exact `(provider, name)` to a
+distinct, bounded-length credential-home component. Existing canonical slug
+components through 255 bytes SHALL keep their pre-change paths so an upgrade
+does not strand their credentials. Names that are not already a canonical slug
+that fits the component bound SHALL carry a digest of the exact name, so
+separator, case, punctuation-only and overlong aliases cannot address the same
+home. Account names SHALL be at most 1,900 UTF-8 bytes and SHALL reject blank,
+reserved dot components, and control-character names before creating a home.
+Repeated declarations of one exact name SHALL collapse only when their path
+and managed status agree; conflicting mappings SHALL be omitted and refused.
+Names that differ in bytes but are canonically equivalent under Unicode NFC SHALL be
+refused for selection, listing and upload rather than resolved to either home.
+
+#### Scenario: Slug aliases get separate homes
+
+- **WHEN** accounts named `work/a`, `work-a` and `work_a` are configured
+- **THEN** each resolves to its own managed home and none can open another's
+  credential files
+
+#### Scenario: Upgrade preserves canonical credential homes
+
+- **WHEN** an existing home has a canonical component longer than 64 bytes and
+  no longer than 255 bytes
+- **THEN** config-only and DB-backed accounts continue resolving to that same
+  home and retain its credentials
+
+#### Scenario: Conflicting exact-name declarations are refused
+
+- **WHEN** config or DB records declare the same exact account name with
+  different homes or managed status
+- **THEN** the account is omitted from selection and neither home is used
+
+#### Scenario: Unicode-equivalent names are refused
+
+- **WHEN** one account is named with a precomposed character and another with
+  its decomposed equivalent
+- **THEN** neither is listed or selectable and no managed home is created for
+  either
 
 ### Requirement: Refused account selections do not fall back to default credentials
 
@@ -148,6 +234,47 @@ an `env` option may alter the executable or clear the injected credential home.
 - **THEN** its managed home component is a bounded hashed name and the home
   can be created
 
+### Requirement: Missing local credential homes are created owner-only
+
+When a local pane launch needs a provider credential home directory that does
+not exist (for example an agent entry's `CODEX_HOME` or `CLAUDE_CONFIG_DIR`
+override, or the active bundle's provider account home), thegn SHALL create
+every missing directory with owner-only permissions (mode `0700` on Unix)
+rather than inheriting the host process umask, before the pane or sandbox can
+write credentials there. Existing directories SHALL keep their permissions;
+creation is best-effort for the agent-entry mount path, and a real failure
+still surfaces through the ordinary mount or launch refusal.
+
+#### Scenario: A fresh provider home is private under a permissive umask
+
+- **WHEN** a local launch creates a missing `CODEX_HOME` under a process umask
+  that would otherwise leave a new directory group- or world-readable
+- **THEN** the created directory has mode `0700` before the pane or sandbox
+  starts
+
+### Requirement: Remote panes do not inherit host provider-home paths
+
+An agent entry's provider-home env override (such as `CODEX_HOME`) SHALL be
+applied only to local panes, where the host path can be mounted read-write.
+Remote panes SHALL omit that host-expanded override and use the agent's
+sandbox default or a separately staged remote account home. Other agent-entry
+environment variables SHALL remain in the pane environment on both local and
+remote placements.
+
+#### Scenario: A remote Codex pane uses a sandbox-local home
+
+- **WHEN** a remote pane launches an agent entry whose `CODEX_HOME` expands to
+  a host path
+- **THEN** the remote pane does not receive that host path as `CODEX_HOME`
+- **AND** the pane can use Codex's sandbox default or a staged account home
+- **AND** ordinary agent-entry variables such as `RUST_LOG` remain available
+
+#### Scenario: A local pane keeps its configured provider home
+
+- **WHEN** a local pane launches an agent entry with an absolute provider-home
+  override
+- **THEN** the pane receives that override and its path is mounted read-write
+
 ### Requirement: Legacy managed account homes migrate only with unambiguous ownership
 
 Before moving a legacy slug-based credential home, the account resolver SHALL
@@ -188,6 +315,15 @@ current immediately before use.
   is ambiguous or fails its ownership boundary
 - **THEN** launch resolution reports the refusal and does not omit the account
   assignment to use the inherited default credential home
+
+#### Scenario: Empty adopted homes are omitted and refused visibly
+
+- **WHEN** an adopted coding-agent account has `dir = ""` or a whitespace-only
+  `dir`, or a selected account home is refused during bundle or identity
+  composition
+- **THEN** the account is omitted from the picker and launch composition records
+  a visible failure, while a nonblank adopted path keeps its exact spelling,
+  including leading or trailing spaces
 
 ### Requirement: Agents and tools are config-driven argv launchers
 
@@ -257,6 +393,13 @@ from plain shell/tool panes.
 - **WHEN** a worktree was created with a configured agent and thegn restarts
 - **THEN** the worktree's remembered agent is restored from `worktrees.agent`
   and used for resurrection and attribution
+
+#### Scenario: Resume discovery matches the effective harness
+
+- **WHEN** a remembered agent resumes a worktree with transcripts from several
+  harnesses, or a recorded pipeline stage overrides the configured harness
+- **THEN** resurrection selects the newest matching session from the effective
+  harness used to render the resume command
 
 ### Requirement: Agent logins sync into sandboxes
 
@@ -539,7 +682,10 @@ reimplementation of that path. A recognized provider id MUST resolve even when
 no matching `[[agents]]` entry exists; an unknown name MUST be an error, never
 a guessed command. When a prompt is given the launch defaults to the harness's
 headless form (overridable), with the prompt passed under the agent-task
-engine's shell-quoting contract.
+engine's shell-quoting contract. Agent resolution and sandbox/provider
+preparation SHALL run outside the daemon's shared database mutex. Roster
+validation and native session-id assignment may use that mutex, but a slow
+launch MUST NOT block unrelated control-plane database calls.
 
 #### Scenario: A daemon-launched agent equals a TUI-launched agent
 
@@ -547,6 +693,12 @@ engine's shell-quoting contract.
 - **THEN** the spawned process has the same sandbox, credentials, and
   environment as if the agent were launched from the worktree wizard, and the
   worktree's agent binding is recorded when requested
+
+#### Scenario: Slow launch preparation does not block database calls
+
+- **WHEN** an agent launch is waiting for sandbox or provider preparation
+- **THEN** unrelated daemon database calls, including session listing, can
+  complete while that preparation is in progress
 
 #### Scenario: A bare provider id works without config
 
@@ -746,6 +898,9 @@ from the roster and configuration, including status, stalled state, agent,
 concurrency, issue or artifact, age, and next-stage information. Selection
 SHALL be preserved by stable dispatch ID across refreshes when the selected
 record remains present.
+
+When finished rows are hidden, a visible same-stage child of a hidden finished
+row SHALL render without a child connector to the absent parent.
 
 The board SHALL be read-only over dispatch state: rendering or activating it
 MUST NOT advance a stage or enforce a concurrency policy.
@@ -1231,7 +1386,12 @@ notification inbox, and in tracked dispatch history when tracking is enabled.
 `agent result` SHALL retry a missing session against the same configured
 daemon for a bounded interval before reporting `unknown`. A session absent
 after that interval remains `unknown`; absence alone SHALL NOT be reported as
-a process exit.
+a process exit. A result selected by dispatch row SHALL retain that row's
+session and run generation, and may use its terminal exit stamp only while the
+row still names that exact run. JSON results SHALL expose the matching row,
+issue, session, run generation, and available terminal dispatch evidence.
+Session and dispatch lookup SHALL remain confined to the caller's active
+profile and selected daemon scope.
 
 #### Scenario: Concurrent native launch becomes visible after a roster gap
 
@@ -1241,12 +1401,38 @@ a process exit.
 - THEN the result reports that session as `running` or `exited` according to
   the daemon's live or terminal record
 
+#### Scenario: A terminal record becomes visible after a roster gap
+
+- WHEN `agent result --session <id>` sees the session absent, then sees its
+  terminal record in a later roster read from the same daemon
+- THEN the result reports `exited` and the recorded exit code
+
 #### Scenario: Session remains absent after bounded retries
 
 - WHEN every roster read within the bounded interval omits the requested
   session
 - THEN the result reports `unknown` with a retryable exit code and does not
   claim that the process exited
+
+#### Scenario: A tracked terminal run survives daemon tombstone eviction
+
+- GIVEN the selected profile's dispatch row names session `<id>` and run
+  generation `<generation>` with a recorded exit stamp
+- WHEN that profile's daemon roster no longer contains `<id>`
+- THEN `agent result --row <row>` reports the dispatch's terminal status and
+  exit code only while the row still names `<id>` at `<generation>`
+- AND its JSON identifies the row, issue, session, and run generation
+- AND a session or dispatch belonging to another profile is never used as
+  evidence
+
+#### Scenario: Headless CLI acceptance covers native parallel dispatch
+
+- WHEN isolated headless fixture processes run parallel distinct issues,
+  transiently omit and restore a native session, and evict a terminal
+  tombstone
+- THEN normal `agent run`, `dispatch list`, and `agent result --session` /
+  `--row` agree on session and terminal evidence without model calls
+- AND concurrent launches for the same tracked issue admit at most one worker
 
 ### Requirement: A blank-prompt headless resume is refused
 
@@ -1343,3 +1529,29 @@ preserve a more specific refusal object when one has already been selected.
 - WHEN a waited JSON run opens a session but cannot attach or recover its exit
 - THEN stdout contains exactly one `agent_run_failed` object and the command
   exits nonzero
+
+### Requirement: Pipeline issue handoffs are writable in local bwrap
+
+`thegn issue handoff THE-123` SHALL return the current worktree's canonical
+per-issue handoff directory without opening the state database. A local bwrap
+pipeline agent SHALL receive a writable bind of only its issue directory, and
+the host SHALL provision that directory before the agent starts. The sealed
+mount exception SHALL require the exact selected-worktree path to exist on the
+host and SHALL reject symlink redirections in or beneath that issue directory.
+
+#### Scenario: Pipeline handoff is visible on the host
+
+- WHEN a local bwrap pipeline agent writes a note under its returned handoff
+  directory
+- THEN the note is visible at the same host path printed by
+  `just agent-context`
+- AND another worktree's handoff state remains unwritable
+
+#### Scenario: The provisioned handoff mount is missing or read-only
+
+- WHEN `thegn issue handoff THE-123` resolves an existing host-provisioned
+  issue directory that is unavailable for writing inside the sandbox
+- THEN the command exits nonzero and identifies the unavailable handoff path
+- AND it directs the caller to retry through the allowed host path or restore
+  the writable handoff mount
+- AND it does not print the directory as a successful handoff result

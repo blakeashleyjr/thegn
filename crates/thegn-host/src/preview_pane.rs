@@ -167,38 +167,50 @@ fn route_and_render(
             },
             |reason| mermaid_source_fallback(abs, reason),
         ),
-        PreviewRoute::Pdf => graphical(
-            abs,
-            kitty,
-            || {
-                crate::rasterize::pdf_page1_with_status(abs, cancel)
+        PreviewRoute::Pdf => {
+            let preview_probe =
+                std::cell::RefCell::new(crate::rasterize::PreviewProbeState::default());
+            graphical(
+                abs,
+                kitty,
+                || {
+                    crate::rasterize::pdf_page1_with_status_for_preview(
+                        abs,
+                        cancel,
+                        &mut preview_probe.borrow_mut(),
+                    )
                     .map(|rendered| (rendered.raster, rendered.uncontained))
-            },
-            |reason| {
-                // Fallback: extracted text, or a truthful note on why there is none.
-                Ok(match crate::rasterize::pdf_text_with_status(abs, cancel) {
-                    Ok(rendered) => {
-                        let mut lines = bounded_lines(&rendered.text);
-                        if let Some(reason) = reason {
-                            lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-                            lines.push(bounded_line(&format!(
-                                "(PDF graphics renderer unavailable: {})",
-                                thegn_core::msg::terminal_safe(reason)
-                            )));
+                },
+                |reason| {
+                    // Fallback: extracted text, or a truthful note on why there is none.
+                    Ok(match crate::rasterize::pdf_text_with_status_for_preview(
+                        abs,
+                        cancel,
+                        &mut preview_probe.borrow_mut(),
+                    ) {
+                        Ok(rendered) => {
+                            let mut lines = bounded_lines(&rendered.text);
+                            if let Some(reason) = reason {
+                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                lines.push(bounded_line(&format!(
+                                    "(PDF graphics renderer unavailable: {})",
+                                    thegn_core::msg::terminal_safe(reason)
+                                )));
+                            }
+                            if rendered.uncontained {
+                                lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
+                                lines.push(UNCONTAINED_MARKER.to_string());
+                            }
+                            lines
                         }
-                        if rendered.uncontained {
-                            lines.truncate(PREVIEW_MAX_LINES.saturating_sub(1));
-                            lines.push(UNCONTAINED_MARKER.to_string());
-                        }
-                        lines
-                    }
-                    Err(why) => vec![bounded_line(&format!(
-                        "(PDF — {why}; graphics renderer: {})",
-                        thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
-                    ))],
-                })
-            },
-        ),
+                        Err(why) => vec![bounded_line(&format!(
+                            "(PDF — {why}; graphics renderer: {})",
+                            thegn_core::msg::terminal_safe(reason.unwrap_or("not attempted"))
+                        ))],
+                    })
+                },
+            )
+        }
         PreviewRoute::Archive => (read_archive_listing(abs, cancel), None),
         PreviewRoute::Docx => (read_docx_text(abs, cancel), None),
         PreviewRoute::Unknown => (read_hex_preview(abs), None),

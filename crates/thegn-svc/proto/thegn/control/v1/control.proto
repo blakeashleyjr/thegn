@@ -467,6 +467,9 @@ message Event {
     SessionExit exit = 9;
     Lagged lagged = 10;
     Notice notice = 11;
+    SemanticSessionModel session_model = 12;
+    SemanticLayoutDelta layout_delta = 13;
+    FocusChanged focus_changed = 14;
   }
 }
 
@@ -518,4 +521,22 @@ message Lagged {
 message Notice {
   string kind = 1;
   string json = 2;
+}
+
+message SemanticSessionModel {
+  string session_id = 1;
+  uint64 revision = 2;
+  string model_json = 3;
+}
+
+message SemanticLayoutDelta {
+  string session_id = 1;
+  uint64 base_revision = 2;
+  uint64 revision = 3;
+  string operations_json = 4;
+}
+
+message FocusChanged {
+  string session_id = 1;
+  optional uint32 pane = 2;
 }

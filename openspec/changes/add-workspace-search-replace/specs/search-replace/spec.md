@@ -45,7 +45,10 @@ grouped by file with per-match and per-file toggles, each visible match MUST
 show a before/after preview rendered without touching the filesystem, an
 invalid regex MUST surface as an inline error without starting a search, and
 a match row MUST offer an editor-seam handoff opening the file at that line.
-Surface state persists for the session only — no database write.
+Surface state persists for the session only — no database write. Workspace
+search MUST skip paths that cannot be represented as UTF-8. Reaching the
+configured result cap alone MUST NOT mark results truncated; the marker is set
+only when an additional match exists beyond the cap.
 
 Literal mode SHALL use ASCII `\w` characters for whole-word boundaries
 regardless of the case-sensitivity option. With case-sensitive matching
@@ -191,6 +194,9 @@ recorded as a listed gap until it lands.
 - **WHEN** structural JSON query results exceed the CLI or provider limit
 - **THEN** the bounded JSON array remains on stdout and stderr identifies the
   limit and signals truncation
+
+The `--apply` flag requires `--replace`; it cannot be used by itself as a
+headless write request.
 
 #### Scenario: Apply requires the write scope
 

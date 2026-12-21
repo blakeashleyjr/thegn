@@ -414,6 +414,7 @@ mod tests {
                 name.into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: kind.into(),
                         ..Default::default()
                     },

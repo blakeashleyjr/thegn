@@ -26,6 +26,7 @@ pub mod recur;
 pub mod reminders;
 pub mod tz;
 pub mod validate;
+pub mod zone_math;
 
 pub use admission::{
     AdmissionBudget, AdmissionError, AdmissionLease, AdmissionLimit, AdmissionMeter, AdmissionPool,
@@ -189,6 +190,8 @@ impl fmt::Display for ExpansionError {
         }
     }
 }
+
+impl std::error::Error for ExpansionError {}
 
 impl fmt::Display for ExpansionLimit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

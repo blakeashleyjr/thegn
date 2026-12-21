@@ -751,6 +751,7 @@ mod tests {
         thegn_core::config::EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: provider.into(),
                 api_key_env: api_key_env.into(),
                 region: region.into(),
@@ -899,6 +900,7 @@ mod tests {
         assert_eq!(snaps[1].kind, "fly");
         assert_eq!(snaps[1].region, "iad");
         assert_eq!(snaps[1].token, Some(true), "token env var is set");
+        // SAFETY: single-threaded test, unique name.
         unsafe { std::env::remove_var("TG_ENVUI_TOK") };
     }
 

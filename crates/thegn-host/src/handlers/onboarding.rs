@@ -253,8 +253,7 @@ pub(crate) fn apply_wire_offer(tag: &str, arg: &str) -> Option<Vec<String>> {
         return None;
     }
     Some(
-        arg
-            .split(',')
+        arg.split(',')
             .filter(|k| !k.is_empty())
             .map(String::from)
             .collect(),
@@ -280,14 +279,16 @@ pub(crate) fn spawn_wire_offer(
 /// Read startup markers from the already-open handle. A missing DB or a failed
 /// marker read is not treated as first run, matching the broken-DB fallback.
 fn startup_db_state(db: Option<&thegn_core::db::Db>) -> (bool, Option<String>) {
+    // The remembered keymap preset is a client preference (this seat's
+    // choice), so it is read from the client preferences, not the handle.
+    let remembered_preset = crate::client_prefs::keymap_preset();
     let Some(db) = db else {
-        return (false, None);
+        return (false, remembered_preset);
     };
     let first_run = matches!(
         db.get_ui_state("", crate::onboarding::UI_STATE_KEY),
         Ok(None)
     );
-    let remembered_preset = db.get_ui_state("", "keymap_preset").ok().flatten();
     (first_run, remembered_preset)
 }
 
@@ -591,8 +592,10 @@ fn mark_done(db: &thegn_core::db::Db, completed: bool) -> anyhow::Result<()> {
     // the one-time keymap picker would return on the next launch (the marker
     // above already retired first run). Record the default unless a choice is
     // already remembered; an explicit pick is persisted by `apply_keymap_preset`.
-    if db.get_ui_state("", "keymap_preset")?.is_none() {
-        db.set_ui_state("", "keymap_preset", "default")?;
+    // The remembered preset is this seat's client preference (see
+    // `startup_db_state`), not a row in the shared handle.
+    if crate::client_prefs::keymap_preset().is_none() {
+        super::remember_keymap_preset("default");
     }
     Ok(())
 }
@@ -616,7 +619,13 @@ fn run_effects(
         model.status = super::apply_keymap_preset(&preset, cfg);
         applied.keymap_changed = true;
     }
-    spawn_wizard_writes(writes, refresh_tx.clone(), waker.clone());
+    // A host reachability probe runs only after its matching host write
+    // succeeded. The write batch runs off the loop, so it launches the probe.
+    let (host_probes, probes): (Vec<_>, Vec<_>) = effects
+        .probes
+        .into_iter()
+        .partition(|req| matches!(req, ProbeRequest::Host { .. }));
+    spawn_wizard_writes(writes, host_probes, refresh_tx.clone(), waker.clone());
     // Live theme preview: apply the previewed preset to the runtime palette
     // (colors land on the next repaint; the caller sets `dirty`). Not persisted
     // — the actual `theme.preset` write rides `leave_writes` on step advance,
@@ -624,7 +633,7 @@ fn run_effects(
     if let Some(name) = effects.preview_theme {
         crate::chrome::set_palette(onboarding_palette(cfg, &name, user_themes));
     }
-    for req in effects.probes {
+    for req in probes {
         spawn_probe(req, refresh_tx.clone(), waker.clone());
     }
     if effects.login {
@@ -655,6 +664,7 @@ fn split_wizard_writes(writes: Vec<WriteOp>) -> (Vec<String>, Vec<WriteOp>) {
 
 fn spawn_wizard_writes(
     writes: Vec<WriteOp>,
+    host_probes: Vec<ProbeRequest>,
     refresh_tx: UnboundedSender<RefreshKind>,
     waker: TerminalWaker,
 ) {
@@ -665,9 +675,24 @@ fn spawn_wizard_writes(
         let path = Config::path();
         let n = writes.len();
         let mut errs = Vec::new();
+        let mut saved_host: Option<(String, String)> = None;
         for op in writes {
-            if let Err(error) = apply_wizard_write(&path, op) {
-                errs.push(error.to_string());
+            let host = match &op {
+                WriteOp::Host { name, ssh } => Some((name.clone(), ssh.clone())),
+                _ => None,
+            };
+            match apply_wizard_write(&path, op) {
+                Ok(()) => {
+                    if host.is_some() {
+                        saved_host = host;
+                    }
+                }
+                Err(error) => errs.push(error.to_string()),
+            }
+        }
+        for req in host_probes {
+            if should_spawn_probe(&req, saved_host.as_ref()) {
+                spawn_probe(req, refresh_tx.clone(), waker.clone());
             }
         }
         let (message, priority) = if errs.is_empty() {
@@ -846,6 +871,28 @@ pub(crate) fn spawn_probe(
         let result = match req {
             ProbeRequest::Forge => ProbeResult::Forge(probe_forge()),
             ProbeRequest::Sandbox(chain) => ProbeResult::Sandbox(probe_sandbox(&chain)),
+            ProbeRequest::RecheckSandbox(chain) => {
+                match thegn_core::db::Db::open() {
+                    Ok(db) => match db.recheck_sandbox_backend_hints() {
+                        Ok(epoch) => {
+                            thegn_core::sandbox_backend::observe_recheck_epoch(epoch);
+                            crate::sandbox_fallback_memo::clear_all();
+                        }
+                        Err(error) => tracing::warn!(
+                            target: "thegn::onboarding",
+                            %error,
+                            "could not advance the sandbox recheck epoch"
+                        ),
+                    },
+                    Err(error) => tracing::warn!(
+                        target: "thegn::onboarding",
+                        %error,
+                        "could not open the state database for sandbox recheck"
+                    ),
+                }
+                thegn_core::sandbox_backend::clear_probe_cache();
+                ProbeResult::Sandbox(probe_sandbox(&chain))
+            }
             ProbeRequest::Host { name, ssh } => probe_host(name, &ssh),
             ProbeRequest::Agents => ProbeResult::Agents(probe_agents()),
         };
@@ -913,11 +960,15 @@ fn probe_sandbox(chain: &[String]) -> Vec<thegn_core::sandbox_support::BackendSu
 /// Reachability of `user@box[:port]` via the control-plane `remote_home` probe
 /// (BatchMode ssh; a password prompt fails fast instead of hanging).
 fn probe_host(name: String, ssh: &str) -> ProbeResult {
-    let (host, port) = match ssh.rsplit_once(':') {
-        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_string(), p.parse::<u16>().unwrap_or(22))
+    let (host, port) = match probe_target(ssh) {
+        Ok(target) => target,
+        Err(detail) => {
+            return ProbeResult::Host {
+                name,
+                ok: false,
+                detail,
+            };
         }
-        _ => (ssh.to_string(), 22),
     };
     let target = thegn_core::remote::SshTarget::plain(host, port, false);
     match thegn_core::remote::remote_home(&target) {
@@ -932,6 +983,37 @@ fn probe_host(name: String, ssh: &str) -> ProbeResult {
             detail: "ssh probe failed (BatchMode; check keys/agent)".into(),
         },
     }
+}
+
+fn should_spawn_probe(req: &ProbeRequest, saved_host: Option<&(String, String)>) -> bool {
+    match req {
+        ProbeRequest::Host { name, ssh } => {
+            saved_host.is_some_and(|(saved_name, saved_ssh)| saved_name == name && saved_ssh == ssh)
+        }
+        _ => true,
+    }
+}
+
+/// Split `user@box[:port]` the way the host writer (`config_write::upsert_host`)
+/// does: a digit suffix is a port, and one that is out of range or zero is an
+/// error, never a silent fall back to 22. Probing port 22 for `box:99999`
+/// reported the host reachable while the save of that same value failed.
+fn probe_target(ssh: &str) -> Result<(String, u16), String> {
+    let ssh = ssh.trim();
+    let target = match ssh.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => {
+            match p.parse::<u16>() {
+                Ok(port) if port != 0 && !h.is_empty() => Ok((h.to_string(), port)),
+                _ => Err(format!(
+                    "invalid ssh target {ssh:?} (want user@host[:port])"
+                )),
+            }
+        }
+        _ => Ok((ssh.to_string(), 22)),
+    }?;
+    thegn_core::config_validate::validate_ssh_host_setting("host.onboarding.ssh.host", &target.0)
+        .map_err(|_| format!("invalid ssh target {ssh:?} (want user@host[:port])"))?;
+    Ok(target)
 }
 
 #[cfg(test)]
@@ -1010,9 +1092,54 @@ mod tests {
         assert!(done_rx.try_recv().is_err());
 
         release_tx.send(()).unwrap();
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
-        assert_eq!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "second"
+        );
         assert_eq!(*applied.lock().unwrap(), vec!["first", "second"]);
+    }
+
+    #[test]
+    fn probe_target_rejects_a_port_the_writer_rejects() {
+        assert_eq!(probe_target("me@box"), Ok(("me@box".into(), 22)));
+        assert_eq!(probe_target(" me@box:2222 "), Ok(("me@box".into(), 2222)));
+        for bad in ["me@box:99999", "me@box:0", ":22"] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+            // Refused before any ssh runs: the detail names the bad target
+            // rather than a failed (or, worse, successful) probe of port 22.
+            assert!(
+                matches!(
+                    probe_host("h".into(), bad),
+                    ProbeResult::Host { ok: false, ref detail, .. }
+                        if detail.contains("invalid ssh target")
+                ),
+                "{bad} must not be probed on a fallback port"
+            );
+        }
+        for bad in [
+            "-oProxyCommand=touch /tmp/pwned",
+            "me@-box",
+            "me@box:option",
+        ] {
+            assert!(probe_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_host_write_does_not_schedule_probe() {
+        let probe = ProbeRequest::Host {
+            name: "build-host-1".into(),
+            ssh: "me@box".into(),
+        };
+        let saved_host: Option<(String, String)> = None;
+        let should_spawn = should_spawn_probe(&probe, saved_host.as_ref());
+        assert!(!should_spawn, "a failed host write must not launch a probe");
+        let saved = Some(("build-host-1".to_string(), "me@box".to_string()));
+        assert!(should_spawn_probe(&probe, saved.as_ref()));
     }
 
     #[test]
@@ -1030,16 +1157,22 @@ mod tests {
     }
 
     #[test]
-    fn startup_db_state_reads_the_passed_handle() {
+    fn startup_db_state_reads_the_marker_from_the_handle_and_the_preset_from_prefs() {
+        crate::client_prefs::reset_for_test();
+        crate::handlers::remember_keymap_preset("vim");
         let db = thegn_core::db::Db::open_memory().unwrap();
         db.set_ui_state("", crate::onboarding::UI_STATE_KEY, "1")
             .unwrap();
-        db.set_ui_state("", "keymap_preset", "vim").unwrap();
         assert_eq!(startup_db_state(Some(&db)), (false, Some("vim".into())));
 
         let empty = thegn_core::db::Db::open_memory().unwrap();
-        assert_eq!(startup_db_state(Some(&empty)), (true, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, Some("vim".into())));
+        // No handle: not a first run, but the remembered preset still applies.
+        assert_eq!(startup_db_state(None), (false, Some("vim".into())));
+
+        crate::client_prefs::reset_for_test();
         assert_eq!(startup_db_state(None), (false, None));
+        assert_eq!(startup_db_state(Some(&empty)), (true, None));
     }
 
     #[test]
@@ -1073,6 +1206,7 @@ mod tests {
             std::env::var_os("THEGN_SKIP_ONBOARDING").is_none(),
             "unset THEGN_SKIP_ONBOARDING: it suppresses the first-run surface"
         );
+        crate::client_prefs::reset_for_test();
         let db = thegn_core::db::Db::open_memory().unwrap();
         let mut cfg = Config::default();
         let mut menu: Option<crate::menu::MenuOverlay> = None;
@@ -1123,8 +1257,9 @@ mod tests {
     /// overwrite a remembered choice with the default.
     #[test]
     fn closing_the_tour_keeps_an_explicit_remembered_preset() {
+        crate::client_prefs::reset_for_test();
         let db = thegn_core::db::Db::open_memory().unwrap();
-        db.set_ui_state("", "keymap_preset", "vscode").unwrap();
+        crate::handlers::remember_keymap_preset("vscode");
         mark_done(&db, true).unwrap();
         assert_eq!(
             startup_db_state(Some(&db)),

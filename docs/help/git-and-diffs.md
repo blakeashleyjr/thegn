@@ -29,6 +29,9 @@ and a merge can show `incoming files unavailable`.
 Binary and mode-only changes say so instead of showing hunks. `↵` on a file
 opens line-level staging at every width; at Normal width it widens to Half,
 and Esc retracts that drill. At Half, the inline preview follows the cursor.
+At Full width, the selected file's hunk preview fits its detail region and
+keeps the `enter to stage lines` hint visible. Commit file summaries decode
+Git-quoted paths so spaces, tabs and non-ASCII names display as paths.
 `space` stages, `/` filters the file list (stage and discard act on the
 highlighted match), and `e` cycles panel width. Untracked files preview as all
 additions and are intent-added (`add -N`) only on the first stage. In staging,
@@ -236,9 +239,14 @@ full-screen diff view and `thegn wt diff --structural` — through
 - `auto` — structural when `difft` resolves (a `[managed_tools.difft]` path
   override, then `PATH`), the internal view otherwise. Managed downloads are
   disabled until reviewed SHA-256 pins ship.
-- `difft` — always structural; on any failure (tool missing, timeout,
-  oversized change) it falls back to the internal view with a one-line
-  notice, never blocking.
+- `difft` — always structural in the full-screen modal. If the tool is missing,
+  the modal falls back to its internal view with a one-line notice; if a
+  resolved tool fails, the modal also falls back with a notice. Managed
+  downloads are unavailable until THE-182 supplies a reviewed release pin.
+
+The `thegn wt diff --structural` CLI flag forces structural mode even when
+`structural_diff = "off"`. A missing tool falls back to the internal diff,
+but a resolved difftastic command that fails returns an error from the CLI.
 
 In the full-screen structural view, **`t`** toggles between the
 structural render and the internal unified view. Setting `structural_diff`

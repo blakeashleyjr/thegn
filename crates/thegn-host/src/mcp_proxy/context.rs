@@ -203,4 +203,16 @@ mod tests {
         assert!(partition_key(ProxyScope::Workspace, &context).is_err());
         assert!(partition_key(ProxyScope::Worktree, &context).is_err());
     }
+
+    #[test]
+    fn nested_shim_cwd_resolves_absolute_worktree_root() {
+        let dir = tempfile::tempdir().expect("temporary worktree root");
+        let root = dir.path();
+        init_repo(root);
+        let nested = root.join("nested").join("shim");
+        std::fs::create_dir_all(&nested).expect("nested shim directory");
+
+        let context = resolve(&nested);
+        assert_eq!(context.worktree_root.as_deref(), root.to_str());
+    }
 }

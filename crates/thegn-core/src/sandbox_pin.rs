@@ -75,7 +75,7 @@ pub const fn explain(profile: SandboxProfile) -> ProfileExplain {
             agents: "SSH needs a remote runtime; providers and bare host shells are refused.",
             extra: &[
                 "An unsealable launch is refused, never downgraded.",
-                "API-backed agent CLIs fail; local tools work; package caches are shared with your host and read-write.",
+                "API-backed agent CLIs fail; local tools work; package caches are shared with your host read-only.",
                 "Root is read-only; new privileges are blocked (not on Apple container); 256-process limit on podman, docker and systemd only.",
             ],
             how_to_change: "Change via palette > Isolation profile or the CLI.",

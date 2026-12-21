@@ -1139,10 +1139,16 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         return std::borrow::Cow::Borrowed(spec);
     };
     let home = std::path::Path::new(home);
+    let allow_issue_handoff = spec.backend == Backend::Bwrap && spec.placement.is_local();
     // Warn once per path per process, and never for the built-in agent-config
     // carve (`~/.claude`/`~/.codex`), which a sealed launch always drops.
     let ok = |m: &Mount| {
-        let keep = crate::sandbox_mounts::sealed_mount_still_ok(m, home);
+        let keep = crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+            allow_issue_handoff,
+        );
         if !keep && !crate::sandbox_mounts::is_builtin_agent_carve(&m.host) {
             warn_dropped_mount_once(
                 &m.host,
@@ -1152,11 +1158,14 @@ pub fn sealed_view(spec: &SandboxSpec) -> std::borrow::Cow<'_, SandboxSpec> {
         }
         keep
     };
-    if spec
-        .mounts
-        .iter()
-        .all(|m| crate::sandbox_mounts::sealed_mount_still_ok(m, home))
-    {
+    if spec.mounts.iter().all(|m| {
+        crate::sandbox_mounts::sealed_mount_still_ok_for_worktree(
+            m,
+            home,
+            &spec.worktree,
+            allow_issue_handoff,
+        )
+    }) {
         return std::borrow::Cow::Borrowed(spec);
     }
     let mut v = spec.clone();
@@ -1503,6 +1512,9 @@ pub fn compose_policy_refusal(spec: &SandboxSpec) -> Option<String> {
     })
 }
 
+// Aggregate ceilings (`cpu_total`, `memory_total`, `memory_swap_total`) are
+// not listed: they live on thegn's shared host slice, which no OCI container
+// joins, Compose or not, and the automatic CPU ceiling is on by default.
 fn compose_cannot_enforce(spec: &SandboxSpec) -> bool {
     spec.read_only_root
         || spec.no_new_privileges
@@ -1867,6 +1879,13 @@ pub fn resolve_placed_exact(
     placement: Placement,
 ) -> Option<SandboxSpec> {
     resolve_placed_with(cfg, loc, name, profile, placement, Fallthrough::Exact)
+}
+
+fn passthrough_key_allowed_for_placement(placement: &Placement, key: &str) -> bool {
+    placement.is_local()
+        || !crate::account::providers()
+            .iter()
+            .any(|provider| provider.home_env == key)
 }
 
 /// Warn once per path when a USER-authored `[sandbox] mounts` entry is dropped.
@@ -2958,6 +2977,22 @@ fn resolve_placed_with(
         ));
     }
 
+    let private_atuin_home = if let Some(home) = seal_home.as_deref()
+        && placement.is_local()
+        && matches!(
+            cfg.file_access,
+            FileAccess::Worktree | FileAccess::WorktreePlusCaches
+        ) {
+        crate::sandbox_mounts::sealed_atuin_store(std::path::Path::new(home), &worktree).map(
+            |mount| {
+                mounts.push(mount);
+                format!("{home}/.atuin")
+            },
+        )
+    } else {
+        None
+    };
+
     for m in &cfg.mounts {
         let parsed = match parse_mount_checked(m) {
             Ok(parsed) => parsed,
@@ -3024,6 +3059,10 @@ fn resolve_placed_with(
         .env_passthrough
         .iter()
         .filter(|k| firewall.admits(k))
+        // A provider home belongs to this host's filesystem. Remote SSH/K8s
+        // containers must use their own home or a separately generated account
+        // export, never this host path.
+        .filter(|k| passthrough_key_allowed_for_placement(&placement, k))
         // No GitHub token unless `[sandbox.git]` grants one (owner default:
         // credentials stay with thegn).
         .filter(|k| cfg.git.admits_env(k))
@@ -3121,7 +3160,7 @@ fn resolve_placed_with(
             FileAccess::Worktree | FileAccess::WorktreePlusCaches
         ) {
         let home = std::env::var_os("HOME").unwrap_or_default();
-        crate::sandbox_hidden::standard_hidden_paths(
+        crate::sandbox_hidden::standard_hidden_paths_with_env(
             std::path::Path::new(&home),
             crate::sandbox_backend::host_os(),
             &worktree,
@@ -3130,10 +3169,29 @@ fn resolve_placed_with(
             std::env::var_os("CLAUDE_CONFIG_DIR")
                 .as_deref()
                 .map(std::path::Path::new),
+            &|key| std::env::var_os(key),
         )
     } else {
         Vec::new()
     };
+    let mut env_overrides = std::collections::HashMap::new();
+    let mut env_block: Vec<String> = crate::util::GIT_ENV_VARS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(atuin_home) = private_atuin_home {
+        env_overrides.insert("ATUIN_HOME".into(), atuin_home.clone());
+        env_overrides.insert("ATUIN_CONFIG_DIR".into(), atuin_home);
+        env_overrides.insert("ATUIN_AUTO_SYNC".into(), "false".into());
+        env_block.extend([
+            "ATUIN_DATA_DIR".into(),
+            "ATUIN_DB_PATH".into(),
+            "ATUIN_RECORD_STORE_PATH".into(),
+            "ATUIN_KEY_PATH".into(),
+            "ATUIN_META__DB_PATH".into(),
+            "ATUIN_DAEMON__ADDRESS".into(),
+        ]);
+    }
 
     let mut spec = SandboxSpec {
         backend,
@@ -3142,15 +3200,12 @@ fn resolve_placed_with(
         worktree,
         mounts,
         env,
-        env_overrides: std::collections::HashMap::new(),
+        env_overrides,
         // Strip the repo-targeting git env inside the sandbox: bwrap/systemd
         // inherit the host env, so an `unset GIT_DIR …` at the top of the wrapped
         // script ensures a sandboxed shell/agent can't be misdirected at the
         // shared `.git` (defense in depth atop the read-only `.git/config` mount).
-        env_block: crate::util::GIT_ENV_VARS
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
+        env_block,
         // A profile with a no-network floor (sealed) overrides the configured
         // network mode; otherwise the worktree's `[sandbox] network` stands.
         network: lower_universal_deny(
@@ -4068,6 +4123,12 @@ fn parse_apple_inspect_sealed(
     (true, mounts_match(&req, &active, sealed, nix_expected))
 }
 
+fn apple_policy_reusable(_expected: &str, _observed: &str, _mounts_match: bool) -> bool {
+    // The runtime does not expose a verifiable policy identity. A label-shaped
+    // value supplied by a caller cannot authorize retained reuse.
+    false
+}
+
 /// Force-remove this spec's container on the SAME daemon `run -d` creates it on.
 ///
 /// Must go through `oci_prefix` (which carries `sudo -n` for rootful, and
@@ -4282,9 +4343,13 @@ pub(crate) fn foreign_owner_refusal(
 /// Return `(running, reusable)` after checking the policy label, mounts, and
 /// the runtime image id against the current local image id. Docker reports
 /// both ids as `sha256:<64 hex>`; Podman reports both as bare 64-hex ids.
-/// Apple retains its mount-only check because its CLI has no verified Go
-/// templates or image-id probe (THE-513 residual).
+/// Apple containers are always recreated because its CLI has no verified
+/// policy label, complete live-policy probe, or image-id probe.
 fn container_status(spec: &SandboxSpec) -> (bool, bool) {
+    container_status_for_create(spec, false)
+}
+
+fn container_status_for_create(spec: &SandboxSpec, after_create: bool) -> (bool, bool) {
     let sealed = spec.seal_home.is_some();
     let nix_expected = emits_nix_bind(spec);
     let expected_fp = expected_policy(spec);
@@ -4316,8 +4381,19 @@ fn container_status(spec: &SandboxSpec) -> (bool, bool) {
                 return (false, false); // container doesn't exist
             }
             let req: Vec<&str> = required.iter().copied().collect();
-            // Apple has no verified policy label; mount-only reuse is a THE-513 residual.
-            return parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            // Apple has no verified policy identity. Existing containers are
+            // never retained across launches; the post-create probe may still
+            // verify mounts for the container just created from this spec.
+            let (running, mounts_match) =
+                parse_apple_inspect_sealed(&stdout, &req, sealed, nix_expected);
+            return (
+                running,
+                if after_create {
+                    mounts_match
+                } else {
+                    apple_policy_reusable(&expected_fp, "", mounts_match)
+                },
+            );
         }
         argv.extend([
             "container".into(),
@@ -4504,7 +4580,7 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
     ) -> Result<bool, anyhow::Error> {
         use crate::progress::{SandboxPhase, emit};
 
-        let (running, reusable) = container_status(spec);
+        let (running, reusable) = container_status_for_create(spec, true);
         match crate::sandbox_mountcheck::post_create_verdict(
             running,
             reusable,
@@ -4546,12 +4622,22 @@ fn ensure_noncompose(spec: &SandboxSpec) -> anyhow::Result<()> {
         // this name. Require the exact path label before either reusing or
         // replacing a live container; legacy and unreadable containers are
         // retained for explicit migration. Apple's runtime cannot emit or
-        // inspect these labels, so its existing mount-only path remains a
-        // known THE-513 gap.
+        // inspect these labels, so its retained containers are recreated.
         if spec.backend != Backend::Apple
             && let Some(error) = foreign_owner_refusal(spec, &container_owner(spec))
         {
             return Err(anyhow::Error::new(error));
+        }
+        if spec.backend == Backend::Apple {
+            return Err(anyhow::Error::new(refusal(
+                spec,
+                RefusalClass::ContainerOwner,
+                None,
+                format!(
+                    "sandbox container '{}' is running, but Apple container cannot verify its owner or live policy; it was left untouched and this launch was refused",
+                    spec.name
+                ),
+            )));
         }
         if mounts_ok {
             return Ok(()); // already running with the correct mounts
@@ -5010,7 +5096,17 @@ pub fn enter_argv(spec: &SandboxSpec, inner: &str) -> Result<Vec<String>, EnterE
 /// secret env-file until the caller hands the argv to a spawned unit. Callers
 /// that may fail or decline to spawn after building should use this function.
 pub fn enter_argv_guarded(spec: &SandboxSpec, inner: &str) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, false)
+    enter_argv_guarded_with_compose_container(spec, None, inner)
+}
+
+/// Enter a Compose service by the exact full container ID inspected during
+/// preflight. If that container disappeared, engine-level exec fails closed.
+pub fn enter_argv_guarded_with_compose_container(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
+    inner: &str,
+) -> Result<EnterArgv, EnterError> {
+    enter_argv_guarded_role(spec, container_id, inner, false)
 }
 
 /// [`enter_argv_guarded`] for a sandboxed background job (sealed gate, stage
@@ -5020,11 +5116,12 @@ pub fn enter_argv_guarded_background(
     spec: &SandboxSpec,
     inner: &str,
 ) -> Result<EnterArgv, EnterError> {
-    enter_argv_guarded_role(spec, inner, true)
+    enter_argv_guarded_role(spec, None, inner, true)
 }
 
 fn enter_argv_guarded_role(
     spec: &SandboxSpec,
+    container_id: Option<&str>,
     inner: &str,
     background: bool,
 ) -> Result<EnterArgv, EnterError> {
@@ -5041,14 +5138,23 @@ fn enter_argv_guarded_role(
             .map_err(|error| refusal(spec, RefusalClass::ComposeTarget, None, error.to_string()))?;
         let workdir = (spec.file_access != FileAccess::None)
             .then(|| spec.worktree.to_string_lossy().into_owned());
-        let argv = crate::sandbox_compose::exec_argv(
-            &target,
-            &crate::sandbox_compose::project_for(spec),
-            &compose,
-            workdir.as_deref(),
-            &script,
-            true,
-        )
+        let argv = match container_id {
+            Some(id) => crate::sandbox_compose::exec_container_argv(
+                &target,
+                id,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+            None => crate::sandbox_compose::exec_argv(
+                &target,
+                &crate::sandbox_compose::project_for(spec),
+                &compose,
+                workdir.as_deref(),
+                &script,
+                true,
+            ),
+        }
         .ok_or_else(|| {
             refusal(
                 spec,
@@ -5278,7 +5384,7 @@ fn sealed_home_offending_path(spec: &SandboxSpec) -> Option<String> {
     spec.mounts
         .iter()
         .find(|mount| {
-            crate::sandbox_mounts::sealed_mount_covers_deny(mount, home)
+            crate::sandbox_mounts::sealed_mount_covers_deny_for(mount, home, Some(&spec.worktree))
                 || (spec.backend.profile().family == BackendFamily::Systemd
                     && std::path::Path::new(&mount.dest).starts_with(home)
                     && (crate::sandbox_mounts::systemd_path_refusal(&mount.host).is_some()
@@ -6710,38 +6816,34 @@ fn cleanup_oci_env_file(dir: &std::path::Path, path: Option<&std::path::Path>) {
     }
 }
 
-/// Owns a systemd secret env-file until its unit is spawned.
-#[derive(Debug)]
+/// Owns a systemd secret env-file until its pane launch owner is released.
+#[derive(Clone, Debug)]
 pub struct SecretEnvFile {
+    owner: std::sync::Arc<SecretEnvFileOwner>,
+}
+
+#[derive(Debug)]
+struct SecretEnvFileOwner {
     dir: PathBuf,
     path: PathBuf,
-    armed: bool,
+    armed: std::sync::atomic::AtomicBool,
 }
 
-impl SecretEnvFile {
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
-    }
-
-    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
-    pub fn keep(mut self) -> PathBuf {
-        self.armed = false;
-        self.path.clone()
-    }
-
-    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
-        Self {
-            dir,
-            path,
-            armed: true,
-        }
+impl PartialEq for SecretEnvFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path() == other.path()
     }
 }
 
-impl Drop for SecretEnvFile {
+impl Eq for SecretEnvFile {}
+
+impl Drop for SecretEnvFileOwner {
     fn drop(&mut self) {
-        if self.armed
+        // Remove the secret before the drop returns: one unlink is cheap, and a
+        // deferred removal could be lost when the process exits first.
+        if self.armed.load(std::sync::atomic::Ordering::Relaxed)
             && let Err(error) = remove_oci_env_file_in(&self.dir, &self.path)
+            && error.kind() != std::io::ErrorKind::NotFound
         {
             tracing::debug!(
                 target: "thegn::sandbox",
@@ -6749,6 +6851,71 @@ impl Drop for SecretEnvFile {
                 path = %self.path.display(),
                 "unable to remove unspawned systemd secret env-file"
             );
+        }
+    }
+}
+
+impl SecretEnvFile {
+    pub fn path(&self) -> &std::path::Path {
+        &self.owner.path
+    }
+
+    /// Transfer cleanup ownership to the spawned systemd unit's ExecStopPost.
+    pub fn keep(self) -> PathBuf {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.path().to_path_buf()
+    }
+
+    /// Relinquish local cleanup after another backend has acknowledged ownership.
+    pub fn disarm(self) {
+        self.owner
+            .armed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Adopt a generated private sandbox env-file in the current state scope.
+    /// This is used by the local pane daemon after it accepts a systemd argv;
+    /// it refuses paths outside the private sandbox-env directory and files
+    /// that are not regular, owner-only files owned by this user.
+    pub fn adopt_private_path(path: PathBuf) -> Option<Self> {
+        let dir = crate::util::xdg_state_home().join("thegn/sandbox-env");
+        if path.parent() != Some(dir.as_path())
+            || path.extension().and_then(std::ffi::OsStr::to_str) != Some("env")
+        {
+            return None;
+        }
+        let dir_metadata = std::fs::symlink_metadata(&dir).ok()?;
+        if !dir_metadata.file_type().is_dir() {
+            return None;
+        }
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.file_type().is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owner = nix::unistd::geteuid().as_raw();
+            if dir_metadata.uid() != owner
+                || dir_metadata.mode() & 0o022 != 0
+                || metadata.uid() != owner
+                || metadata.mode() & 0o077 != 0
+            {
+                return None;
+            }
+        }
+        Some(Self::adopt(dir, path))
+    }
+
+    pub(crate) fn adopt(dir: PathBuf, path: PathBuf) -> Self {
+        Self {
+            owner: std::sync::Arc::new(SecretEnvFileOwner {
+                dir,
+                path,
+                armed: std::sync::atomic::AtomicBool::new(true),
+            }),
         }
     }
 }
@@ -7485,6 +7652,8 @@ pub const BWRAP_SUBSTRATE: &[&str] = &[
 // SSH credential plumbing (flattened-config materialization, identity-key
 // mounts) lives in `crate::ssh_creds`; re-exported here for existing callers.
 pub use crate::ssh_creds::prepare_ssh_config;
+pub use crate::ssh_creds::prepare_ssh_dir;
+pub use crate::ssh_creds::prepare_ssh_dir_for_mounts;
 
 #[derive(Debug, Default, Clone)]
 pub struct SandboxStats {

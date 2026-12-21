@@ -143,8 +143,7 @@ impl CacheStore for Db {
         self.conn().execute(
             r#"INSERT INTO ci_runs_cache(worktree,branch,json,fetched_at)
                VALUES(?1,?2,?3,?4)
-               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4
-               WHERE ci_runs_cache.branch IS NOT excluded.branch OR ci_runs_cache.json IS NOT excluded.json"#,
+               ON CONFLICT(worktree) DO UPDATE SET branch=?2, json=?3, fetched_at=?4"#,
             params![worktree, branch, json, util::now()],
         )?;
         Ok(())
@@ -157,6 +156,16 @@ impl CacheStore for Db {
         job_id: &str,
     ) -> Result<Option<crate::ci_log::CiLogEntry>> {
         self.get_ci_log_entry(worktree, run_id, job_id)
+    }
+
+    fn get_ci_log_for_attempt(
+        &self,
+        worktree: &str,
+        run_id: &str,
+        job_id: &str,
+        attempt: Option<u64>,
+    ) -> Result<Option<crate::ci_log::CiLogEntry>> {
+        self.get_ci_log_entry_for_attempt(worktree, run_id, job_id, attempt)
     }
 
     fn list_ci_logs(&self, worktree: &str) -> Result<Vec<crate::ci_log::CiLogEntry>> {
@@ -544,6 +553,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identical_ci_run_revalidation_advances_fetched_at() {
+        use crate::store::CacheStore;
+
+        let db = Db::open_memory().unwrap();
+        let payload = "{\"runs\":[{\"id\":\"run-1\"}]}";
+        db.put_ci_cache("/wt/ci", "main", payload).unwrap();
+        let ttl_secs = 3600;
+        let expired_at = util::now() - ttl_secs as i64;
+        db.conn()
+            .execute(
+                "UPDATE ci_runs_cache SET fetched_at=?1 WHERE worktree=?2",
+                params![expired_at, "/wt/ci"],
+            )
+            .unwrap();
+
+        db.put_ci_cache("/wt/ci", "main", payload).unwrap();
+
+        let (_, fetched_at) = db.get_ci_cache("/wt/ci").unwrap().unwrap();
+        assert!(fetched_at > expired_at);
+        assert!(crate::time_policy::is_fresh(
+            util::now(),
+            Some(fetched_at),
+            ttl_secs
+        ));
+    }
+
+    #[test]
     fn review_cache_round_trips_as_one_identity_bearing_snapshot() {
         let db = Db::open_memory().unwrap();
         let snapshot = crate::review::PrReviewSnapshot {
@@ -881,7 +917,8 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let cases: &[(&str, &str, &str)] = &[
             ("pr_cache", "worktree", "/wt/pr"),
-            ("ci_runs_cache", "worktree", "/wt/ci"),
+            // ci_runs_cache is excluded: THE-3095 advances its stamp on an
+            // identical revalidation (identical_ci_run_revalidation_advances_fetched_at).
             ("pr_branch_cache", "repo_root", "/repo/pr"),
             ("issue_cache", "repo_root", "/repo/issues"),
             ("my_work_cache", "scope", "scope-a"),

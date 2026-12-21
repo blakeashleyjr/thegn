@@ -887,3 +887,27 @@ fn a_changed_source_is_retried_once() {
         Err(ConfigFileReadError::Changed)
     );
 }
+
+#[test]
+fn host_store_recovery_follows_the_typed_failure_and_sandbox_marker() {
+    {
+        let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_SANDBOX", "1")]);
+        assert!(
+            host_store_recovery(&HostStoreFailure::ReadOnlyWalWithoutIndex)
+                .is_some_and(|advice| advice.contains("The sandbox cannot recover"))
+        );
+    }
+    let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["THEGN_SANDBOX"]);
+    assert!(
+        host_store_recovery(&HostStoreFailure::ReadOnlyWalWithoutIndex)
+            .is_some_and(|advice| advice.contains("read-only state database"))
+    );
+    assert!(
+        host_store_recovery(&HostStoreFailure::ReadOnlyStateUnavailable)
+            .is_some_and(|advice| advice.contains("Read-only state access failed"))
+    );
+    assert_eq!(
+        host_store_recovery(&HostStoreFailure::Open("boom".into())),
+        None
+    );
+}

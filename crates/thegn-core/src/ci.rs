@@ -385,7 +385,8 @@ pub fn line_is_failure(line: &str) -> bool {
 }
 
 /// True when `phrase` appears in `haystack` immediately followed by a **nonzero**
-/// integer code — so benign success lines (`exited with code 0`, `Process
+/// integer code (optionally negative) — so benign success lines
+/// (`exited with code 0`, `Process
 /// completed with exit code 0`, common in docker-compose / GitHub Actions logs)
 /// don't count as failures, and `exit code 1` no longer matches `exit code 10`
 /// only by accident. A phrase with no parseable trailing integer is not a match
@@ -543,6 +544,8 @@ impl std::fmt::Display for CiError {
     }
 }
 
+impl std::error::Error for CiError {}
+
 /// Classify a tool's lowercased stderr into a [`CiError`] (parallels the
 /// private `classify` helper in `crate::github`). Pure + tested.
 pub fn classify_stderr(stderr: &str) -> CiError {
@@ -592,8 +595,8 @@ pub fn classify_stderr(stderr: &str) -> CiError {
 /// in project URLs and parser positions (for example `position 429`).
 fn has_http_status(stderr: &str, code: &str) -> bool {
     stderr.lines().any(|line| {
-        let http_response = line.contains(&format!("http {code}"))
-            || line.contains(&format!("http/1.1 {code}"));
+        let http_response =
+            line.contains(&format!("http {code}")) || line.contains(&format!("http/1.1 {code}"));
         let provider_request = ["get ", "post ", "put ", "patch ", "delete "]
             .iter()
             .any(|method| line.starts_with(method) && line.contains(&format!(": {code} ")));
@@ -1106,6 +1109,10 @@ mod tests {
         assert!(line_is_failure("db_1 exited with code 137"));
         assert!(line_is_failure("Process completed with exit code 2"));
         assert!(line_is_failure("step failed with exit code 1"));
+        assert!(line_is_failure(
+            "Process completed with exit code -1073741819"
+        ));
+        assert!(!line_is_failure("Process completed with exit code -0"));
 
         // "exit code 1" no longer matches "exit code 10" only by accident: both
         // are nonzero and both correctly count.
@@ -1163,9 +1170,7 @@ mod tests {
         }
         // GitLab rate limiting.
         assert_eq!(
-            classify_stderr(
-                "GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"
-            ),
+            classify_stderr("GET https://gitlab.com/api/v4/projects/401: 429 Too Many Requests"),
             CiError::RateLimited
         );
     }
@@ -1223,6 +1228,33 @@ mod tests {
             assert!(!e.message().is_empty());
             assert_eq!(e.to_string(), e.message());
         }
+    }
+
+    /// HTTP status codes are matched only in HTTP diagnostics: a run id or port
+    /// that merely contains `401`/`404` must not decide the classification.
+    #[test]
+    fn status_codes_inside_longer_numbers_do_not_classify() {
+        assert_eq!(
+            classify_stderr(
+                "failed to get run: HTTP 404: Not Found (https://api.github.com/repos/o/r/actions/runs/14012345)"
+            ),
+            CiError::NotFound
+        );
+        assert_eq!(
+            classify_stderr("job 94017 failed: exit status 2"),
+            CiError::Other("job 94017 failed: exit status 2".into())
+        );
+        assert_eq!(
+            classify_stderr("pipeline 1404 is still running"),
+            CiError::Other("pipeline 1404 is still running".into())
+        );
+        // Whole status codes still classify, at either end or before ':'.
+        assert_eq!(
+            classify_stderr("HTTP 401: Bad credentials"),
+            CiError::NotAuthenticated
+        );
+        // Bare numbers are not HTTP diagnostics under `has_http_status`.
+        assert_eq!(classify_stderr("gh: HTTP 404"), CiError::NotFound);
     }
 
     #[test]

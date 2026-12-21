@@ -173,28 +173,27 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
 static URL_USERINFO: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:]+(?::[^\s/@]*)?@").unwrap());
 static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*)[^\s]+(?:\s+[^\s]+)?").unwrap()
+    Regex::new(
+        r"(?i)(\b(?:authorization|proxy-authorization)[^\S\r\n]*:[^\S\r\n]*)[^\s]+(?:[^\S\r\n]+[^\s]+)?",
+    )
+    .unwrap()
 });
-static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer\s+)[^\s]+").unwrap());
-// The quoted forms consume through a closing quote even across lines. When no
-// closing quote exists, `$` masks only through the current line; this keeps
-// whole-text redaction safe for closed multiline values and consistent with
-// streaming redaction for unterminated values.
+static BEARER: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?i)(\bbearer[^\S\r\n]+)[^\s]+").unwrap());
 static DOUBLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:"[^"]*"|"[^"\r\n]*$)"#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[^\S\r\n]*[=:][^\S\r\n]*)(?:"([^"]*)"|"([^"\r\n]*)$)"#,
     )
     .unwrap()
 });
 static SINGLE_QUOTED_ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)(?:'[^']*'|'[^'\r\n]*$)"#,
+        r#"(?imR)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[^\S\r\n]*[=:][^\S\r\n]*)(?:'([^']*)'|'([^'\r\n]*)$)"#,
     )
     .unwrap()
 });
 static ASSIGNMENT: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
-        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)\s*[=:]\s*)[^\s"'`,;]+"#,
+        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[^\S\r\n]*[=:][^\S\r\n]*)[^\s"'`,;]+"#,
     )
     .unwrap()
 });
@@ -205,6 +204,12 @@ static AWS_KEY_ID: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b").unwrap());
 static PROVIDER_TOKEN: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,})\b").unwrap()
+});
+static QUOTED_ASSIGNMENT_OPEN: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(
+        r#"(?i)(\b(?:[A-Za-z_][A-Za-z0-9_-]*(?:token|password|passwd|secret|auth|credential)[A-Za-z0-9_-]*|[A-Za-z_][A-Za-z0-9-]*[_-]key(?:[_-]id)?|token|password|passwd|secret|key|api[_-]?key|auth|credential)[^\S\r\n]*[=:][^\S\r\n]*)(["'])"#,
+    )
+    .unwrap()
 });
 
 fn last_pem_marker(line: &str) -> Option<bool> {
@@ -264,14 +269,41 @@ pub fn redact(text: &str) -> String {
     let s = URL_USERINFO.replace_all(&pem_safe, format!("$1{REDACTION_MARKER}@"));
     let s = AUTH_HEADER.replace_all(&s, format!("$1{REDACTION_MARKER}"));
     let s = BEARER.replace_all(&s, format!("$1{REDACTION_MARKER}"));
-    let s = DOUBLE_QUOTED_ASSIGNMENT.replace_all(&s, format!("$1\"{REDACTION_MARKER}\""));
-    let s = SINGLE_QUOTED_ASSIGNMENT.replace_all(&s, format!("$1'{REDACTION_MARKER}'"));
+    let s = DOUBLE_QUOTED_ASSIGNMENT.replace_all(&s, |caps: &regex::Captures<'_>| {
+        quoted_assignment_replacement(caps, '"')
+    });
+    let s = SINGLE_QUOTED_ASSIGNMENT.replace_all(&s, |caps: &regex::Captures<'_>| {
+        quoted_assignment_replacement(caps, '\'')
+    });
     let s = ASSIGNMENT.replace_all(&s, format!("$1{REDACTION_MARKER}"));
     let s = JWT.replace_all(&s, REDACTION_MARKER);
     let s = AWS_KEY_ID.replace_all(&s, REDACTION_MARKER);
     PROVIDER_TOKEN
         .replace_all(&s, REDACTION_MARKER)
         .into_owned()
+}
+
+/// A closed quoted value (group 2) is masked through its closing quote with
+/// its line breaks kept; an unterminated one (group 3) is masked to end of line.
+fn quoted_assignment_replacement(caps: &regex::Captures<'_>, quote: char) -> String {
+    match caps.get(2) {
+        Some(value) => masked_quoted_assignment(&caps[1], quote, value.as_str()),
+        None => format!("{}{quote}{REDACTION_MARKER}", &caps[1]),
+    }
+}
+
+fn masked_quoted_assignment(prefix: &str, quote: char, value: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + REDACTION_MARKER.len() + 2 + value.len());
+    out.push_str(prefix);
+    out.push(quote);
+    out.push_str(REDACTION_MARKER);
+    for ch in value.chars() {
+        if ch == '\r' || ch == '\n' {
+            out.push(ch);
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Whether redaction changed the supplied text, including text already
@@ -309,6 +341,71 @@ pub fn contains_known_credential(text: &str) -> Option<&'static str> {
 /// lines. The caller must bound the line before calling this helper.
 pub fn redact_stream_line(line: &[u8], in_pem: &mut bool) -> String {
     redact_stream_line_tracked(line, in_pem).0
+}
+
+/// Redact a complete line while carrying quoted credential state across lines.
+/// The state also handles provider tails whose opening credential line is
+/// retained but truncated before the closing quote.
+pub fn redact_stream_line_with_quote_state(
+    line: &[u8],
+    in_pem: &mut bool,
+    quoted_secret: &mut Option<char>,
+) -> String {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return format!(
+            "{REDACTION_MARKER}{}",
+            if line.ends_with(b"\n") { "\n" } else { "" }
+        );
+    };
+    let (body, newline) = line
+        .strip_suffix('\n')
+        .map_or((line, ""), |body| (body, "\n"));
+    let (body, cr) = body
+        .strip_suffix('\r')
+        .map_or((body, ""), |body| (body, "\r"));
+    let marker = last_pem_marker(body);
+    if marker == Some(true) {
+        *in_pem = true;
+    }
+    let result = if *in_pem || marker.is_some() {
+        REDACTION_MARKER.to_owned()
+    } else {
+        redact_stream_quoted_body(body, quoted_secret)
+    };
+    if let Some(begin) = marker {
+        *in_pem = begin;
+    }
+    format!("{result}{cr}{newline}")
+}
+
+fn redact_stream_quoted_body(body: &str, quoted_secret: &mut Option<char>) -> String {
+    if let Some(quote) = *quoted_secret {
+        if let Some(end) = body.find(quote) {
+            *quoted_secret = None;
+            return format!(
+                "{REDACTION_MARKER}{}{}",
+                quote,
+                redact(&body[end + quote.len_utf8()..])
+            );
+        }
+        return REDACTION_MARKER.to_owned();
+    }
+    let Some(captures) = QUOTED_ASSIGNMENT_OPEN.captures(body) else {
+        return redact(body);
+    };
+    let Some(full) = captures.get(0) else {
+        return redact(body);
+    };
+    let Some(quote_capture) = captures.get(2) else {
+        return redact(body);
+    };
+    let quote = quote_capture.as_str().chars().next().unwrap_or('"');
+    let rest = &body[full.end()..];
+    if rest.contains(quote) {
+        return redact(body);
+    }
+    *quoted_secret = Some(quote);
+    format!("{}{quote}{REDACTION_MARKER}", &body[..full.end()])
 }
 
 /// As [`redact_stream_line`], also returning the last PEM marker on the line.
@@ -721,10 +818,21 @@ pub fn pr_repair_excerpt(
         return None;
     }
 
-    let mut matching: Vec<&CiLogEntry> = entries
+    let mut latest_by_job = std::collections::BTreeMap::<(&str, &str), &CiLogEntry>::new();
+    for entry in entries
         .iter()
         .filter(|entry| entry.head_sha == head_sha && !entry.text.trim().is_empty())
-        .collect();
+    {
+        let key = (entry.run_id.as_str(), entry.job_id.as_str());
+        let replace = latest_by_job.get(&key).is_none_or(|current| {
+            (entry.attempt.unwrap_or(0), entry.fetched_at)
+                > (current.attempt.unwrap_or(0), current.fetched_at)
+        });
+        if replace {
+            latest_by_job.insert(key, entry);
+        }
+    }
+    let mut matching: Vec<&CiLogEntry> = latest_by_job.into_values().collect();
     matching.sort_by(|left, right| {
         right
             .fetched_at
@@ -1136,6 +1244,21 @@ mod tests {
     }
 
     #[test]
+    fn policy_version_revalidated_masks_multiline_quoted_credentials() {
+        let entry = CiLogEntry {
+            text: "secret=\"cached-first\ncached-second\"\nerror: build failed\n".into(),
+            policy_version: 2,
+            ..Default::default()
+        }
+        .revalidated();
+
+        assert!(!entry.text.contains("cached-first"));
+        assert!(!entry.text.contains("cached-second"));
+        assert!(entry.text.contains("error: build failed"));
+        assert_eq!(entry.policy_version, REDACTION_POLICY_VERSION);
+    }
+
+    #[test]
     fn policy_version_revalidated_enforces_hard_bounds() {
         let entry = CiLogEntry {
             text: "x".repeat(HARD_MAX_LOG_BYTES + 1),
@@ -1293,6 +1416,119 @@ mod tests {
         assert!(out.contains("ordinary diagnostic"));
         assert!(out.contains("ordinary-diagnostic"));
         assert_eq!(out.lines().count(), text.lines().count());
+    }
+
+    /// A secret key at the end of a line (an interactive `Password:` prompt, a
+    /// bare `Authorization:` header) must not swallow the next log line: the
+    /// whole-text and streaming paths must both preserve diagnostics after the
+    /// quoted value closes.
+    #[test]
+    fn redaction_never_crosses_a_line_boundary() {
+        let text = concat!(
+            "Enter password:\n",
+            "error: authentication failed\n",
+            "Authorization:\n",
+            "error: build failed here\n",
+            "bearer\n",
+            "fatal: not a git repository\n",
+            "secret=\"unterminated\n",
+            "secret-continuation\"\n",
+            "error: next line\n",
+        );
+        let out = redact(text);
+        assert_eq!(out.lines().count(), text.lines().count(), "{out}");
+        assert!(out.contains("error: authentication failed\n"), "{out}");
+        assert!(out.contains("error: build failed here\n"), "{out}");
+        assert!(out.contains("fatal: not a git repository\n"), "{out}");
+        assert!(out.contains("error: next line\n"), "{out}");
+        let mut in_pem = false;
+        let mut quoted_secret = None;
+        let streamed: String = text
+            .split_inclusive('\n')
+            .map(|line| {
+                redact_stream_line_with_quote_state(
+                    line.as_bytes(),
+                    &mut in_pem,
+                    &mut quoted_secret,
+                )
+            })
+            .collect();
+        assert_eq!(streamed.lines().count(), text.lines().count());
+        assert!(!streamed.contains("unterminated"));
+        assert!(!streamed.contains("secret-continuation"));
+        assert!(streamed.contains("error: next line\n"));
+    }
+
+    #[test]
+    fn redaction_keeps_unicode_whitespace_and_multiline_quoted_values_private() {
+        let text = concat!(
+            "password=\u{00a0}nbspace-password\n",
+            "Authorization:\u{00a0}Basic unicode-credential\r\n",
+            "secret=\"double-first\r\ndouble-second\"\r\n",
+            "password='single-first\nsingle-second'\n",
+            "error: build failed\n",
+        );
+        let out = redact(text);
+        for secret in [
+            "nbspace-password",
+            "unicode-credential",
+            "double-first",
+            "double-second",
+            "single-first",
+            "single-second",
+        ] {
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
+        }
+        assert_eq!(out.matches('\n').count(), text.matches('\n').count());
+        assert_eq!(out.matches("\r\n").count(), text.matches("\r\n").count());
+        assert!(out.ends_with("error: build failed\n"));
+    }
+
+    #[test]
+    fn streaming_redaction_masks_truncated_multiline_quoted_values() {
+        let lines = [
+            "secret=\"truncated-first\n",
+            "double-second\"\r\n",
+            "password='single-first\n",
+            "single-second'\n",
+            "error: build failed\r\n",
+        ];
+        let mut in_pem = false;
+        let mut quoted_secret = None;
+        let out: String = lines
+            .iter()
+            .map(|line| {
+                redact_stream_line_with_quote_state(
+                    line.as_bytes(),
+                    &mut in_pem,
+                    &mut quoted_secret,
+                )
+            })
+            .collect();
+        for secret in [
+            "truncated-first",
+            "double-second",
+            "single-first",
+            "single-second",
+        ] {
+            assert!(
+                !out.contains(secret),
+                "secret survived: {secret} in {out:?}"
+            );
+        }
+        assert_eq!(
+            out.matches('\n').count(),
+            lines
+                .iter()
+                .map(|line| line.matches('\n').count())
+                .sum::<usize>()
+        );
+        assert_eq!(out.matches("\r\n").count(), 2);
+        assert!(out.ends_with("error: build failed\r\n"));
+        assert_eq!(quoted_secret, None);
     }
 
     #[test]
@@ -1661,6 +1897,25 @@ mod tests {
         let excerpt = pr_repair_excerpt(&entries, "abc", 1024).unwrap();
         assert!(excerpt.contains("current log"));
         assert!(!excerpt.contains("old log"));
+    }
+
+    #[test]
+    fn pr_repair_excerpt_uses_only_the_latest_attempt_for_each_job() {
+        let entries = [
+            pr_repair_entry("abc", "run", "job", "tests", "old attempt failure", 20),
+            CiLogEntry {
+                attempt: Some(1),
+                ..pr_repair_entry("abc", "run", "job", "tests", "old attempt failure", 20)
+            },
+            CiLogEntry {
+                attempt: Some(2),
+                ..pr_repair_entry("abc", "run", "job", "tests", "current attempt failure", 10)
+            },
+        ];
+        let excerpt = pr_repair_excerpt(&entries, "abc", 1024).unwrap();
+        assert!(excerpt.contains("current attempt failure"));
+        assert!(!excerpt.contains("old attempt failure"));
+        assert_eq!(excerpt.matches("--- job tests").count(), 1);
     }
 
     #[test]

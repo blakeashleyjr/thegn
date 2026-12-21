@@ -91,6 +91,8 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
+        // A pass can close or park rows; the pipeline topic follows them.
+        svc.views.poke(&thegn_core::view::TopicId::Pipeline);
     }
 }
 
@@ -454,6 +456,65 @@ mod tests {
             1,
             "a parked row is not reaped again"
         );
+    }
+
+    #[test]
+    fn cli_reaps_the_real_daemon_park_and_releases_the_issue_for_tracking() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let wt = dir.path().join("wt");
+        observed_worktree(&wt);
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "linear:THE-3688",
+                worktree_path: wt.to_str().unwrap(),
+                agent_name: "worker",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: Some("gone-session"),
+                artifact_path: Some("missing-handoff.md"),
+                chunk_path: None,
+            })
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(1)).unwrap();
+        let shared = Arc::new(Mutex::new(db));
+
+        reap_running(&shared, &[], 10, &|| Some(Vec::new()));
+        let (plan, run_refs, evidence) = {
+            let db = shared.lock().unwrap();
+            let note = db.dispatch_notes(id, None, 0).unwrap();
+            assert!(
+                note.last()
+                    .is_some_and(|note| note.text.starts_with("reaped (daemon): "))
+            );
+            crate::cmd::dispatch::reap_plan(&db, Some(&[])).unwrap()
+        };
+        assert!(matches!(
+            &plan[0].verdict,
+            thegn_core::pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+        {
+            let db = shared.lock().unwrap();
+            crate::cmd::dispatch::apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+            let notes = db.dispatch_notes(id, None, 0).unwrap();
+            assert_eq!(
+                notes.last().unwrap().text,
+                "reaped: daemon-parked worker session no longer exists; close the interrupted run"
+            );
+            assert_eq!(
+                db.get_dispatch(id).unwrap().unwrap().status,
+                AgentDispatchStatus::Failed
+            );
+            crate::cmd::session_track::refuse_duplicate_track(
+                &db,
+                "linear:THE-3688",
+                wt.to_str().unwrap(),
+            )
+            .expect("the failed row no longer blocks tracking the same issue");
+        }
     }
 
     #[test]

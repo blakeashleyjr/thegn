@@ -36,9 +36,14 @@ mod unix {
         let result = run_fetch_with_timeout(
             &thegn_core::remote::GitLoc::Local(repo),
             "origin",
+            None,
             std::time::Duration::from_millis(100),
         );
-        assert!(result.as_ref().is_err_and(|error| error.contains("timed out")));
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("timed out"))
+        );
         assert!(marker.exists(), "the selected GIT_SSH program must run");
         release_fetch_result(&repo_key, 10_000, 300, &result);
         assert!(
@@ -72,12 +77,15 @@ mod unix {
             &["GIT_SSH_COMMAND"],
         );
 
-        assert!(run_fetch_with_timeout(
-            &thegn_core::remote::GitLoc::Local(repo),
-            "origin",
-            std::time::Duration::from_secs(5),
-        )
-        .is_err());
+        assert!(
+            run_fetch_with_timeout(
+                &thegn_core::remote::GitLoc::Local(repo),
+                "origin",
+                None,
+                std::time::Duration::from_secs(5),
+            )
+            .is_err()
+        );
         assert!(marker.exists(), "the fetch must use the GIT_SSH program");
     }
 }

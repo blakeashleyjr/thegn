@@ -2291,6 +2291,13 @@ async fn a_cancel_during_the_transfer_stops_it_without_waiting_out_the_budget() 
     // client cancellation. Wait for it to settle and for the owner fence to
     // expire before asking reconciliation to delete the checkout.
     tokio::time::sleep(Duration::from_secs(5)).await;
+    // The fixture sleeps 5 s from the start of the PUT before it commits, so
+    // under load the commit can land after the fixed sleep above. Wait for it,
+    // or reconciliation deletes the checkout before the late write recreates it.
+    let settle = std::time::Instant::now() + Duration::from_secs(10);
+    while !fs_has_under(&mock, &pending.checkout) && std::time::Instant::now() < settle {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let reconciled = runner
         .reconcile_pending_at(thegn_core::util::now_ms().saturating_add(31_000))
         .await

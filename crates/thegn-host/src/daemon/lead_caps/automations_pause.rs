@@ -71,8 +71,11 @@ mod tests {
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
+            layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: crate::daemon::service::LaunchPreparationLocks::new(),
             accepting: AtomicBool::new(true),
             session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
@@ -82,6 +85,7 @@ mod tests {
             native_ids: Mutex::new(HashMap::new()),
             spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: crate::daemon::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
             grace_ms: 0,
@@ -90,7 +94,7 @@ mod tests {
             seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
             config: Arc::new(thegn_core::config::Config::default()),
             profile_root: profile.path().to_path_buf(),
-            endpoint: "/tmp/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
             workers: Default::default(),
         };
         (svc, profile)

@@ -17,15 +17,27 @@ use std::sync::Arc;
 
 use thegn_core::control::Scope;
 pub use thegn_core::control_error::ControlErrorCode;
+pub use thegn_core::control_wire::{
+    ApplyLayoutRequest, LayoutApplyReply, LayoutDelta, SessionModel,
+};
 use thegn_core::control_wire::{EventFrame, PairingState};
 pub use thegn_core::plugin_status::PluginStatusRow;
 pub use thegn_core::shared_layout::{LayoutBinding, LayoutSeed, LayoutSnapshot, LayoutUpdate};
 use thegn_core::store::LeaseRow;
 
+/// Give each observer stream a private daemon subscription identity so it
+/// cannot replace or detach an interactive subscriber that chose the same id.
+pub(super) fn observer_subscription_id(client_id: &str) -> String {
+    let mut nonce = [0_u8; 16];
+    getrandom::fill(&mut nonce).expect("CSPRNG for observer subscription identity");
+    format!("{client_id}:observer:{nonce:02x?}")
+}
+
 /// The `agent.sessions` response row — re-exported from the harness seam so the
 /// control-wire snapshot pins it alongside the other v1 wire types.
 pub use thegn_core::harness::SessionRecord;
 
+pub mod action_authz;
 pub mod auth;
 pub mod client;
 #[cfg(feature = "control-grpc")]
@@ -33,32 +45,51 @@ pub mod grpc;
 pub mod http;
 pub mod http_ci;
 pub mod http_lead;
+mod http_liveness;
 pub mod http_workers;
 pub mod idempotency;
+mod idempotency_http;
 #[cfg(feature = "iroh")]
 pub mod iroh;
+#[cfg(test)]
+mod locality_ratchet_tests;
 pub mod open_fields;
 pub mod route_docs;
 pub mod route_types;
 pub mod routes;
+pub mod stream_guard;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
+pub mod ws_policy;
+pub mod ws_ticket;
 
-/// One worktree registered with thegn (the `worktrees.list` capability). A
-/// wire type, not the DB row: clients see what they can act on, not sort
-/// keys and tab names.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct WorktreeInfo {
-    /// Absolute path (the session `worktree` hint / `open_worktree` argument).
-    pub path: String,
-    pub branch: String,
-    pub repo_root: String,
-    /// Remote-location descriptor (JSON) for a remote worktree; empty = local.
-    #[serde(default)]
-    pub location: String,
-    /// Unix seconds (the DB's `created_at`).
-    pub created_at: i64,
-}
+pub use thegn_core::control_dto::{
+    AccountBindings, AccountChoice, AccountVerification, AccountVerificationStatus,
+    ActionInvokeReply, ActionInvokeReq, ActionRegistryEntry, ActionRouteKind, ActionsListReply,
+    AgentLaunch, AttachKind, AutomationOrigin, BindingKind, BindingSetReq, BindingsQuery,
+    BindingsReply, CiCancelReply, CiCancelReq, CiControlCaps, CiRerunReply, CiRerunReq,
+    CiRerunScope, CiTriggerReply, CiTriggerReq, ForkSpec, GitDiffAgainst, GitDiffFile,
+    GitDiffFileBody, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitDiffQuery, GitDiffReply,
+    GitDiscardFile, GitDiscardReply, GitDiscardReq, GitDiscardSkipped, GitStageHunk,
+    GitStageLinesReply, GitStageLinesReq, GitStageTarget, GitSyncOp, GitSyncReply, GitSyncReq,
+    GitUnstageReply, GitUnstageReq, InfoQuery, InfoReply, LaunchCatalogEntry, LaunchCatalogReply,
+    LaunchOpenReply, LaunchOpenReq, MAX_PTY_COLS, MAX_PTY_ROWS, NamedBindings,
+    NotifyMarkAllReadReq, NotifyMarkReadReq, OpenSpec, PlacementCandidate, PlacementDecisionTrace,
+    PlacementInspectQuery, PlacementInspectReply, PlacementPlan, PoolTargetReply, PoolTargetReq,
+    PrQueueAddReply, PrQueueAddReq, PrQueueChecks, PrQueueListReply, PrQueueListRow,
+    PrQueueRefreshReply, PrQueueRefreshReq, PreviewFetchReply, PreviewFetchRequest, RecordSpec,
+    RecordStatus, ReorderDirection, SESSION_PROGRAM_ENV_ALLOWLIST, SearchApplyFile,
+    SearchQueryReply, SearchQueryReq, SearchReplaceReply, SearchReplaceReq, SearchResultRow,
+    SessionActivityEvent, SessionInfo, SessionProgram, SidebarReorderReq, SplitDir, WaitCondition,
+    WaitOutcome, WorkspaceAddReq, WorkspaceInfo, WorkspaceRemoveReply, WorkspaceRemoveReq,
+    WorktreeInfo, WorktreeRemoveReply, WorktreeRemoveReq, WorktreeRenameReq,
+};
+/// Typed calendar-topic bodies are re-exported with the other control wire
+/// DTOs so HTTP, CLI and thin clients share one published schema.
+pub use thegn_core::view::{
+    CalendarClockZone, CalendarDayView, CalendarEventWhen, CalendarView, PipelineRowView,
+    PipelineView, ShareViewItem, SharesView,
+};
 
 /// Metadata-only description of one embedded or configured skill. The control
 /// API never returns target paths and never exposes a seed operation.
@@ -113,84 +144,6 @@ impl EditorOpenRequest {
             self.col,
         )
     }
-}
-
-/// One daemon-owned session (= one PTY + emulator). The compositor's tab/pane
-/// layout stays client-side; the daemon's registry is flat.
-///
-/// `Default` is for construction sites (mostly tests) that care about a few
-/// fields — see the note on [`OpenSpec`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SessionInfo {
-    pub id: String,
-    /// Worktree hint (path) when the session was opened for one.
-    pub worktree: Option<String>,
-    pub program: String,
-    pub cwd: Option<String>,
-    pub rows: u16,
-    pub cols: u16,
-    pub created_at_ms: i64,
-    pub attached_clients: u32,
-    /// Whether the live session currently has a harness-level error banner.
-    /// This is included in session listings so a new event subscriber can
-    /// bootstrap its cache before consuming activity deltas.
-    #[serde(default)]
-    pub error_active: bool,
-    /// Set while a relay lease is keeping this detached session warm.
-    pub lease_expires_at: Option<i64>,
-    /// The PTY child's pid on the daemon's host. A same-host compositor uses
-    /// it for `/proc`-based cwd/foreground-command capture at persist time.
-    #[serde(default)]
-    pub pid: Option<u32>,
-    /// Set when this row is a session that has **finished** and is still being
-    /// held readable (see the daemon's tombstones). `None` means live.
-    ///
-    /// A supervisor polling its fleet needs "which of my workers are done" to
-    /// be answerable in one call, and a worker that exited thirty seconds ago
-    /// must not simply vanish from the roster — that is the same lost-result
-    /// race the tombstones exist to close, one level up.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exited_at_ms: Option<i64>,
-    /// The finished child's exit code, when it exited and could be reaped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    /// The agent state this session held at the moment it finished
-    /// (`blocked` · `working` · `done` · `idle`). `None` for a live session —
-    /// read `state`, ask `wait`, or read the `Activity` feed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub final_state: Option<String>,
-    /// Live agent state (`blocked` · `working` · `done` · `idle`) for a live
-    /// agent session. `None` for a finished session (see `final_state`) and
-    /// for a pane that does not run an agent program.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state: Option<String>,
-    /// True when the live pane runs an agent program (same rule the sidebar
-    /// uses). Omitted when false. Finished rows report `false`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub agent: bool,
-    /// Set while (or just after) this session is being recorded as an
-    /// asciicast: the on-disk path of the `.cast` file. The API returns the
-    /// path so a client can audit and locate the recording — never its
-    /// contents. `None` when nothing is being recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recording: Option<String>,
-    /// Stable display form of the source session when this session was forked.
-    /// This is lineage metadata only; no launch recipe is included.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forked_from: Option<String>,
-    /// Unix seconds when the session last produced PTY output. `None` when it
-    /// has produced none yet, or when the daemon predates this field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_output_unix_secs: Option<i64>,
-    /// Security-relevant `OpenSpec` fields the daemon applied to this session's
-    /// spawn (the open reply only). Empty, and so never serialised, until a
-    /// field's owner fills it; see [`open_fields`].
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub honoured: Vec<String>,
-    /// Command sandbox policy actually applied by daemon-side launch
-    /// composition. Present on the open reply only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_sandbox: Option<String>,
 }
 
 /// What the daemon knows about one session's worktree and agent-pane status.
@@ -266,52 +219,6 @@ pub struct TombstoneReplayTail {
     /// Index within `lines` of the matched line.
     pub match_line_index: usize,
 }
-
-/// What to run when opening a fresh session.
-///
-/// `Default` exists so callers can spread `..Default::default()` and pick up
-/// new optional fields without a construction-site sweep — the three added for
-/// agent launch cost exactly that sweep, and there will be more.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct OpenSpec {
-    pub argv: Vec<String>,
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub env: Vec<(String, String)>,
-    pub rows: u16,
-    pub cols: u16,
-    /// Worktree this session belongs to (listing/grouping hint).
-    #[serde(default)]
-    pub worktree: Option<String>,
-    /// Launch a configured agent instead of a raw `argv`.
-    ///
-    /// With this set the daemon resolves the command, the sandbox and the
-    /// environment itself — the same composition an interactive pane gets — so
-    /// a caller does not have to know how to build any of it. `argv` is then
-    /// ignored and may be empty.
-    #[serde(default)]
-    pub agent: Option<AgentLaunch>,
-    /// Also file an `adopt_session` intent, so a running compositor grafts this
-    /// session into a real pane instead of leaving it headless.
-    #[serde(default)]
-    pub adopt: bool,
-    /// The caller already CPU-capped `argv`.
-    ///
-    /// The compositor does: it wraps via `sandbox::enter_argv` before building
-    /// this spec, so the daemon must not wrap a second time. Everyone else
-    /// leaves this `false` and gets the cap applied for them.
-    #[serde(default)]
-    pub already_capped: bool,
-    /// Optional compositor correlation token for pane launch telemetry only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pane_request_id: Option<u64>,
-    /// Automation ancestry for sessions opened by a rule. Daemons preserve
-    /// this on activity/exit facts so generated sessions cannot re-trigger
-    /// their own rule chain.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automation_origin: Option<AutomationOrigin>,
-}
-
 /// Who is asking for an MCP proxy profile's env (`mcp_proxy.profile_env`,
 /// THE-2222). Built by the transport from the verified token, never from the
 /// request: `lead_label` is the Lead token's pairing label when the caller is
@@ -354,26 +261,10 @@ pub fn lead_open_shape(spec: &OpenSpec) -> thegn_core::lead_confine::OpenShape<'
         }),
         already_capped: spec.already_capped,
         automation_origin: spec.automation_origin.is_some(),
+        program_set: spec.program.is_some(),
+        parent_session_set: spec.parent_session.is_some(),
     }
 }
-
-impl OpenSpec {
-    /// The security-relevant fields this spec sets, which the daemon must echo
-    /// in the open reply's `honoured` ([`open_fields`], WS00-P1-11). Always
-    /// empty until the first such field lands; its owner (WS02-P4-15,
-    /// WS04-P2-09, WS09-P5-05) adds the mapping here.
-    pub fn security_fields(&self) -> Vec<open_fields::OpenField> {
-        Vec::new()
-    }
-}
-
-/// Largest PTY row count the daemon accepts: an upper bound on any PTY
-/// geometry the daemon accepts; the emulator allocates rows x cols cells.
-pub const MAX_PTY_ROWS: u16 = 1000;
-
-/// Largest PTY column count the daemon accepts: an upper bound on any PTY
-/// geometry the daemon accepts; the emulator allocates rows x cols cells.
-pub const MAX_PTY_COLS: u16 = 1000;
 
 /// Refuse a PTY geometry over [`MAX_PTY_ROWS`] x [`MAX_PTY_COLS`].
 ///
@@ -409,119 +300,22 @@ pub fn split_spec(spec: OpenSpec, target: SessionInfo) -> OpenSpec {
     }
 }
 
-/// Launch a configured agent in a worktree.
-///
-/// The point of this type is that a supervisor should say *what it wants*, not
-/// reconstruct how thegn launches things. Given an `[[agents]]` name it gets the
-/// worktree's sandbox, the bundle/identity environment, the provider credential
-/// directory (`CLAUDE_CONFIG_DIR` and friends), the resource cap, and the
-/// `worktrees.agent` binding — all the machinery an interactive pane already
-/// goes through, none of which a raw `argv` can reach.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct AgentLaunch {
-    /// An `[[agents]]`/`[[tools]]` name, or — when no entry is named that — a
-    /// provider id from thegn's provider registry (`claude`, `codex`), so a
-    /// supervisor need not know the operator's entry names. Anything else is
-    /// an error rather than a guess.
-    pub agent: String,
-    /// Name of one configured backend on the selected agent role. When absent,
-    /// the role's first backend with known usage headroom is selected by the
-    /// caller; old clients leave this unset and keep the role's primary launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backend: Option<String>,
-    /// The task to seed the first turn with. Empty ⇒ launch interactively.
-    #[serde(default)]
-    pub prompt: String,
-    /// Run headlessly (`claude -p …`) rather than as an interactive TUI.
-    /// Defaults to headless exactly when a prompt is given.
-    #[serde(default)]
-    pub headless: Option<bool>,
-    /// Record this agent as the worktree's own (`worktrees.agent`), so
-    /// resurrection relaunches it and the sidebar attributes its activity.
-    #[serde(default)]
-    pub bind_worktree: bool,
-    /// Resume a prior harness session by id instead of launching cold. The id
-    /// is untrusted input (it crosses MCP/HTTP/CLI): it is validated against the
-    /// harness's discovered-id shape and refused if it fails, never interpolated
-    /// raw. A harness without resume support, or an empty id, launches normally.
-    /// See [`thegn_core::harness`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<String>,
-    /// Continue the harness's own most recent session in the worktree — the
-    /// id-free relaunch form the transport-retry observer uses (THE-86).
-    /// Resolved through [`thegn_core::harness::Harness::continue_command`]; a
-    /// harness without a continue form refuses, exactly like an unsupported
-    /// `resume`. Wire-additive with a `false` default: older clients are
-    /// unaffected.
-    #[serde(default)]
-    pub continue_last: bool,
-    /// A `[[pipeline.stages]]` name whose `model` / `env` / `permissions`
-    /// overrides are layered over the agent entry for this launch — how one
-    /// entry runs a cheap tier for coders and a strong one for reviewers.
-    /// Unknown stage ⇒ error. See `thegn_core::agent_task::effective_agent`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage: Option<String>,
-    /// Per-launch permission grants over the agent entry's configured grants.
-    /// Claude only; by default this can narrow the configured grants, while
-    /// `widen_permissions` permits a wider launch-specific set.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub permissions: Vec<String>,
-    /// Allow `permissions` to widen the configured grants for this launch.
-    #[serde(default)]
-    pub widen_permissions: bool,
-    /// Ask the selected harness to create a native child session rather than
-    /// resume the source in place. The daemon validates and resolves this
-    /// operation through the harness seam.
-    #[serde(default)]
-    pub fork: bool,
-    /// Native session id passed to the harness fork operation. It is kept
-    /// separate from `resume` so a fork cannot silently become an in-place
-    /// resume when the two launch forms are composed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_session_id: Option<String>,
-}
+/// The principal that owns attach subscriptions opened by a local peer (the
+/// unix socket with `local_admin`, or the in-process host). A remote token's
+/// principal is `t:<pairing id>` ([`auth::AuthCtx::principal`]), so no remote
+/// caller can ever collide with, replace or detach a local client.
+pub const LOCAL_PRINCIPAL: &str = "local";
 
-/// Intent for creating a new session from a live daemon or recorded harness
-/// session. `harness` discriminates the source: absent means `session` is a
-/// live daemon id; present means it is a native id discovered from
-/// `agent.sessions`. No process recipe, environment, prompt, or transcript
-/// data crosses the control boundary.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct ForkSpec {
-    /// Live daemon id, or native harness id when `harness` is set.
-    pub session: String,
-    /// Harness id for a recorded native session source.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub harness: Option<String>,
-    /// Configured agent name used to resolve the child launch context.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<String>,
-    /// Optional child working-directory override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// Optional child worktree override.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    /// Request a bounded plain-text scrollback handoff file.
-    #[serde(default)]
-    pub scrollback: bool,
-    /// Ask a connected compositor to adopt the child.
-    #[serde(default)]
-    pub adopt: bool,
-    /// Adopt the child in a new tab instead of beside the source.
-    #[serde(default)]
-    pub tab: bool,
-}
+/// What the `read` scope grants, stated where a token is issued (the `thegn
+/// serve` banner and `thegn pair new`). `read` is not "harmless": an observer
+/// attach streams every terminal's screen, scrollback and live output.
+pub const READ_SCOPE_NOTICE: &str = "read scope includes the live contents of every terminal \
+(screen, scrollback and output, secrets included), not just lists and status";
 
-/// How a client attaches. `Observer` never resizes the PTY and never holds the
-/// relay lease open (read-mostly thin clients); `Interactive` is the
-/// compositor/CLI case — last interactive writer wins resizes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum AttachKind {
-    Interactive,
-    Observer,
-}
+/// Largest `paste` message an attach connection may send. A paste is one
+/// buffer written to the PTY as a unit, so it is bounded like any other
+/// single message; a larger one is refused, not truncated.
+pub const MAX_PASTE_BYTES: usize = 1 << 20;
 
 /// A successful attach: the warm snapshot, then the live per-subscriber frame
 /// stream (bounded; a lagging subscriber gets a fresh
@@ -535,114 +329,48 @@ pub struct AttachReply {
     /// Live frames from the snapshot's `seq + 1` on (deltas, resyncs, exit is
     /// signaled by the channel closing after a `Lease`/exit event).
     pub frames: tokio::sync::mpsc::Receiver<EventFrame>,
+    /// Connection-unique token for the subscription this attach created, when
+    /// the adapter tracks one. A transport that detaches on connection close
+    /// passes it to [`ControlApi::detach_subscription`] so a stale socket
+    /// closing after a same-`client_id` reconnect cannot detach the newer
+    /// subscription. `None` means the adapter has no per-attach identity.
+    pub subscription: Option<u64>,
 }
 
-/// A bounded, credential-free preview fetch request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PreviewFetchRequest {
-    /// Absolute `http`/`https` URL. The host applies its loopback policy before
-    /// connecting and again after every redirect.
-    pub url: String,
-    /// Optional worktree identity used only to select pane diagnostics.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    /// Include bounded, redacted dev-server pane error lines. This is not a
-    /// browser JavaScript-console claim.
-    #[serde(default)]
-    pub include_console: bool,
-}
-
-/// The bounded, JSON-safe result of [`PreviewFetchRequest`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct PreviewFetchReply {
-    /// Final URL after validated redirects.
-    pub url: String,
-    /// Origin server HTTP status, preserved as data (including non-2xx).
-    pub status: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_type: Option<String>,
-    /// Lossy UTF-8 rendering of at most `[preview] max_body_bytes` bytes.
-    pub body: String,
-    pub truncated: bool,
-    /// Bounded, redacted error-shaped lines from the associated dev-server pane.
-    #[serde(default)]
-    pub console_errors: Vec<String>,
-    /// `dev-server-pane` when those diagnostics were available, otherwise
-    /// `unavailable`.
-    pub diagnostics_source: String,
-}
-
-/// The payload of an [`EventFrame::Activity`] frame: one session's agent state
-/// changed.
+/// A live view subscription (`views.subscribe`): the frames the service
+/// pushes, and the handle that chooses which topics produce them.
 ///
-/// Emitted on **transition only**, never per observation, so a fleet of
-/// chattering agents does not flood the feed. `state` is the four-word
-/// vocabulary a supervisor actually reasons about (`blocked · working · done ·
-/// idle`); `activity` is the underlying FSM state, exposed because the sidebar's
-/// dots speak it and a client correlating the two should not have to guess.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct SessionActivityEvent {
-    pub session: String,
-    /// Worktree owning this session, when it is attached to one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree: Option<String>,
-    /// `blocked` | `working` | `done` | `idle`.
-    pub state: String,
-    /// `none` | `active` | `waiting` | `read`.
-    pub activity: String,
-    /// Unix ms at which this state was entered.
-    pub since_ms: i64,
-    /// The output sequence at the transition, so a client can order this
-    /// against the `PaneDelta` frames it has applied.
-    pub seq: u64,
-    /// What the agent said when it raised its hand, for a `blocked` state.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-    /// Whether the live agent has emitted a harness failure banner that has
-    /// not yet been cleared by resumed normal output. Drives the sidebar's
-    /// `Failure` tier (with `AttentionReason::AgentFailed`) via the
-    /// `AttentionInputs::agent_error_active` input the attention model
-    /// already understands.
-    ///
-    /// `#[serde(default)]` so older clients (v1.0 alpha) can still decode new
-    /// frames; the field defaults to `false` for them, which is exactly the
-    /// pre-THE-89 behaviour (no error banner ⇒ no error state).
-    #[serde(default)]
-    pub error_active: bool,
+/// Like [`AttachReply`] it is transport-agnostic: the WebSocket route, an
+/// in-process host and a test all consume it the same way. Frames are only
+/// [`EventFrame::ViewSnapshot`], [`EventFrame::ViewDelta`] and
+/// [`EventFrame::ViewGone`]; the transport adds the leading `Hello`.
+pub struct ViewSubscription {
+    /// Bounded, and fed with the **latest value** of each held topic: a
+    /// consumer that falls behind sees a topic's revision jump (every body is
+    /// whole, so nothing is lost) and always converges on the newest body
+    /// without waiting for another change. The service never blocks on it.
+    pub frames: tokio::sync::mpsc::Receiver<EventFrame>,
+    /// Dropping this releases every topic the subscription held.
+    pub control: Box<dyn ViewControl>,
 }
 
-/// A condition for the agent-driving `wait` verb: block until a session reaches
-/// a state instead of polling it.
-///
-/// The activity-derived conditions (`Idle`/`Blocked`/`Done`) are the pane
-/// daemon's per-session observer of the activity FSM, projected through
-/// `thegn_core::attention::pane_agent_state`; `OutputMatches` scans the
-/// session's ANSI-stripped scrollback. **A session that has exited resolves
-/// every condition** as `exited` with its code rather than hanging or 404ing —
-/// nothing ever waits on a corpse (see the daemon's tombstones).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case", tag = "kind")]
-pub enum WaitCondition {
-    /// The session's PTY child exited.
-    Exited,
-    /// The agent went idle after being active (finished a turn).
-    Idle,
-    /// The agent is blocked waiting on the user (asked for input).
-    Blocked,
-    /// The agent reported done.
-    Done,
-    /// The session's output matched this regex.
-    OutputMatches { regex: String },
-}
-
-/// The result of a `wait`: `matched=false` means the timeout elapsed first.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct WaitOutcome {
-    pub matched: bool,
-    /// Which condition fired (or the one waited on, if timed out).
-    pub condition: String,
-    /// The PTY exit code, when the condition was `Exited`.
-    pub exit_code: Option<i32>,
+/// Chooses a [`ViewSubscription`]'s topics. Both calls return immediately:
+/// a topic with a published snapshot answers with it at once, and anything
+/// that needs hydrating is built in the background and arrives as a frame.
+pub trait ViewControl: Send + Sync {
+    /// Start delivery of `topics`. A topic already held is resent as a fresh
+    /// snapshot (the client's resynchronisation). A topic the service does
+    /// not serve, or the subscription has no room for, is answered with
+    /// [`EventFrame::ViewGone`].
+    fn subscribe(&self, topics: &[thegn_core::view::TopicId]);
+    /// Stop delivery of `topics`; nothing further arrives for them.
+    fn unsubscribe(&self, topics: &[thegn_core::view::TopicId]);
+    /// Ask for a fresh build of held `topics` whose source changes with time
+    /// (weather, usage, metrics), paced by the topic's own spacing. A topic
+    /// that follows events, or is not held, is left alone. This is the one
+    /// way a client asks for a rebuild: a re-subscribe only resends the
+    /// current snapshot.
+    fn refresh(&self, topics: &[thegn_core::view::TopicId]);
 }
 
 /// One account whose `issues.list` result is missing or incomplete.
@@ -667,69 +395,16 @@ pub struct IssueListing {
     pub incomplete: Vec<IssueListGap>,
 }
 
-/// Where a `split` places the new pane relative to the target session. Mirrors
-/// the compositor's `center::Dir`; the wire type lives here so `thegn-svc` does
-/// not depend on `thegn-host`.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum SplitDir {
-    /// New pane to the right (vertical divider).
-    #[default]
-    Right,
-    /// New pane below (horizontal divider).
-    Down,
-}
-
-/// The `sessions.record` request: what to do with a session's recording. The
-/// daemon owns the file, so a start returns the path but the caller never
-/// receives contents over the wire.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case", tag = "op")]
-pub enum RecordSpec {
-    /// Begin recording this session's PTY output to a fresh `.cast` file.
-    #[default]
-    Start,
-    /// Stop and finalize the current recording.
-    Stop,
-    /// Report the recording state without changing it.
-    Status,
-}
-
-/// The `sessions.record` response: the recording state after the operation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct RecordStatus {
-    /// Whether a recording is currently active.
-    pub recording: bool,
-    /// The on-disk path of the (active or just-finalized) `.cast` file, if any.
-    /// A path is a locator for audit — the contents are never returned.
-    pub path: Option<String>,
-    /// Bytes written to the cast file so far.
-    pub bytes: u64,
-    /// Set when the recording stopped because it reached `[recording] max_bytes`
-    /// (the file is finalized and valid; the session was unaffected).
-    pub capped: bool,
-    /// `Some(reason)` when the recording could NOT be finalized cleanly (the
-    /// final write or flush failed — a full disk, a quota). The `.cast` at
-    /// `path` is short of the session's last output, so a client must report it
-    /// as truncated rather than saved. `None` on every healthy path.
-    pub truncated: Option<String>,
-    /// PTY output bytes dropped under recording overload. Each gap has an `m`
-    /// marker in the cast; non-zero means the file is valid but incomplete.
-    #[serde(default)]
-    pub dropped_bytes: u64,
-    /// Admission is closed and the worker has not reported completion; the file is not yet final.
-    #[serde(default)]
-    pub stopping: bool,
-}
-
 /// One changed file in a worktree (the mobile stage/commit contract).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GitFileStatus {
     pub path: String,
     /// Porcelain-style two-letter code (`"M "`, `" M"`, `"??"`, …).
     pub code: String,
+    /// The file's worktree blob id (`git hash-object`): the `expected_blob` a
+    /// `git.discard` of this row must echo. Empty when the file has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub blob: String,
 }
 
 /// One worktree's cached PR facts (the `pr.status` verb). Projected from the
@@ -767,6 +442,9 @@ pub struct CiRunsReply {
     pub discarded_rows: usize,
     pub source: String,
     pub fetched_at: i64,
+    /// Provider operations available for runs and jobs in this response.
+    #[serde(default)]
+    pub caps: CiControlCaps,
     /// Why a cached list was served after a failed or incomplete provider read (`source == "stale-cache"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale_reason: Option<String>,
@@ -808,6 +486,14 @@ pub struct PushedNote {
     /// Opaque source reference stored on the row; defaults to `"api"`.
     #[serde(default)]
     pub source: Option<String>,
+    /// Explicit notification kind. When absent, the daemon keeps the legacy
+    /// urgency mapping for existing API clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Worktree authorized for this notification. The daemon derives it from
+    /// `source` for legacy agent-hook notes when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
     /// Automation ancestry for loop prevention; absent for human/API pushes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation_origin: Option<AutomationOrigin>,
@@ -815,23 +501,14 @@ pub struct PushedNote {
 
 /// Extract the worktree encoded in an agent-hook notification source.
 ///
-/// The source format is `agent-hook:<agent>@<worktree>` because the wire note
-/// has no separate worktree field.
+/// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
+/// do not provide the separate worktree field.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
     source
         .strip_prefix("agent-hook:")
         .and_then(|rest| rest.split_once('@'))
         .map(|(_, worktree)| worktree)
 }
-
-/// Wire-safe automation ancestry shared by generated sessions and notes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct AutomationOrigin {
-    pub root_event_id: String,
-    pub rule_id: String,
-    pub run_id: String,
-}
-
 /// One trusted automation rule projected for control clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AutomationRuleInfo {
@@ -970,6 +647,15 @@ pub struct WorktreeCreateReq {
     /// Optional `[env.<name>]` selection recorded on the created worktree.
     #[serde(default)]
     pub env_name: Option<String>,
+    /// Ref to branch the worktree from. Omitted: the template's `base`, else
+    /// the configured or auto-resolved base. Must name an existing commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// A `[[worktree_templates]]` name. The service applies the template's
+    /// `base`; its layout, pins, preset, agent and sandbox are session-side
+    /// choices the client applies to the new worktree's tab. Unknown: refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
 }
 
 /// Assign or clear a worktree's repo-local sidebar folder (`folders.assign`).
@@ -1248,6 +934,10 @@ pub enum ControlError {
     ResourceExhausted(String),
     Unavailable(String),
     Unimplemented(&'static str),
+    ActionRouteRefused {
+        code: ControlErrorCode,
+        action: String,
+    },
     Internal(anyhow::Error),
 }
 
@@ -1265,17 +955,45 @@ impl ControlError {
             Self::ResourceExhausted(_) => ControlErrorCode::ResourceExhausted,
             Self::Unavailable(_) => ControlErrorCode::Unavailable,
             Self::Unimplemented(_) => ControlErrorCode::Unimplemented,
+            Self::ActionRouteRefused { code, .. } => *code,
             Self::Internal(_) => ControlErrorCode::Internal,
         }
     }
 }
 
+/// The refusal text when every search slot is taken. The HTTP boundary matches
+/// on it to answer `429 rate_limited` (a typed error variant would change the
+/// public `ControlError` enum), so the producer and the matcher share ONE
+/// constant instead of two copies of the sentence.
+pub const SEARCH_BUSY_MESSAGE: &str = "too many searches are running; retry shortly";
+
+/// The refusal text when every `info.get` slot is taken; answered `429
+/// rate_limited` like [`SEARCH_BUSY_MESSAGE`].
+pub const INFO_BUSY_MESSAGE: &str = "too many info reports are running; retry shortly";
+
+/// The refusal text when the forge is rate limiting a PR queue call; answered
+/// `429 rate_limited` like [`SEARCH_BUSY_MESSAGE`].
+pub const FORGE_BUSY_MESSAGE: &str = "the forge is rate limiting requests; retry shortly";
+
+/// Every `Unavailable` text the HTTP boundary answers `429 rate_limited`.
+pub const BUSY_MESSAGES: [&str; 3] = [SEARCH_BUSY_MESSAGE, INFO_BUSY_MESSAGE, FORGE_BUSY_MESSAGE];
+
 /// The additive HTTP error envelope. `error` retains the existing human
-/// message; `code` is stable for machine-readable branching.
+/// message; `code` is stable for machine-readable branching. Internal errors
+/// include an optional request ID for daemon log correlation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ErrorBody {
     pub error: String,
     pub code: ControlErrorCode,
+    /// Correlates an internal HTTP error with the daemon log entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Whether retrying this request can make progress without changing it.
+    #[serde(default)]
+    pub retryable: bool,
+    /// Suggested delay before retrying, when the server can estimate one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 impl std::fmt::Display for ControlError {
@@ -1295,6 +1013,9 @@ impl std::fmt::Display for ControlError {
             }
             ControlError::Unavailable(what) => write!(f, "unavailable: {what}"),
             ControlError::Unimplemented(what) => write!(f, "not implemented: {what}"),
+            ControlError::ActionRouteRefused { code, action } => {
+                write!(f, "action {action} refused: {code}")
+            }
             ControlError::Internal(_) => write!(
                 f,
                 "the daemon could not complete the request; check daemon health with `thegn doctor` and retry"
@@ -1327,6 +1048,23 @@ pub struct CalendarEventsReply {
 /// the daemon's tokio runtime; the compositor only ever consumes results
 /// through its mpsc + `TerminalWaker` path.
 pub trait ControlApi: Send + Sync + 'static {
+    /// Search registered local worktrees with the host's bounded text-search worker.
+    fn search_query(&self, _req: SearchQueryReq) -> BoxFuture<'_, ControlResult<SearchQueryReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("search.query is not available")) })
+    }
+
+    /// Preview or apply a stale-plan-checked workspace text replacement.
+    fn search_replace(
+        &self,
+        _req: SearchReplaceReq,
+    ) -> BoxFuture<'_, ControlResult<SearchReplaceReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "search.replace is not available",
+            ))
+        })
+    }
+
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>>;
 
     /// Read the worktree and agent-pane status of one live or recently
@@ -1350,8 +1088,8 @@ pub trait ControlApi: Send + Sync + 'static {
         _ctx: &'a auth::AuthCtx,
         _client_id: &'a str,
         _session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
-        Box::pin(async { Ok(()) })
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(async { Ok(0) })
     }
 
     fn release_layout<'a>(
@@ -1359,6 +1097,7 @@ pub trait ControlApi: Send + Sync + 'static {
         _ctx: &'a auth::AuthCtx,
         _client_id: &'a str,
         _session: &'a str,
+        _admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async { Ok(()) })
     }
@@ -1380,6 +1119,26 @@ pub trait ControlApi: Send + Sync + 'static {
         _update: LayoutUpdate,
     ) -> BoxFuture<'a, ControlResult<LayoutSnapshot>> {
         Box::pin(async { Err(ControlError::Unimplemented("shared layout write")) })
+    }
+
+    /// Read a semantic session model snapshot. Transport-only implementations
+    /// fail closed until they own or can project that model.
+    fn session_model<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<SessionModel>> {
+        Box::pin(async { Err(ControlError::Unimplemented("session model read")) })
+    }
+
+    /// Apply ordered semantic layout operations. Implementations must enforce
+    /// the authenticated binding owner and epoch before accepting a request.
+    fn apply_layout<'a>(
+        &'a self,
+        _ctx: &'a auth::AuthCtx,
+        _request: ApplyLayoutRequest,
+    ) -> BoxFuture<'a, ControlResult<LayoutApplyReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("semantic layout write")) })
     }
 
     fn search_sessions<'a>(
@@ -1445,6 +1204,37 @@ pub trait ControlApi: Send + Sync + 'static {
                 "remote sandbox health is not available",
             ))
         })
+    }
+
+    /// List the host action palette with its audited dispatch route.
+    fn list_actions(&self) -> BoxFuture<'_, ControlResult<ActionsListReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("actions.list is not available")) })
+    }
+
+    /// Invoke a native action after the adapter has enforced its effective scope.
+    fn invoke_action(
+        &self,
+        _req: ActionInvokeReq,
+    ) -> BoxFuture<'_, ControlResult<ActionInvokeReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "actions.invoke is not available",
+            ))
+        })
+    }
+
+    /// Configured launch-menu rows (`launch.catalog`).
+    fn launch_catalog(&self) -> BoxFuture<'_, ControlResult<LaunchCatalogReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "launch catalog is not available",
+            ))
+        })
+    }
+
+    /// Launch a daemon-configured launch-menu row by opaque id (`launch.open`).
+    fn launch_open(&self, _req: LaunchOpenReq) -> BoxFuture<'_, ControlResult<LaunchOpenReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("launch open is not available")) })
     }
 
     /// Worktrees registered with thegn (`worktrees.list`). Defaulted like the
@@ -1514,6 +1304,8 @@ pub trait ControlApi: Send + Sync + 'static {
     ) -> BoxFuture<'a, ControlResult<AttachReply>>;
 
     /// Detach without killing the PTY; the last client out opens a relay lease.
+    /// Explicit `sessions.detach` calls use this: it removes whatever
+    /// subscription `client_id` currently holds.
     fn detach<'a>(
         &'a self,
         client_id: &'a str,
@@ -1527,6 +1319,97 @@ pub trait ControlApi: Send + Sync + 'static {
         session: &'a str,
         attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>>;
+
+    /// [`Self::detach_attachment`] for `principal`'s own subscription only.
+    /// Every attach transport closes with this, naming the principal it
+    /// attached as: a client id is chosen by the client, so it is never a
+    /// capability, and the server-held attachment id alone must not reach a
+    /// subscription another principal owns. Adapters without principals
+    /// inherit the unscoped detach.
+    fn detach_attachment_as<'a>(
+        &'a self,
+        _principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment(client_id, session, attachment_id)
+    }
+    /// Connection-owned detach: remove `client_id`'s subscription only if it is
+    /// still the one identified by `subscription` (from
+    /// [`AttachReply::subscription`]). A transport calls this when its attach
+    /// connection closes, so an old socket closing after the same client
+    /// reattached leaves the replacement attached. With `None` it is
+    /// [`Self::detach`]; adapters without per-attach identity inherit that.
+    fn detach_subscription<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        _subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach(client_id, session)
+    }
+
+    /// [`Self::attach`] on behalf of `principal` (see [`LOCAL_PRINCIPAL`]).
+    /// Subscriptions are keyed on `(principal, client_id)`: an attach replaces
+    /// only its own principal's subscription of that id, so one caller can
+    /// never evict another's by guessing its client id. Transports call this
+    /// with [`auth::AuthCtx::principal`]. The default ignores the principal,
+    /// which is correct only for an implementation with no per-client state
+    /// (test fakes); the daemon overrides it.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_as<'a>(
+        &'a self,
+        _principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.attach(client_id, session, kind, rows, cols, history)
+    }
+
+    /// [`Self::detach`] for `principal`'s own subscription only.
+    fn detach_as<'a>(
+        &'a self,
+        _principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach(client_id, session)
+    }
+
+    /// [`Self::detach_subscription`] for `principal`'s own subscription only.
+    fn detach_subscription_as<'a>(
+        &'a self,
+        _principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription(client_id, session, subscription)
+    }
+
+    /// Admission control for remote attach streams, shared by every listener
+    /// of this service. `None` (the default) means no bound.
+    fn attach_admission(&self) -> Option<&stream_guard::AttachAdmission> {
+        None
+    }
+
+    /// Independent admission pool for events, views and SSE feeds.
+    fn feed_admission(&self) -> Option<&stream_guard::FeedAdmission> {
+        None
+    }
+
+    /// Send `text` to the session as ONE paste: bracketed and sanitised
+    /// according to the session's current bracketed-paste mode, so a thin
+    /// client does not reimplement it. [`Self::send_input`] stays raw
+    /// keystrokes by design. Refuses text over [`MAX_PASTE_BYTES`].
+    fn paste<'a>(&'a self, _session: &'a str, _text: String) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async { Err(ControlError::Unimplemented("paste is not available")) })
+    }
 
     fn send_input<'a>(
         &'a self,
@@ -1583,6 +1466,23 @@ pub trait ControlApi: Send + Sync + 'static {
         bytes: Vec<u8>,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.send_input(session, bytes)
+    }
+
+    /// Send sequenced attach input. Implementations with a session actor keep
+    /// the high-water mark per `(principal, client_id, session)` and return
+    /// the last applied sequence; simple adapters retain the legacy behavior.
+    fn send_input_sequenced<'a>(
+        &'a self,
+        _principal: &'a str,
+        _client_id: &'a str,
+        session: &'a str,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(async move {
+            self.send_input(session, bytes).await?;
+            Ok(seq)
+        })
     }
 
     fn resize<'a>(
@@ -1696,6 +1596,28 @@ pub trait ControlApi: Send + Sync + 'static {
         message: &'a str,
     ) -> BoxFuture<'a, ControlResult<String>>;
 
+    /// [`Self::git_commit`] that refuses (`failed_precondition`, nothing
+    /// committed) unless the staged index is exactly the tree
+    /// `expected_index_tree` names, as `panel:<wt>:git` reported it
+    /// (`GitStatusView::index_tree`). `None` is plain [`Self::git_commit`]. An
+    /// implementation that cannot check the index must refuse a guarded commit
+    /// rather than commit unguarded, which is what the default does.
+    fn git_commit_guarded<'a>(
+        &'a self,
+        worktree: &'a str,
+        message: &'a str,
+        expected_index_tree: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<String>> {
+        match expected_index_tree {
+            None => self.git_commit(worktree, message),
+            Some(_) => Box::pin(async {
+                Err(ControlError::Unimplemented(
+                    "git_commit_expected_index_tree",
+                ))
+            }),
+        }
+    }
+
     // Merge-queue verbs — add the worktree's branch / clear / list the queue for
     // the worktree's repo. Impls reuse the host `merge_ops` primitive so behavior
     // matches the CLI and MCP surfaces.
@@ -1746,6 +1668,58 @@ pub trait ControlApi: Send + Sync + 'static {
     /// each row's `fetched_at` carries its staleness.
     fn pr_status(&self) -> BoxFuture<'_, ControlResult<Vec<PrStatusRow>>>;
 
+    /// The TUI's persisted PR queue for one repository, joined with cached PR
+    /// status for title, author and check counts. Disabled queues are empty
+    /// with `configured: false`.
+    fn pr_queue_list<'a>(
+        &'a self,
+        _repo: &'a str,
+    ) -> BoxFuture<'a, ControlResult<PrQueueListReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("pr_queue.list is not enabled")) })
+    }
+
+    /// Queue a pull request on a registered worktree's repository
+    /// (`pr_queue.add`). Asks the forge for the pull request, so it runs off
+    /// the request task and is bounded by the forge adapter's own timeouts.
+    fn pr_queue_add(&self, _req: PrQueueAddReq) -> BoxFuture<'_, ControlResult<PrQueueAddReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("pr_queue.add is not enabled")) })
+    }
+
+    /// Start one refresh pass over a repository's PR queue
+    /// (`pr_queue.refresh`). Returns once the pass is started (or joined); the
+    /// pass's result is the queue, read with `pr_queue.list`.
+    fn pr_queue_refresh(
+        &self,
+        _req: PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<PrQueueRefreshReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "pr_queue.refresh is not enabled",
+            ))
+        })
+    }
+
+    /// The Info report for a registered workspace or worktree (`info.get`).
+    /// `full` is the caller's entitlement, decided by the transport from the
+    /// authenticated caller (the local admin, or a pairing holding `admin`):
+    /// when `false` the implementation returns the redacted subset and names
+    /// what it withheld in [`InfoReply::redacted`].
+    fn info_get(&self, _query: InfoQuery, _full: bool) -> BoxFuture<'_, ControlResult<InfoReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("info.get is not enabled")) })
+    }
+
+    /// Read the fresh placement dry-run and last recorded trace for one worktree.
+    fn placement_inspect(
+        &self,
+        _query: PlacementInspectQuery,
+    ) -> BoxFuture<'_, ControlResult<PlacementInspectReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "placement.inspect is not enabled",
+            ))
+        })
+    }
+
     /// Cached CI run history, filled from the provider only on a cache miss.
     fn ci_runs<'a>(
         &'a self,
@@ -1765,6 +1739,21 @@ pub trait ControlApi: Send + Sync + 'static {
         _tail_lines: Option<usize>,
     ) -> BoxFuture<'a, ControlResult<CiLogsReply>> {
         Box::pin(async { Err(ControlError::Unimplemented("CI logs are not available")) })
+    }
+
+    /// Re-run a cached CI run using the configured provider (`ci.rerun`).
+    fn ci_rerun(&self, _req: CiRerunReq) -> BoxFuture<'_, ControlResult<CiRerunReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("CI rerun is not available")) })
+    }
+
+    /// Cancel an in-flight CI run using the configured provider (`ci.cancel`).
+    fn ci_cancel(&self, _req: CiCancelReq) -> BoxFuture<'_, ControlResult<CiCancelReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("CI cancel is not available")) })
+    }
+
+    /// Trigger a workflow with validated provider inputs (`ci.trigger`).
+    fn ci_trigger(&self, _req: CiTriggerReq) -> BoxFuture<'_, ControlResult<CiTriggerReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("CI trigger is not available")) })
     }
 
     /// Push a notification into the tray (the `notify.push` verb). Returns
@@ -2193,6 +2182,134 @@ pub trait ControlApi: Send + Sync + 'static {
         })
     }
 
+    // --- rows behind the TUI's own actions (native-client lane K) -----------
+    // Every one defaults to `Unimplemented`: only the daemon, which owns the
+    // registry, git and the DB, serves them.
+
+    /// Push, pull or fetch a worktree's current branch (`git.sync`).
+    fn git_sync(&self, _req: GitSyncReq) -> BoxFuture<'_, ControlResult<GitSyncReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("git sync is not available")) })
+    }
+
+    /// A worktree's diff, as a file list or one file's hunks (`git.diff`).
+    fn git_diff(&self, _query: GitDiffQuery) -> BoxFuture<'_, ControlResult<GitDiffReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("git diff is not available")) })
+    }
+
+    /// Unstage selected paths or the whole index (`git.unstage`).
+    fn git_unstage(&self, _req: GitUnstageReq) -> BoxFuture<'_, ControlResult<GitUnstageReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("git unstage is not available")) })
+    }
+
+    /// Discard reviewed paths only when their hashes still match (`git.discard`).
+    fn git_discard(&self, _req: GitDiscardReq) -> BoxFuture<'_, ControlResult<GitDiscardReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("git discard is not available")) })
+    }
+
+    /// Stage or unstage selected diff lines (`git.stage_lines`).
+    fn git_stage_lines(
+        &self,
+        _req: GitStageLinesReq,
+    ) -> BoxFuture<'_, ControlResult<GitStageLinesReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "git line staging is not available",
+            ))
+        })
+    }
+
+    /// The bindings in effect for a worktree and their choices
+    /// (`bindings.list`).
+    fn bindings_list(&self, _query: BindingsQuery) -> BoxFuture<'_, ControlResult<BindingsReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("bindings are not available")) })
+    }
+
+    /// Pin or clear an account, bundle or identity binding (`bindings.set`).
+    fn bindings_set(&self, _req: BindingSetReq) -> BoxFuture<'_, ControlResult<BindingsReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("bindings are not available")) })
+    }
+
+    /// The registered workspaces, in display order (`workspaces.list`).
+    fn workspaces_list(&self) -> BoxFuture<'_, ControlResult<Vec<WorkspaceInfo>>> {
+        Box::pin(async { Err(ControlError::Unimplemented("workspaces are not available")) })
+    }
+
+    /// Register a repository as a workspace (`workspaces.add`).
+    fn workspace_add(&self, _req: WorkspaceAddReq) -> BoxFuture<'_, ControlResult<WorkspaceInfo>> {
+        Box::pin(async { Err(ControlError::Unimplemented("workspaces are not available")) })
+    }
+
+    /// Forget a workspace, keeping its files (`workspaces.remove`).
+    fn workspace_remove(
+        &self,
+        _req: WorkspaceRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<WorkspaceRemoveReply>> {
+        Box::pin(async { Err(ControlError::Unimplemented("workspaces are not available")) })
+    }
+
+    /// Close or delete a worktree (`worktrees.remove`).
+    fn worktree_remove(
+        &self,
+        _req: WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<WorktreeRemoveReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "worktree removal is not available",
+            ))
+        })
+    }
+
+    /// Rename a worktree's branch and directory (`worktrees.rename`).
+    fn worktree_rename(
+        &self,
+        _req: WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<WorktreeInfo>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "worktree rename is not available",
+            ))
+        })
+    }
+
+    /// Place a sidebar row in the manual order (`sidebar.reorder`).
+    fn sidebar_reorder(&self, _req: SidebarReorderReq) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "sidebar reordering is not available",
+            ))
+        })
+    }
+
+    /// Adjust a provider workspace's warm-spare target (`pool.target_adjust`).
+    fn pool_target_adjust(
+        &self,
+        _req: PoolTargetReq,
+    ) -> BoxFuture<'_, ControlResult<PoolTargetReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "the warm pool is not available",
+            ))
+        })
+    }
+
+    /// Mark one notification read (`notify.mark_read`).
+    fn notify_mark_read(&self, _req: NotifyMarkReadReq) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "notification state is not available",
+            ))
+        })
+    }
+
+    /// Clear the inbox (`notify.mark_all_read`).
+    fn notify_mark_all_read(&self, _req: NotifyMarkAllReadReq) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "notification state is not available",
+            ))
+        })
+    }
+
     /// Discovered coding-agent sessions from each harness's local store (the
     /// `agent.sessions` verb), optionally narrowed to one worktree / harness. A
     /// bounded read-on-demand filesystem scan — never spawns a harness, spends
@@ -2249,6 +2366,50 @@ pub trait ControlApi: Send + Sync + 'static {
     /// instead of parking silently. Default no-op: transport-only impls and
     /// test fakes need no feed wiring.
     fn publish_pairing(&self, _pairing_id: &str, _label: &str, _scope: &str, _state: PairingState) {
+    }
+
+    /// The daemon's in-memory table of single-use browser WebSocket tickets
+    /// (`auth.ws_ticket`). `None` (the default) means this implementation
+    /// cannot mint or honour tickets: transport-only impls answer the mint
+    /// with `Unimplemented` and refuse every presented ticket. The daemon
+    /// returns one table shared by all of its listeners.
+    fn ws_tickets(&self) -> Option<&ws_ticket::WsTicketStore> {
+        None
+    }
+
+    /// Open a view subscription (`views.subscribe`). The service runs work for
+    /// a topic only while some subscription holds it. Defaulted so
+    /// transport-only impls and test fakes need no wiring.
+    fn subscribe_views(&self) -> BoxFuture<'_, ControlResult<ViewSubscription>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "the view stream is not available",
+            ))
+        })
+    }
+
+    /// One topic's current body (`views.get`). Answers from the published
+    /// snapshot when the topic is being streamed, and builds it once otherwise.
+    fn view_get<'a>(
+        &'a self,
+        _topic: &'a thegn_core::view::TopicId,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::view::ViewReply>> {
+        Box::pin(async {
+            Err(ControlError::Unimplemented(
+                "the view stream is not available",
+            ))
+        })
+    }
+
+    /// Whether the registered view topic carries user-level personal data.
+    /// Transport adapters use the registry answer when applying pairing grants.
+    fn view_topic_user_level(&self, _topic: &thegn_core::view::TopicId) -> bool {
+        false
+    }
+
+    /// `Hello.features` entries this service advertises on its streams.
+    fn features(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// The broadcast event feed (activity, lease, pairing, session-list

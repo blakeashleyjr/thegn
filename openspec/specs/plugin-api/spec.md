@@ -29,10 +29,12 @@ with one `write_all` call and become unusable after any output error. Encoding
 errors caused by invalid JSON data SHALL be distinguishable from its size
 budget. A late response SHALL leave its request pending until `expire` reports
 the request ID. Stopped sessions SHALL receive a distinct denial from a
-different-session denial. The SDK's private-state names SHALL reject its
-filesystem helper's temporary-file prefix and Windows-invalid filename
-characters and device names. Browser opener reaping SHALL log wait failures,
-and failure to start the reaper SHALL be returned without launching an opener.
+different-session denial. SDK session activation SHALL reject missing, empty,
+oversized, or control-bearing session identities. The SDK's private-state names
+SHALL reject its filesystem helper's temporary-file prefixes (`.secret.tmp-`
+and `.thegn-tmp-`) and Windows-invalid filename characters and device names.
+Browser opener reaping SHALL log wait failures, and failure to start the reaper
+SHALL be returned without launching an opener.
 
 #### Scenario: A partial frame write cannot corrupt the next frame
 
@@ -99,6 +101,8 @@ required surface capability or control scope, permitted mode, and owner for
 reserved work. Loader negotiation, `plugin check`, schema/docs assertions, and
 runtime dispatch MUST agree with it. Decoding an enum variant MUST NOT by itself
 mark that surface supported.
+For host verbs, `modes` lists only modes that may enter live dispatch; reserved
+verbs have no permitted modes, even when their wire vocabulary is decodable.
 
 #### Scenario: Reserved PanelSection is declared
 
@@ -163,10 +167,13 @@ matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host has a bounded implementation that
 performs the requested operation. A request MUST NOT produce a success-shaped
 response for work that did not occur.
-The capability a network `IoRequest` requires SHALL be `network:<host>`, where
-`<host>` is the URL authority's host without userinfo or port, lowercased, with
-an IPv6 literal kept whole in brackets (`http://[::1]:8080/` requires
-`network:[::1]`).
+The current host MUST refuse `io` before evaluating its payload or any grants.
+`IoRequest::required_capability` is legacy vocabulary and has no live
+authorization role while the verb is reserved. Enabling I/O requires THE-536's
+bounded target and operation contract, exact egress enforcement through
+resolution and redirects, byte, time, and cancellation budgets, and typed
+terminal outcomes for performed, denied, unsupported, timed-out, or cancelled
+work. Network and command requests are both covered by this requirement.
 
 #### Scenario: An I/O request has no implementation
 
@@ -180,6 +187,9 @@ The `host.value` host verb SHALL be advertised as `reserved` in the host verb
 support matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host seeds the values it answers. A request
 MUST NOT receive a success-shaped `null` for a value the host never provides.
+The current host MUST refuse the verb before evaluating its payload or any
+grants. Activation requires explicit provenance, initialization and refresh
+rules, redaction behavior, and an absence policy for every value.
 
 #### Scenario: A plugin reads a host value
 
@@ -239,6 +249,15 @@ a helper inside containment that applies manifest values before executing the
 plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
 because they configure dynamic loaders.
 
+Every own path (the effective cwd, plugin directory and resolved program)
+SHALL be refused when it overlaps a hidden control or private directory or a
+canonical protected file masked by the sandbox. The only private-directory
+exception is a discovered directory plugin whose canonical directory is an
+immediate child of the canonical `<config>/plugins` directory; only paths
+inside that plugin directory may use the exception. A redirected `plugins`
+root does not qualify, and the exception does not apply to home, control
+directories, protected files or other private directories.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -255,6 +274,19 @@ because they configure dynamic loaders.
 - **AND** a sandboxed manifest with an `LD_*` or `DYLD_*` key is refused by
   specification validation
 
+#### Scenario: A plugin own path cannot re-expose a private directory
+
+- **WHEN** a plugin cwd or program path is inside or contains a hidden private
+  directory
+- **THEN** the plugin launch is refused before the path is bound read-only
+
+#### Scenario: A directory plugin re-exposes only its own config subtree
+
+- **WHEN** a discovered directory plugin's own path is inside its canonical
+  `<config>/plugins/<id>` directory
+- **THEN** the path may be bound read-only
+- **AND** another private directory remains hidden
+
 #### Scenario: A missing backend refuses with the escape hatch
 
 - **WHEN** no plugin sandbox backend is usable
@@ -266,6 +298,20 @@ because they configure dynamic loaders.
 - **WHEN** the user's `[[plugins]]` entry sets `trusted_native = true`
 - **THEN** admission may start the plugin unsandboxed with the user's full OS
   authority
+
+### Requirement: Worktree field values resolve only against live worktree identity
+
+The host SHALL project a `WorktreeField` value onto a sidebar row when its key
+matches that worktree's path or its currently scanned live branch. The host
+MUST NOT use the tab label or other stale row metadata as a branch key. A
+detached HEAD has no branch key and SHALL resolve path-keyed values only.
+
+#### Scenario: Detached worktree label matches another worktree's branch
+
+- **WHEN** a detached worktree's tab label matches a live worktree branch
+- **AND** a plugin stores a field value under that branch name
+- **THEN** the value appears only on the worktree whose live branch matches
+- **AND** the detached row receives no value from its tab label
 
 ### Requirement: Event verbs have observable direction and delivery semantics
 

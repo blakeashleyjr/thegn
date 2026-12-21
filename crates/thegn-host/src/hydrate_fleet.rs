@@ -92,7 +92,11 @@ pub(crate) fn should_poll(last: Option<LastRead>, now_ms: i64, popup_open: bool)
 /// Consider a fleet read: start one unless [`should_poll`] declines or a
 /// read is already in flight.
 pub(crate) fn spawn_poll(params: PollParams) {
-    if !should_poll(params.last, params.now_ms, params.popup_open) {
+    let worker_producer = params.cfg.env.values().any(|envc| {
+        envc.placement == thegn_core::config::PlacementMode::AgentOnly
+            && thegn_svc::worker::provider_for(envc.provider.provider.trim(), true).is_some()
+    });
+    if !worker_producer && !should_poll(params.last, params.now_ms, params.popup_open) {
         return;
     }
     if IN_FLIGHT.swap(true, Ordering::AcqRel) {
@@ -112,6 +116,9 @@ pub(crate) fn spawn_poll(params: PollParams) {
             let _flight = FlightGuard;
             read_or_partial(&cfg)
         };
+        // Worker budget alerts ride the same off-loop cadence as the spend
+        // they report.
+        crate::usage_budget::notify_worker_budgets(&cfg.workers);
         deliver(&tx, &waker, snap, generation.as_ref());
     });
 }
@@ -156,6 +163,7 @@ fn failed_snapshot(reason: &str, now_ms: i64) -> FleetSnapshot {
         ),
         view,
         ai: Default::default(),
+        workers: Default::default(),
     }
 }
 

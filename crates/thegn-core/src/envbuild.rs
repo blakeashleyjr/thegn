@@ -316,7 +316,8 @@ pub(crate) fn build_env_placement(
             // `exec = cli`), else the thegn self-bridge for the kind
             // (`vps-ssh`/`machine0-ssh`/`sprite-exec`) — see
             // `EnvProviderConfig::control_command_template`.
-            let control_prefix = sub(&envc.provider.control_command_template());
+            let control_template = envc.provider.control_command_template_for_env(environment);
+            let control_prefix = sub(&control_template);
             // Interactive (pane) prefix:
             // - WSS-native kinds (sprites) in `exec = auto|api` use the
             //   `sprite-exec` self-bridge — the SAME argv as the control
@@ -365,6 +366,7 @@ mod tests {
         let envc = EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: "hetzner".into(),
                 ..Default::default()
             },
@@ -379,10 +381,12 @@ mod tests {
         };
         // The control prefix is the self-bridge with the RESOLVED id baked in —
         // panes, git reads, and the persisted location all route through it.
-        assert_eq!(pp.control_prefix.len(), 4, "{:?}", pp.control_prefix);
+        assert_eq!(pp.control_prefix.len(), 6, "{:?}", pp.control_prefix);
         assert_eq!(pp.control_prefix[1], "vps-ssh");
-        assert_eq!(pp.control_prefix[2], pp.id);
-        assert_eq!(pp.control_prefix[3], "--");
+        assert_eq!(pp.control_prefix[2], "--provider-env");
+        assert_eq!(pp.control_prefix[3], "dev");
+        assert_eq!(pp.control_prefix[4], pp.id);
+        assert_eq!(pp.control_prefix[5], "--");
         assert_eq!(pp.interactive_prefix, pp.control_prefix);
         // A configured exec_command still wins (no silent override).
         let mut with_cli = envc.clone();
@@ -437,6 +441,7 @@ mod tests {
         EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: kind.into(),
                 ..Default::default()
             },
@@ -448,10 +453,12 @@ mod tests {
     fn fly_provider_routes_both_prefixes_over_vps_ssh() {
         let pp = provider_placement(&provider_env("fly"));
         for prefix in [&pp.control_prefix, &pp.interactive_prefix] {
-            assert_eq!(prefix.len(), 4, "{prefix:?}");
+            assert_eq!(prefix.len(), 6, "{prefix:?}");
             assert_eq!(prefix[1], "vps-ssh");
-            assert_eq!(prefix[2], pp.id);
-            assert_eq!(prefix[3], "--");
+            assert_eq!(prefix[2], "--provider-env");
+            assert_eq!(prefix[3], "dev");
+            assert_eq!(prefix[4], pp.id);
+            assert_eq!(prefix[5], "--");
         }
         assert!(Placement::Provider(pp).transport_refusal().is_none());
     }
@@ -522,7 +529,8 @@ mod tests {
         let env = EnvConfig {
             placement: PlacementMode::AgentOnly,
             provider: EnvProviderConfig {
-                provider: "claude-managed".into(),
+                api_version: None,
+                provider: "codex-cloud".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -563,14 +571,7 @@ exec_command = ["sh", "-lc", "echo unsafe"]
         let sb = crate::config::SandboxConfig::default();
         let wt = Path::new("/worktrees/build-host-1/repo/dev");
         let loc = GitLoc::Local(wt.to_path_buf());
-        let placement = build_env_placement(
-            "cloud-dev",
-            &env,
-            &sb,
-            &loc,
-            wt,
-            Path::new("/repo"),
-        );
+        let placement = build_env_placement("cloud-dev", &env, &sb, &loc, wt, Path::new("/repo"));
         assert!(matches!(&placement, Placement::AgentOnly { .. }));
         assert!(placement.transport_refusal().is_some());
         assert!(placement.interactive_argv(&["sh".into()]).is_empty());
@@ -677,9 +678,7 @@ exec_command = ["sh", "-lc", "echo unsafe"]
         assert!(a.ends_with(&util::short_hash("/w/x/main", 12)), "{a}");
         let legacy = legacy_effective_provider_id("{repo}", Path::new("/w/x/main"), Some(repo));
         assert!(
-            legacy
-                .as_str()
-                .ends_with(&util::short_hash("/w/x/main", 6)),
+            legacy.as_str().ends_with(&util::short_hash("/w/x/main", 6)),
             "{legacy}"
         );
         // A per-worktree template keeps the worktree-path hash when clamped.

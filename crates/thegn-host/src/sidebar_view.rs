@@ -24,6 +24,8 @@ use crate::compositor::Rect;
 /// Exception: `detail_when` defaults to `Focused` here so unit-built unfocused models keep one-row worktrees; production uses `from_ui` (config default `always`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarDisplay {
+    pub emphasize: thegn_core::config::SidebarEmphasis,
+    pub inactive_workspaces: thegn_core::config::InactiveWorkspaces,
     pub show_status_icon: bool,
     pub show_diff_stat: bool,
     pub show_ahead_behind: bool,
@@ -73,6 +75,8 @@ pub struct SidebarDisplay {
 impl Default for SidebarDisplay {
     fn default() -> Self {
         Self {
+            emphasize: thegn_core::config::SidebarEmphasis::default(),
+            inactive_workspaces: thegn_core::config::InactiveWorkspaces::default(),
             show_status_icon: true,
             show_diff_stat: true,
             show_ahead_behind: true,
@@ -118,6 +122,8 @@ impl SidebarDisplay {
     /// Snapshot the row-display options from `[ui]` config.
     pub fn from_ui(ui: &thegn_core::config::UiConfig) -> Self {
         Self {
+            emphasize: thegn_core::config::SidebarEmphasis::default(),
+            inactive_workspaces: thegn_core::config::InactiveWorkspaces::default(),
             show_status_icon: ui.sidebar_show_status_icon,
             show_diff_stat: ui.sidebar_show_diff_stat,
             show_ahead_behind: ui.sidebar_show_ahead_behind,
@@ -151,6 +157,14 @@ impl SidebarDisplay {
             batch_group_min: ui.sidebar_batch_group_min,
             finished_pipeline_days: ui.sidebar_finished_pipeline_days,
         }
+    }
+
+    /// Snapshot `[ui]` row details and `[sidebar]` emphasis settings.
+    pub fn from_config(config: &thegn_core::config::Config) -> Self {
+        let mut display = Self::from_ui(&config.ui);
+        display.emphasize = config.sidebar.emphasize;
+        display.inactive_workspaces = config.sidebar.inactive_workspaces;
+        display
     }
 
     /// The `ahead` marker glyph: the config override, or the caps default (`↑` /
@@ -1958,11 +1972,90 @@ fn detail_tree_lead(depth: u8, is_last: bool, guides: u8) -> (Vec<crate::seg::Se
     (lead, pad + 4)
 }
 
-/// The worktree name's tone and weight (the tone ladder): the active worktree
-/// is Focus; a row that needs you (attention `Blocked`, or activity `Failed`)
-/// is Text + bold; a working, building or finished-unread row, or the cursor
-/// row, is Text; a seen or idle row is Dim.
-fn name_tone(row: &crate::sidebar::SidebarRow, is_cursor: bool) -> (crate::seg::Tok, bool) {
+/// Returns whether this row should be emphasized and the short explanation.
+fn emphasis_reason(
+    row: &crate::sidebar::SidebarRow,
+    mode: thegn_core::config::SidebarEmphasis,
+) -> Option<&'static str> {
+    use crate::sidebar::ActivityState;
+    use thegn_core::attention::{AttentionReason as R, AttentionTier as T};
+    use thegn_core::config::SidebarEmphasis as M;
+    if row.folder_gone || row.active {
+        return None;
+    }
+    let score = row.attention;
+    match mode {
+        M::Off => None,
+        M::Ready => {
+            let reason = score.map(|s| s.reason);
+            if row.activity == ActivityState::Waiting && row.has_agent {
+                Some(if reason == Some(R::AgentNeedsInput) {
+                    "needs input"
+                } else {
+                    "agent ready"
+                })
+            } else {
+                match reason {
+                    Some(R::AgentNeedsInput) if row.activity != ActivityState::Read => {
+                        Some("needs input")
+                    }
+                    Some(R::AgentDone)
+                        if row.has_agent
+                            && !matches!(
+                                row.activity,
+                                ActivityState::Active | ActivityState::Read
+                            ) =>
+                    {
+                        Some("agent ready")
+                    }
+                    _ => None,
+                }
+            }
+        }
+        M::Attention => {
+            if row.activity == ActivityState::Failed {
+                Some("bring-up failed")
+            } else {
+                score.and_then(|s| match s.tier {
+                    T::Blocked => Some(s.reason.label()),
+                    _ => None,
+                })
+            }
+        }
+        M::Activity => match row.activity {
+            ActivityState::Active | ActivityState::Loading => Some("activity"),
+            ActivityState::Waiting if row.has_agent => {
+                if score.is_some_and(|s| s.reason == R::AgentNeedsInput) {
+                    Some("needs input")
+                } else {
+                    Some("agent ready")
+                }
+            }
+            ActivityState::Waiting => None,
+            ActivityState::Failed => Some("bring-up failed"),
+            ActivityState::Read => None,
+            _ => score.and_then(|s| match s.tier {
+                T::Blocked | T::Failure | T::Waiting
+                    if !matches!(
+                        s.reason,
+                        R::GateError | R::AgentBlocked | R::QueueNeedsHuman
+                    ) =>
+                {
+                    Some(s.reason.label())
+                }
+                _ => None,
+            }),
+        },
+    }
+}
+
+/// The worktree name's tone and weight (the tone ladder): active remains Focus;
+/// emphasis follows the configured signal; a seen or idle row is Dim.
+fn name_tone(
+    row: &crate::sidebar::SidebarRow,
+    is_cursor: bool,
+    mode: thegn_core::config::SidebarEmphasis,
+) -> (crate::seg::Tok, bool) {
     use crate::seg::Tok;
     use crate::sidebar::ActivityState;
     if row.folder_gone {
@@ -1971,7 +2064,7 @@ fn name_tone(row: &crate::sidebar::SidebarRow, is_cursor: bool) -> (crate::seg::
     if row.active {
         return (Tok::Slot(S::Focus), false);
     }
-    if row_is_blocked(row) || matches!(row.activity, ActivityState::Failed) {
+    if emphasis_reason(row, mode).is_some() {
         return (Tok::Slot(S::Text), true);
     }
     match row.activity {
@@ -2257,8 +2350,25 @@ fn compose_row_lines(
                 // generic emphasis diamond (`◆`, ASCII `*`).
                 l.push(seg(Tok::Slot(S::Accent), format!("{} ", gl.diamond_filled)));
             }
+            let mut summary_width = 0;
+            if row.kind == RowKind::Workspace && row.child_count > 0 {
+                if let Some(stats) = row.group_stats
+                    && stats.marker != ActivityState::None
+                {
+                    l.push(seg(
+                        activity_dot_tok(stats.marker, stats.marker_blocked),
+                        activity_dot_glyph(stats.marker),
+                    ));
+                    l.push(sp(1));
+                    summary_width += 2;
+                }
+                let count = format!("+{}", row.child_count);
+                summary_width += count.len() + 1;
+                l.push(seg(Tok::Slot(S::Ghost), format!("{count} ")));
+            }
             l.push(seg(Tok::Slot(S::Accent), display_cell(&row.label)).bold());
-            let (right, mq_width) = workspace_right_cluster(row, pool, content_cols);
+            let (right, mq_width) =
+                workspace_right_cluster(row, pool, content_cols.saturating_sub(summary_width));
             *mq_geometry = mq_width.map(|width| (width, crate::seg::seg_width(&right)));
             // Zone chip: only when label + chip + right cluster all fit.
             let chip = zone_chip(row);
@@ -2372,11 +2482,13 @@ fn compose_row_lines(
                 Tok::Slot(S::Text)
             };
             let label = seg(tone, display_cell(&row.label));
-            l.push(if stats.blocked > 0 {
-                label.bold()
-            } else {
-                label
-            });
+            let emphasize_group = match disp.emphasize {
+                thegn_core::config::SidebarEmphasis::Ready
+                | thegn_core::config::SidebarEmphasis::Activity
+                | thegn_core::config::SidebarEmphasis::Off => false,
+                thegn_core::config::SidebarEmphasis::Attention => stats.blocked > 0,
+            };
+            l.push(if emphasize_group { label.bold() } else { label });
             l.push(seg(Tok::Slot(S::Faint), format!(" ({})", row.child_count)));
 
             // The label and count win: the right cluster gets only what the
@@ -2450,7 +2562,7 @@ fn compose_row_lines(
             if let Some(tag) = stage_tag(row) {
                 left.push(seg(Tok::Slot(S::Faint), tag));
             }
-            let (name_fg, name_bold) = name_tone(row, is_cursor);
+            let (name_fg, name_bold) = name_tone(row, is_cursor, disp.emphasize);
             // Flat cross-workspace layout tags each row with its repo, dim, so
             // a cross-repo list still shows which workspace a worktree is in.
             if let Some(prefix) = &row.repo_prefix {
@@ -2469,6 +2581,10 @@ fn compose_row_lines(
                 display_cell(shown_name(&label, row.batch_prefix.as_deref())),
             );
             left.push(if name_bold { name.bold() } else { name });
+            if is_cursor && let Some(reason) = emphasis_reason(row, disp.emphasize) {
+                left.push(sp(2));
+                left.push(seg(Tok::Slot(S::Faint), format!("· {reason}")));
+            }
             if row.folder_gone {
                 left.push(sp(1));
                 left.push(seg(Tok::Slot(S::Ghost), "folder gone"));
@@ -2734,16 +2850,29 @@ fn compose_rail_line(row: &crate::sidebar::SidebarRow) -> crate::seg::Line {
                 seg(fg, initial(&display_cell(&row.label))),
             ])
         }
-        // A workspace keeps its identity at rail width: a bold initial in the
-        // letter column (no dot cell — headers have no activity).
-        RowKind::Workspace => Line::Segs(vec![
-            sp(3),
-            seg(
-                crate::sidebar_mq::rail_tone(row.mq_rollup),
-                initial(&display_cell(&row.label)),
-            )
-            .bold(),
-        ]),
+        // Workspace summaries use the same dot column as worktree activity so
+        // urgency survives when the full header is compacted to the rail.
+        RowKind::Workspace => {
+            let marker = row
+                .group_stats
+                .map(|stats| (stats.marker, stats.marker_blocked));
+            let dot = match marker {
+                Some((state, blocked)) if state != ActivityState::None => {
+                    seg(activity_dot_tok(state, blocked), activity_dot_glyph(state))
+                }
+                _ => seg(Tok::Slot(S::Ghost2), gl.middot),
+            };
+            Line::Segs(vec![
+                sp(1),
+                dot,
+                sp(1),
+                seg(
+                    crate::sidebar_mq::rail_tone(row.mq_rollup),
+                    initial(&display_cell(&row.label)),
+                )
+                .bold(),
+            ])
+        }
         // Hints carry no identity worth a rail row; render an empty line.
         RowKind::EmptyHint => Line::Blank,
         // A batch row: its rollup marker (a ghost middot when quiet) and a
@@ -3641,6 +3770,82 @@ mod tests {
         assert_eq!(hits[0].mq_span, Some(painted));
         assert!(painted.0 < painted.1);
         assert!(painted.1 <= rect.x + rect.cols);
+    }
+
+    #[test]
+    fn narrow_folded_workspace_header_keeps_summary_and_mq_token() {
+        use crate::seg::{Line, Tok, cut, seg_width};
+        use crate::sidebar::fold::GroupStats;
+        use thegn_core::merge_queue_view::{MqRollup, MqTier};
+
+        let mut row = crate::sidebar::SidebarRow::base(
+            RowKind::Workspace,
+            0,
+            "a-very-long-workspace-name",
+            "workspace",
+        );
+        row.child_count = 7;
+        row.group_stats = Some(GroupStats {
+            lanes: 7,
+            marker: crate::sidebar::ActivityState::Waiting,
+            marker_blocked: true,
+            ..GroupStats::default()
+        });
+        row.mq_rollup = Some(MqRollup {
+            tier: MqTier::Blocked,
+            count: 1,
+        });
+        let width = 24;
+        let lines = compose_row_lines(
+            &row,
+            None,
+            None,
+            false,
+            false,
+            true,
+            None,
+            None,
+            width,
+            &mut None,
+            &SidebarDisplay::default(),
+            0,
+        );
+        let Line::Split { l, r } = &lines[0] else {
+            panic!("the MQ token retains its right-aligned hit geometry")
+        };
+        let right = cut(r, width);
+        let left_width = width.saturating_sub(seg_width(&right) + usize::from(!right.is_empty()));
+        let left = cut(l, left_width);
+        let left_text = left
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        let right_text = right
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert!(
+            left_text.contains("+7"),
+            "hidden count survives clipping: {left_text:?}"
+        );
+        assert!(
+            left.iter()
+                // A blocked marker takes the waiting slot (`activity_dot_tok`);
+                // red is reserved for Failed.
+                .any(|segment| segment.fg == Tok::Slot(S::ActivityWaiting)),
+            "blocked urgency marker survives clipping"
+        );
+        assert!(right_text.contains(crate::caps::active_glyphs().flag));
+        assert!(!left_text.contains("a-very-long-workspace-name"));
+
+        let Line::Segs(rail) = compose_rail_line(&row) else {
+            panic!("workspace rail row stays in its four-cell dot and initial layout")
+        };
+        assert_eq!(
+            rail[1].text,
+            activity_dot_glyph(crate::sidebar::ActivityState::Waiting)
+        );
+        assert_eq!(rail[3].text, "a");
     }
 
     #[test]
@@ -5442,6 +5647,7 @@ mod tests {
         use crate::seg::Tok;
         use crate::sidebar::{ActivityState, SidebarRow};
         use thegn_core::attention::AttentionTier;
+        use thegn_core::config::SidebarEmphasis as E;
         let row = |activity: ActivityState| SidebarRow {
             folder_gone: false,
             activity,
@@ -5450,18 +5656,27 @@ mod tests {
         // Active worktree: Focus, whatever else holds.
         let mut active = row(ActivityState::Failed);
         active.active = true;
-        assert_eq!(name_tone(&active, false), (Tok::Slot(S::Focus), false));
+        assert_eq!(
+            name_tone(&active, false, E::Attention),
+            (Tok::Slot(S::Focus), false)
+        );
         active.folder_gone = true;
-        assert_eq!(name_tone(&active, true), (Tok::Slot(S::Ghost), false));
+        assert_eq!(
+            name_tone(&active, true, E::Attention),
+            (Tok::Slot(S::Ghost), false)
+        );
         // Needs you: blocked attention or a failed bring-up.
         let mut blocked = row(ActivityState::Waiting);
         blocked.attention = Some(thegn_core::attention::AttentionScore {
             tier: AttentionTier::Blocked,
             ..Default::default()
         });
-        assert_eq!(name_tone(&blocked, false), (Tok::Slot(S::Text), true));
         assert_eq!(
-            name_tone(&row(ActivityState::Failed), false),
+            name_tone(&blocked, false, E::Attention),
+            (Tok::Slot(S::Text), true)
+        );
+        assert_eq!(
+            name_tone(&row(ActivityState::Failed), false, E::Attention),
             (Tok::Slot(S::Text), true)
         );
         // Working, building, finished-unread, or the cursor row.
@@ -5471,22 +5686,227 @@ mod tests {
             ActivityState::Waiting,
         ] {
             assert_eq!(
-                name_tone(&row(state), false),
+                name_tone(&row(state), false, E::Attention),
                 (Tok::Slot(S::Text), false),
                 "{state:?}"
             );
         }
         assert_eq!(
-            name_tone(&row(ActivityState::None), true),
+            name_tone(&row(ActivityState::None), true, E::Attention),
             (Tok::Slot(S::Text), false)
         );
         // Seen or idle.
         for state in [ActivityState::Read, ActivityState::None] {
             assert_eq!(
-                name_tone(&row(state), false),
+                name_tone(&row(state), false, E::Attention),
                 (Tok::Slot(S::Dim), false),
                 "{state:?}"
             );
+        }
+    }
+
+    #[test]
+    fn emphasis_modes_explain_each_signal() {
+        use crate::sidebar::{ActivityState as A, SidebarRow};
+        use thegn_core::attention::{AttentionReason as R, AttentionScore, AttentionTier as T};
+        use thegn_core::config::SidebarEmphasis as M;
+        let row = |activity| SidebarRow {
+            folder_gone: false,
+            has_agent: true,
+            activity,
+            ..SidebarRow::base(RowKind::Worktree, 1, "wt", "ws")
+        };
+        let signals = [
+            (
+                {
+                    let mut r = row(A::Waiting);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentWaiting,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [Some("agent ready"), None, Some("agent ready")],
+            ),
+            (
+                {
+                    let mut r = row(A::None);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentDone,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [Some("agent ready"), None, Some("agent done")],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentDone,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, None, None],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Blocked,
+                        reason: R::AgentNeedsInput,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, Some("agent needs input"), None],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Blocked,
+                        reason: R::QueueNeedsHuman,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, Some("merge queue needs you"), None],
+            ),
+            (
+                {
+                    let mut r = row(A::Read);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Blocked,
+                        reason: R::GateError,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, Some("merge gate could not run"), None],
+            ),
+            (
+                {
+                    let mut r = row(A::Waiting);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Blocked,
+                        reason: R::GateError,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [
+                    Some("agent ready"),
+                    Some("merge gate could not run"),
+                    Some("agent ready"),
+                ],
+            ),
+            (
+                {
+                    let mut r = row(A::Active);
+                    r.attention = Some(AttentionScore {
+                        tier: T::Waiting,
+                        reason: R::AgentDone,
+                        ..Default::default()
+                    });
+                    r
+                },
+                [None, None, Some("activity")],
+            ),
+            (
+                {
+                    let mut r = row(A::Waiting);
+                    r.has_agent = false;
+                    r
+                },
+                [None, None, None],
+            ),
+            (
+                row(A::Failed),
+                [None, Some("bring-up failed"), Some("bring-up failed")],
+            ),
+            (row(A::Active), [None, None, Some("activity")]),
+            (row(A::None), [None, None, None]),
+        ];
+        for (r, expected) in signals {
+            let decisions = [
+                emphasis_reason(&r, M::Ready),
+                emphasis_reason(&r, M::Attention),
+                emphasis_reason(&r, M::Activity),
+                emphasis_reason(&r, M::Off),
+            ];
+            assert_eq!(decisions[0], expected[0]);
+            assert_eq!(decisions[1], expected[1]);
+            assert_eq!(decisions[2], expected[2]);
+            assert_eq!(decisions[3], None);
+            for (mode, reason) in [
+                (M::Ready, expected[0]),
+                (M::Attention, expected[1]),
+                (M::Activity, expected[2]),
+                (M::Off, None),
+            ] {
+                assert_eq!(name_tone(&r, false, mode).1, reason.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn build_sidebar_keeps_emphasis_reason_with_and_without_detail() {
+        use crate::sidebar::{ActivityState, SidebarRow};
+        use thegn_core::attention::{AttentionReason, AttentionScore, AttentionTier};
+
+        for with_detail in [false, true] {
+            // Unread: the default `ready` emphasis drops a request the user
+            // has already read, so the reason only shows for a waiting agent.
+            let row = SidebarRow {
+                folder_gone: false,
+                activity: ActivityState::Waiting,
+                has_agent: true,
+                branch: with_detail.then(|| "topic".to_string()),
+                branch_meta: with_detail.then_some(thegn_svc::git::BranchMeta {
+                    dirty_files: Some(1),
+                    ..Default::default()
+                }),
+                attention: Some(AttentionScore {
+                    tier: AttentionTier::Blocked,
+                    reason: AttentionReason::AgentNeedsInput,
+                    ..Default::default()
+                }),
+                ..SidebarRow::base(RowKind::Worktree, 1, "topic", "ws")
+            };
+            let model = FrameModel {
+                sidebar_rows: vec![row],
+                sidebar_selected: 0,
+                sidebar_focused: true,
+                sidebar_display: SidebarDisplay {
+                    focus_detail: thegn_core::config::FocusDetail::All,
+                    detail_when: thegn_core::config::DetailWhen::Focused,
+                    detail_branch: with_detail,
+                    ..SidebarDisplay::default()
+                },
+                ..FrameModel::default()
+            };
+            let frame = build_sidebar(
+                &model,
+                Rect {
+                    x: 0,
+                    y: 0,
+                    cols: 60,
+                    rows: 12,
+                },
+                0,
+            );
+            let placement = frame
+                .rows
+                .iter()
+                .find(|row| row.visible_index == 0)
+                .unwrap();
+            assert_eq!(placement.height, if with_detail { 2 } else { 1 });
+            assert!(line_text(&placement.lines).contains("needs input"));
         }
     }
 

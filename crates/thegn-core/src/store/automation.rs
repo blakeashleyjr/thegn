@@ -52,6 +52,8 @@ pub struct AutomationRunRow {
     /// Effective autonomy recorded at admission (schema v112); NULL on rows
     /// written before v112 and on skips.
     pub autonomy: Option<String>,
+    /// Typed headless capability refusal, recovered from the audit detail.
+    pub headless_capability_code: Option<crate::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,11 +138,7 @@ pub trait AutomationStore {
     /// Newest-first Lead runs only: a Lead-authored rule (`lead:` prefix) or
     /// a `lead.wake` action, so the Lead bar is not crowded out by other
     /// rules' runs. Capped internally like [`Self::automation_runs`].
-    fn lead_automation_runs(
-        &self,
-        limit: usize,
-        now_secs: i64,
-    ) -> Result<Vec<AutomationRunRow>>;
+    fn lead_automation_runs(&self, limit: usize, now_secs: i64) -> Result<Vec<AutomationRunRow>>;
 
     /// Keep at most `retain_per_rule` newest rows for each stable rule id.
     fn prune_automation_runs(&self, retain_per_rule: usize) -> Result<usize>;

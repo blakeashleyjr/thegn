@@ -239,19 +239,15 @@ pub fn overlay_declares_lsp(body: &str, format: &str) -> bool {
 /// outright (the untrusted overlay does not even parse `lsp`), and this helper
 /// lets `doctor` tell the user why.
 ///
-/// Reads the filesystem (first existing file wins, mirroring
-/// `config::load_repo_overlay`) — a diagnostic/off-loop helper, never called on
-/// the event loop.
+/// Reads the filesystem through shared repo-overlay discovery, so ambiguity,
+/// symlink refusal, and source-size bounds match normal overlay loading. This
+/// diagnostic/off-loop helper is never called on the event loop.
 pub fn repo_overlay_lsp_notice(repo_root: &std::path::Path) -> Option<String> {
-    for ext in ["toml", "yaml", "yml", "json"] {
-        let path = repo_root.join(format!(".thegn.{ext}"));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        return overlay_declares_lsp(&text, ext)
-            .then(|| overlay_notice_text(&format!(".thegn.{ext}")));
-    }
-    None
+    let discovery = crate::config_repo::discover_repo_overlay(repo_root);
+    let candidate = discovery.selected()?;
+    let extension = candidate.path.extension()?.to_str()?;
+    overlay_declares_lsp(&candidate.body, extension)
+        .then(|| overlay_notice_text(&candidate.path.display().to_string()))
 }
 
 #[cfg(test)]
@@ -364,11 +360,7 @@ mod tests {
     fn runtime_rejected_duplicate_does_not_mask_extension_collision() {
         let mut rejected = cfg("foo", "a", &["y"]);
         rejected.command = "x".repeat(MAX_IDENTITY_BYTES + 1);
-        let errs = validate_servers(&[
-            cfg("foo", "a", &["x"]),
-            rejected,
-            cfg("bar", "b", &["x"]),
-        ]);
+        let errs = validate_servers(&[cfg("foo", "a", &["x"]), rejected, cfg("bar", "b", &["x"])]);
         assert!(errs.iter().any(|e| e.contains(".x")), "{errs:?}");
     }
 
@@ -382,7 +374,10 @@ mod tests {
         servers.push(cfg("bar", "server", &["x"]));
 
         let errs = validate_servers(&servers);
-        assert!(!errs.iter().any(|e| e.contains("extension `.x`")), "{errs:?}");
+        assert!(
+            !errs.iter().any(|e| e.contains("extension `.x`")),
+            "{errs:?}"
+        );
     }
 
     #[test]

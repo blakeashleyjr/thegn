@@ -14,12 +14,10 @@ TOML fragments. The trusted files are TOML; `--config` changes the main file's
 path but not its parser. A repo-root `.thegn.toml`, `.thegn.yaml`,
 `.thegn.yml`, or `.thegn.json` is a separate untrusted overlay for
 `[sandbox]` (trust-clamped), `[keybinds]`, `[notifications]`, `[issues]`, the
-`env` selector, and metrics detection/refusal data. TOML wins, then YAML, YML,
-and JSON; discovery selects the first readable regular file and warns about
-lower-priority readable candidates. Repo overlays are limited to 4 MiB; an
-oversized candidate is reported unreadable and skipped during tolerant config
-loading. Queue-agent admission refuses to proceed when that rejection hides a
-higher-priority overlay, because it may contain sandbox policy.
+`env` selector, and metrics detection/refusal data. TOML, YAML, YML, and JSON
+are accepted individually. If multiple candidates exist, thegn refuses to load
+any of them and names the conflicting paths. Repo overlays are limited to
+4 MiB; an oversized candidate is reported unreadable and is not loaded.
 
 Stable includes placement, SSH/mosh remote worktrees, Sprites, Vercel Sandbox,
 plugin app tabs, issue trackers, and opt-in voice. Admission preserves
@@ -132,6 +130,12 @@ thegn cannot tell whether a running instance re-reads a key, it says restart.
 
 ## Highlights
 
+- `[sidebar] inactive_workspaces = "main"` shows only each inactive
+  workspace's `home` row. The default, `"all"`, keeps the full tree visible.
+  `THEGN_SIDEBAR_INACTIVE_WORKSPACES` overrides the setting.
+  This applies to the grouped workspace tree; flat layout has no workspace
+  headers to fold.
+
 Keyring operations have a bounded wait. If an operation times out after
 starting, the broker reports an unknown outcome; presence checks do not cache
 that result as absent. Mutations sharing one configured secrets directory are
@@ -144,7 +148,8 @@ values do not yet share this lock.
   anything; the [[keybindings]] page always shows the _effective_ result.
 - **Keymap modes**: Normal (default), VimNormal (with a `Space` leader
   layer, plus a vim-insert passthrough mode), and Emacs. Switch live with
-  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`; `keymap_preset =
+  `Ctrl-Alt-n` / `Ctrl-Alt-v` / `Ctrl-Alt-e`. The native GUI announces the
+  active mode, and Escape cancels a pending mode sequence; `keymap_preset =
 "vscode"|"jetbrains"` overlays familiar IDE chords.
 - `[[actions]]` — custom shell or composite actions, surfaced in the
   [[command-palette]] and bindable.
@@ -257,18 +262,20 @@ that queue observes a real merge.
 ### Selected job runner
 
 `[jobs] runner = "<env name>"` selects where `thegn job run` executes a typed
-build or test recipe. It must name an `[env.<name>]` whose provider is
-`sprites` or `vercel`; `thegn config validate` refuses any other name. It is
-empty by default, and `thegn job run --runner <env>` overrides it for one run.
-The choice is explicit: there is no placement fallback to another runner.
+build, test or lint recipe. It must name an `[env.<name>]` whose provider is
+`sprites` or `vercel`, or whose placement is `ssh`; `thegn config validate`
+refuses any other name. An SSH placement must resolve to a usable SSH target
+through its `host` binding or inline SSH settings. It is empty by default, and
+`thegn job run --runner <env>` overrides it for one run. The choice is
+explicit: there is no placement fallback to another runner.
 
 An SSH environment can declare build-host capacity floors in its trusted
 `[env.<name>.builder]` table. `min_free_ram_mib` and `min_free_disk_mib` are
 minimum free RAM and disk in MiB; `max_load` is the maximum one-minute load
 average. Each value defaults to zero, which disables that floor. When enabled,
 an unavailable measurement or a sample below a minimum (or at or above the load
-maximum) refuses admission. The SSH runner does not consume this policy until
-its integration lands.
+maximum) refuses admission after the job reaches the SSH builder's queue.
+The SSH runner uses the builder's shared queue with `max_heavy = 1`.
 
 `[jobs] admission_timeout_secs` (default 30, `0` = no wait) bounds how long a
 routed job waits for an unavailable runner to admit it; after that it fails
@@ -289,11 +296,13 @@ intercepts nothing). It is per project only, has no global spelling, and does
 nothing without a runner; `thegn job route` shows it as `automatic`. See
 `thegn help cli` (automatic route) for what is covered.
 
-The runner uses that env's own provider settings and token reference. A
-Sprites env needs `id` set to the one Sprite bound to the project (not a
-`{worktree}` template). A Vercel env needs `team_id` and `project_id`, and
-honors `template`, `region` and `size`. The token is resolved on this machine
-and never enters the recipe's environment. See [[cli]] for `thegn job run`.
+Sprites and Vercel runners use that env's provider settings and token
+reference. A Sprites env needs `id` set to the one Sprite bound to the project
+(not a `{worktree}` template). A Vercel env needs `team_id` and `project_id`,
+and honors `template`, `region` and `size`. Their token is resolved on this
+machine and never enters the recipe's environment. An SSH runner uses the
+env's resolved SSH host binding and keeps its SSH configuration on the host.
+See [[cli]] for `thegn job run`.
 
 ## Database migration ownership
 
@@ -340,6 +349,40 @@ These keys are accepted only from trusted user/profile config (or the
 `THEGN_DATABASE_MIGRATION_AUTHORITY` and
 `THEGN_DATABASE_MIGRATION_EXECUTABLE` launcher overrides), never from a repo
 overlay, so code in a worktree cannot grant itself authority.
+
+## Iroh relays: `[serve.iroh]`
+
+`[serve.iroh]` chooses which relay the Iroh listener for `thegn serve` may
+use. A relay helps two endpoints connect when they cannot reach each other
+directly.
+
+```toml
+[serve.iroh]
+relay = "custom"
+relay_urls = ["https://relay.example.com"]
+```
+
+- `relay = "off"` (default): no relay. Any `relay_urls` are ignored, and
+  `thegn config validate` warns that they are.
+- `relay = "custom"`: use your own self-hosted `iroh-relay` servers, listed in
+  `relay_urls`. At least one URL is required.
+- `relay = "n0"`: opt in to n0's public relays. `relay_urls` must be empty;
+  listing URLs here is an error, because it is unclear whether you meant n0's
+  relays or your own.
+
+Each `relay_urls` entry must be an `https://` URL with a host and an optional
+port, such as `https://relay.example.com:8443`. It may not have a path beyond
+`/`, a query, a fragment or a username and password. `thegn config validate`
+reports each bad entry by its index, for example `serve.iroh.relay_urls[1]`.
+
+n0's relays are third-party servers run by n0, not by you. They see connection
+metadata: which endpoints connect, their IP addresses, and the timing and
+volume of traffic. They do not see content, which stays end-to-end encrypted.
+Use `custom` with your own relay if that metadata must stay on your servers.
+
+These keys are validated today, but `thegn serve` does not use them yet. Like
+the rest of `[serve]`, they are accepted only from your user config, never
+from a repo overlay, and a change needs a restart.
 
 ## Quit confirmation: `[ui] confirm_quit`
 
@@ -779,6 +822,11 @@ warning; thegn does not use the agent's default account instead. A split
 preset adds its tab only after at least one pane starts; failed panes appear on
 the status line, in a toast and in the notification inbox, as above.
 
+Adopted coding-agent accounts with an empty or whitespace-only `dir` are hidden
+from the account picker and refused if selected through an identity or bundle.
+Other directory values are preserved exactly, including leading and trailing
+spaces.
+
 Configured bundle dotfiles are prepared before a pane starts. If their staging,
 publication, or materialization-signature write fails, the configured launch is
 refused so no pane can use a HOME whose prepared state was not recorded.
@@ -786,8 +834,11 @@ Managed bundle HOME paths use a versioned identity derived from the exact bundle
 name, owning zone, effective inherited bundle generation, and referenced
 identity policy, beneath a reserved
 namespace that cannot overlap legacy slug homes. If an existing legacy slug
-tree occupies the candidate identity, the launch is refused and the tree is
-preserved until its owner is resolved. Bundle names and inheritance references
+tree occupies the candidate identity of a bundle that applies to the worktree,
+the launch is refused and the tree is preserved until its owner is resolved. A
+zone-owned bundle the worktree may not compose is skipped and recorded as
+denied before its managed HOME is checked, so a foreign bundle's legacy tree
+never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 
@@ -842,8 +893,12 @@ values are illustrative and are not promised to equal code defaults.
 
 The home-manager module (`programs.thegn.*`) renders only options you set; unset
 options fall through to the binary's defaults. Its option names and value types
-are checked against the schema in CI, so it cannot offer a value the binary
-rejects. It also exposes `confirmDelete` and the scalar theme options
+are covered by the schema drift gate, which checks exposed keys, explicit
+omissions, enum destinations and numeric ranges. The Nix evaluation fixture
+validates its generated minimal and maximal configs with the supported
+`thegn config validate` command. The CLI applies its normal layer validation
+policy and does not provide an all-unknown-keys `--strict` flag. The module also
+exposes `confirmDelete` and the scalar theme options
 `themePreset`, `themeFocusBorder`, `themePanePadding`, `themeUndercurl`,
 `themeColor`, `themeGlyphs`, `themeAgentGlyphs`, `themeMascot` and
 `themeMascotMotion`. It also exposes 24 scalar UI options, including
@@ -884,16 +939,24 @@ measures; empty means the filesystem holding the worktrees directory). The
 thresholds accept values from 0 through 255. `statsRefreshSecs` sets the
 polling interval in seconds (fractions allowed, 0 through 2678400), and
 `statsRefreshRates` the rates the refresh keybind cycles through (see below).
-The `stats.alerts` and `stats.net_icons` settings remain omitted.
+`stats.alerts` is exposed through `statsAlerts`; `stats.net_icons` remains
+omitted.
 
 The `[notifications]` booleans are `notificationsDesktop`,
 `notificationsSurfaceSelfLogErrors`, `notificationsGithubMentions`,
 `notificationsAgentAttentionInbox` and `notificationsMergeQueueHoldDesktop`.
 `notificationsSoundMode` (`command` also needs `notifications.sound.command`
-in TOML) and `notificationsSoundAlwaysKinds` are exposed too, along with
+in a private TOML file) and `notificationsSoundAlwaysKinds` are exposed too, along with
 `notificationsSoundMinPriority` and `notificationsDndAllowPriority` (`info`,
 `notice` or `alert`) and the `notificationsSoundPerKind` map (notification
 kind name to a sound reference; invalid entries are refused at load).
+`notificationsRules` exposes ordered rules, except their `sound` field because
+legacy values may contain shell commands. Rule routes accept `inbox`,
+`desktop`, `toast` and `sound`; an empty list disables delivery.
+`notificationsModes` maps user-defined names to optional labels, and
+`notificationsActiveMode` selects the active mode. The sound command,
+per-priority shell commands, push sinks and rule sound overrides remain
+available in a private `config.toml` with `programs.thegn.manageConfig = false`.
 `[activity]` takes `activityEnabled`, `activityRedRequiresAgent` and
 `activityAgentPrograms` (a list of extra agent CLI program names).
 
@@ -951,6 +1014,12 @@ The `[disk]` scalar keys are exposed as `diskShowSizes`, `diskWarnThresholdGb`,
 `diskReclaimOnLowDisk` and `diskSccache`. The `sccache_dir` and
 `shared_target_dir` paths are not exposed.
 
+`[sandbox].compiler_cache` controls whether compiler-cache state enters a
+sandbox. `off` strips sccache and kache wrappers, cache settings, and remote
+cache credentials, including the `KACHE_HOST_CONFIG` host-config selector.
+`auto` currently admits sccache only; kache remains disabled until its private
+store, runtime socket and contained transport fallback are supported.
+
 The `[daemon]` and `[network]` scalar keys are exposed as `daemonEnabled`,
 `daemonIdleExitSecs`, `daemonLeaseGraceSecs`, `daemonStreamGapWindowSecs`,
 `networkMode`, `networkOfflineAfterFailures` and `networkRecoveryProbeSecs`.
@@ -1001,8 +1070,32 @@ provide request defaults (`default_budget_usd = 0` means no global budget
 override). `idle_archive_after_secs` (default one day; `0` disables) is how
 long a finished worker bound to no registered worktree, and holding no
 uncollected result, stays idle before the worker reaper archives it
-(`thegn env reap --workers` previews or applies the same pass). Worker settings
-do not add provider support or enable a provider by themselves.
+(`thegn env reap --workers` previews or applies the same pass). A metered worker must end up with a budget (per spawn, per env or
+`default_budget_usd`); there is no unlimited default. Today's metered spend
+(UTC) is summed from provider cost reports, and a metered spawn is refused once
+it reaches `metered_daily_usd`. Active workers hold slot leases against the
+global `max_active` and an agent-only env's own `[env.<name>.provider]
+max_active` (0 = global cap only); a refusal names the workers holding the
+slots, and a slot is released when its worker finishes, fails or is
+cancelled. A worker that reaches its budget pauses (`paused_budget`):
+providers with a server-side cap stop it themselves, others are interrupted by
+thegn. Raising a worker's budget adds to the cap and resumes it; agents may only
+raise it over MCP with `agents_may_raise_budget = true`.
+Worker spend today shows on the top bar's `fleet` meter as `wk $x` (`wk ≥ $x`
+while a cost report is stale). Worker settings do not add
+provider support or enable a provider by themselves.
+
+The agent-only providers `codex-cloud` and `openai-agents` run worker requests
+without a shell transport and are available on the dev channel only. Codex
+Cloud accepts `codex_env_id`, `codex_home`, `codex_bin`, `remote`,
+`push_prefix`, `attempts` (1–4), `model`, `effort`, `poll_secs`,
+`timeout_secs`, `max_active` and `push_ok`; it uses the signed-in Codex account
+and refuses `api_key_env`. OpenAI Agents accepts `api_key_env` as a SecretRef,
+`api_base`, `container_size`, `network`, `allowed_domains`, `vault_ids` and
+`budget_usd`; it is metered and requires a positive budget. `network = "enabled"`
+requires the explicit `allow_unrestricted_egress = true` opt-in. Domain entries
+must be exact hostnames without wildcards. `allowed_domains` may be omitted;
+when specified, it must contain 1–100 entries.
 
 The complete key-by-key documentation is the generated
 [[config-reference]] — schema/example coverage and generated-key coverage keep

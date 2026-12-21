@@ -633,6 +633,8 @@ impl std::fmt::Display for WaitSelectError {
     }
 }
 
+impl std::error::Error for WaitSelectError {}
+
 /// What a roster row's status plus its recorded exit actually say about it.
 ///
 /// `status` alone cannot answer "is there a worker here?", and that gap is the

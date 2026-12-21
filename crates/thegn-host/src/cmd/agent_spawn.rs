@@ -64,7 +64,11 @@ pub(crate) struct SshAgentExecutableMissing {
 
 impl std::fmt::Display for SshAgentExecutableMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "agent run: {} not found on SSH environment {}; install it on the remote host and retry", self.program, self.env)
+        write!(
+            f,
+            "agent run: {} not found on SSH environment {}; install it on the remote host and retry",
+            self.program, self.env
+        )
     }
 }
 
@@ -239,6 +243,16 @@ async fn credential_refusal(
         .map_err(|e| anyhow::anyhow!("agent run credential check task failed: {e}"))?
 }
 
+/// The absolute `--wait` deadline when the clock can represent it.
+/// Overflowing timeouts use elapsed-duration checks at progress wakeups.
+fn wait_deadline(now: tokio::time::Instant, timeout: Duration) -> Option<tokio::time::Instant> {
+    now.checked_add(timeout)
+}
+
+fn wait_timed_out(elapsed: Duration, timeout: Duration) -> bool {
+    elapsed >= timeout
+}
+
 /// How a `--wait` ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WaitStatus {
@@ -272,6 +286,76 @@ pub(crate) fn process_exit_code(status: WaitStatus) -> i32 {
         WaitStatus::Exited(_) => crate::cmd::EXIT_ERROR,
         WaitStatus::Timeout => crate::cmd::EXIT_RETRYABLE,
     }
+}
+
+/// The refusal line when the SSH pane refused to start (THE-3121). The remote
+/// launch script prints a line starting with [`PANE_REFUSED_PREFIX`] and exits
+/// [`PANE_REFUSED_EXIT`], but the transport can lose that exit code and report
+/// 0, so the output tail decides. Only an exit counts (a timed-out session is
+/// still running), and the refusal must be the last line of output apart from
+/// ssh's own `Connection to … closed.` notices, so an agent that merely prints
+/// the text mid-run is not mistaken for a refused pane.
+///
+/// [`PANE_REFUSED_PREFIX`]: thegn_core::placement::PANE_REFUSED_PREFIX
+/// [`PANE_REFUSED_EXIT`]: thegn_core::placement::PANE_REFUSED_EXIT
+fn pane_refusal(status: WaitStatus, launch_output: &str, ssh_launch: bool) -> Option<String> {
+    if !ssh_launch || !matches!(status, WaitStatus::Exited(_)) {
+        return None;
+    }
+    let is_ssh_close_notice = |line: &str| {
+        (line.starts_with("Connection to ") || line.starts_with("Shared connection to "))
+            && line.ends_with(" closed.")
+    };
+    let lines: Vec<String> = launch_output
+        .lines()
+        .map(|line| line.trim().to_string())
+        .collect();
+    let refusal_index = lines
+        .iter()
+        .position(|line| line.starts_with(thegn_core::placement::PANE_REFUSED_PREFIX))?;
+    // The launch warning is emitted before the remote command starts. Any
+    // subsequent non-close output means the agent ran and owns that text.
+    if lines[refusal_index + 1..]
+        .iter()
+        .any(|line| !line.is_empty() && !is_ssh_close_notice(line))
+    {
+        return None;
+    }
+    Some(lines[refusal_index].clone())
+}
+
+/// Pull the chronological history prefix out of a warm ANSI repaint snapshot.
+/// The cursor-positioned screen rows are presentation data, not logical lines.
+fn snapshot_history(bytes: &[u8]) -> Option<&[u8]> {
+    let repaint = b"\x1b[2J\x1b[H";
+    let end = bytes
+        .windows(repaint.len())
+        .position(|window| window == repaint)?;
+    Some(&bytes[..end])
+}
+
+/// Refusal evidence comes from retained launch history when available. The
+/// displayed tail still uses the full repaint, but classification sees rows
+/// before the snapshot's clear-and-home sequence in their original order.
+fn refusal_evidence(raw: &[u8]) -> String {
+    snapshot_history(raw).map_or_else(|| strip_ansi(raw), strip_ansi)
+}
+
+/// The `--wait` outcome to report, and the refusal line when the pane refused
+/// (`pane_refusal`).
+pub(crate) fn pane_refused_outcome(
+    status: WaitStatus,
+    launch_output: &str,
+    ssh_launch: bool,
+) -> (WaitStatus, Option<String>) {
+    let Some(refusal) = pane_refusal(status, launch_output, ssh_launch) else {
+        return (status, None);
+    };
+    let status = match status {
+        WaitStatus::Exited(Some(code)) if code != 0 => status,
+        _ => WaitStatus::Exited(Some(thegn_core::placement::PANE_REFUSED_EXIT)),
+    };
+    (status, Some(refusal))
 }
 
 /// A byte ring holding at most `cap` of the most recent bytes.
@@ -424,6 +508,62 @@ pub(crate) fn output_tail(raw: &[u8]) -> String {
     tail_lines(&strip_ansi(raw), TAIL_LINES)
 }
 
+const CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC: &str =
+    "bwrap: Unexpected capabilities but not setuid, old file caps config?";
+const CODEX_BWRAP_WARNING: &str = concat!(
+    "a Codex command failed to start because bubblewrap could not initialize its sandbox; ",
+    "task output may be incomplete even if the harness exited 0",
+);
+
+/// Report the recorded Codex bubblewrap bootstrap failure only when it came
+/// from a failed command event, not from agent prose or successful output.
+pub(crate) fn sandbox_launch_warning(harness: &str, tail: &str) -> Option<&'static str> {
+    if harness != "codex" {
+        return None;
+    }
+    tail.lines().find_map(|line| {
+        let event: serde_json::Value = serde_json::from_str(line).ok()?;
+        if event["type"] != "item.completed" {
+            return None;
+        }
+        let item = &event["item"];
+        if item["type"] != "command_execution"
+            || !item["exit_code"].as_i64().is_some_and(|code| code != 0)
+            || !item["aggregated_output"]
+                .as_str()
+                .is_some_and(|output| output.contains(CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC))
+        {
+            return None;
+        }
+        Some(CODEX_BWRAP_WARNING)
+    })
+}
+
+fn sandbox_warning_line(warning: &str) -> String {
+    format!("[agent run: warning: {warning}]")
+}
+
+fn add_sandbox_warning(result: &mut serde_json::Value, warning: Option<&str>) {
+    if let (Some(warning), Some(object)) = (warning, result.as_object_mut()) {
+        object.insert("sandbox_warning".to_string(), serde_json::json!(warning));
+    }
+}
+
+fn project_wait_result_warning(
+    status: WaitStatus,
+    harness: &str,
+    raw: &[u8],
+    result: &mut serde_json::Value,
+) -> (Option<String>, i32) {
+    let warning = if matches!(status, WaitStatus::Exited(_)) {
+        sandbox_launch_warning(harness, &output_tail(raw))
+    } else {
+        None
+    };
+    add_sandbox_warning(result, warning);
+    (warning.map(sandbox_warning_line), process_exit_code(status))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CliCheck {
     Present,
@@ -508,12 +648,17 @@ fn ssh_cli_preflight_error(
 fn effective_agent_program(cfg: &Config, agent: &str, backend: Option<&str>) -> Option<String> {
     let command = if let Some(backend_name) = backend {
         let role = cfg.agents.iter().find(|role| role.name == agent)?;
-        let backend = role.backends.iter().find(|item| item.name == backend_name)?;
+        let backend = role
+            .backends
+            .iter()
+            .find(|item| item.name == backend_name)?;
         thegn_core::harness::harness(&backend.harness)?
             .interactive_command()
             .to_string()
     } else {
-        thegn_core::agent_task::effective_agent(cfg, agent, None).ok()?.command
+        thegn_core::agent_task::effective_agent(cfg, agent, None)
+            .ok()?
+            .command
     };
     let program = crate::pane::agent_program_name(&command, agent);
     safe_bare_word(&program).then_some(program)
@@ -756,7 +901,7 @@ fn pin_env_blocking(cfg: &Config, wt: &str, explicit: Option<&str>) -> Result<Op
     pin_env_for_run(cfg, &db, wt, &repo_root, explicit)
 }
 
-/// Pin `wt`'s env for `agent run` per [`env_choice`]. Returns the env pinned
+/// Pin `wt`'s env for `agent run` per `env_choice`. Returns the env pinned
 /// by this run (`None` when the existing resolution is kept). Notes go to
 /// stderr; stdout belongs to `--json`. Never calls `cmd::env::set` (it prints
 /// to stdout and reconciles provider locations): a worktree carrying a
@@ -995,6 +1140,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     if let Some(w) = warn {
         thegn_core::msg::warn(&w);
     }
+    let launch_env = pinned.as_deref().unwrap_or(&selected_env);
+    let ssh_launch = cfg
+        .env
+        .get(launch_env)
+        .is_some_and(|env| env.placement == thegn_core::config::PlacementMode::Ssh);
     let started = Instant::now();
     let open = crate::cmd::session::open_plain(
         cfg,
@@ -1018,14 +1168,22 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Ok(opened) => opened,
         Err(error) => {
             if json {
-                crate::cmd::emit_json(&serde_json::json!({
-                    "error": "agent_open_failed",
-                    "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
-                    "fallback": fallback_json(fallback_notice.as_ref()),
-                }))?;
+                if let Some(refusal) = tracked_run_refusal_json(&error) {
+                    crate::cmd::emit_json(&refusal)?;
+                } else {
+                    crate::cmd::emit_json(&serde_json::json!({
+                        "error": "agent_open_failed",
+                        "message": "The agent session could not be opened; check the agent and worktree configuration, then retry.",
+                        "fallback": fallback_json(fallback_notice.as_ref()),
+                    }))?;
+                }
             }
             return Err(error);
         }
+    };
+    let dispatch_run = match row {
+        Some(row) => Db::open()?.dispatch_run_ref(row)?,
+        None => None,
     };
     let mut provider_sandbox = provider_sandbox_summary(&info);
     if let Some((from, to, reason)) = fallback_notice.as_ref() {
@@ -1052,6 +1210,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             crate::cmd::emit_json(&serde_json::json!({
                 "session": info.id,
                 "row": row,
+                "dispatch_run": dispatch_run.as_ref().map(|run| serde_json::json!({
+                    "row": run.id,
+                    "issue": run.issue_id,
+                    "session": run.session_id,
+                    "run_generation": run.run_gen,
+                })),
                 "env": pinned,
                 "provision": provision.as_str(),
                 "backend": backend,
@@ -1079,7 +1243,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         Duration::from_secs(timeout_secs),
         std::io::IsTerminal::is_terminal(&std::io::stderr()),
     )
-    .await {
+    .await
+    {
         Ok(observed) => observed,
         Err(error) => return emit_wait_failure(json, &error),
     };
@@ -1156,7 +1321,7 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     cfg,
                     &client,
                     crate::cmd::session::PlainOpen {
-                        agent: Some(agent),
+                        agent: Some(agent.clone()),
                         backend: Some(next_backend.clone()),
                         stage: None,
                         worktree: Some(worktree),
@@ -1183,7 +1348,8 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
                     Duration::from_secs(timeout_secs),
                     std::io::IsTerminal::is_terminal(&std::io::stderr()),
                 )
-                .await {
+                .await
+                {
                     Ok(observed) => observed,
                     Err(error) => return emit_wait_failure(json, &error),
                 };
@@ -1193,6 +1359,11 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let (status, raw) = observed;
     let duration_ms = thegn_core::time_policy::saturating_i64(started.elapsed().as_millis());
     let tail = output_tail(&raw);
+    let harness = run_harness(cfg, &agent, backend.as_deref());
+    // A refused pane never ran the agent: report it as a failed run even when
+    // the transport lost the refusal's exit code (THE-3121).
+    let launch_output = refusal_evidence(&raw);
+    let (status, pane_refused) = pane_refused_outcome(status, &launch_output, ssh_launch);
     let hint = exit_hint(status.exit_code());
     if let (Some(row), Some(backend)) = (row, backend.as_deref()) {
         // Dispatch status and lane history already surface progress notes; use
@@ -1259,32 +1430,41 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     } else {
         None
     };
+    let mut obj = serde_json::json!({
+        "session": info.id,
+        "row": row,
+        "dispatch_run": dispatch_run.as_ref().map(|run| serde_json::json!({
+            "row": run.id,
+            "issue": run.issue_id,
+            "session": run.session_id,
+            "run_generation": run.run_gen,
+        })),
+        "env": pinned,
+        "provision": provision.as_str(),
+        "status": status.label(),
+        "exit_code": status.exit_code(),
+        "output_tail": tail,
+        "duration_ms": duration_ms,
+        "backend": backend,
+        "fallback": fallback_json(fallback_notice.as_ref()),
+        "provider_sandbox": provider_sandbox,
+    });
+    if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
+        map.insert("exit_hint".to_string(), serde_json::json!(hint));
+    }
+    add_pane_refusal_json(&mut obj, pane_refused.as_deref());
+    if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
+        map.insert("pull".to_string(), p.json());
+    }
+    if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
+        map.insert("stopped".to_string(), s.json());
+    }
+    if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
+        map.insert("row_close".to_string(), c.json());
+    }
+    let (human_warning, process_code) =
+        project_wait_result_warning(status, &harness, &raw, &mut obj);
     if json {
-        let mut obj = serde_json::json!({
-            "session": info.id,
-            "row": row,
-            "env": pinned,
-            "provision": provision.as_str(),
-            "status": status.label(),
-            "exit_code": status.exit_code(),
-            "output_tail": tail,
-            "duration_ms": duration_ms,
-            "backend": backend,
-            "fallback": fallback_json(fallback_notice.as_ref()),
-            "provider_sandbox": provider_sandbox,
-        });
-        if let (Some(hint), Some(map)) = (hint, obj.as_object_mut()) {
-            map.insert("exit_hint".to_string(), serde_json::json!(hint));
-        }
-        if let (Some(p), Some(map)) = (&pull_outcome, obj.as_object_mut()) {
-            map.insert("pull".to_string(), p.json());
-        }
-        if let (Some(s), Some(map)) = (&stop_outcome, obj.as_object_mut()) {
-            map.insert("stopped".to_string(), s.json());
-        }
-        if let (Some(c), Some(map)) = (&row_close, obj.as_object_mut()) {
-            map.insert("row_close".to_string(), c.json());
-        }
         crate::cmd::emit_json(&obj)?;
     } else {
         if !tail.is_empty() {
@@ -1303,6 +1483,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
         }
         if let Some(hint) = hint {
             outln!("[agent run: hint: {hint}]");
+        }
+        if let Some(warning) = human_warning {
+            outln!("{warning}");
+        }
+        if pane_refused.is_some() {
+            outln!("[agent run: the pane refused to start, so the agent did not run]");
         }
         if let Some(backend) = backend.as_deref() {
             outln!("[agent run: backend {backend}]");
@@ -1323,7 +1509,25 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             outln!("{}", s.line());
         }
     }
-    Ok(process_exit_code(status))
+    Ok(process_code)
+}
+
+fn add_pane_refusal_json(obj: &mut serde_json::Value, refusal: Option<&str>) {
+    if let (Some(refusal), Some(map)) = (refusal, obj.as_object_mut()) {
+        map.insert("error".to_string(), serde_json::json!("pane_refused"));
+        map.insert("message".to_string(), serde_json::json!(refusal));
+    }
+}
+
+fn tracked_run_refusal_json(error: &anyhow::Error) -> Option<serde_json::Value> {
+    let duplicate = error.downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>()?;
+    Some(serde_json::json!({
+        "status": "refused",
+        "refused": {
+            "reason": "active_dispatch",
+            "message": duplicate.to_string(),
+        },
+    }))
 }
 
 /// What `--pull` did after the agent exited.
@@ -1352,7 +1556,7 @@ impl PullOutcome {
     }
 }
 
-/// Fold a pull result (`Ok(None)` = not provider-bound) into a [`PullOutcome`].
+/// Fold a pull result (`Ok(None)` = not provider-bound) into a `PullOutcome`.
 pub(crate) fn pull_result(res: Result<Option<String>>) -> PullOutcome {
     match res {
         Ok(Some(summary)) => PullOutcome {
@@ -1455,7 +1659,7 @@ pub(crate) enum TrackedClose {
 
 /// The terminal status a tracked run's observed exit closes its row with:
 /// `done` only when the agent exited 0, `failed` for any other exit — the
-/// same line [`process_exit_code`] draws for the process itself.
+/// same line `process_exit_code` draws for the process itself.
 pub(crate) fn tracked_exit_status(code: Option<i32>) -> AgentDispatchStatus {
     if code == Some(0) {
         AgentDispatchStatus::Done
@@ -1690,7 +1894,7 @@ async fn stop_after_run(
     Some(stop_result(name, res))
 }
 
-/// Fold a stop result into a [`StopOutcome`].
+/// Fold a stop result into a `StopOutcome`.
 pub(crate) fn stop_result(name: String, res: Result<()>) -> StopOutcome {
     match res {
         Ok(()) => StopOutcome {
@@ -1748,6 +1952,7 @@ impl ResultStatus {
 }
 
 /// Pure: the session id a `--row` names, from the dispatch table.
+#[cfg(test)]
 pub(crate) fn resolve_row_session(db: &Db, row: i64) -> Result<String> {
     let dispatch = db
         .get_dispatch(row)?
@@ -1854,7 +2059,7 @@ pub(crate) fn result(cfg: &Config, args: ResultArgs) -> Result<()> {
     Ok(())
 }
 
-/// One attach, the first output frame within [`RESULT_TAIL_WAIT`], detach.
+/// One attach, the first output frame within `RESULT_TAIL_WAIT`, detach.
 /// Never waits for exit. `Err` carries the `tail_note`.
 async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, String> {
     use thegn_core::control_wire::EventFrame;
@@ -1884,9 +2089,31 @@ async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, 
 
 async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
     let ResultArgs { row, session, json } = args;
-    let session = match (row, session) {
-        (Some(row), _) => resolve_row_session(&Db::open()?, row)?,
-        (None, Some(session)) => session,
+    let db = Db::open()?;
+    let (session, tracked_run) = match (row, session) {
+        (Some(row), _) => {
+            let run = db
+                .dispatch_run_ref(row)?
+                .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
+            if run.session_id.is_empty() {
+                anyhow::bail!("dispatch {row} has no session");
+            }
+            (run.session_id.clone(), Some(run))
+        }
+        (None, Some(session)) => {
+            let matching = db
+                .list_dispatches()?
+                .into_iter()
+                .filter(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
+                .map(|dispatch| dispatch.id)
+                .collect::<Vec<_>>();
+            let run = if matching.len() == 1 {
+                db.dispatch_run_ref(matching[0])?
+            } else {
+                None
+            };
+            (session, run)
+        }
         (None, None) => anyhow::bail!("agent result needs --row or --session"),
     };
     let client = match crate::cmd::session::connect(cfg).await {
@@ -1898,11 +2125,51 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             return Err(crate::cmd::Retryable(e).into());
         }
     };
-    let status = result_status(&client, &session).await?;
+    let (mut status, mut lookup_note) = match result_status(&client, &session).await {
+        Ok(status) => (status, None),
+        Err(error) => (
+            ResultStatus::Unknown,
+            Some(format!("daemon roster lookup failed: {error:#}")),
+        ),
+    };
+    let dispatch_evidence = if let Some(run) = tracked_run.as_ref() {
+        let current_run = db.dispatch_run_ref(run.id)?;
+        let dispatch = db.get_dispatch(run.id)?;
+        if current_run.as_ref() == Some(run)
+            && dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
+        {
+            if let Some(dispatch) = dispatch.as_ref()
+                && dispatch.exited_at_ms.is_some()
+            {
+                status = ResultStatus::Exited(
+                    dispatch.exit_code.and_then(|code| i32::try_from(code).ok()),
+                );
+            }
+            Some(serde_json::json!({
+                "row": run.id,
+                "issue": run.issue_id,
+                "session": run.session_id,
+                "run_generation": run.run_gen,
+                "status": dispatch.as_ref().map(|row| row.status.as_str()),
+                "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
+                "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
             None,
-            Some(format!("session {session} is not known to the daemon")),
+            Some(
+                lookup_note
+                    .take()
+                    .unwrap_or_else(|| format!("session {session} is not known to the daemon")),
+            ),
         )
     } else {
         match first_output(&client, &session).await {
@@ -1911,13 +2178,11 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
         }
     };
     if json {
-        crate::cmd::emit_json(&result_json(
-            row,
-            &session,
-            status,
-            tail.as_deref(),
-            tail_note.as_deref(),
-        ))?;
+        let mut result = result_json(row, &session, status, tail.as_deref(), tail_note.as_deref());
+        if let (Some(evidence), Some(object)) = (dispatch_evidence, result.as_object_mut()) {
+            object.insert("dispatch_evidence".to_string(), evidence);
+        }
+        crate::cmd::emit_json(&result)?;
     } else {
         if let Some(tail) = tail.as_deref().filter(|t| !t.is_empty()) {
             outln!("{tail}");
@@ -1946,7 +2211,7 @@ async fn detach(control: &tokio::sync::mpsc::Sender<AttachControl>) {
 }
 
 /// Observe `session` (an observer attach: never resizes, never types) until
-/// it exits or `timeout` elapses, keeping the last [`TAIL_BYTES`] of output.
+/// it exits or `timeout` elapses, keeping the last `TAIL_BYTES` of output.
 /// On timeout the observer detaches and the session keeps running.
 async fn observe_until_exit(
     client: &ControlClient,
@@ -1956,16 +2221,28 @@ async fn observe_until_exit(
 ) -> Result<(WaitStatus, Vec<u8>)> {
     use thegn_core::control_wire::EventFrame;
     let observed = tokio::time::Instant::now();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = wait_deadline(observed, timeout);
     let mut next_note = observed + PROGRESS_EVERY;
     let mut ring = TailRing::new(TAIL_BYTES);
     let client_id = format!("agent-run-{}", std::process::id());
-    let mut stream = client.attach(session, &client_id, 0, 0, true).await?;
+    let mut stream = match client.attach(session, &client_id, 0, 0, true).await {
+        Ok(stream) => stream,
+        Err(attach_error) => {
+            if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
+                return Ok(observed);
+            }
+            return Err(attach_error);
+        }
+    };
     loop {
-        let wait_until = deadline.min(next_note);
+        let wait_until = deadline.map_or(next_note, |deadline| deadline.min(next_note));
         match tokio::time::timeout_at(wait_until, stream.frames.recv()).await {
             Err(_) => {
-                if next_note <= deadline {
+                if deadline.is_none_or(|deadline| next_note <= deadline) {
+                    if deadline.is_none() && wait_timed_out(observed.elapsed(), timeout) {
+                        detach(&stream.control).await;
+                        return Ok((WaitStatus::Timeout, ring.bytes()));
+                    }
                     if progress {
                         msg::info(&progress_line(session, observed.elapsed(), &ring.bytes()));
                     }
@@ -1991,28 +2268,64 @@ async fn observe_until_exit(
     // The stream ended without an exit frame (the session exited between the
     // open and the attach, or the transport dropped): ask the daemon's
     // listing, which keeps tombstones, how it ended.
-    let sessions = client.sessions().await?;
-    match sessions.iter().find(|s| s.id == session) {
-        Some(s) if s.exited_at_ms.is_some() => Ok((WaitStatus::Exited(s.exit_code), ring.bytes())),
-        _ => anyhow::bail!(
-            "lost the attach stream to session {} before it exited; it may still be running",
-            display_cell(session)
-        ),
+    if let Some(observed) = recover_exited_session(client, session, ring.bytes()).await? {
+        return Ok(observed);
     }
+    anyhow::bail!(
+        "lost the attach stream to session {} before it exited; it may still be running",
+        display_cell(session)
+    )
+}
+
+/// Recover a session that exited before observer attach completed. Tombstones
+/// keep the final screen, so read its snapshot as well as the recorded status.
+async fn recover_exited_session(
+    client: &ControlClient,
+    session: &str,
+    fallback_output: Vec<u8>,
+) -> Result<Option<(WaitStatus, Vec<u8>)>> {
+    let sessions = client.sessions().await?;
+    if !sessions
+        .iter()
+        .any(|candidate| candidate.id == session && candidate.exited_at_ms.is_some())
+    {
+        return Ok(None);
+    }
+    let output = match client.snapshot(session).await {
+        Ok((_, _, _, bytes)) => bytes,
+        Err(error) => {
+            tracing::debug!(%error, session, "could not read exited agent session snapshot");
+            fallback_output
+        }
+    };
+    Ok(exited_session_observation(&sessions, session, output))
+}
+
+fn exited_session_observation(
+    sessions: &[thegn_svc::control::SessionInfo],
+    session: &str,
+    output: Vec<u8>,
+) -> Option<(WaitStatus, Vec<u8>)> {
+    let exited = sessions
+        .iter()
+        .find(|candidate| candidate.id == session && candidate.exited_at_ms.is_some())?;
+    Some((WaitStatus::Exited(exited.exit_code), output))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         CliCheck, DEFAULT_TIMEOUT_SECS, EnvChoice, PIPELINE_ENV, PROGRESS_EVERY, TAIL_BYTES,
-        TAIL_LINES, TailRing, TrackedClose, WaitStatus, agent_program, cli_check_argv,
-        cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
+        TAIL_LINES, TailRing, TrackedClose, WaitStatus, add_pane_refusal_json, agent_program,
+        cli_check_argv, cli_check_outcome, cli_missing_warning, close_result, close_tracked_row,
         credential_refusal, credential_refusal_blocking, effective_agent_program,
-        emit_wait_failure, env_choice, exit_hint, fallback_json, local_fallback_env,
-        model_credentials_required, other_live_sessions, output_tail, pin_env_for_run,
-        process_exit_code, progress_line, provider_sandbox_summary, pull_result, quota_retry_gate, remembered_consent,
-        run_harness, should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
-        tracked_exit_status, wait_failure_json,
+        emit_wait_failure, env_choice, exit_hint, exited_session_observation, fallback_json,
+        local_fallback_env, model_credentials_required, other_live_sessions, output_tail,
+        pane_refused_outcome, pin_env_for_run, process_exit_code, progress_line,
+        project_wait_result_warning, provider_sandbox_summary, pull_result, quota_retry_gate,
+        refusal_evidence, remembered_consent, run_harness, sandbox_launch_warning,
+        should_stop_after_run, ssh_cli_preflight_error, stop_result, strip_ansi, tail_lines,
+        tracked_exit_status, wait_deadline, wait_failure_json,
     };
     use std::time::Duration;
     use thegn_core::config::Config;
@@ -2026,6 +2339,7 @@ mod tests {
     #[test]
     fn agent_run_unset_sprites_credentials_refuse_with_typed_json_error() {
         let provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
@@ -2078,6 +2392,7 @@ mod tests {
     #[test]
     fn agent_run_credentials_refusal_preserves_explicit_and_other_choices() {
         let mut provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
@@ -2092,6 +2407,115 @@ mod tests {
         provider.provider = "sprites".into();
         provider.model_credentials_explicit = false;
         assert!(model_credentials_required("remote", "pi", &provider, None).is_none());
+    }
+
+    #[test]
+    fn duplicate_track_error_maps_to_one_refusal_json_document() {
+        let state = IsolatedState::new();
+        let worktree_path = state.root().join("tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create tracked repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let db = Db::open_memory().expect("test database");
+        crate::cmd::session_track::insert_and_start(
+            &db,
+            "linear:THE-3069",
+            &worktree,
+            "worker",
+            "active-session",
+        )
+        .expect("insert existing active row");
+
+        let error =
+            crate::cmd::session_track::refuse_duplicate_track(&db, "linear:THE-3069", &worktree)
+                .expect_err("duplicate is rejected by admission");
+        let error = error
+            .context("tracked session opened but dispatch tracking failed; session was killed");
+        let refusal = super::tracked_run_refusal_json(&error).expect("typed refusal maps to JSON");
+        let document = super::super::serialize_terminal_json(&refusal).expect("serialize JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&document).expect("one JSON document");
+        assert_eq!(parsed["status"], "refused");
+        assert_eq!(parsed["refused"]["reason"], "active_dispatch");
+        assert_eq!(document.lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_run_command_reports_active_dispatch_refusal_from_open_admission() {
+        use thegn_core::config::DaemonConfig;
+
+        let state = IsolatedState::new();
+        let worktree_path = state.root().join("command-tracked-repo");
+        std::fs::create_dir_all(&worktree_path).expect("create tracked repo");
+        assert!(thegn_core::util::git_ok(&worktree_path, &["init", "-q"]));
+        let worktree = worktree_path.to_string_lossy().into_owned();
+        let socket = state.root().join("agent-run-control.sock");
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+            )
+            .route(
+                "/daemon/scope",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"scope": crate::daemon::scope_key()}))
+                }),
+            );
+        let listener = thegn_svc::ipc::IpcListener::Unix(
+            tokio::net::UnixListener::bind(&socket).expect("bind fake control daemon"),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<thegn_svc::ipc::IpcConnectInfo>(),
+            )
+            .await
+            .expect("serve fake control daemon");
+        });
+        let cfg = Config {
+            daemon: DaemonConfig {
+                socket: socket.to_string_lossy().into_owned(),
+                ..DaemonConfig::default()
+            },
+            ..Config::default()
+        };
+        let db = Db::open().expect("isolated state database");
+        crate::cmd::session_track::insert_and_start(
+            &db,
+            "linear:THE-3069",
+            &worktree,
+            "worker",
+            "already-active-session",
+        )
+        .expect("insert active tracked row");
+
+        let error = super::run_async(
+            &cfg,
+            super::RunArgs {
+                agent: "worker".into(),
+                backend: None,
+                worktree,
+                env: None,
+                brief_file: None,
+                prompt: Some("task".into()),
+                vars: Vec::new(),
+                track: Some("linear:THE-3069".into()),
+                wait: false,
+                pull: false,
+                keep_running: false,
+                timeout_secs: 30,
+                json: true,
+            },
+        )
+        .await
+        .expect_err("agent run refuses an active dispatch");
+        assert!(
+            error
+                .downcast_ref::<crate::cmd::session_track::ActiveDispatchDuplicate>()
+                .is_some()
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -2163,6 +2587,7 @@ mod tests {
     fn agent_run_remembered_forward_lifts_sprites_refusal() {
         use thegn_core::model_credential_consent::Consent;
         let provider = EnvProviderConfig {
+            api_version: None,
             provider: "sprites".into(),
             ..EnvProviderConfig::default()
         };
@@ -2228,7 +2653,8 @@ mod tests {
         let other_wt = state.root().join("other-wt");
         std::fs::create_dir_all(&other_wt).expect("other project directory");
         let other_wt = other_wt.to_string_lossy().into_owned();
-        db.set_worktree_env(&other_wt, "spr").expect("bind other project");
+        db.set_worktree_env(&other_wt, "spr")
+            .expect("bind other project");
         assert!(
             credential_refusal_blocking(&cfg, &other_wt, "claude")
                 .expect("check other project")
@@ -2274,7 +2700,10 @@ mod tests {
             credential_refusal(&cfg, &wt, retry),
         )
         .await;
-        assert!(retry.is_none(), "a refusal must stop before opening the next session");
+        assert!(
+            retry.is_none(),
+            "a refusal must stop before opening the next session"
+        );
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
 
         let failed_retry = quota_retry_gate(
@@ -2287,7 +2716,10 @@ mod tests {
             async { Err(anyhow::anyhow!("effective environment unavailable")) },
         )
         .await;
-        assert!(failed_retry.is_none(), "a check error skips retry instead of escaping");
+        assert!(
+            failed_retry.is_none(),
+            "a check error skips retry instead of escaping"
+        );
         assert_eq!(initial_status, WaitStatus::Exited(Some(17)));
     }
 
@@ -2484,6 +2916,95 @@ mod tests {
     }
 
     #[test]
+    fn failed_codex_bwrap_command_warns_in_human_and_json_without_changing_exit() {
+        const DIAGNOSTIC: &str =
+            "bwrap: Unexpected capabilities but not setuid, old file caps config?";
+        let failed_command = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": DIAGNOSTIC,
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string()
+        .into_bytes();
+        let observation = (WaitStatus::Exited(Some(0)), failed_command);
+        let mut json = serde_json::json!({
+            "status": observation.0.label(),
+            "exit_code": observation.0.exit_code(),
+        });
+        let (human, process_code) =
+            project_wait_result_warning(observation.0, "codex", &observation.1, &mut json);
+        let warning = json["sandbox_warning"]
+            .as_str()
+            .expect("failed Codex command with the recorded diagnostic warns");
+        assert!(warning.contains("bubblewrap"));
+        assert!(warning.contains("even if the harness exited 0"));
+        let human = human.expect("human wait result includes the warning");
+        assert!(human.contains("warning:"));
+        assert!(human.contains(warning));
+        assert_eq!(
+            json["exit_code"],
+            serde_json::json!(observation.0.exit_code())
+        );
+        assert_eq!(process_code, process_exit_code(observation.0));
+        assert_eq!(process_code, 0);
+
+        let successful_command = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": DIAGNOSTIC,
+                "exit_code": 0,
+                "status": "completed",
+            },
+        })
+        .to_string();
+        let generic_bwrap = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": "bwrap failed",
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string();
+        let quoted_prose = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "agent_message",
+                "text": format!("The error was: {DIAGNOSTIC}"),
+            },
+        })
+        .to_string();
+        let unrelated_failure = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution",
+                "aggregated_output": "permission denied",
+                "exit_code": 1,
+                "status": "failed",
+            },
+        })
+        .to_string();
+        for (harness, output) in [
+            ("codex", successful_command.as_str()),
+            ("codex", generic_bwrap.as_str()),
+            ("codex", quoted_prose.as_str()),
+            ("codex", unrelated_failure.as_str()),
+            (
+                "claude",
+                std::str::from_utf8(&observation.1).expect("utf-8 fixture"),
+            ),
+        ] {
+            assert_eq!(sandbox_launch_warning(harness, output), None);
+        }
+    }
+
+    #[test]
     fn tail_ring_is_bounded_and_keeps_the_newest_bytes() {
         let mut ring = TailRing::new(8);
         ring.push(b"abc");
@@ -2520,6 +3041,99 @@ mod tests {
     fn output_tail_strips_then_caps() {
         let raw = b"\x1b[1mstart\x1b[0m\r\n\r\n\x1b]0;t\x07end\r\n";
         assert_eq!(output_tail(raw), "start\nend");
+    }
+
+    #[test]
+    fn agent_run_credentials_refusal_covers_roles_backed_by_claude_or_codex() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "reviewer"
+                command = "claude --model sonnet"
+
+                [[agents]]
+                name = "fixer"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "alt"
+                harness = "codex"
+            "#,
+        )
+        .expect("config parses");
+        let provider = EnvProviderConfig {
+            provider: "sprites".into(),
+            ..EnvProviderConfig::default()
+        };
+        let reviewer = model_credentials_required(
+            "remote",
+            &run_harness(&cfg, "reviewer", None),
+            &provider,
+            None,
+        )
+        .expect("a role whose command is claude is a Claude run");
+        assert!(reviewer.to_string().contains("login_homes.claude"));
+        assert!(
+            model_credentials_required(
+                "remote",
+                &run_harness(&cfg, "fixer", Some("alt")),
+                &provider,
+                None
+            )
+            .is_some(),
+            "the selected backend's harness decides"
+        );
+        assert!(
+            model_credentials_required(
+                "remote",
+                &run_harness(&cfg, "fixer", None),
+                &provider,
+                None
+            )
+            .is_none()
+        );
+        assert_eq!(run_harness(&cfg, "claude", None), "claude");
+    }
+
+    #[test]
+    fn quota_retry_with_no_remaining_backend_is_a_normal_empty_selection() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [[agents]]
+                name = "worker"
+                command = "pi"
+
+                [[agents.backends]]
+                name = "only"
+                harness = "pi"
+            "#,
+        )
+        .expect("config parses");
+        let attempted = ["only".to_string()];
+        let retry =
+            super::super::agent::choose_backend_for_retry_excluding(&cfg, "worker", &attempted)
+                .expect("no candidate is not a selection failure");
+        assert_eq!(retry, None);
+    }
+
+    #[test]
+    fn wait_deadline_is_optional_when_the_clock_cannot_represent_it() {
+        let now = tokio::time::Instant::now();
+        assert_eq!(
+            wait_deadline(now, Duration::from_secs(5)),
+            Some(now + Duration::from_secs(5))
+        );
+        assert_eq!(wait_deadline(now, Duration::from_secs(u64::MAX)), None);
+    }
+
+    #[test]
+    fn overflowed_wait_deadline_uses_elapsed_duration_for_timeout_decision() {
+        let timeout = Duration::from_secs(u64::MAX);
+        assert!(!super::wait_timed_out(
+            timeout - Duration::from_secs(1),
+            timeout
+        ));
+        assert!(super::wait_timed_out(timeout, timeout));
     }
 
     #[test]
@@ -2676,6 +3290,143 @@ mod tests {
         assert_eq!(WaitStatus::Exited(Some(3)).exit_code(), Some(3));
         assert_eq!(WaitStatus::Timeout.exit_code(), None);
         assert_eq!(DEFAULT_TIMEOUT_SECS, 3600);
+    }
+
+    /// THE-3121: a pane that refused to start is a failed run, even when the
+    /// transport reported a clean (or no) exit code. The refusal must be from
+    /// an SSH launch and precede any output owned by the agent.
+    #[test]
+    fn refused_pane_is_a_failed_run() {
+        use super::pane_refused_outcome;
+        use thegn_core::placement::{PANE_REFUSED_EXIT, dtach_missing_warning};
+        let raw = format!(
+            "\x1b[0m{}\r\nConnection to build-host-1 closed.\r\n",
+            dtach_missing_warning()
+        );
+        let tail = output_tail(raw.as_bytes());
+        // The reported bug: the transport said exit 0. A lost code is the same.
+        for observed in [Some(0), None] {
+            let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(observed), &tail, true);
+            assert_eq!(refusal.as_deref(), Some(dtach_missing_warning()));
+            assert_eq!(status.exit_code(), Some(PANE_REFUSED_EXIT));
+            assert_eq!(process_exit_code(status), crate::cmd::EXIT_ERROR);
+            assert_eq!(
+                super::tracked_exit_status(status.exit_code()),
+                AgentDispatchStatus::Failed
+            );
+        }
+        // A code the transport did carry is kept.
+        let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(255)), &tail, true);
+        assert_eq!((status.exit_code(), refusal.is_some()), (Some(255), true));
+        // A timed-out session is still running, so it is not a refusal.
+        assert_eq!(
+            pane_refused_outcome(WaitStatus::Timeout, &tail, true),
+            (WaitStatus::Timeout, None)
+        );
+        // An agent that printed the text mid-run and went on is not a refusal.
+        for tail in [
+            format!("{}\nall done", dtach_missing_warning()),
+            "hello".into(),
+        ] {
+            assert_eq!(
+                pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail, true),
+                (WaitStatus::Exited(Some(0)), None)
+            );
+        }
+        let (local_status, local_refusal) =
+            pane_refused_outcome(WaitStatus::Exited(Some(0)), dtach_missing_warning(), false);
+        assert_eq!(local_status, WaitStatus::Exited(Some(0)));
+        assert_eq!(local_refusal, None);
+        let (refusal_status, refusal) =
+            pane_refused_outcome(WaitStatus::Exited(Some(0)), &tail, true);
+        let mut json = serde_json::json!({
+            "status": refusal_status.label(),
+            "exit_code": refusal_status.exit_code(),
+        });
+        add_pane_refusal_json(&mut json, refusal.as_deref());
+        assert_eq!(process_exit_code(refusal_status), crate::cmd::EXIT_ERROR);
+        assert_eq!(json["exit_code"], PANE_REFUSED_EXIT);
+        assert_eq!(json["error"], "pane_refused");
+        assert_eq!(json["message"], dtach_missing_warning());
+    }
+
+    #[test]
+    fn already_exited_pane_wait_result_is_failed_json() {
+        use thegn_core::placement::{PANE_REFUSED_EXIT, dtach_missing_warning};
+        use thegn_core::term_snapshot::{ScreenSnapshot, SnapCell, encode_ansi};
+
+        let rows = [
+            "SSH login banner",
+            "thegn: refusing to start this ssh pane: no usable",
+            "dtach on this host. Install dtach",
+            "Connection to build-host-1 closed.",
+        ];
+        let mut cells = vec![SnapCell::default(); rows.len() * 80];
+        for (row, text) in rows.iter().enumerate() {
+            for (col, ch) in text.chars().enumerate() {
+                cells[row * 80 + col].text = ch.to_string();
+            }
+        }
+        let snapshot = ScreenSnapshot {
+            rows: rows.len() as u16,
+            cols: 80,
+            cursor: (0, 0),
+            cursor_visible: true,
+            alt_screen: false,
+            app_cursor: false,
+            bracketed_paste: false,
+            modify_other_keys: 0,
+            mouse: 0,
+            sgr_mouse: false,
+            utf8_mouse: false,
+            focus_reporting: false,
+            application_keypad: false,
+            alternate_scroll: false,
+            kitty_keyboard_flags: 0,
+            title: String::new(),
+            history_tail: format!(
+                "SSH login banner\n{}\nConnection to build-host-1 closed.",
+                dtach_missing_warning()
+            ),
+            cells,
+            seq: 1,
+        };
+        let encoded = encode_ansi(&snapshot);
+        let exited_session = thegn_svc::control::SessionInfo {
+            id: "already-exited".into(),
+            exited_at_ms: Some(1),
+            exit_code: Some(0),
+            ..Default::default()
+        };
+        let sessions = vec![exited_session];
+        let (status, raw) = exited_session_observation(&sessions, "already-exited", encoded)
+            .expect("an already-exited session is recovered from its tombstone");
+        let evidence = refusal_evidence(&raw);
+        let (status, refusal) = pane_refused_outcome(status, &evidence, true);
+        let mut json = serde_json::json!({
+            "status": status.label(),
+            "exit_code": status.exit_code(),
+        });
+        add_pane_refusal_json(&mut json, refusal.as_deref());
+        assert_eq!(process_exit_code(status), crate::cmd::EXIT_ERROR);
+        assert_eq!(json["exit_code"], PANE_REFUSED_EXIT);
+        assert_eq!(json["error"], "pane_refused");
+        assert_eq!(json["message"], dtach_missing_warning());
+        assert_eq!(refusal.as_deref(), Some(dtach_missing_warning()));
+    }
+
+    #[test]
+    fn successful_ssh_agent_output_ending_in_refusal_text_stays_successful() {
+        use thegn_core::placement::dtach_missing_warning;
+
+        // The cli spec makes a refusal that is the last line of output a
+        // failed run even at exit 0; an agent that quotes the text inside its
+        // own line has not refused, even when that line ends its output.
+        let warning = dtach_missing_warning();
+        let quoted = format!("Agent completed successfully.\nquoted: {warning}");
+        let (status, refusal) = pane_refused_outcome(WaitStatus::Exited(Some(0)), &quoted, true);
+        assert_eq!(status, WaitStatus::Exited(Some(0)));
+        assert_eq!(refusal, None);
     }
 
     fn parse(args: &[&str]) -> Result<crate::cmd::agent::Action, clap::Error> {
@@ -2965,6 +3716,38 @@ mod tests {
         .expect("roster read");
 
         assert_eq!(status, ResultStatus::Running);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_status_retries_a_transient_roster_gap_to_terminal_exit() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+        use thegn_svc::control::SessionInfo;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "session-a",
+            || {
+                reads += 1;
+                std::future::ready(Ok(if reads == 1 {
+                    Vec::new()
+                } else {
+                    vec![SessionInfo {
+                        id: "session-a".into(),
+                        exited_at_ms: Some(5),
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }]
+                }))
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Exited(Some(0)));
         assert_eq!(reads, 2);
     }
 

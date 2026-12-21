@@ -590,9 +590,8 @@ fn dormant_halt_body(halt: &crate::agent::SandboxHalt) -> String {
 
 pub(crate) fn sandbox_halt_overlay(halt: &crate::agent::SandboxHalt) -> MenuOverlay {
     let halt_class = crate::env_halt::classify_halt(&halt.placement, &halt.reason);
-    let env_repair = (halt_class == crate::env_halt::HaltClass::UndefinedEnv).then(|| {
-        crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason)
-    });
+    let env_repair = (halt_class == crate::env_halt::HaltClass::UndefinedEnv)
+        .then(|| crate::env_halt::remedy_text_for(halt_class, &halt.env_name, &halt.reason));
     if halt.sealed_home {
         let title = format!("⚠ {} unavailable", halt.placement);
         return menu::sandbox_halt_menu(title, sealed_halt_body(halt));
@@ -775,7 +774,8 @@ pub(crate) fn kick_eager(
                             worktree = %wt,
                             "eager provisioning failed"
                         );
-                        let detail = crate::provision_recover::sanitize_detail(&format!("{error:#}"));
+                        let detail =
+                            crate::provision_recover::sanitize_detail(&format!("{error:#}"));
                         let steps = eager_failure_steps(&last_steps, &detail);
                         if !ptx.send((gname.clone(), ti, steps)) {
                             // A rejected bounded update must not leave the
@@ -1684,8 +1684,15 @@ mod tests {
             &["sprite".into(), "exec".into()],
             "/workspace",
         );
-        db.put_worktree("tab", "/repo", "/worktree", "feature", Some(&location), None)
-            .expect("worktree row");
+        db.put_worktree(
+            "tab",
+            "/repo",
+            "/worktree",
+            "feature",
+            Some(&location),
+            None,
+        )
+        .expect("worktree row");
 
         assert!(worktree_is_remote_in(&db, "/worktree"));
     }
@@ -2007,6 +2014,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -2253,6 +2261,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -2396,6 +2405,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -2991,6 +3001,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -3620,7 +3631,7 @@ mod tests {
             let halt = crate::agent::SandboxHalt {
                 env_name: "box".into(),
                 placement: "env box".into(),
-                reason: crate::env_halt::unresolved_env_reason("box", false),
+                reason: crate::env_halt::unresolved_env_reason("box"),
                 ask,
                 dormant: None,
                 sealed_home: false,
@@ -3634,7 +3645,10 @@ mod tests {
                 .iter()
                 .map(|item| item.choice.clone())
                 .collect::<Vec<_>>();
-            assert!(choices.contains(&menu::MenuChoice::SandboxRetry), "{choices:?}");
+            assert!(
+                choices.contains(&menu::MenuChoice::SandboxRetry),
+                "{choices:?}"
+            );
             assert!(choices.contains(&menu::MenuChoice::Dismiss), "{choices:?}");
             assert_eq!(
                 choices.contains(&menu::MenuChoice::SandboxRunOnHost),
@@ -3751,7 +3765,10 @@ mod tests {
         let out = eager_failure_steps(&reported, "boom");
         assert!(out.iter().all(|step| step.state == StepState::Failed));
         assert_eq!(out[0].detail.as_deref(), Some("boom"));
-        assert_eq!(out[2].detail.as_deref(), Some("not run after provisioning failed"));
+        assert_eq!(
+            out[2].detail.as_deref(),
+            Some("not run after provisioning failed")
+        );
         // Mid-plan error: the running step fails, earlier rows are kept.
         let running = vec![ls("clone", StepState::Done), ls("nix", StepState::Active)];
         let out = eager_failure_steps(&running, "boom");
@@ -3820,7 +3837,10 @@ mod tests {
         assert!(queued.iter().all(|step| step.state == StepState::Failed));
         assert_eq!(queued[0].detail.as_deref(), Some("host connect failed"));
         assert_eq!(queued[1].detail.as_deref(), Some("RPC: denied"));
-        assert_eq!(queued[2].detail.as_deref(), Some("not run after provisioning failed"));
+        assert_eq!(
+            queued[2].detail.as_deref(),
+            Some("not run after provisioning failed")
+        );
         assert!(!crate::loading::provision_owns_tab(false, Some(queued)));
     }
 

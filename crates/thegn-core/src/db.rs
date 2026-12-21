@@ -269,7 +269,20 @@ mod db_open_memo;
 /// v134: per-worktree pull-request file viewed state (THE-128).
 /// v135: physical worktree/repository identities for local merge enqueue snapshots (THE-230).
 /// v136: nullable device metadata on pairing rows (THE-3142-S1).
-pub const SCHEMA_VERSION: i64 = 136;
+/// v137: worker budgets, slot leases and daily spend (THE-2879); rebuilds
+/// `cloud_workers` so its state CHECK admits `paused_budget`.
+/// v138: shared sandbox backend recheck epoch (THE-3109).
+/// v139: distinguishes provider snapshot rows from live-pane suspension rows
+/// in `worktree_hibernations`, preserving every pre-existing row as a snapshot
+/// (THE-3074).
+/// v140: CI log rows are keyed by provider run attempt as well as job identity.
+/// v141: immutable client stage-launch intent on the dispatch roster (THE-272).
+/// v142: normalized model-proxy request, attempt, receipt and scope allocation ledger (THE-2257).
+/// v143: tenant-scoped model-proxy idempotency, memberships, holds and adjustments.
+/// v144: value-free credential inventory, leases and audit history (THE-3718).
+/// v145: pairings.allow_topics, the user-level view topics a pairing may read (default none).
+/// v146: control_idempotency, durable exactly-once claims and replay responses for control API mutations.
+pub const SCHEMA_VERSION: i64 = 146;
 
 /// Escape hatch for [`schema_refusal`] — set to `1`/`true` to run a build older
 /// than the on-disk schema anyway (read-only, as before). Deliberately awkward:
@@ -1087,9 +1100,44 @@ pub struct Db {
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
+    /// Counts this handle in [`live_db_handles`] until it is dropped.
+    _live: LiveHandle,
     /// Gate slot held for the connection's lifetime when opened via [`Db::open`]; declared
     /// last so it is returned only after `conn` has closed.
     _slot: Option<crate::db_conn_gate::ConnSlot>,
+}
+
+/// Number of `Db` handles currently alive in this process.
+static LIVE_DB_HANDLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Live `Db` handles in this process: every one holds a SQLite connection and
+/// therefore file descriptors on the state database (a main-file descriptor,
+/// and the WAL and shared-memory files while it is in WAL mode). Long-lived
+/// background loops must not hold one across awaits or other work: the idle
+/// descriptor ceiling (`bench-idle`'s `db_fds`) is only deterministic while
+/// this stays small. One relaxed atomic per open and per drop.
+pub fn live_db_handles() -> usize {
+    LIVE_DB_HANDLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts one live [`Db`]; dropping it uncounts.
+struct LiveHandle(&'static std::sync::atomic::AtomicUsize);
+
+impl LiveHandle {
+    fn new() -> Self {
+        Self::on(&LIVE_DB_HANDLES)
+    }
+
+    fn on(counter: &'static std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for LiveHandle {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 static BACKGROUND_WORKER_HOOK: OnceLock<fn()> = OnceLock::new();
@@ -1171,6 +1219,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
                 };
@@ -1278,6 +1327,7 @@ impl Db {
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
             _slot: None,
             memory_uri: None,
+            _live: LiveHandle::new(),
         }))
     }
 
@@ -1415,6 +1465,26 @@ pub struct MergeQueueRow {
 }
 
 impl MergeQueueRow {
+    /// The typed headless capability reason encoded in a trusted agent hold, if any.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if self.status != "agent_blocked" {
+            return None;
+        }
+        self.error_detail
+            .as_deref()
+            .and_then(crate::agent_task::HeadlessCapabilityCode::from_hold_detail)
+    }
+
+    /// The human-readable portion of a typed headless hold detail, if any.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.error_detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            detail
+                .lines()
+                .find(|line| !line.starts_with("[thegn-headless-hold:v1:"))
+        })
+    }
+
     /// The identity-drift reason encoded in this row's hold detail, if any.
     pub fn identity_drift(&self) -> Option<&str> {
         self.error_detail
@@ -1430,7 +1500,7 @@ impl serde::Serialize for MergeQueueRow {
     ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
 
-        let mut state = serializer.serialize_struct("MergeQueueRow", 15)?;
+        let mut state = serializer.serialize_struct("MergeQueueRow", 16)?;
         state.serialize_field("worktree", &self.worktree)?;
         state.serialize_field("branch", &self.branch)?;
         state.serialize_field("target_branch", &self.target_branch)?;
@@ -1454,6 +1524,7 @@ impl serde::Serialize for MergeQueueRow {
             crate::merge_sweep::CleanupHold::from_detail(self.error_detail.as_deref())
                 .map(crate::merge_sweep::CleanupHold::id);
         state.serialize_field("cleanup_hold", &cleanup_hold)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
         state.end()
     }
 }
@@ -1463,7 +1534,7 @@ impl serde::Serialize for MergeQueueRow {
 /// Keyed by repo, provider/project identity and number rather than worktree,
 /// because a queued PR need not have a local checkout. `status` is a
 /// [`crate::pr_queue::PrqStatus`] word and `blocker` a [`crate::pr_queue::Blocker`] word.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrQueueRow {
     /// Repo root plus provider/project identity and PR number; legacy rows may be unbound.
     pub key: String,
@@ -1501,7 +1572,6 @@ pub struct PrQueueRow {
     pub admission_refusal: Option<crate::pr_queue::AgentAdmissionRefusal>,
     /// The head OID `admission_refusal` describes. Internal bookkeeping for the
     /// clear-on-head-change rule, not part of the row's rendered surface.
-    #[serde(skip)]
     pub admission_refusal_head: Option<String>,
     pub queued_at: i64,
     pub updated_at: i64,
@@ -1518,6 +1588,26 @@ pub struct PrRebind {
 }
 
 impl PrQueueRow {
+    /// The typed headless capability reason encoded in a PR-agent hold.
+    pub fn headless_hold_code(&self) -> Option<crate::agent_task::HeadlessCapabilityCode> {
+        if !matches!(self.status.as_str(), "blocked_ci" | "blocked_conflict") {
+            return None;
+        }
+        matches!(
+            self.admission_refusal.as_ref(),
+            Some(crate::pr_queue::AgentAdmissionRefusal::UnsupportedHeadlessPlatform { .. })
+        )
+        .then_some(crate::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+    }
+
+    /// The human-readable portion of a typed headless capability hold.
+    pub fn headless_hold_reason(&self) -> Option<&str> {
+        self.detail.as_deref().and_then(|detail| {
+            self.headless_hold_code()?;
+            Some(detail)
+        })
+    }
+
     /// The primary key for a repo + provider/project + PR number.
     pub fn make_key(
         repo_root: &str,
@@ -1535,10 +1625,44 @@ impl PrQueueRow {
     }
 }
 
+impl serde::Serialize for PrQueueRow {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        let mut state = serializer.serialize_struct("PrQueueRow", 21)?;
+        state.serialize_field("key", &self.key)?;
+        state.serialize_field("repo_root", &self.repo_root)?;
+        state.serialize_field("number", &self.number)?;
+        state.serialize_field("worktree", &self.worktree)?;
+        state.serialize_field("branch", &self.branch)?;
+        state.serialize_field("base_branch", &self.base_branch)?;
+        state.serialize_field("forge", &self.forge)?;
+        state.serialize_field("pr_url", &self.pr_url)?;
+        state.serialize_field("forge_host", &self.forge_host)?;
+        state.serialize_field("project", &self.project)?;
+        state.serialize_field("checkout_gen", &self.checkout_gen)?;
+        state.serialize_field("status", &self.status)?;
+        state.serialize_field("blocker", &self.blocker)?;
+        state.serialize_field("detail", &self.detail)?;
+        state.serialize_field("agent_attempts", &self.agent_attempts)?;
+        state.serialize_field("ci_rerun_head", &self.ci_rerun_head)?;
+        state.serialize_field("last_head_oid", &self.last_head_oid)?;
+        state.serialize_field("admission_refusal", &self.admission_refusal)?;
+        state.serialize_field("queued_at", &self.queued_at)?;
+        state.serialize_field("updated_at", &self.updated_at)?;
+        state.serialize_field("headless_hold_code", &self.headless_hold_code())?;
+        state.end()
+    }
+}
+
 // Share/forward resurrection rows live in `models` (size-capped file); the
 // `crate::db::{ShareRow, ForwardRow}` paths stay valid via this re-export.
 pub use crate::db_dispatch::DispatchAdmissionDecision;
 pub use crate::db_dispatch::ResumeDispatchConflict;
+pub use crate::db_dispatch::StageLaunchIntent;
 pub use crate::db_dispatch::{DispatchNoteQuotaExceeded, NoteQuotaKind};
 pub use crate::db_dispatch::{DispatchOverride, FORCE_REASON_MAX_CHARS};
 pub use crate::db_dispatch::{
@@ -1877,6 +2001,17 @@ impl Db {
         }
     }
 
+    /// SQLite's `data_version` for this connection: it differs between two
+    /// reads exactly when ANOTHER connection (another process, or another
+    /// handle in this one) committed in between. Its own commits never move it.
+    /// A cheap change signal for a reader that must notice other writers
+    /// without scanning tables (the daemon's DB-backed view topics).
+    pub fn data_version(&self) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
     /// File path used by the merge drain's lease heartbeat to open its own connection.
     pub fn file_path(&self) -> Option<PathBuf> {
         self.conn()
@@ -1942,6 +2077,7 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             },
@@ -1973,6 +2109,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2007,6 +2144,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         }))
@@ -2271,6 +2409,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -2368,6 +2507,16 @@ impl Db {
                     crate::db_migrate::verify_v134_schema(&conn)?;
                     crate::db_migrate::verify_v135_schema(&conn)?;
                     crate::db_control::verify_v136_schema(&conn)?;
+                    crate::db_migrate::verify_v137_schema(&conn)?;
+                    crate::db_migrate::verify_v138_schema(&conn)?;
+                    crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
+                    crate::db_migrate::verify_v140_schema(&conn)?;
+                    crate::db_migrate::verify_v141_schema(&conn)?;
+                    crate::db_model_proxy::verify_v142_schema(&conn)?;
+                    crate::db_model_proxy::verify_v143_schema(&conn)?;
+                    crate::db_migrate::verify_v144_schema(&conn)?;
+                    crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+                    crate::db_control::verify_control_idempotency_schema(&conn)?;
                     Ok(())
                 };
                 if let Some(key) = verification_key {
@@ -2379,6 +2528,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
             });
@@ -3133,6 +3283,18 @@ impl Db {
         crate::db_control::migrate_v133(&conn)?;
         crate::db_migrate::migrate_v135(&conn)?;
         crate::db_control::migrate_v136(&conn)?;
+        crate::db_migrate::migrate_v137(&conn)?;
+        crate::db_migrate::migrate_v138(&conn)?;
+        crate::db_migrate::migrate_v140(&conn)?;
+        crate::db_migrate::migrate_v141(&conn)?;
+        // Gated on the tables, not only on `ver`: a native-client dev build
+        // stamped v143 without them (see `ledger_tables_present`).
+        if ver < 143 || !crate::db_model_proxy::ledger_tables_present(&conn)? {
+            crate::db_model_proxy::migrate_v142(&conn)?;
+            crate::db_model_proxy::migrate_v143(&conn)?;
+        }
+        crate::db_control::migrate_pairing_allow_topics(&conn)?;
+        crate::db_control::migrate_control_idempotency(&conn)?;
         if ver < SCHEMA_VERSION {
             crate::db_migrate::verify_v62_schema(&conn)?;
             crate::db_migrate::verify_v63_schema(&conn)?;
@@ -3199,6 +3361,8 @@ impl Db {
         crate::db_migrate::verify_v121_schema(&conn)?;
         crate::db_migrate::verify_v123_schema(&conn)?;
         crate::db_migrate::verify_v132_schema(&conn)?;
+        crate::db_migrate::verify_v140_schema(&conn)?;
+        crate::db_migrate::verify_v141_schema(&conn)?;
         // v46: one-time cleanup of the spurious `process_failed` notification
         // pile that accrued while routine shell teardown (and unreapable /
         // relay-lost `None` exits) were mis-classified as failures — see
@@ -3260,6 +3424,16 @@ impl Db {
             crate::db_migrate::verify_v134_schema(&conn)?;
             crate::db_migrate::verify_v135_schema(&conn)?;
             crate::db_control::verify_v136_schema(&conn)?;
+            crate::db_migrate::verify_v137_schema(&conn)?;
+            crate::db_migrate::verify_v138_schema(&conn)?;
+            crate::db_migrate::verify_hibernations_v139_schema(&conn)?;
+            crate::db_migrate::verify_v140_schema(&conn)?;
+            crate::db_migrate::verify_v141_schema(&conn)?;
+            crate::db_model_proxy::verify_v142_schema(&conn)?;
+            crate::db_model_proxy::verify_v143_schema(&conn)?;
+            crate::db_migrate::verify_v144_schema(&conn)?;
+            crate::db_control::verify_pairing_allow_topics_schema(&conn)?;
+            crate::db_control::verify_control_idempotency_schema(&conn)?;
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         if let Some(guard) = migration_guard.take() {
@@ -3268,6 +3442,7 @@ impl Db {
         let db = Db {
             conn,
             schema_mismatch,
+            _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         };

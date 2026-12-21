@@ -586,6 +586,25 @@ pub(crate) async fn verify_local_daemon(
         .map(|(client, _)| client)
 }
 
+/// Verify a daemon roster belongs to this state scope. Unlike ordinary CLI
+/// routing, unknown/legacy scope replies are not strong enough to prove that
+/// an absent session is gone.
+pub(crate) async fn verify_local_daemon_for_roster(
+    client: ControlClient,
+    scopes: &[String],
+) -> Result<ControlClient> {
+    if client.health().await.is_err() {
+        return Err(no_daemon_error());
+    }
+    match check_daemon_scope(&client, scopes).await {
+        ScopeCheck::Match { .. } => Ok(client),
+        ScopeCheck::Mismatch { scope, .. } => {
+            Err(scope_mismatch_error(&client_socket_label(&client), &scope))
+        }
+        ScopeCheck::Unknown | ScopeCheck::NotOurs | ScopeCheck::TimedOut => Err(no_daemon_error()),
+    }
+}
+
 /// Find a live daemon for this state dir WITHOUT spawning one: probe the
 /// configured socket, then registry discovery. `None` = no daemon is
 /// running (so there is nothing to kill/list — callers must not spawn one as
@@ -904,6 +923,8 @@ pub(crate) struct DaemonSource {
     /// Worktree hint recorded on opened sessions (listing/grouping).
     pub worktree: Option<String>,
     pub pane_request_id: Option<u64>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// Shared with the `LazyDaemonSource` that built this (see `HistoryOnce`).
     pub attached_once: HistoryOnce,
     /// Shared with the pane's lazy source so gap streaks survive relay reconnects.
@@ -1053,13 +1074,23 @@ impl DaemonSource {
                 cols: spec.cols,
                 worktree: self.worktree.clone(),
                 pane_request_id: self.pane_request_id,
+                secret_env_file_path: self.secret_env_file_path.clone(),
                 // The compositor composed this argv through
                 // `sandbox::enter_argv`, which already applied the pane CPU
                 // cap. Without this the daemon would wrap it a second time.
                 already_capped: true,
+                // A `thegn` hosted in a daemon session opens its panes as
+                // sessions of their own; name the session it runs in so the
+                // roster can group them and closing it closes them.
+                parent_session: std::env::var("THEGN_SESSION_ID")
+                    .ok()
+                    .filter(|id| !id.is_empty()),
                 ..Default::default()
             })
             .await?;
+        if let Some(owner) = self.secret_env_file.clone() {
+            owner.disarm();
+        }
         // A just-opened session has no history yet; claim the cell so a later
         // reconnect on this pane counts as a re-attach.
         let session = match self
@@ -1176,10 +1207,11 @@ fn exec_exit_code(code: Option<i32>) -> i32 {
 }
 
 /// Bridge an [`AttachStream`] (decoded control-wire frames) to the pane
-/// machinery's [`ExecSession`] shape: snapshot and deltas both become raw
-/// `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
-/// like any output), `SessionExit` becomes `Exit`, and stdin/resize/close map
-/// onto the attach control channel.
+/// machinery's [`ExecSession`] shape: output-bearing snapshots and deltas
+/// become raw `Stdout` bytes (the snapshot is an ANSI repaint — the emulator applies it
+/// like any output), while a sequence-zero snapshot is omitted because the
+/// fresh pane is already blank. `SessionExit` becomes `Exit`, and
+/// stdin/resize/close map onto the attach control channel.
 fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSession {
     let AttachStream {
         mut frames,
@@ -1196,8 +1228,32 @@ fn adapt(session_id: String, stream: AttachStream, gaps: GapTracker) -> ExecSess
         loop {
             tokio::select! {
                 frame = frames.recv() => match frame {
-                    Some(EventFrame::PaneSnapshot { session, bytes, .. })
-                    | Some(EventFrame::PaneDelta { session, bytes, .. }) => {
+                    Some(EventFrame::PaneSnapshot { session, seq, bytes, .. }) => {
+                        if session != session_id {
+                            return;
+                        }
+                        // A zero-sequence snapshot is only the daemon's ANSI
+                        // clear/home repaint for a session that has emitted no
+                        // PTY bytes. The fresh pane emulator is already blank;
+                        // feeding the repaint would falsely arm output-based
+                        // watchdog evidence. A prompt in the snapshot advances
+                        // the daemon sequence and is forwarded below.
+                        if seq == 0 {
+                            continue;
+                        }
+                        if !forward_frame_while_servicing_control(
+                            &out_tx,
+                            ExecFrame::Stdout(bytes),
+                            &mut budget,
+                            &mut in_rx,
+                            &control,
+                        )
+                        .await
+                        {
+                            return; // pane gone
+                        }
+                    }
+                    Some(EventFrame::PaneDelta { session, bytes, .. }) => {
                         if session != session_id {
                             return;
                         }
@@ -1381,6 +1437,8 @@ pub(crate) struct LazyDaemonSource {
     /// Owning worktree root used to hold cleanup admission through fresh
     /// session creation, including an attach or reconnect fallback.
     pub admission_root: Option<std::path::PathBuf>,
+    pub secret_env_file_path: Option<String>,
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// This pane's history-tail cell — see `HistoryOnce`. One source is built
     /// per pane, so `Default` (unclaimed) is right for every new pane.
     pub attached_once: HistoryOnce,
@@ -1424,6 +1482,8 @@ impl LazyDaemonSource {
             client,
             worktree: self.worktree.clone(),
             pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             // Cloned, not fresh: `source()` runs per open/attach, so a
             // per-`DaemonSource` cell would read as "first attach" every time
             // and replay the tail on every reconnect.
@@ -1447,6 +1507,8 @@ impl LazyDaemonSource {
             client,
             worktree: self.worktree.clone(),
             pane_request_id: self.pane_request_id,
+            secret_env_file_path: self.secret_env_file_path.clone(),
+            secret_env_file: self.secret_env_file.clone(),
             attached_once: self.attached_once.clone(),
             gap_tracker: GapTracker::new(
                 Duration::from_secs(self.cfg.stream_gap_window_secs),
@@ -1546,6 +1608,8 @@ mod tests {
             worktree: None,
             admission_root: Some(root.clone()),
             pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2518,7 +2582,7 @@ mod tests {
         );
         let snapshot = || EventFrame::PaneSnapshot {
             session: "session-1".into(),
-            seq: 0,
+            seq: 1,
             cols: 80,
             rows: 24,
             bytes: Vec::new(),
@@ -2571,6 +2635,90 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_initial_snapshot_is_not_forwarded_but_prompt_snapshot_is() {
+        let (frame_tx, frame_rx) = tokio_mpsc::channel(2);
+        let (attach_control_tx, _attach_control_rx) = tokio_mpsc::channel(1);
+        let stream = AttachStream {
+            frames: frame_rx,
+            control: attach_control_tx,
+            end: tokio::sync::oneshot::channel().1,
+        };
+        let mut session = adapt(
+            "session-1".into(),
+            stream,
+            gap_tracker(Duration::from_secs(600)),
+        );
+        let (pane_events, _pane_events_rx) = tokio_mpsc::channel(1);
+        let (pane_control, _pane_control_rx) = tokio_mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(pane_events);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(pane_control, 24, 80));
+        let mut backlog = crate::pty_drain::PtyBacklog::default();
+        let mut degraded_at = std::collections::HashMap::from([(9, std::time::Instant::now())]);
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 0,
+                cols: 80,
+                rows: 24,
+                bytes: b"\x1b[2J\x1b[H".to_vec(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), session.frames.recv())
+                .await
+                .is_err(),
+            "a blank snapshot must not become output evidence"
+        );
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |_, _, _| unreachable!("the adapter delivered no zero-sequence bytes"),
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            degraded_at.contains_key(&9),
+            "the drain keeps a silent shell eligible for its one-time swap"
+        );
+        frame_tx
+            .send(EventFrame::PaneSnapshot {
+                session: "session-1".into(),
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                bytes: b"user$ ".to_vec(),
+            })
+            .await
+            .unwrap();
+        let Some(ExecFrame::Stdout(prompt)) = session.frames.recv().await else {
+            unreachable!("the prompt-bearing snapshot is output")
+        };
+        assert_eq!(prompt.as_slice(), b"user$ ");
+        backlog.push(9, prompt);
+        crate::pty_drain::drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            std::time::Instant::now(),
+            |id, bytes, admitted| {
+                let pane = panes.table.get_mut(&id).unwrap();
+                pane.feed_generation(bytes, admitted);
+            },
+            || false,
+        );
+        crate::pty_drain::prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            !degraded_at.contains_key(&9),
+            "the drain retires the watchdog once the snapshot contains a prompt"
         );
     }
 
@@ -2709,6 +2857,8 @@ mod tests {
                 worktree: None,
                 pane_request_id: None,
                 admission_root: None,
+                secret_env_file_path: None,
+                secret_env_file: None,
                 attached_once: Default::default(),
                 gap_streak: Default::default(),
                 last_client: std::sync::Mutex::new(Some(ControlClient::new(
@@ -2730,6 +2880,8 @@ mod tests {
             worktree: None,
             pane_request_id: None,
             admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2779,6 +2931,8 @@ mod tests {
             }),
             worktree: None,
             pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -2839,6 +2993,8 @@ mod tests {
             }),
             worktree: None,
             pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_tracker: gap_tracker(Duration::ZERO),
             client_id: "fixture-client".into(),
@@ -2918,6 +3074,8 @@ mod tests {
             worktree: None,
             pane_request_id: None,
             admission_root: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),
             last_client: Default::default(),
@@ -2968,6 +3126,8 @@ mod tests {
             control_addr: None,
             worktree: None,
             pane_request_id: None,
+            secret_env_file_path: None,
+            secret_env_file: None,
             admission_root: None,
             attached_once: Default::default(),
             gap_streak: Default::default(),

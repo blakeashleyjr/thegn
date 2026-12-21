@@ -72,9 +72,26 @@ impl ScopedKey {
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    pub fn authority(&self) -> &str {
+        &self.authority
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    pub fn controller(&self) -> &str {
+        &self.controller
+    }
 }
 
 /// Scoped identity paired with the existing lifecycle payload.
+/// Fly's key uses its canonical app name while the payload keeps the sandbox name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedRecord {
     pub key: ScopedKey,
@@ -92,10 +109,8 @@ pub struct LegacyMigrationProof {
 
 impl ScopedRecord {
     pub fn new(key: ScopedKey, record: VpsRecord) -> Result<Self> {
-        anyhow::ensure!(
-            record.name == key.name,
-            "vps registry: scoped key name mismatch"
-        );
+        validate_key_payload_name(&key, &record)?;
+        checked_name(&record.name)?;
         anyhow::ensure!(
             record.provider == key.provider,
             "vps registry: scoped provider mismatch"
@@ -117,10 +132,8 @@ fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
         &row.key.name,
     )?;
     anyhow::ensure!(key == row.key, "vps registry: malformed scoped identity");
-    anyhow::ensure!(
-        row.record.name == key.name,
-        "vps registry: scoped key name mismatch"
-    );
+    validate_key_payload_name(&key, &row.record)?;
+    checked_name(&row.record.name)?;
     anyhow::ensure!(
         row.record.provider == key.provider,
         "vps registry: scoped provider mismatch"
@@ -128,6 +141,19 @@ fn validate_scoped_record(row: &ScopedRecord) -> Result<()> {
     anyhow::ensure!(
         row.record.account == key.account,
         "vps registry: scoped account mismatch"
+    );
+    Ok(())
+}
+
+fn validate_key_payload_name(key: &ScopedKey, record: &VpsRecord) -> Result<()> {
+    let expected = if key.provider == "fly" {
+        crate::fly::app_name(&record.name)
+    } else {
+        record.name.clone()
+    };
+    anyhow::ensure!(
+        key.name == expected,
+        "vps registry: scoped key name mismatch"
     );
     Ok(())
 }
@@ -156,32 +182,52 @@ pub enum ReserveError {
 /// resource-creating call can have taken effect.
 pub struct IntentGuard {
     directory: PathBuf,
-    name: String,
+    record: Option<VpsRecord>,
+    inherited: bool,
     armed: bool,
 }
 
 impl IntentGuard {
-    pub fn new(name: &str) -> Self {
-        Self::at(&dir(), name)
+    /// An armed guard bound to the exact intent written to the process-local ledger.
+    pub fn for_record(record: &VpsRecord) -> Self {
+        Self::for_record_at(&dir(), record)
     }
 
-    /// An armed guard for `name`'s intent in an explicit ledger directory.
-    pub fn at(directory: &Path, name: &str) -> Self {
+    /// An armed guard bound to the exact intent written to an explicit ledger directory.
+    pub fn for_record_at(directory: &Path, record: &VpsRecord) -> Self {
         Self {
             directory: directory.to_path_buf(),
-            name: name.to_owned(),
+            record: Some(record.clone()),
+            inherited: false,
             armed: true,
         }
     }
 
     /// A guard that never removes anything: for callers that recorded no
     /// intent (or whose intent must always survive).
-    pub fn disarmed(name: &str) -> Self {
+    pub fn disarmed() -> Self {
         Self {
             directory: PathBuf::new(),
-            name: name.to_owned(),
+            record: None,
+            inherited: false,
             armed: false,
         }
+    }
+
+    /// Reservation record retained for explicit, identity-checked rejection cleanup.
+    pub fn record(&self) -> Option<&VpsRecord> {
+        self.record.as_ref()
+    }
+
+    /// Whether the reservation replaced an ownership record from an earlier attempt.
+    pub fn inherited(&self) -> bool {
+        self.inherited
+    }
+
+    /// Mark this reservation as a retry of existing ownership evidence.
+    pub(crate) fn mark_inherited(&mut self) {
+        self.inherited = true;
+        self.armed = false;
     }
 
     /// Keep the intent for reconciliation once a remote create may have begun.
@@ -194,14 +240,30 @@ impl Drop for IntentGuard {
     fn drop(&mut self) {
         if self.armed {
             let directory = self.directory.clone();
-            let name = self.name.clone();
+            let Some(expected) = self.record.clone() else {
+                return;
+            };
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                drop(runtime.spawn_blocking(move || remove_at(&directory, &name)));
+                drop(runtime.spawn_blocking(move || remove_intent_if_matches(directory, expected)));
             } else {
-                remove_at(&directory, &name);
+                remove_intent_if_matches(directory, expected);
             }
         }
     }
+}
+
+fn remove_intent_if_matches(directory: PathBuf, expected: VpsRecord) {
+    if let Err(error) = remove_locked_at(&directory, &expected.name, |current| {
+        Ok(current == &expected)
+    }) {
+        tracing::debug!(target: "thegn::vps", %error, name = %expected.name, "unable to remove matching VPS intent");
+    }
+}
+
+/// Remove the exact record under the ledger lock, preserving a replacement
+/// installed after the caller reserved this name.
+pub fn remove_record_if_matches_at(directory: &Path, expected: &VpsRecord) -> Result<bool> {
+    remove_locked_at(directory, &expected.name, |current| Ok(current == expected))
 }
 
 impl std::fmt::Display for ReserveError {
@@ -248,14 +310,18 @@ pub struct VpsRecord {
     pub name: String,
     /// Provider kind, e.g. `"hetzner"`.
     pub provider: String,
-    /// `"creating"` (intent written, instance may not exist yet) | `"ready"`.
+    /// `"creating"` (intent written) | `"ready"` | `"disowned"` (non-owning
+    /// handover marker).
     pub state: String,
-    /// The provider's instance id (empty while `creating`).
+    /// The provider's instance id (empty while `creating` or `disowned`).
     pub instance_id: String,
     /// Public IPv4 (empty while `creating`).
     pub ip: String,
     /// Unix seconds at intent time (the reaper's stale-`creating` clock).
     pub created_at: i64,
+    /// Optional identity distinguishing this reservation from same-second replacements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent_id: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub owner: String,
     /// Credential-free provider-account fingerprint; empty means legacy/unknown.
@@ -264,6 +330,19 @@ pub struct VpsRecord {
     /// Local worktree path associated with this sandbox, when known.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub worktree: String,
+}
+
+/// Mint a random identity for one creating reservation.
+pub(crate) fn new_intent_id() -> Result<String> {
+    let mut random = [0_u8; 16];
+    getrandom::fill(&mut random).context("vps registry: cannot mint reservation identity")?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut id = String::with_capacity(random.len() * 2);
+    for byte in random {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Ok(id)
 }
 
 /// Whether `name` is a bake source name: the fixed prefix and exactly sixteen
@@ -364,6 +443,31 @@ fn promote_legacy(legacy: &Path, new: &Path) -> PathBuf {
 pub fn known_hosts_path(name: &str) -> Result<PathBuf> {
     let safe = checked_name(name)?;
     Ok(dir().join("known_hosts.d").join(safe))
+}
+
+/// The host-key pin for one complete provider identity. The opaque digest keeps
+/// equal resource names in different provider accounts/controllers isolated.
+pub fn scoped_known_hosts_path(key: &ScopedKey) -> Result<PathBuf> {
+    validate_scoped_key(key)?;
+    let bytes = serde_json::to_vec(key)?;
+    let digest = Sha256::digest(bytes);
+    let name = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(dir().join("known_hosts.d").join(format!("scoped-{name}")))
+}
+
+fn validate_scoped_key(key: &ScopedKey) -> Result<()> {
+    let checked = ScopedKey::new(
+        &key.provider,
+        &key.authority,
+        &key.account,
+        &key.controller,
+        &key.name,
+    )?;
+    anyhow::ensure!(&checked == key, "vps registry: malformed scoped identity");
+    Ok(())
 }
 
 /// Accept only a single provider name component using the RFC 1123 hostname
@@ -561,6 +665,40 @@ pub fn read_scoped_at(d: &Path, key: &ScopedKey) -> Result<Option<ScopedRecord>>
     read_scoped_locked(&root, key)
 }
 
+/// Read every valid scoped row while holding the shared registry lock.
+pub fn list_scoped_at(d: &Path) -> Result<Vec<ScopedRecord>> {
+    let Some(root) = open_root(d, false)? else {
+        return Ok(Vec::new());
+    };
+    let _lock = lock_ledger(&root)?;
+    let Some(directory) = open_scoped_dir(&root, false)? else {
+        return Ok(Vec::new());
+    };
+    let mut rows = Vec::new();
+    for file_name in directory.file_names()? {
+        let Some(file_name) = file_name.to_str() else {
+            continue;
+        };
+        if Path::new(file_name)
+            .extension()
+            .is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
+        let mut file = directory.open_regular_nofollow(file_name)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let row: ScopedRecord = serde_json::from_slice(&bytes)?;
+        validate_scoped_record(&row)?;
+        anyhow::ensure!(
+            scoped_path(&row.key)? == file_name,
+            "scoped record path mismatch"
+        );
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 fn read_scoped_locked(
     root: &thegn_core::fsperm::PrivateDir,
     key: &ScopedKey,
@@ -595,14 +733,19 @@ pub fn reserve_scoped_at(
             row.key.name
         )));
     }
-    let legacy_conflict = read_checked_in(&root, &row.key.name).map_err(ReserveError::Store)?;
+    let legacy_name = if row.key.provider == "fly" {
+        row.record.name.as_str()
+    } else {
+        row.key.name.as_str()
+    };
+    let legacy_conflict = read_checked_in(&root, legacy_name).map_err(ReserveError::Store)?;
     if legacy_conflict
         .as_ref()
         .is_some_and(|legacy| legacy_may_match_scope(legacy, &row.key))
     {
         return Err(ReserveError::Store(anyhow::anyhow!(
             "legacy resource name {} requires scoped migration before reservation",
-            row.key.name
+            legacy_name
         )));
     }
     let occupied = scoped_occupied_at(&root, &directory, &row.key).map_err(ReserveError::Store)?;
@@ -741,6 +884,13 @@ pub fn compare_remove_scoped_at(
         return Ok(false);
     }
     directory.remove_file(&scoped_path(key)?)?;
+    if let Some(pin_name) = scoped_known_hosts_path(key)?
+        .file_name()
+        .and_then(|name| name.to_str())
+        && let Err(error) = remove_pin_in(&root, d, pin_name)
+    {
+        tracing::debug!(target: "thegn::vps", %error, name = key.name(), "unable to remove scoped VPS known_hosts pin");
+    }
     Ok(true)
 }
 
@@ -930,8 +1080,13 @@ pub fn remove_locked_at(
 /// Whether a readable `record` counts toward a cap under `scope` and `account`
 /// (the `occupied_at` rule; an unreadable record always counts).
 fn counts_toward_cap(record: &VpsRecord, scope: ReserveScope, account: &str) -> bool {
-    !(matches!(scope, ReserveScope::Provider(provider) if record.provider != provider)
-        || (!account.is_empty() && !record.account.is_empty() && record.account != account))
+    let other_provider =
+        matches!(scope, ReserveScope::Provider(provider) if record.provider != provider);
+    let other_account =
+        !account.is_empty() && !record.account.is_empty() && record.account != account;
+    !other_provider
+        && !other_account
+        && !(record.provider == "sprites" && record.state == "disowned")
 }
 
 fn occupied_at(
@@ -1350,6 +1505,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1_700_000_000,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2210,15 +2366,40 @@ mod tests {
     fn intent_guard_clears_pre_create_failure_and_preserves_ambiguous_intent() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        reserve_at(dir, &rec("cleanup", "creating"), 1, ReserveScope::All).unwrap();
-        drop(IntentGuard::at(dir, "cleanup"));
+        let cleanup = rec("cleanup", "creating");
+        reserve_at(dir, &cleanup, 1, ReserveScope::All).unwrap();
+        drop(IntentGuard::for_record_at(dir, &cleanup));
         assert!(read_at(dir, "cleanup").is_none());
 
-        reserve_at(dir, &rec("preserve", "creating"), 1, ReserveScope::All).unwrap();
-        let mut guard = IntentGuard::at(dir, "preserve");
+        let preserve = rec("preserve", "creating");
+        reserve_at(dir, &preserve, 1, ReserveScope::All).unwrap();
+        let mut guard = IntentGuard::for_record_at(dir, &preserve);
         guard.preserve();
         drop(guard);
         assert_eq!(read_at(dir, "preserve").unwrap().state, "creating");
+    }
+
+    #[test]
+    fn intent_guard_preserves_a_replacement_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let original = rec("replaced", "creating");
+        let original = VpsRecord {
+            intent_id: Some("intent-first".into()),
+            ..original
+        };
+        reserve_at(dir, &original, 1, ReserveScope::All).unwrap();
+        let guard = IntentGuard::for_record_at(dir, &original);
+
+        let replacement = VpsRecord {
+            intent_id: Some("intent-second".into()),
+            ..original.clone()
+        };
+        reserve_checked_replacement_at(dir, &replacement, 1, ReserveScope::All, |_| Ok(()))
+            .unwrap();
+        drop(guard);
+
+        assert_eq!(read_at(dir, "replaced"), Some(replacement));
     }
 
     #[test]
@@ -2304,8 +2485,10 @@ mod tests {
         let json = r#"{"name":"tg-a-x1","provider":"hetzner","state":"ready","instance_id":"i-1","ip":"192.0.2.1","created_at":7}"#;
         let record: VpsRecord = serde_json::from_str(json).unwrap();
         assert!(record.owner.is_empty());
+        assert!(record.intent_id.is_none());
         let encoded = serde_json::to_value(record).unwrap();
         assert!(encoded.get("owner").is_none());
+        assert!(encoded.get("intent_id").is_none());
     }
 
     #[test]
@@ -2762,7 +2945,12 @@ mod tests {
         controller: &str,
         name: &str,
     ) -> ScopedRecord {
-        let key = ScopedKey::new(provider, authority, account, controller, name).unwrap();
+        let key_name = if provider == "fly" {
+            crate::fly::app_name(name)
+        } else {
+            name.to_owned()
+        };
+        let key = ScopedKey::new(provider, authority, account, controller, &key_name).unwrap();
         let mut record = rec(name, "creating");
         record.provider = provider.to_owned();
         record.account = account.to_owned();
@@ -2804,6 +2992,49 @@ mod tests {
                 .count(),
             5
         );
+    }
+
+    #[test]
+    fn fly_scoped_key_must_match_the_payload_sandbox_app_mapping() {
+        let key = ScopedKey::new(
+            "fly",
+            "https://api.example",
+            "acct-a",
+            "ctl-a",
+            &crate::fly::app_name("sandbox-a"),
+        )
+        .unwrap();
+        let mismatched = VpsRecord {
+            name: "sandbox-b".into(),
+            provider: "fly".into(),
+            account: "acct-a".into(),
+            ..rec("sandbox-b", "ready")
+        };
+        assert!(ScopedRecord::new(key.clone(), mismatched.clone()).is_err());
+
+        let forged = ScopedRecord {
+            key: key.clone(),
+            record: mismatched,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let valid = ScopedRecord::new(
+            key.clone(),
+            VpsRecord {
+                name: "sandbox-a".into(),
+                provider: "fly".into(),
+                account: "acct-a".into(),
+                ..rec("sandbox-a", "ready")
+            },
+        )
+        .unwrap();
+        reserve_scoped_at(tmp.path(), &valid, 1).unwrap();
+        let directory = tmp.path().join(SCOPED_RECORDS_DIR);
+        std::fs::write(
+            directory.join(scoped_path(&key).unwrap()),
+            serde_json::to_vec(&forged).unwrap(),
+        )
+        .unwrap();
+        assert!(read_scoped_at(tmp.path(), &key).is_err());
     }
 
     #[test]
@@ -2897,6 +3128,44 @@ mod tests {
         );
         assert!(matches!(
             reserve_scoped_at(dir, &blocked, 4),
+            Err(ReserveError::Store(_))
+        ));
+    }
+
+    #[test]
+    fn fly_reservation_checks_the_legacy_sandbox_name_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut foreign = rec("same-sandbox", "ready");
+        foreign.provider = "fly".into();
+        foreign.account = "acct-foreign".into();
+        write_at(dir, &foreign).unwrap();
+        let allowed = scoped_row(
+            "fly",
+            "https://api.example",
+            "acct-current",
+            "ctl-a",
+            "same-sandbox",
+        );
+        reserve_scoped_at(dir, &allowed, 5).unwrap();
+
+        let conflict_dir = tmp.path().join("late-legacy");
+        let matching = VpsRecord {
+            provider: "fly".into(),
+            account: "acct-current".into(),
+            ..rec("same-sandbox", "ready")
+        };
+        reserve_scoped_at(&conflict_dir, &allowed, 5).unwrap();
+        write_at(&conflict_dir, &matching).unwrap();
+        let second = scoped_row(
+            "fly",
+            "https://api.example",
+            "acct-current",
+            "ctl-b",
+            "same-sandbox",
+        );
+        assert!(matches!(
+            reserve_scoped_at(&conflict_dir, &second, 5),
             Err(ReserveError::Store(_))
         ));
     }

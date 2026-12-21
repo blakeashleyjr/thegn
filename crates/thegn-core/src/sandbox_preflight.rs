@@ -30,6 +30,7 @@ pub(crate) type PreflightRunner =
 /// is a cheap probe (`true`, with optional mount sentinels) and there is no `-it`
 /// (a capture probe has no controlling TTY). Wrapped through
 /// the placement so a remote OCI target is probed on its own host.
+#[cfg(test)]
 pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, String> {
     // Seam: the only fs touch. `mount_sentinels` is pure over `host_exists`, and
     // returns nothing when it cannot prove a failure — in which case the body is
@@ -44,8 +45,17 @@ pub(crate) fn preflight_exec_argv(spec: &SandboxSpec) -> Result<Vec<String>, Str
 
 /// [`preflight_exec_argv`] with the probe body chosen by the caller — the pure
 /// half, so the argv shape is unit-tested without touching the filesystem.
+#[cfg(test)]
 pub(crate) fn preflight_exec_argv_with(
     spec: &SandboxSpec,
+    body: &str,
+) -> Result<Vec<String>, String> {
+    preflight_exec_argv_with_container(spec, None, body)
+}
+
+pub(crate) fn preflight_exec_argv_with_container(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
     body: &str,
 ) -> Result<Vec<String>, String> {
     if let Some(compose) = spec
@@ -56,14 +66,23 @@ pub(crate) fn preflight_exec_argv_with(
             .then(|| spec.worktree.to_string_lossy().into_owned());
         let target = crate::sandbox_compose::ComposeTarget::for_spec(spec)
             .map_err(|error| error.to_string())?;
-        let argv = crate::sandbox_compose::exec_argv(
-            &target,
-            &crate::sandbox_compose::project_for(spec),
-            &compose,
-            workdir.as_deref(),
-            body,
-            false,
-        )
+        let argv = match container_id {
+            Some(id) => crate::sandbox_compose::exec_container_argv(
+                &target,
+                id,
+                workdir.as_deref(),
+                body,
+                false,
+            ),
+            None => crate::sandbox_compose::exec_argv(
+                &target,
+                &crate::sandbox_compose::project_for(spec),
+                &compose,
+                workdir.as_deref(),
+                body,
+                false,
+            ),
+        }
         .ok_or_else(|| "Compose service is missing".to_string())?;
         return Ok(spec.placement.control_argv(&argv));
     }
@@ -89,18 +108,46 @@ pub(crate) fn preflight_exec_argv_with(
 /// Subprocess seam (`cov_ignore`, like the rest of the sandbox runtime); the pure
 /// argv builder above is unit-tested.
 pub fn preflight_exec(spec: &SandboxSpec) -> Result<(), String> {
-    preflight_exec_with(spec, &|argv| {
-        output_stderr_with_timeout(argv, PROBE_TIMEOUT)
-    })
+    preflight_exec_with_container(spec, None)
+}
+
+pub fn preflight_exec_with_container(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
+) -> Result<(), String> {
+    let sentinels = crate::sandbox_mountcheck::mount_sentinels(spec, &|path| {
+        std::path::Path::new(path).exists()
+    });
+    let body = crate::sandbox_mountcheck::preflight_probe_body(&sentinels);
+    preflight_exec_with_container_runner(
+        spec,
+        container_id,
+        &|argv| output_stderr_with_timeout(argv, PROBE_TIMEOUT),
+        &body,
+    )
 }
 
 /// [`preflight_exec`] with an injected executor, allowing route and failure
 /// behavior to be tested without a live container engine.
+#[cfg(test)]
 pub(crate) fn preflight_exec_with(spec: &SandboxSpec, run: &PreflightRunner) -> Result<(), String> {
+    let sentinels = crate::sandbox_mountcheck::mount_sentinels(spec, &|path| {
+        std::path::Path::new(path).exists()
+    });
+    let body = crate::sandbox_mountcheck::preflight_probe_body(&sentinels);
+    preflight_exec_with_container_runner(spec, None, run, &body)
+}
+
+fn preflight_exec_with_container_runner(
+    spec: &SandboxSpec,
+    container_id: Option<&str>,
+    run: &PreflightRunner,
+    body: &str,
+) -> Result<(), String> {
     if !spec.backend.is_oci() {
         return Ok(());
     }
-    let argv = preflight_exec_argv(spec)?;
+    let argv = preflight_exec_argv_with_container(spec, container_id, body)?;
     match run(&argv) {
         Ok((true, _)) => Ok(()),
         Ok((false, stderr)) => {

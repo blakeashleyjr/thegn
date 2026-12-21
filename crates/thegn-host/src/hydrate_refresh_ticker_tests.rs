@@ -221,8 +221,6 @@ impl Fixture {
                     RefreshKind::Calendar => "calendar",
                     RefreshKind::CalendarReminders => "reminder",
                     RefreshKind::CalendarReminderResult { .. } => "reminder-result",
-                    RefreshKind::UsagePoll => "usage",
-                    RefreshKind::WeatherPoll => "weather",
                     RefreshKind::FleetPoll => "fleet",
                     RefreshKind::AutoFetch { sweep: false } => "fetch-startup",
                     RefreshKind::AutoFetch { sweep: true } => "fetch",
@@ -289,8 +287,6 @@ fn configured() -> Config {
         path: "unused-fixture.ics".into(),
         ..Default::default()
     }];
-    cfg.usage.enabled = true;
-    cfg.usage.poll_interval_secs = 60;
     cfg.weather.enabled = true;
     cfg.weather.refresh_interval_secs = 600;
     cfg.git.auto_fetch = false;
@@ -545,15 +541,7 @@ fn idle_tick_schedules_no_new_wake() {
 #[test]
 fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work() {
     for value in [1u64 << 61, u64::MAX] {
-        for family in [
-            "ci",
-            "prq",
-            "calendar-global",
-            "calendar-account",
-            "usage",
-            "weather",
-            "all",
-        ] {
+        for family in ["ci", "prq", "calendar-global", "calendar-account", "all"] {
             let mut cfg = configured();
             if matches!(family, "ci" | "all") {
                 cfg.ci.poll_interval_secs = value;
@@ -567,12 +555,6 @@ fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work
             if family == "calendar-account" {
                 cfg.calendar.accounts[0].refresh_interval_secs = value;
             }
-            if matches!(family, "usage" | "all") {
-                cfg.usage.poll_interval_secs = value;
-            }
-            if matches!(family, "weather" | "all") {
-                cfg.weather.refresh_interval_secs = value;
-            }
             let mut ticker = Fixture::start(&cfg);
             ticker.advance_to(80);
             assert_eq!(ticker.ticks("pr"), [40, 80], "{family} {value}");
@@ -582,8 +564,6 @@ fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work
                 ticker.ticks("model").contains(&78),
                 "{family} {value}: later model work missing"
             );
-            assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT]);
-            assert_eq!(ticker.ticks("weather"), [WEATHER_FIRST_SLOT]);
             if !matches!(family, "ci" | "all") {
                 assert_eq!(ticker.ticks("ci"), [10, 20, 30, 40, 50, 60, 70, 80]);
             }
@@ -603,7 +583,6 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
     let mut cfg = configured();
     cfg.pr_queue.enabled = false;
     cfg.calendar.enabled = false;
-    cfg.usage.enabled = false;
     cfg.weather.enabled = false;
     let mut ticker = Fixture::start(&cfg);
     ticker.advance_to(120);
@@ -611,8 +590,6 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
         "prq",
         "calendar",
         "reminder",
-        "usage",
-        "weather",
         "fleet",
         "fetch",
         "fetch-startup",
@@ -641,7 +618,6 @@ fn startup_and_periodic_requests_coalesce_in_the_running_shared_ticker() {
     assert_eq!(ticker.ticks("prq"), [30, 60, 90, 120]);
     assert_eq!(ticker.ticks("calendar"), [120]);
     assert!(ticker.ticks("issues").is_empty());
-    assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT, 120]);
     assert!(!ticker.ticks("model").contains(&120));
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     ticker.finish();
@@ -657,8 +633,6 @@ fn scheduled_name(kind: &RefreshKind) -> Option<&'static str> {
         RefreshKind::CalendarReminders => Some("calendar_reminders"),
         RefreshKind::Disk => Some("disk"),
         RefreshKind::Loc { .. } => Some("loc"),
-        RefreshKind::UsagePoll => Some("usage"),
-        RefreshKind::WeatherPoll => Some("weather"),
         RefreshKind::FleetPoll => Some("fleet"),
         _ => None,
     }
@@ -675,8 +649,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: false,
         disk_every_slots: 6,
         loc_every_slots: Some(7),
-        usage_every_slots: Some(8),
-        weather_every_slots: Some(9),
         fleet_every_slots: Some(10),
         pr_every_slots: 40,
     };
@@ -689,8 +661,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: true,
         disk_every_slots: 8,
         loc_every_slots: Some(9),
-        usage_every_slots: Some(10),
-        weather_every_slots: Some(11),
         fleet_every_slots: Some(12),
         pr_every_slots: 20,
     };
@@ -834,8 +804,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
             "disk",
             "loc",
             "pr_queue",
-            "usage",
-            "weather",
             "fleet",
         ]
         .into_iter()
@@ -858,8 +826,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: false,
         disk_every_slots: 8,
         loc_every_slots: None,
-        usage_every_slots: None,
-        weather_every_slots: None,
         fleet_every_slots: None,
         pr_every_slots: 40,
     });
@@ -882,8 +848,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         "calendar",
         "calendar_reminders",
         "loc",
-        "usage",
-        "weather",
         "fleet",
     ] {
         assert!(!disabled.contains(name), "disabled {name} still emitted");
@@ -1090,6 +1054,7 @@ fn container_refresh_bytes_scales_with_listing() {
 fn fly_env() -> thegn_core::config::EnvConfig {
     thegn_core::config::EnvConfig {
         provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "fly".into(),
             ..Default::default()
         },

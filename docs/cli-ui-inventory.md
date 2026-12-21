@@ -98,7 +98,8 @@ System sections; they do not run CLI commands. Finish THE-2536 by:
    screen entry points on TUI and native macOS; the current unit test covers
    palette matching only.
 
-The current Clap tree gates `serve --iroh-direct` on the `iroh` feature;
+The current Clap tree gates `serve --iroh-direct` and `serve --iroh-relay` on
+the `iroh` feature;
 `pair` direct-only leaves are nested under `cmd/pair.rs` and must be included
 when the leaf-level feature inventory is added.
 

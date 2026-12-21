@@ -78,6 +78,8 @@ is one spare short; the thegn TUI refills it, or run: thegn env pool-fill
 shows a `warm pool: N ready, M provisioning` line per provider env (Vercel
 shows `not used for vercel`).
 
+`thegn env test <env>` reports machine0 MCP tools that the server no longer lists.
+
 Headless agent launches stop when their selected remote env cannot start by
 default. To opt `agent run` into a sandboxed local retry for one remote env,
 set `agent_failover = "local"` in that env's `[env.<name>]` table. Thegn picks
@@ -777,15 +779,17 @@ lists the sandbox. A partial listing proves nothing.
 
 A project can bind one Sprite or an SSH builder as the runner for pinned `cargo build` and
 `cargo test` jobs. Set `[jobs] runner = "<env name>"` and run
-`thegn job run cargo-test` (both channels; see [[cli]]). Each attempt runs in a
-scrubbed environment with a private home, one dispatch per attempt. A deadline
-kills the remote process group, and secrets stay out of the uploaded snapshot.
-Ctrl-C cancels the attempt. If thegn dies mid-job, the daemon reattaches the
-attempt on its next start and never re-runs a command whose dispatch it cannot
-prove. One project may use one Sprite. An SSH runner stages the pinned commit
-on the builder and checks `[env.<name>.builder]` RAM, disk and load floors after
-queue admission. It refuses to launch when an enabled measurement is low or
-unavailable. For Vercel, see [[vercel-sandbox]].
+`thegn job run cargo-test` (both channels; see [[cli]]). Sprites runs each
+attempt in a scrubbed environment with a private home. SSH runs under the
+builder's SSH login environment and home, which are part of the SSH trust
+boundary. Secrets stay out of the uploaded snapshot. A deadline or Ctrl-C asks
+SSH to stop the remote process group; the queue slot stays held if termination
+cannot be confirmed. SSH jobs do not reattach after thegn restarts, and an
+interrupted or unreachable job is reported as indeterminate. One project may
+use one Sprite. An SSH runner stages the pinned commit on the builder and
+checks `[env.<name>.builder]` RAM, disk and load floors after queue admission.
+It refuses to launch when an enabled measurement is low or unavailable. For
+Vercel, see [[vercel-sandbox]].
 
 ## Interactive remote panes
 
@@ -891,7 +895,9 @@ On Vercel the agent install and snapshot also run after the prompt now.
   `thegn::startup` tracing target.
 - A background phase that was interrupted or failed resumes on the next open and
   shows in `thegn env show`. A failure also raises a notice.
-- `thegn env down` and deleting the worktree cancel it.
+- `thegn env down` cancels it when destruction starts, and deleting the worktree
+  cancels it. If `env down` fails during provider preflight, the deferred setup
+  journal remains unchanged so the setup can still resume.
 
 ### Agent login sync
 
@@ -972,19 +978,19 @@ tag-proven sandboxes and their snapshots. Neither path pulls Git commits or
 checks for dirty worktrees. Inspect the dry run and recover needed work before
 applying either reaper.
 
-| command                         | behaviour                                                                                                                                                                                                                                                                                                                                    | instead                                                                      |
-| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `wt rm`, TUI delete             | pulls first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
-| `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                                                                                                                                                                 | `env down --force`, or `env down --stop` to park it                          |
-| `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                   | `env down --worktree <wt>` or `wt rm <wt>` first                             |
-| `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                             | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
-| `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                      |                                                                              |
-| `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                                                                                                                                                                 |                                                                              |
-| `env reap`                      | manual Sprites and Vercel reap can delete directly without pulling commits or checking dirty paths; inspect the dry run before `--apply`                                                                                                                                                                                                     | `thegn env reap --provider sprites` or `thegn env reap --provider vercel`    |
-| `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                                                                                                                                                                 |                                                                              |
-| `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                                                                                                                                                             | re-queue with `thegn merge add`, or `thegn land`                             |
-| `wt prune`                      | never removes a worktree bound to a provider sandbox (keep reason `provider-sandbox`)                                                                                                                                                                                                                                                        |                                                                              |
-| closing (forgetting) a worktree | names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                                                                      |                                                                              |
+| command                         | behaviour                                                                                                                                                                                                                                                                                                                                                                 | instead                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `wt rm`, TUI delete             | pulls Git commits and synced files first; refuses on a failed pull or a dirty sandbox. `wt rm --yes` skips only the prompt; `--discard-sandbox` allows loss after an explicit confirmation, and deprecated `--force` aliases both. TUI force delete retains its existing behavior. With `--delete-branch`, a branch that received sandbox commits is kept, with a warning | commit inside the sandbox and retry, or `wt rm --yes --discard-sandbox`      |
+| `env down`                      | refuses a dirty sandbox or a failed pull: `could not pull back from sandbox <id>: ...; nothing was destroyed. Re-run with --force to destroy anyway`. `--stop` never refuses                                                                                                                                                                                              | `env down --force`, or `env down --stop` to park it                          |
+| `env deprovision <id>`          | never destroys a sandbox bound to a registered worktree; `--all` skips those and refuses when a binding cannot be resolved                                                                                                                                                                                                                                                | `env down --worktree <wt>` or `wt rm <wt>` first                             |
+| `env rm`                        | refuses while a registered worktree resolves to that env with a provider sandbox                                                                                                                                                                                                                                                                                          | `env down --worktree <wt>`, `wt rm <wt>`, or `env set <env> --worktree <wt>` |
+| `env set`                       | away from a provider env, pulls best-effort and names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                                                   |                                                                              |
+| `env restore`                   | pulls the sandbox's commits first and says what uncommitted work it discards                                                                                                                                                                                                                                                                                              |                                                                              |
+| `env reap`                      | manual Sprites and Vercel reap can delete directly without pulling commits or checking dirty paths; inspect the dry run before `--apply`                                                                                                                                                                                                                                  | `thegn env reap --provider sprites` or `thegn env reap --provider vercel`    |
+| `land --release-sandbox`        | re-checks right before releasing; a dirty sandbox is kept (exit 0, `!` line)                                                                                                                                                                                                                                                                                              |                                                                              |
+| `merge land`, TUI land          | pull first, as `thegn land` does. A pull that fast-forwards the branch makes the queued candidate stale: refused                                                                                                                                                                                                                                                          | re-queue with `thegn merge add`, or `thegn land`                             |
+| `wt prune`                      | never removes a worktree bound to a provider sandbox (keep reason `provider-sandbox`)                                                                                                                                                                                                                                                                                     |                                                                              |
+| closing (forgetting) a worktree | names the sandbox it leaves, for headless worktrees too                                                                                                                                                                                                                                                                                                                   |                                                                              |
 
 Lifetime reapers (Sprites) keep a sandbox bound to a registered worktree and
 warn once; when any worktree's binding cannot be resolved they keep every
@@ -1094,7 +1100,9 @@ standard output is returned unchanged.
 A remote checkout with commits or changes made since thegn last synced it is kept for recovery, and thegn shows how to recover it.
 An interrupted SSH staging transfer can retry only for the same remote authority,
 destination, and source commit; other incomplete attempts stay in place for
-reconciliation. The destination is not marked synced until staging is complete.
+reconciliation. Promotion and attempt cleanup refuse symlinked ownership paths
+and preserve them for manual reconciliation. The destination is not marked
+synced until staging is complete.
 
 On provider placements, an explicit isolation request thegn cannot enforce is
 refused before provisioning, credential access or upload. Without such a

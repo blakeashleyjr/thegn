@@ -166,7 +166,10 @@ pub(crate) fn shell_inner(in_oci: bool) -> String {
 /// Carries its own `exec` (like every branch of [`shell_inner`]'s probe chain)
 /// so the composer can drop it in verbatim — never prefixed with another `exec`.
 fn shell_inner_override(shell_override: &str) -> String {
-    format!("exec {shell_override} -l")
+    // The config documents this as a shell name or absolute path, never a
+    // shell snippet. Quote it as one program token so a repository overlay
+    // cannot append operators or arguments to the login-shell command.
+    format!("exec {} -l", thegn_core::util::sh_quote(shell_override))
 }
 
 /// The `inner` script for a **clean fallback shell**: a plain interactive shell
@@ -194,6 +197,8 @@ pub struct LaunchSpec {
     pub argv: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Owns launch-scoped sandbox secret input until the pane backend finishes.
+    pub secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     /// The effective containment backend used for this launch (`host` after fallback).
     pub backend: String,
     /// Human-visible notes when an explicitly-authorized fallback was selected.
@@ -465,6 +470,9 @@ impl std::error::Error for SandboxHalt {}
 #[derive(Debug, Clone)]
 pub struct SandboxOutcome {
     pub spec: Option<sandbox::SandboxSpec>,
+    /// Full Compose container ID checked during preflight, used to prevent
+    /// entry from selecting a replacement service replica.
+    pub compose_container_id: Option<String>,
     pub backend_label: String,
     pub warnings: Vec<String>,
     /// The resolved env's sandbox shell override (`""` ⇒ host `$SHELL`).
@@ -642,6 +650,19 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     provider_env: &[(String, String)],
 ) -> anyhow::Result<SandboxOutcome> {
     use crate::handlers::repo_trust::resolve_env_trusted;
+    let recheck_epoch = match db.and_then(|db| db.sandbox_backend_recheck_epoch().ok()) {
+        Some(epoch) => {
+            if thegn_core::sandbox_backend::observe_recheck_epoch(epoch) {
+                crate::sandbox_fallback_memo::clear_all();
+            }
+            epoch
+        }
+        None => {
+            thegn_core::sandbox_backend::clear_probe_cache();
+            crate::sandbox_fallback_memo::clear_all();
+            thegn_core::sandbox_backend::observed_recheck_epoch()
+        }
+    };
     let generation =
         crate::config_startup::display().map_or(0, |admitted| admitted.revision().generation);
     let trusted = resolve_env_trusted(cfg, repo_root, loc, worktree, selection, db)?;
@@ -824,6 +845,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
         )? {
             return Ok(SandboxOutcome {
                 spec: None,
+                compose_container_id: None,
                 backend_label: "devcontainer".to_string(),
                 warnings,
                 shell: env_shell,
@@ -851,10 +873,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             return Err(SandboxHalt {
                 env_name: env_name.clone(),
                 placement: format!("env {env_name}"),
-                reason: crate::env_halt::unresolved_env_reason(
-                    &env_name,
-                    crate::env_halt::remote_features_clamped(),
-                ),
+                reason: crate::env_halt::unresolved_env_reason(&env_name),
                 ask,
                 dormant: None,
                 sealed_home: sb.profile.hides_home(),
@@ -1096,7 +1115,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 )?;
                 let admission = crate::sandbox_admission::admit(
                     &sb,
-                    spec.capabilities().isolation,
+                    thegn_core::sandbox_compose::compose_admission_isolation(&spec),
                     worktree,
                     force_host_requested(worktree),
                     &mut warnings,
@@ -1116,6 +1135,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                 return Ok(SandboxOutcome {
                     backend_label: spec.backend.label().to_string(),
                     spec: Some(spec),
+                    compose_container_id: None,
                     warnings,
                     shell: env_shell,
                     is_remote: env_is_remote,
@@ -1217,7 +1237,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             let admission = match crate::sandbox_admission::admit_candidate(
                 &sb,
                 candidate_floor_in_force(&sb, worktree),
-                spec.capabilities().isolation,
+                thegn_core::sandbox_compose::compose_admission_isolation(&spec),
                 worktree,
                 &mut warnings,
             ) {
@@ -1354,9 +1374,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
             // Keep final admission adjacent to every launch effect. Provider
             // sync transmits the worktree, so it must stay behind the same gate
             // as projection acquisition, VPN attachment and container entry.
+            let mut compose_container_id: Option<String> = None;
             let launch = admit_final_sandbox_spec_then(&mut spec, |spec| {
-                for (host, _) in provider_home_mounts_from_env(provider_env) {
-                    let _ = std::fs::create_dir_all(&host); // best-effort: mount reports the real failure
+                if spec.placement.is_local() {
+                    ensure_credential_home_dirs(provider_env);
                 }
                 upload_provider_sync_once(
                     cfg,
@@ -1387,6 +1408,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                         spec,
                         &thegn_core::sandbox_compose::ComposeGuard::for_host(&extra),
                     ).and_then(|report| {
+                        compose_container_id = report.compose_container_id.clone();
                         let isolation = thegn_core::sandbox_compose::compose_reported_isolation(
                             spec.capabilities().isolation,
                             &report,
@@ -1397,7 +1419,10 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                                 spec.backend.label(), isolation.as_str()
                             ));
                         }
-                        thegn_core::sandbox_preflight::preflight_exec(spec)
+                        thegn_core::sandbox_preflight::preflight_exec_with_container(
+                            spec,
+                            compose_container_id.as_deref(),
+                        )
                             // No prefix here: `preflight_exec` now owns its own error
                             // classing — a generic runtime failure still reads "exec
                             // probe failed: …", while a verified mount failure carries a
@@ -1418,6 +1443,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                     return Ok(SandboxOutcome {
                         backend_label: spec.backend.label().to_string(),
                         spec: Some(spec),
+                        compose_container_id: compose_container_id.take(),
                         warnings,
                         shell: env_shell,
                         is_remote: env_is_remote,
@@ -1456,8 +1482,18 @@ fn prepare_sandbox_env_with_selection_on_host_os(
                         anyhow::bail!("{m} for {worktree}")
                     }
                     if e.downcast_ref::<VpnAttachFailed>().is_none() {
-                        crate::sandbox_fallback_memo::remember_failure(
+                        let epoch_current = db
+                            .and_then(|db| db.sandbox_backend_recheck_epoch().ok())
+                            .unwrap_or(i64::MIN);
+                        if epoch_current != recheck_epoch {
+                            if epoch_current != i64::MIN {
+                                thegn_core::sandbox_backend::observe_recheck_epoch(epoch_current);
+                            }
+                            crate::sandbox_fallback_memo::clear_all();
+                        }
+                        crate::sandbox_fallback_memo::remember_failure_fenced(
                             generation,
+                            recheck_epoch,
                             fallback_key.clone(),
                             spec.backend.label(),
                             &m,
@@ -1732,6 +1768,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     }
     Ok(SandboxOutcome {
         spec: None,
+        compose_container_id: None,
         backend_label: "host".to_string(),
         warnings,
         shell: env_shell,
@@ -2010,6 +2047,10 @@ fn run_with_vpn_rollback_using<T, P: VpnProvider>(
     result
 }
 
+fn vpn_teardown_container_name(path: &str, config_profile: &str) -> String {
+    sandbox::container_name_for_path_with_profile(Path::new(path), Some(config_profile.trim()))
+}
+
 /// Best-effort: run a configured custom teardown hook or de-register a
 /// worktree's ephemeral VPN node before its sidecar container is removed
 /// (e.g. `tailscale logout`). Called from the worktree-close
@@ -2022,12 +2063,10 @@ pub(crate) fn deregister_vpn(path: &str) {
     if !sb.vpn.is_enabled() {
         return;
     }
-    // Profile-aware: the sidecar was created from the same profile-scoped
-    // locator as the container, so teardown must resolve that locator too.
-    let name = sandbox::container_name_for_path_with_profile(
-        std::path::Path::new(path),
-        Some(&thegn_core::profile::name()),
-    );
+    // Profile-aware: the sidecar was created from the same config-profile
+    // container locator as the container, so teardown must resolve that locator
+    // too.
+    let name = vpn_teardown_container_name(path, &cfg.profile);
     let Some(vpn) = sandbox::build_vpn_spec(&sb.vpn, &name, sb.profile) else {
         return;
     };
@@ -2463,10 +2502,7 @@ pub fn provider_proxy_target(
 /// itself only reaches tracing, which has no sink in a ProxyCommand child);
 /// otherwise the generic reasons stand.
 pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
-    if let Err(error) = GitLoc::for_worktree_op(Path::new(worktree), "provider proxy target") {
-        return format!("sprite-proxy: {error}");
-    }
-    let read = Db::open().and_then(|db| {
+    let read_env = |db: &Db| -> anyhow::Result<Option<String>> {
         let repo_root: PathBuf = db
             .repo_root_for(worktree)?
             .filter(|s| !s.is_empty())
@@ -2474,8 +2510,14 @@ pub(crate) fn provider_proxy_refusal(worktree: &str) -> String {
             .or_else(|| repo::main_worktree(Path::new(worktree)))
             .unwrap_or_else(|| PathBuf::from(worktree));
         db.effective_env_checked(worktree, &repo_root.to_string_lossy())
-    });
-    proxy_refusal_reason(worktree, read)
+    };
+    match GitLoc::for_worktree_op_shared(Path::new(worktree), "provider proxy target") {
+        Err(error) => format!("sprite-proxy: {error}"),
+        Ok((_, Some(db))) => proxy_refusal_reason(worktree, read_env(&db)),
+        Ok((_, None)) => {
+            proxy_refusal_reason(worktree, Db::open().and_then(|db| read_env(&db)))
+        }
+    }
 }
 
 fn proxy_refusal_reason(worktree: &str, read: anyhow::Result<Option<String>>) -> String {
@@ -3272,7 +3314,7 @@ fn native_exec_for(
     let credentials = match prepare_native_pane_credentials(
         || grant,
         model_grant,
-        environment.sandbox.passthrough_env_remote(),
+        remote_provider_exec_env(environment.sandbox.passthrough_env_remote()),
         || {
             crate::agent_configs::account_exports_or_refuse(
                 crate::agent_configs::account_pane_env_exports(cfg, worktree),
@@ -3339,6 +3381,19 @@ fn native_exec_for(
     }))
 }
 
+/// Provider credential homes are host paths and cannot be inherited by a
+/// remote exec target. Keep other explicitly admitted passthrough values.
+fn remote_provider_exec_env(env: Vec<(String, String)>) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.into_iter()
+        .filter(|(key, _)| !homes.contains(&key.as_str()))
+        .collect()
+}
+
 /// Whether `worktree`'s provider env still needs its one-time provisioning: a
 /// managed provider AND (its sandbox does NOT exist yet — a cheap `list()` GET —
 /// OR the sandbox exists but is BARE, i.e. the provision marker is absent). Two
@@ -3366,29 +3421,9 @@ pub enum ProvisionCheck {
 
 /// [`provision_pending`] with the parked-Vercel case split out.
 pub fn provision_check(cfg: &Config, worktree: &str) -> ProvisionCheck {
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "provision check") {
-        Ok(loc) => loc,
-        Err(error) => {
-            tracing::warn!(target: "thegn::provider", worktree, %error, "provision check skipped");
-            return ProvisionCheck::Ready;
-        }
-    };
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
-        .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
-    let Some(selected_env) = env_selection_or_refuse(worktree, "provision check", read) else {
+    let Some(environment) = resolve_provider_env(cfg, worktree, "provision check") else {
         return ProvisionCheck::Ready;
     };
-    let Some(selection) = selection_with_profile(worktree, &repo_root, selected_env.clone()) else {
-        return ProvisionCheck::Ready;
-    };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     if !matches!(
         environment.placement,
         thegn_core::placement::Placement::Provider(_)
@@ -3512,33 +3547,11 @@ pub fn clear_force_host(worktree: &str) {
 /// would re-halt immediately on the stale cooldown). No-op for non-provider
 /// envs; the token check in `env_halt_reason` still gates a tokenless retry.
 pub fn clear_native_exec_cooldown(cfg: &Config, worktree: &str) {
-    let loc = match GitLoc::for_worktree_op(Path::new(worktree), "native exec cooldown clear") {
-        Ok(loc) => loc,
-        Err(error) => {
-            tracing::warn!(target: "thegn::provider", worktree, %error, "native exec cooldown clear skipped");
-            clear_configured_provider_cooldowns(cfg);
-            return;
-        }
-    };
-    let repo_root: PathBuf = Db::open()
-        .ok()
-        .and_then(|db| db.repo_root_for(worktree).ok().flatten())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| repo::main_worktree(Path::new(worktree)))
-        .unwrap_or_else(|| PathBuf::from(worktree));
-    let read =
-        Db::open().and_then(|db| db.effective_env_checked(worktree, &repo_root.to_string_lossy()));
-    let Some(selected_env) = env_selection_or_refuse(worktree, "native exec cooldown clear", read)
+    let Some(environment) = resolve_provider_env(cfg, worktree, "native exec cooldown clear")
     else {
         clear_configured_provider_cooldowns(cfg);
         return;
     };
-    let Some(selection) = selection_with_profile(worktree, &repo_root, selected_env.clone()) else {
-        clear_configured_provider_cooldowns(cfg);
-        return;
-    };
-    let environment = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
     if let thegn_core::placement::Placement::Provider(_) = &environment.placement
         && let Some(envc) = cfg.env.get(&environment.name)
     {
@@ -4046,6 +4059,7 @@ mod env_selection_tests {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: thegn_core::config::EnvProviderConfig {
+                        api_version: None,
                         provider: "env-selection-test-provider".into(),
                         ..thegn_core::config::EnvProviderConfig::default()
                     },
@@ -5078,7 +5092,12 @@ fn provision_provider_env_inner_run(
         })
         .collect();
 
-    let fg_tail = |base: Option<&str>| -> anyhow::Result<(
+    // `held` is the run lease this run already holds (All/Foreground take it
+    // up front). The lease is an flock, so a second open of the lock file in
+    // this same process would conflict with it and read as "busy".
+    let fg_tail = |base: Option<&str>,
+                   held: Option<thegn_core::provision_journal::RunLease>|
+     -> anyhow::Result<(
         Option<thegn_core::provision_journal::RunLease>,
         bool,
         bool,
@@ -5099,14 +5118,18 @@ fn provision_provider_env_inner_run(
                 name_override.is_none() && !credential_free,
             )?;
         }
-        let mut lease = None;
+        let mut lease = held;
         let mut journaled = false;
         let mut busy = false;
         if !deferred_steps.is_empty() {
-            match journal::run_lease(&id, journal::LeaseWait::Try) {
-                Ok(Some(found)) => lease = Some(found),
-                Ok(None) => busy = true,
-                Err(error) => {
+            match lease
+                .is_none()
+                .then(|| journal::run_lease(&id, journal::LeaseWait::Try))
+            {
+                None => {}
+                Some(Ok(Some(found))) => lease = Some(found),
+                Some(Ok(None)) => busy = true,
+                Some(Err(error)) => {
                     tracing::warn!(
                         target: "thegn::provider",
                         %id,
@@ -5390,7 +5413,7 @@ fn provision_provider_env_inner_run(
 
     for (i, step) in steps.iter().enumerate() {
         if i == fg_len && !deferred_only && !tail_done {
-            let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref())?;
+            let (lease, journaled, busy) = fg_tail(base_checkpoint.as_deref(), _held.take())?;
             if phase == Phase::Foreground && journaled {
                 return Ok(ProvisionOutcome {
                     provisioned: true,
@@ -5566,7 +5589,7 @@ fn provision_provider_env_inner_run(
     }
 
     if !deferred_only && !tail_done {
-        fg_tail(base_checkpoint.as_deref())?;
+        fg_tail(base_checkpoint.as_deref(), None)?;
         return Ok(ProvisionOutcome::ready(base_checkpoint));
     }
 
@@ -6521,10 +6544,11 @@ pub use crate::env_halt::{env_halt_reason, env_halt_reason_off_loop};
 /// means the caller must skip bridge setup and use the per-operation fallback.
 pub fn ensure_remote_bridge(
     cfg: &Config,
+    worktree: &str,
     env_name: &str,
     binary: &Path,
 ) -> Option<crate::bridge_sup::ResidentBridge> {
-    let (provider, id, _) = provider_sync_target(cfg, env_name)?;
+    let (provider, id, _) = provider_sync_target(cfg, worktree, env_name)?;
     // Vercel never runs a resident bridge (exec rides `vercel-exec`), and the
     // install's file calls would resume a stopped sandbox on every switch.
     if matches!(provider, thegn_svc::provider::Provider::Vercel(_)) {
@@ -7073,14 +7097,17 @@ fn local_origin(repo_root: &Path) -> Option<String> {
 /// or `None` (unconfigured / no id / no token / provider can't do files).
 fn provider_sync_target(
     cfg: &Config,
+    worktree: &str,
     env_name: &str,
 ) -> Option<(thegn_svc::provider::Provider, String, String)> {
     let pc = &cfg.env.get(env_name)?.provider;
-    let id = pc.id.trim().to_string();
+    let id = crate::provider_factory::provider_sandbox_name_checked(cfg, worktree, env_name)
+        .ok()
+        .flatten()?;
     if id.is_empty() {
         return None;
     }
-    let provider = provider_for(pc)?;
+    let provider = crate::provider_factory::provider_for_named(pc, &id)?;
     if !provider.caps().files {
         return None;
     }
@@ -7293,7 +7320,7 @@ fn upload_provider_sync_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(worktree.to_string());
-    let Some((provider, id, workdir)) = provider_sync_target(cfg, env_name) else {
+    let Some((provider, id, workdir)) = provider_sync_target(cfg, worktree, env_name) else {
         return;
     };
     match block_on_provider(|| async {
@@ -7454,7 +7481,7 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
             .map(|reason| reason.to_string())
             .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
         }
-        let Some((provider, id, workdir)) = provider_sync_target(cfg, &entry.env_name) else {
+        let Some((provider, id, workdir)) = provider_sync_target(cfg, path, &entry.env_name) else {
             return Err(format!(
                 "provider sync journal entry for {path} names environment {} whose provider sync target is unavailable; keeping the entry",
                 entry.env_name
@@ -7511,6 +7538,11 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
     if let Some(env) = cfg.env.get(&env_name)
         && env.placement == thegn_core::config::PlacementMode::AgentOnly
     {
+        if let Ok(mut registry) = provider_sync_registry().lock()
+            && let Some(record) = registry.get_mut(path)
+        {
+            record.in_flight = false;
+        }
         return Err(thegn_core::placement::Placement::AgentOnly {
             provider: env.provider.provider.clone(),
             environment: env_name,
@@ -7519,7 +7551,7 @@ fn deprovision_sync_in(dir: &Path, cfg: &Config, path: &str) -> Result<(), Strin
         .map(|reason| reason.to_string())
         .unwrap_or_else(|| "agent-only environment does not support sync".to_string()));
     }
-    let result = match provider_sync_target(cfg, &env_name) {
+    let result = match provider_sync_target(cfg, path, &env_name) {
         Some((provider, id, workdir)) => {
             if let Ok(Some(entry)) = thegn_svc::sync_journal::load_at(dir, path)
                 && journal_pull_is_fresh(&entry, thegn_core::util::now_ms())
@@ -7755,6 +7787,57 @@ mod sync_journal_wire_tests {
 
         assert_eq!(sync_journal::load_at(&dir, &path).unwrap(), None);
     }
+
+    #[test]
+    fn agent_only_sync_failure_releases_the_in_flight_record() {
+        let _state = IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_string_lossy().into_owned();
+        let mut env = EnvConfig {
+            placement: thegn_core::config::PlacementMode::AgentOnly,
+            ..EnvConfig::default()
+        };
+        env.provider.provider = "sprites".into();
+        let cfg = Config {
+            env: BTreeMap::from([("env-a".to_owned(), env)]),
+            ..Config::default()
+        };
+        register_provider_sync(&path, "env-a", None);
+
+        let first = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
+        assert!(first.contains("agent-only"), "{first}");
+        let second = deprovision_sync_in(dir.path(), &cfg, &path).unwrap_err();
+        assert!(second.contains("agent-only"), "{second}");
+        assert!(!second.contains("already in progress"), "{second}");
+        forget_provider_sync(&path);
+    }
+
+    #[test]
+    fn provider_sync_target_uses_the_resolved_per_worktree_id() {
+        let _state = IsolatedState::with_env(&[("TG_TEST_SYNC_SPRITES_TOKEN", "tok")]);
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().to_string_lossy().into_owned();
+        let mut env = EnvConfig {
+            placement: thegn_core::config::PlacementMode::Provider,
+            ..EnvConfig::default()
+        };
+        env.provider.provider = "sprites".into();
+        env.provider.api_key_env = "TG_TEST_SYNC_SPRITES_TOKEN".into();
+        let cfg = Config {
+            env: BTreeMap::from([("box".to_owned(), env)]),
+            ..Config::default()
+        };
+
+        let expected =
+            crate::provider_factory::provider_sandbox_name_checked(&cfg, &worktree, "box")
+                .expect("resolve provider id")
+                .expect("a provider env resolves an id");
+        let (_, id, workdir) = provider_sync_target(&cfg, &worktree, "box")
+            .expect("a default generated provider id still supports sync");
+        assert_eq!(id, expected);
+        let pc = &cfg.env.get("box").expect("env fixture").provider;
+        assert_eq!(workdir, crate::provider_workdir::resolve(pc, &id));
+    }
 }
 
 /// Launch inputs only the agent-spawn path supplies.
@@ -7770,6 +7853,13 @@ pub struct LaunchExtras<'a> {
     /// Replaces the `[[agents]]` command resolution wholesale. Already
     /// prompt-substituted and shell-quoted by the caller.
     pub cmd_override: Option<&'a str>,
+    /// Distinguishes otherwise-identical interactive remote sessions (notably
+    /// SSH's dtach socket) without changing the command the user runs.
+    pub interactive_session_identity: Option<&'a str>,
+    /// Target-side cwd requested by a remote session split.
+    pub working_directory: Option<&'a str>,
+    /// Target-side environment pairs requested by a remote session split.
+    pub env: &'a [(String, String)],
     /// Exported as `THEGN_PROMPT` beside `THEGN_WORKTREE`/`THEGN_BRANCH`, so a
     /// wrapper, a hook, or the agent itself can read the task it was given.
     pub prompt: Option<&'a str>,
@@ -7785,6 +7875,8 @@ pub struct LaunchExtras<'a> {
     pub permissions: &'a [String],
     /// Permit the per-launch grants to widen the configured baseline.
     pub widen_permissions: bool,
+    /// A pipeline issue whose host handoff directory is writable inside local bwrap.
+    pub handoff_issue: Option<&'a str>,
 }
 
 /// Why a settled sandbox must NOT compose an argv, if it can't reach its
@@ -7862,6 +7954,18 @@ pub fn compose_spec(
         .into());
     }
     let in_oci = sb.spec.is_some() || provider_session.is_some();
+    // `[sandbox] shell` is an in-sandbox preference (and a repo overlay may set
+    // it without approval), so honor it only when the effective launch boundary
+    // genuinely contains the pane: a devcontainer session, a managed placement
+    // (provider/k8s even with nested backend `none`), or a containing backend.
+    // Host-process launches — bare host fallback, Windows Job Object, and an
+    // uncontained SSH spec — must ignore it: the override is spliced into the
+    // inner login command, where a non-POSIX host shell would not honor POSIX
+    // single-quote escaping.
+    let sandbox_shell_override = provider_session.is_some()
+        || sb.spec.as_ref().is_some_and(|spec| {
+            spec.capabilities().isolation != thegn_core::capabilities::IsolationClass::HostProcess
+        });
     let cmd = if let Some(over) = extras.cmd_override {
         // An agent launched on a task: the caller already rendered the command.
         over.to_string()
@@ -7869,13 +7973,39 @@ pub fn compose_spec(
         // Watchdog fallback: a plain rc-free shell. Ignores any `[sandbox] shell`
         // override on purpose — the override is part of what may be hanging.
         clean_shell_inner()
-    } else if choice == "shell" && !sb_shell.is_empty() {
+    } else if choice == "shell" && !sb_shell.is_empty() && sandbox_shell_override {
         shell_inner_override(&sb_shell)
     } else if choice == "shell" {
         shell_inner(in_oci)
     } else {
         resolve_command(cfg, choice).map_err(|why| anyhow::anyhow!("{why}"))?
     };
+    let mut cmd = match extras.interactive_session_identity {
+        Some(identity) if sb.is_remote => {
+            format!(": {}; {cmd}", thegn_core::util::sh_quote(identity))
+        }
+        _ => cmd,
+    };
+    if sb.is_remote && (extras.working_directory.is_some() || !extras.env.is_empty()) {
+        let mut prefix = String::new();
+        if !extras.env.is_empty() {
+            if let Some(cwd) = extras.working_directory {
+                prefix.push_str(&format!("cd {} && ", thegn_core::util::sh_quote(cwd)));
+            }
+            prefix.push_str("exec env");
+            for (key, value) in extras.env {
+                prefix.push(' ');
+                prefix.push_str(&thegn_core::util::sh_quote(&format!("{key}={value}")));
+            }
+            prefix.push_str(&format!(
+                " /bin/sh -lc {}",
+                thegn_core::util::sh_quote(&cmd)
+            ));
+            cmd = prefix;
+        } else if let Some(cwd) = extras.working_directory {
+            cmd = format!("cd {} && {{ {cmd}; }}", thegn_core::util::sh_quote(cwd));
+        }
+    }
     let placement = sb.spec.as_ref().map(|s| &s.placement);
     let provider_sandbox = provider_sandbox_vm_target(placement)
         .then(|| {
@@ -7981,16 +8111,22 @@ pub fn compose_spec(
             extras.widen_permissions,
         )
     {
-        env.extend(expand_agent_provider_home_env(eff.expanded_env()));
+        env.extend(provider_home_env_for_placement(
+            !sb.is_remote,
+            &expand_agent_provider_home_env(eff.expanded_env()),
+        ));
     }
     let mut warnings = sb.warnings.clone();
     let mut degraded = sb.degraded_from_provider;
-    let argv = match (&sb.spec, &provider_session) {
+    let (argv, secret_env_file) = match (&sb.spec, &provider_session) {
         (None, Some(session)) => match session.exec_argv(&cmd) {
-            Ok(argv) => thegn_core::sandbox_cpucap::wrap_provider_pane_argv(
-                argv,
-                &thegn_core::sandbox::SandboxLimits::from(&cfg.sandbox.limits),
-                thegn_core::sandbox_cpucap::detect_cpu_cap(),
+            Ok(argv) => (
+                thegn_core::sandbox_cpucap::wrap_provider_pane_argv(
+                    argv,
+                    &thegn_core::sandbox::SandboxLimits::from(&cfg.sandbox.limits),
+                    thegn_core::sandbox_cpucap::detect_cpu_cap(),
+                ),
+                None,
             ),
             Err(error) => {
                 tracing::warn!(target: "thegn::config_trust", "devcontainer session rejected: {error}");
@@ -8009,7 +8145,12 @@ pub fn compose_spec(
             if let Some(reason) = host_argv_refusal(sb) {
                 return Err(host_argv_halt(sb, reason));
             }
-            let entered = sandbox::enter_argv_guarded(spec, &cmd).map_err(|error| {
+            let entered = sandbox::enter_argv_guarded_with_compose_container(
+                spec,
+                sb.compose_container_id.as_deref(),
+                &cmd,
+            )
+            .map_err(|error| {
                 let hint = error.remediation_hint();
                 anyhow::Error::new(error).context(hint)
             })?;
@@ -8017,7 +8158,8 @@ pub fn compose_spec(
                 thegn_core::msg::warn(&warning);
                 warnings.push(warning);
             }
-            entered.into_spawned()
+            let (argv, secret_env_file) = entered.into_parts();
+            (argv, secret_env_file)
         }
         (None, None) => {
             // Never the host for an env that claims to be remote/provider.
@@ -8029,11 +8171,14 @@ pub fn compose_spec(
             // capping is not sandboxing: this pane runs the same builds as any other
             // and needs the same ceiling. Without the wrap it escaped `thegn.slice`
             // entirely, which is how the aggregate cap came to govern nothing.
-            thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(vec![
-                thegn_core::util::shell(),
-                "-lc".to_string(),
-                cmd,
-            ])
+            (
+                thegn_core::sandbox_cpucap::wrap_uncontained_pane_argv(vec![
+                    thegn_core::util::shell(),
+                    "-lc".to_string(),
+                    cmd,
+                ]),
+                None,
+            )
         }
     };
     // The label must describe the argv, not the resolver's intent. For a LOCAL
@@ -8066,6 +8211,7 @@ pub fn compose_spec(
         argv,
         cwd,
         env,
+        secret_env_file,
         backend,
         warnings,
         degraded,
@@ -8090,6 +8236,17 @@ fn provider_sandbox_vm_target(placement: Option<&thegn_core::placement::Placemen
         | thegn_core::config_env_tables::EnvProviderKind::DigitalOcean => "vps-ssh",
         _ => return false,
     };
+    if bridge == "vps-ssh" {
+        let prefix = &provider.control_prefix;
+        return provider.interactive_prefix.as_slice() == prefix.as_slice()
+            && prefix.len() == 6
+            && prefix[0].as_str() == thegn_core::util::self_exe_str().as_str()
+            && prefix[1].as_str() == bridge
+            && prefix[2].as_str() == "--provider-env"
+            && !prefix[3].is_empty()
+            && prefix[4].as_str() == provider.id.as_str()
+            && prefix[5].as_str() == "--";
+    }
     let expected = vec![
         thegn_core::util::self_exe_str(),
         bridge.to_string(),
@@ -8328,6 +8485,27 @@ fn launch_spec_full_with_db_impl(
     }
     let db = caller_db.or(opened_db.as_ref()); // best-effort for shells: choice recording and repo-root lookups fall back to local git below
 
+    // A recheck can be issued by another live TUI, daemon, or CLI process.
+    // Observe it before any launch path consults process-local backend memos.
+    if let Some(db) = db {
+        match db.sandbox_backend_recheck_epoch() {
+            Ok(epoch) => {
+                if thegn_core::sandbox_backend::observe_recheck_epoch(epoch) {
+                    crate::sandbox_fallback_memo::clear_all();
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::sandbox",
+                    %error,
+                    "could not observe sandbox recheck epoch"
+                );
+                thegn_core::sandbox_backend::clear_probe_cache();
+                crate::sandbox_fallback_memo::clear_all();
+            }
+        }
+    }
+
     // Record the choice for the dashboard / `--resume` (keyed by worktree path).
     // Two launches are deliberately NOT recorded as the worktree's remembered
     // agent: the transient `clean-shell` watchdog fallback (the user may fix
@@ -8474,6 +8652,7 @@ fn launch_spec_full_with_db_impl(
                 .name;
             provision_provider_repo(cfg, &repo_root, worktree, &env_name, &fresh, branch)?;
         }
+        loc = fresh;
     } else if let Some(db) = db
         && should_heal_degraded_location(
             outcome.degraded_from_provider,
@@ -8490,6 +8669,9 @@ fn launch_spec_full_with_db_impl(
         thegn_core::msg::info(&format!(
             "{worktree}: provider unavailable, worktree location healed to local"
         ));
+    }
+    if outcome.degraded_from_provider {
+        loc = GitLoc::Local(PathBuf::from(worktree));
     }
 
     // Never drop a bare shell onto an unprovisioned provider VM (resurrect/split/respawn).
@@ -8528,15 +8710,7 @@ fn launch_spec_full_with_db_impl(
             )?,
         }
     }
-    let mut resolved = (!loc.is_remote())
-        .then_some(db)
-        .flatten()
-        .map(|db| {
-            let slug = repo_slug(db, &repo_root);
-            // At launch (off the event loop) so secret resolvers may run.
-            bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
-        })
-        .unwrap_or_default();
+    let mut resolved = compose_launch_bundle(cfg, db, &loc, worktree, &repo_root, choice);
     if !loc.is_remote()
         && let Some(provider) = thegn_core::account::provider_for(cfg, choice)
     {
@@ -8617,7 +8791,7 @@ fn launch_spec_full_with_db_impl(
         let prepared = if bundle::is_managed_home_path(std::path::Path::new(dir)) {
             bundle::prepare_managed_home(std::path::Path::new(dir))
         } else {
-            std::fs::create_dir_all(dir)
+            crate::platform::private_fs::create_private_dir_all(std::path::Path::new(dir))
         };
         if let Err(error) = prepared {
             if bundle::is_managed_home_path(std::path::Path::new(dir)) {
@@ -8651,6 +8825,9 @@ fn launch_spec_full_with_db_impl(
     }
     if let Some(spec) = outcome.spec.as_mut() {
         resolved.merge_into_spec(spec);
+        if let Some(issue) = extras.handoff_issue {
+            add_pipeline_handoff_mount(spec, worktree, issue)?;
+        }
         // Profile credential firewall (H): mount the active profile's git/gh/gpg
         // config dirs path-preservingly so the container sees the profile
         // identity its rerooted GIT_CONFIG_GLOBAL/GH_CONFIG_DIR env points at.
@@ -8802,14 +8979,16 @@ fn launch_spec_full_with_db_impl(
         // unmounted, and codex dies before its first turn with
         // `failed to initialize in-process app-server client: Read-only file
         // system`. Carve whichever home the entry actually names.
-        for (host, dir) in &provider_mounts {
-            if !sandbox_spec.mounts.iter().any(|m| m.dest == *dir) {
-                sandbox_spec.mounts.push(sandbox::Mount {
-                    dest: dir.clone(),
-                    host: host.clone(),
-                    ro: false,
-                    cache: false,
-                });
+        if sandbox_spec.placement.is_local() {
+            for (host, dir) in &provider_mounts {
+                if !sandbox_spec.mounts.iter().any(|m| m.dest == *dir) {
+                    sandbox_spec.mounts.push(sandbox::Mount {
+                        dest: dir.clone(),
+                        host: host.clone(),
+                        ro: false,
+                        cache: false,
+                    });
+                }
             }
         }
         let cache = crate::build_cache::apply_sandbox_compiler_cache(
@@ -8890,6 +9069,89 @@ fn launch_spec_full_with_db_impl(
     Ok(spec)
 }
 
+fn add_pipeline_handoff_mount(
+    spec: &mut sandbox::SandboxSpec,
+    worktree: &str,
+    issue: &str,
+) -> anyhow::Result<()> {
+    if spec.backend != sandbox::Backend::Bwrap || !spec.placement.is_local() {
+        return Ok(());
+    }
+    let state_home = crate::cmd::issue::host_handoff_state_home();
+    let handoff = crate::cmd::issue::issue_handoff_dir_at(Path::new(worktree), issue, &state_home)?;
+    std::fs::create_dir_all(&handoff)
+        .map_err(|error| anyhow::Error::new(error).context("prepare issue handoff directory"))?;
+    ensure_handoff_tree_has_no_symlinks(&handoff)?;
+    let path = handoff.to_string_lossy().into_owned();
+    spec.mounts.retain(|mount| mount.dest != path);
+    spec.mounts.push(sandbox::Mount {
+        host: path.clone(),
+        dest: path,
+        ro: false,
+        cache: false,
+    });
+    let state_home = state_home.to_string_lossy().into_owned();
+    spec.env
+        .retain(|(key, _)| key != crate::cmd::issue::HANDOFF_STATE_HOME_ENV);
+    spec.env
+        .push((crate::cmd::issue::HANDOFF_STATE_HOME_ENV.into(), state_home));
+    Ok(())
+}
+
+fn ensure_handoff_tree_has_no_symlinks(root: &Path) -> anyhow::Result<()> {
+    fn walk(path: &Path) -> anyhow::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff contains a symlink: {}",
+            path.display()
+        );
+        if metadata.is_dir() {
+            for entry in std::fs::read_dir(path)? {
+                walk(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    let stop = crate::cmd::issue::host_handoff_state_home();
+    let mut current = root;
+    loop {
+        let metadata = std::fs::symlink_metadata(current)?;
+        anyhow::ensure!(
+            !metadata.file_type().is_symlink(),
+            "issue handoff path contains a symlink: {}",
+            current.display()
+        );
+        if current == stop.as_path() {
+            break;
+        }
+        current = current
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("issue handoff path has no state root"))?;
+    }
+    walk(root)
+}
+
+/// Resolve the active bundle for a pane launch. Recorded remote locations still
+/// compose bundles: ordinary values belong in the remote environment, while
+/// `ResolvedEnv::merge_into_spec` removes host provider homes and their mounts.
+fn compose_launch_bundle(
+    cfg: &Config,
+    db: Option<&Db>,
+    _loc: &GitLoc,
+    worktree: &str,
+    repo_root: &Path,
+    choice: &str,
+) -> bundle::ResolvedEnv {
+    db.map(|db| {
+        let slug = repo_slug(db, repo_root);
+        // At launch (off the event loop) so secret resolvers may run.
+        bundle::compose_at_launch(cfg, db, worktree, slug.as_deref(), Some(choice))
+    })
+    .unwrap_or_default()
+}
+
 fn apply_activation_sandbox(
     spec: &mut sandbox::SandboxSpec,
     plan: &thegn_core::toolchain_activation::ActivationPlan,
@@ -8956,7 +9218,19 @@ fn provider_home_mounts_from_env(env: &[(String, String)]) -> Vec<(String, Strin
         .collect()
 }
 
+/// Create missing provider credential home directories at owner-only mode so a
+/// fresh dir never starts world-readable before the agent writes tokens there.
+/// Best-effort: the mount reports the real failure if creation did not work.
+fn ensure_credential_home_dirs(provider_env: &[(String, String)]) {
+    for (host, _) in provider_home_mounts_from_env(provider_env) {
+        let _ = crate::platform::private_fs::create_private_dir_all(Path::new(&host));
+    }
+}
+
 fn apply_agent_provider_home_env(spec: &mut sandbox::SandboxSpec, env: &[(String, String)]) {
+    if !spec.placement.is_local() {
+        return;
+    }
     apply_agent_provider_home_exports(spec, env);
     for (host, dest) in provider_home_mounts_from_env(env) {
         if !spec.mounts.iter().any(|mount| mount.dest == dest) {
@@ -8976,11 +9250,23 @@ fn apply_agent_provider_home_exports(spec: &mut sandbox::SandboxSpec, env: &[(St
         .map(|provider| provider.home_env)
         .filter(|key| !key.is_empty())
         .collect();
-    for (key, value) in env {
-        if homes.contains(&key.as_str()) {
+    if spec.placement.is_local() {
+        for (key, value) in env.iter().filter(|(key, _)| homes.contains(&key.as_str())) {
             spec.env_overrides.insert(key.clone(), value.clone());
         }
     }
+}
+
+fn provider_home_env_for_placement(local: bool, env: &[(String, String)]) -> Vec<(String, String)> {
+    let homes: Vec<&str> = thegn_core::account::providers()
+        .iter()
+        .map(|provider| provider.home_env)
+        .filter(|key| !key.is_empty())
+        .collect();
+    env.iter()
+        .filter(|(key, _)| local || !homes.contains(&key.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Expand leading tildes only for provider-home variables; other agent env

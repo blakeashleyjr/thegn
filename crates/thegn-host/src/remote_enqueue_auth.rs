@@ -848,7 +848,7 @@ pub(crate) fn revoke_for_sandbox(
 fn ssh_command(target: &SshTarget, remote_script: &str) -> Command {
     let mut argv = target.ssh_base(true);
     argv.push(target.host.clone());
-    argv.push(remote_script.to_string());
+    argv.push(thegn_core::remote::ssh_remote_command(remote_script));
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]);
     command
@@ -1213,6 +1213,7 @@ mod tests {
 
     fn provider(kind: &str, account_ref: &str) -> EnvProviderConfig {
         EnvProviderConfig {
+            api_version: None,
             provider: kind.into(),
             api_key_env: account_ref.into(),
             ..EnvProviderConfig::default()

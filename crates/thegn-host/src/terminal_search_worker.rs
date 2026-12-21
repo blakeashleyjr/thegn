@@ -37,7 +37,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use thegn_core::history::HistoryBuffer;
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchCommand, SearchEngine, SearchFilter, SearchMatch, SearchScope,
+    SearchSource,
 };
 
 /// Matches handed to the loop per batch: small enough that the first screenful
@@ -117,6 +118,7 @@ pub(crate) struct SearchRequest {
     pub(crate) options: MatchOptions,
     pub(crate) filter: SearchFilter,
     pub(crate) agent_panes: Vec<u32>,
+    pub(crate) commands: Vec<SearchCommand>,
     pub(crate) sources: SnapshotSources,
 }
 
@@ -350,6 +352,7 @@ fn apply_request(engine: &mut SearchEngine, request: &SearchRequest) {
     if engine.filter() != request.filter || engine.agent_panes() != request.agent_panes {
         engine.queue_filter(request.filter, &request.agent_panes);
     }
+    engine.queue_commands(&request.commands);
     engine.queue_max_results(request.max_results);
     if engine.query() != request.query {
         engine.queue_query(&request.query);
@@ -435,6 +438,7 @@ mod tests {
             options: MatchOptions::default(),
             filter: SearchFilter::All,
             agent_panes: Vec::new(),
+            commands: Vec::new(),
             sources: sources.clone(),
         }
     }

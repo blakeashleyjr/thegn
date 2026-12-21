@@ -234,15 +234,44 @@ fn rel_is_confined(rel: &str) -> bool {
 /// Write `value` as a NUL-terminated, zero-padded octal field filling `field`.
 fn tar_octal(field: &mut [u8], value: u64) -> Result<(), String> {
     let digits = field.len() - 1;
-    let s = format!("{value:0digits$o}");
-    if s.len() > digits {
+    let mut remaining = value;
+    for slot in field[..digits].iter_mut().rev() {
+        *slot = b'0' + (remaining & 7) as u8;
+        remaining >>= 3;
+    }
+    if remaining != 0 {
         return Err(format!(
             "value {value} does not fit a {digits}-digit tar field"
         ));
     }
-    field[..digits].copy_from_slice(s.as_bytes());
     field[digits] = 0;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static USTAR_HEADER_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_LIST_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_ustar_header_constructions() {
+    USTAR_HEADER_BUILDS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn ustar_header_constructions() -> usize {
+    USTAR_HEADER_BUILDS.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn reset_member_list_clones() {
+    MEMBER_LIST_CLONES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn member_list_clones() -> usize {
+    MEMBER_LIST_CLONES.with(|count| count.get())
 }
 
 /// Build the 512-byte ustar header for a regular file (type `'0'`, uid/gid 0,
@@ -291,8 +320,10 @@ fn ustar_header(rel: &str, size: usize, exec: bool) -> Result<[u8; TAR_BLOCK], S
     // Checksum: the sum of all header bytes with the checksum field as spaces.
     h[148..156].copy_from_slice(b"        ");
     let sum: u64 = h.iter().map(|&b| u64::from(b)).sum();
-    let ck = format!("{sum:06o}\0 ");
-    h[148..156].copy_from_slice(ck.as_bytes());
+    tar_octal(&mut h[148..155], sum)?;
+    h[155] = b' ';
+    #[cfg(test)]
+    USTAR_HEADER_BUILDS.with(|count| count.set(count.get() + 1));
     Ok(h)
 }
 
@@ -312,13 +343,18 @@ impl TarPack {
         Self { buf: Vec::new() }
     }
 
+    #[cfg(test)]
     fn add(&mut self, rel: &str, data: &[u8], exec: bool) -> Result<(), String> {
         let header = ustar_header(rel, data.len(), exec)?;
-        self.buf.extend_from_slice(&header);
+        self.add_with_header(&header, data);
+        Ok(())
+    }
+
+    fn add_with_header(&mut self, header: &[u8; TAR_BLOCK], data: &[u8]) {
+        self.buf.extend_from_slice(header);
         self.buf.extend_from_slice(data);
         let pad = tar_member_len(data.len()) - TAR_BLOCK - data.len();
         self.buf.resize(self.buf.len() + pad, 0);
-        Ok(())
     }
 
     /// Close the archive with the two zero end-of-archive blocks.
@@ -328,11 +364,64 @@ impl TarPack {
     }
 }
 
+// Indices of packed entries. Test builds wrap the vector so cloning it (the
+// eager clone removed from `close`) is observable.
+#[cfg(not(test))]
+type MemberIndices = Vec<usize>;
+
+#[cfg(test)]
+#[derive(Default)]
+struct MemberIndices(Vec<usize>);
+
+#[cfg(test)]
+impl MemberIndices {
+    fn push(&mut self, idx: usize) {
+        self.0.push(idx);
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Deref for MemberIndices {
+    type Target = [usize];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Clone for MemberIndices {
+    fn clone(&self) -> Self {
+        MEMBER_LIST_CLONES.with(|count| count.set(count.get() + 1));
+        Self(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+impl IntoIterator for MemberIndices {
+    type Item = usize;
+    type IntoIter = std::vec::IntoIter<usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.into_iter()
+    }
+}
+
+#[cfg(test)]
+impl<'a> IntoIterator for &'a MemberIndices {
+    type Item = &'a usize;
+    type IntoIter = std::slice::Iter<'a, usize>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 /// One gzip'd tar archive and the indices (into the packed entry slice) of the
 /// files it carries.
 struct PackedArchive {
     bytes: Vec<u8>,
-    members: Vec<usize>,
+    members: MemberIndices,
 }
 
 /// Worst-case slack for the gzip header/footer plus the compressed tar trailer.
@@ -350,7 +439,7 @@ struct ArchiveBuilder {
     tar: TarPack,
     gz: flate2::write::GzEncoder<Vec<u8>>,
     fed: usize,
-    members: Vec<usize>,
+    members: MemberIndices,
 }
 
 impl ArchiveBuilder {
@@ -359,7 +448,7 @@ impl ArchiveBuilder {
             tar: TarPack::new(),
             gz: flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default()),
             fed: 0,
-            members: Vec::new(),
+            members: MemberIndices::default(),
         }
     }
 
@@ -367,9 +456,14 @@ impl ArchiveBuilder {
         self.gz.get_ref().len()
     }
 
-    fn push(&mut self, idx: usize, rel: &str, data: &[u8], exec: bool) -> Result<(), String> {
+    fn push_with_header(
+        &mut self,
+        idx: usize,
+        header: &[u8; TAR_BLOCK],
+        data: &[u8],
+    ) -> Result<(), String> {
         use std::io::Write as _;
-        self.tar.add(rel, data, exec)?;
+        self.tar.add_with_header(header, data);
         self.gz
             .write_all(&self.tar.buf[self.fed..])
             .and_then(|()| self.gz.flush())
@@ -379,7 +473,7 @@ impl ArchiveBuilder {
         Ok(())
     }
 
-    fn finish(self) -> std::io::Result<PackedArchive> {
+    fn finish(self) -> Result<PackedArchive, MemberIndices> {
         use std::io::Write as _;
         let Self {
             tar,
@@ -388,11 +482,11 @@ impl ArchiveBuilder {
             members,
         } = self;
         let tar = tar.finish();
-        gz.write_all(&tar[fed..])?;
-        Ok(PackedArchive {
-            bytes: gz.finish()?,
-            members,
-        })
+        let bytes = gz.write_all(&tar[fed..]).and_then(|()| gz.finish());
+        match bytes {
+            Ok(bytes) => Ok(PackedArchive { bytes, members }),
+            Err(_) => Err(members),
+        }
     }
 }
 
@@ -405,20 +499,19 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
         if b.members.is_empty() {
             return;
         }
-        let members = b.members.clone();
         match b.finish() {
             Ok(a) => archives.push(a),
-            Err(_) => leftover.extend(members),
+            Err(members) => leftover.extend(members),
         }
     }
     let mut archives = Vec::new();
     let mut leftover = Vec::new();
     let mut cur = ArchiveBuilder::new();
     for (i, (rel, data, exec)) in entries.iter().enumerate() {
-        if ustar_header(rel, data.len(), *exec).is_err() {
+        let Ok(header) = ustar_header(rel, data.len(), *exec) else {
             leftover.push(i);
             continue;
-        }
+        };
         let bound = cur.compressed_len()
             + deflate_bound(tar_member_len(data.len()))
             + ARCHIVE_TRAILER_SLACK;
@@ -429,7 +522,7 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
                 &mut leftover,
             );
         }
-        if cur.push(i, rel, data, *exec).is_err() {
+        if cur.push_with_header(i, &header, data).is_err() {
             // A failed in-memory gzip write leaves the builder inconsistent:
             // route everything it held (and this entry) to the per-file path.
             let b = std::mem::replace(&mut cur, ArchiveBuilder::new());
@@ -553,6 +646,90 @@ async fn ship_archive(
     Ok(())
 }
 
+/// Add `path`'s canonical form to `roots` when it exists.
+fn push_canonical_root(roots: &mut Vec<std::path::PathBuf>, path: &Path) {
+    if let Ok(root) = std::fs::canonicalize(path)
+        && !roots.contains(&root)
+    {
+        roots.push(root);
+    }
+}
+
+/// Paths an agent-config read may resolve to: the config directory itself
+/// (or a dedicated login home) and the Nix store, plus explicit roots for
+/// tests that model a store elsewhere.
+fn agent_config_roots(dir: &Path, extra_roots: &[&Path]) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    push_canonical_root(&mut roots, dir);
+    push_canonical_root(&mut roots, Path::new("/nix/store"));
+    for root in extra_roots {
+        push_canonical_root(&mut roots, root);
+    }
+    roots
+}
+
+fn resolved_within_roots(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    let resolved = std::fs::canonicalize(path).ok()?;
+    roots
+        .iter()
+        .any(|root| resolved.starts_with(root))
+        .then_some(resolved)
+}
+
+/// Open and read one regular file only when its canonical path stays beneath
+/// `roots`. On Linux the final open is anchored beneath the matched root and
+/// verifies file identity, so a path swap cannot redirect the read.
+fn read_confined_regular(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> std::io::Result<(Vec<u8>, std::fs::Metadata)> {
+    let resolved = std::fs::canonicalize(path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(root) = roots.iter().find(|root| resolved.starts_with(root)) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source resolves outside allowed roots",
+            ));
+        };
+        let relative = resolved.strip_prefix(root).map_err(std::io::Error::other)?;
+        use std::io::Read as _;
+        let mut file = crate::platform::open_beneath::open_regular_beneath(root, relative)?;
+        let metadata = file.metadata()?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok((data, metadata))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if !roots.iter().any(|root| resolved.starts_with(root)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "source resolves outside allowed roots",
+            ));
+        }
+        let metadata = std::fs::metadata(&resolved)?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        let data = std::fs::read(&resolved)?;
+        Ok((data, metadata))
+    }
+}
+
+fn read_confined_config_file(
+    path: &Path,
+    roots: &[std::path::PathBuf],
+) -> std::io::Result<Vec<u8>> {
+    read_confined_regular(path, roots).map(|(data, _)| data)
+}
+
 /// Collect `(absolute, relative)` files under an agent config `dir`, skipping the
 /// bulky-state subdirs in `AGENT_STATE_SKIP_DIRS` and any file over
 /// `AGENT_CONFIG_MAX_BYTES`. Iterative.
@@ -564,19 +741,30 @@ async fn ship_archive(
 /// "`agentmemory-*.sh`: not found" hook errors). `entry.file_type()` reports the
 /// link itself (neither file nor dir), so we resolve the target via
 /// `fs::metadata`; a `seen` set of canonical dirs guards against symlink cycles.
+/// A link resolving outside the config directory and `/nix/store` is skipped.
 fn collect_agent_config_files_for(
     dir: &Path,
     allow_plugins: bool,
 ) -> Vec<(std::path::PathBuf, String, bool)> {
+    collect_agent_config_files_with_roots(dir, allow_plugins, &[])
+}
+
+fn collect_agent_config_files_with_roots(
+    dir: &Path,
+    allow_plugins: bool,
+    extra_roots: &[&Path],
+) -> Vec<(std::path::PathBuf, String, bool)> {
+    let roots = agent_config_roots(dir, extra_roots);
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
-        // (by resolved identity). A canonicalize failure just means we walk it once.
-        if let Ok(canon) = std::fs::canonicalize(&cur)
-            && !seen.insert(canon)
-        {
+        // (by resolved identity), and never walk a directory outside the roots.
+        let Some(canon) = resolved_within_roots(&cur, &roots) else {
+            continue;
+        };
+        if !seen.insert(canon) {
             continue;
         }
         let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -597,13 +785,19 @@ fn collect_agent_config_files_for(
                 {
                     continue;
                 }
-                stack.push(path);
+                if resolved_within_roots(&path, &roots).is_some() {
+                    stack.push(path);
+                }
             } else if md.is_file() {
                 if md.len() > AGENT_CONFIG_MAX_BYTES {
                     continue;
                 }
+                if resolved_within_roots(&path, &roots).is_none() {
+                    continue;
+                }
                 if let Ok(rel) = path.strip_prefix(dir) {
-                    out.push((path.clone(), slash_rel(rel), is_executable(&md)));
+                    let rel = slash_rel(rel);
+                    out.push((path, rel, is_executable(&md)));
                 }
             }
         }
@@ -1437,12 +1631,13 @@ pub(crate) fn upload_agent_configs(
                 total = walked,
                 "agent-config phase 2: allowlisted vs total files"
             );
+            let confine_roots = agent_config_roots(&src, &[]);
             for (abs, rel, exec) in collected {
                 let host_rel = format!("{d}/{rel}");
                 if already_uploaded.contains(&host_rel) {
                     continue;
                 }
-                let Ok(data) = std::fs::read(&abs) else {
+                let Ok(data) = read_confined_config_file(&abs, &confine_roots) else {
                     continue;
                 };
                 let data = strip_sandbox_hooks(&host_rel, data);
@@ -1802,9 +1997,34 @@ pub(crate) fn upload_agent_accounts(
     let mut failures = Vec::new();
     for p in thegn_core::account::providers() {
         for acct in thegn_core::account::list(cfg, &db, p.id) {
-            // Only ship accounts that are actually logged in (auth marker present)
-            // and whose dir exists — an un-authed managed dir would just 401 too.
-            if !acct.authed || !acct.dir.is_dir() {
+            // Only ship logged-in accounts, after resolving the name through the
+            // same checked ownership boundary used by local launch.
+            if !acct.authed {
+                continue;
+            }
+            let Some(source_dir) = thegn_core::account::account_dir(cfg, &db, p.id, &acct.name)
+            else {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "source account resolution refused",
+                ));
+                continue;
+            };
+            if source_dir != acct.dir {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "resolved source does not match the listed account home",
+                ));
+                continue;
+            }
+            if !source_dir.is_dir() {
+                failures.push(account_failure_line(
+                    p.id,
+                    &thegn_core::account::home_component(&acct.name),
+                    "resolved source directory is missing",
+                ));
                 continue;
             }
             let identity = thegn_core::account::home_component(&acct.name);
@@ -1824,8 +2044,9 @@ pub(crate) fn upload_agent_accounts(
             let is_claude = p.id == "claude";
             let mut files = Vec::new();
             let mut read_failure = None;
-            for (abs, rel, exec) in collect_agent_config_files(&acct.dir) {
-                match std::fs::read(&abs) {
+            let confine_roots = agent_config_roots(&source_dir, &[]);
+            for (abs, rel, exec) in collect_agent_config_files(&source_dir) {
+                match read_confined_config_file(&abs, &confine_roots) {
                     Ok(data) => {
                         // Account settings have a bare rel; normalize before stripping
                         // host-only hooks, as in the prior account upload path.
@@ -2059,6 +2280,12 @@ fn account_exports_for(
         else {
             continue;
         };
+        anyhow::ensure!(
+            thegn_core::account::account_dir(cfg, db, p.id, &name).is_some(),
+            "active coding-agent account {}/{} could not be resolved to an owned home",
+            p.id,
+            name
+        );
         out.push_str(&account_export(p.home_env, p.id, &name));
     }
     Ok(out)
@@ -2078,12 +2305,11 @@ fn account_export(home_env: &str, provider_id: &str, name: &str) -> String {
 }
 
 /// Upload the present host dotfiles/dotdirs into the sandbox's `$HOME` (`/root`).
-/// A basename that's a FILE is uploaded via the fs `write`; a DIRECTORY (e.g.
-/// `.config/gcloud`, `.aws`) is uploaded recursively via `upload_dir` — so cloud
-/// creds and multi-file config carry over too. Missing host paths are skipped; a
-/// genuine upload failure aborts the step. Each transfer is bounded: a stalled/
-/// half-open fs endpoint would otherwise hang the loading screen forever (only
-/// `Exec` steps get a per-step ceiling from the caller).
+/// A basename is read only when it resolves to a regular file beneath the host
+/// home or `/nix/store`. Missing files are skipped; resolution and read failures
+/// are warned and best-effort. Each provider write is bounded: a stalled/half-open
+/// fs endpoint would otherwise hang the loading screen forever (only `Exec`
+/// steps get a per-step ceiling from the caller).
 pub(crate) fn upload_dotfiles(
     provider: &thegn_svc::provider::Provider,
     id: &str,
@@ -2093,17 +2319,18 @@ pub(crate) fn upload_dotfiles(
     let host_home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
     let base = sandbox_home.trim_end_matches('/');
     for name in files {
-        let src = Path::new(&host_home).join(name);
+        let data = match crate::agent_home::load_dotfile(Path::new(&host_home), name) {
+            Ok(Some(data)) => data,
+            Ok(None) => continue,
+            Err(error) => {
+                crate::agent_home::warn_dotfile_source(name, &error);
+                continue;
+            }
+        };
         let dest = format!("{base}/{name}");
-        if src.is_dir() {
-            with_provision_timeout("dotfiles upload", PROVISION_WRITE_TIMEOUT, || {
-                provider.upload_dir(id, &src, &dest)
-            })?;
-        } else if let Ok(data) = std::fs::read(&src) {
-            with_provision_timeout("dotfile write", PROVISION_WRITE_TIMEOUT, || {
-                provider.write(id, &dest, &data)
-            })?;
-        }
+        with_provision_timeout("dotfile write", PROVISION_WRITE_TIMEOUT, || {
+            provider.write(id, &dest, &data)
+        })?;
     }
     Ok(())
 }
@@ -2393,8 +2620,52 @@ mod tests {
         )
         .unwrap();
 
-        let out = account_exports_for(&thegn_core::config::Config::default(), &db, "/wt").unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "work".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-work".into()),
+        });
+        let out = account_exports_for(&cfg, &db, "/wt").unwrap();
         assert!(out.contains("$HOME/.thegn/accounts/claude/work"));
+    }
+
+    #[test]
+    fn account_exports_refuse_nfc_aliases_and_removed_bindings() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "caf\u{e9}".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-nfc".into()),
+        });
+        cfg.accounts.push(thegn_core::config::Account {
+            name: "cafe\u{301}".into(),
+            provider: "claude".into(),
+            dir: Some("/tmp/claude-nfd".into()),
+        });
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/wt",
+            None,
+            "claude",
+            "caf\u{e9}",
+        )
+        .unwrap();
+        assert!(account_exports_for(&cfg, &db, "/wt").is_err());
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        thegn_core::account::set_active(
+            &db,
+            thegn_core::account::Bind::Global,
+            "/wt",
+            None,
+            "claude",
+            "removed",
+        )
+        .unwrap();
+        assert!(account_exports_for(&thegn_core::config::Config::default(), &db, "/wt").is_err());
     }
 
     #[test]
@@ -3081,6 +3352,38 @@ mod tests {
     }
 
     #[test]
+    fn collecting_config_files_moves_each_path_without_cloning() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = 128usize;
+        for i in 0..count {
+            touch(dir.path(), &format!("file-{i:03}.json"));
+        }
+        let (baseline, base_counts) = crate::proc_workload_alloc::measure(|| {
+            let mut seen = 0usize;
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let path = entry.unwrap().path();
+                let metadata = std::fs::metadata(&path).unwrap();
+                std::hint::black_box(path);
+                std::hint::black_box(metadata);
+                seen += 1;
+            }
+            seen
+        });
+        assert_eq!(baseline, count);
+        let (collected, counts) = crate::proc_workload_alloc::measure(|| {
+            collect_agent_config_files_for(dir.path(), false)
+        });
+        assert_eq!(collected.len(), count);
+        let count_u64 = u64::try_from(count).unwrap();
+        assert!(
+            counts.allocation_calls <= base_counts.allocation_calls + count_u64 + 32,
+            "collect allocated {} times vs baseline {} for {count} files; each path must move, not clone",
+            counts.allocation_calls,
+            base_counts.allocation_calls
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "test drives the publish script in a real shell"
@@ -3272,6 +3575,73 @@ mod tests {
                 x.to_le_bytes()[0]
             })
             .collect()
+    }
+
+    #[test]
+    fn tar_header_and_batch_packing_avoid_per_entry_format_allocations() {
+        let (header, header_counts) = crate::proc_workload_alloc::measure(|| {
+            ustar_header(".claude/settings.json", 4096, false).unwrap()
+        });
+        assert_eq!(octal_field(&header[124..136]), 4096);
+        assert_eq!(
+            header_counts.allocation_calls, 0,
+            "ustar header must format octal fields in place"
+        );
+
+        let entries: Vec<PackEntry> = (0..128)
+            .map(|i| (format!(".claude/file-{i:03}.json"), vec![b'x'; 32], false))
+            .collect();
+        reset_ustar_header_constructions();
+        reset_member_list_clones();
+        let ((archives, leftover), counts) = crate::proc_workload_alloc::measure(|| {
+            pack_batches(&entries, AGENT_CONFIG_ARCHIVE_CAP)
+        });
+        assert!(leftover.is_empty(), "leftover={leftover:?}");
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].members.len(), entries.len());
+        assert_eq!(
+            ustar_header_constructions(),
+            entries.len(),
+            "pack_batches must build one header per packable entry"
+        );
+        assert_eq!(
+            member_list_clones(),
+            0,
+            "closing an archive must move its member list, not clone it"
+        );
+        assert!(
+            counts.allocation_calls < 512,
+            "packing 128 entries allocated {} times; header formatting must not allocate per entry",
+            counts.allocation_calls
+        );
+    }
+
+    #[test]
+    fn closing_an_archive_moves_its_member_list() {
+        let data = b"member";
+        let header = ustar_header(".claude/member.json", data.len(), false).unwrap();
+        let mut builder = ArchiveBuilder::new();
+        builder.push_with_header(7, &header, data).unwrap();
+        let members_ptr = builder.members.as_ptr();
+        let members_len = builder.members.len();
+        reset_member_list_clones();
+        let copy = builder.members.clone();
+        assert_eq!(copy.len(), members_len);
+        std::hint::black_box(copy);
+        assert_eq!(
+            member_list_clones(),
+            1,
+            "test instrumentation must observe member-list clones"
+        );
+        let Ok(archive) = builder.finish() else {
+            panic!("in-memory gzip archive finish failed");
+        };
+        assert_eq!(archive.members.len(), members_len);
+        assert_eq!(
+            archive.members.as_ptr(),
+            members_ptr,
+            "closing an archive must move its member list, not clone it"
+        );
     }
 
     #[test]

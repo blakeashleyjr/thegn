@@ -49,21 +49,29 @@ pub struct PipelineMergeRefused {
     pub row: i64,
     /// Specific gate or status reason.
     pub reason: String,
+    /// Whether rerunning the trusted gate can resolve this refusal.
+    pub gate_hint: bool,
 }
 
 impl fmt::Display for PipelineMergeRefused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.reason.contains("thegn dispatch gate") {
+        if self.gate_hint && self.reason.contains("thegn dispatch gate") {
             write!(
                 f,
                 "merge admission refused for {}: pipeline row {} {}; or override with `thegn merge add <worktree> --admin --why '<reason>'`",
                 self.worktree, self.row, self.reason
             )
-        } else {
+        } else if self.gate_hint {
             write!(
                 f,
                 "merge admission refused for {}: pipeline row {} {}; run `thegn dispatch gate {}` on the committed HEAD, or `thegn merge add <worktree> --admin --why '<reason>'`",
                 self.worktree, self.row, self.reason, self.row
+            )
+        } else {
+            write!(
+                f,
+                "merge admission refused for {}: pipeline row {} {}; finish or reconcile the row, then run `thegn dispatch verify {}` and an allowed `thegn dispatch set-status {} <status>` transition, or override with `thegn merge add <worktree> --admin --why '<reason>'`",
+                self.worktree, self.row, self.reason, self.row, self.row
             )
         }
     }
@@ -246,6 +254,7 @@ mod tests {
             worktree: "/wt/a".to_string(),
             row: 42,
             reason: "has no trusted gate".to_string(),
+            gate_hint: true,
         };
         let text = refusal.to_string();
         assert!(text.contains("thegn dispatch gate 42"));
@@ -258,9 +267,25 @@ mod tests {
             worktree: "/wt/a".to_string(),
             row: 42,
             reason: "latest gate attestation did not pass (failed); run `thegn dispatch gate 42` on the committed HEAD".to_string(),
+            gate_hint: true,
         };
         let text = refusal.to_string();
         assert_eq!(text.matches("thegn dispatch gate 42").count(), 1);
         assert!(text.contains("--admin --why"));
+    }
+
+    #[test]
+    fn pipeline_merge_refusal_for_unfinished_row_suggests_finishing_it() {
+        let refusal = super::PipelineMergeRefused {
+            worktree: "/wt/a".to_string(),
+            row: 42,
+            reason: "is still running".to_string(),
+            gate_hint: false,
+        };
+        let text = refusal.to_string();
+        assert!(text.contains("finish or reconcile the row"));
+        assert!(text.contains("thegn dispatch verify 42"));
+        assert!(text.contains("thegn dispatch set-status 42 <status>"));
+        assert!(!text.contains("thegn dispatch gate"));
     }
 }

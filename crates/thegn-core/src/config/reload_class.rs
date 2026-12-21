@@ -180,6 +180,10 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Unlisted `[ui]` keys default to Restart (unsure they are re-read).
     ("ui.*", Restart, H::None),
     ("ui.sidebar_*", Live, H::Sidebar),
+    // Sidebar presentation settings rebuild from the new config, so emphasis
+    // and inactive-workspace folding apply live.
+    ("sidebar.emphasize", Live, H::Sidebar),
+    ("sidebar.inactive_workspaces", Live, H::Sidebar),
     ("ui.fullscreen_*", Live, H::Layout),
     ("ui.confirm_delete_project", NextUse, H::None),
     ("ui.confirm_quit", NextUse, H::None),
@@ -280,7 +284,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // The event loop publishes `current_config = new_cfg` on reload, so the
     // pause switch is observed from the shared snapshot by the active workflow.
     ("workflow.paused", Live, H::None),
-    // Workflow selection and charts are read when the next workflow starts.
+    // Workflow selection and charts are read on the next run; the pause switch
+    // is applied live from the shared config snapshot above.
     ("workflow.*", NextUse, H::None),
     ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
@@ -328,6 +333,8 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("mcp_proxy.*", Restart, H::None),
     ("lead.*", Restart, H::None),
     ("mcp.*", Restart, H::None),
+    // The key source is frozen into the process before threads start.
+    ("secrets.key_source", Restart, H::None),
     ("secrets.*", NextUse, H::None),
     ("credentials.*", NextUse, H::None),
     ("program_keybinds.*", Live, H::Keymap),
@@ -604,6 +611,7 @@ mod tests {
         assert_eq!(class_for("base_branch"), Some((NextUse, H::None)));
         assert_eq!(class_for("weather.location"), Some((Live, H::Weather)));
         assert_eq!(class_for("daemon.enabled"), Some((Restart, H::None)));
+        assert_eq!(class_for("secrets.key_source"), Some((Restart, H::None)));
         // The daemon arms its producers at start; rule edits re-arm live.
         assert_eq!(
             class_for("daemon.headless_producers"),

@@ -40,6 +40,36 @@ when apply/run exits with an ordinary already-exists error.
 - **THEN** the helper remains running, while a command that exceeds its
   deadline still has its process group terminated
 
+### Requirement: Selected worktree placement inspection is read-only and selection-bound
+
+thegn SHALL expose a fresh broker dry-run and the latest recorded placement
+decision for the exact selected worktree through a read-only control route and
+the native GUI. The GUI SHALL show the worktree identity, chosen placement,
+and every eligible or excluded candidate reason. It SHALL distinguish the
+fresh plan, the last recorded decision, and unavailable data. Replies for a
+worktree that is no longer selected MUST be discarded. Inspection MUST NOT
+reserve capacity or append a placement event.
+
+#### Scenario: Fresh plan and recorded decision are distinct
+
+- **WHEN** a selected worktree has an available planner and a recorded event
+- **THEN** the GUI labels and renders the fresh dry-run separately from the
+  latest persisted decision and its candidate reasons
+
+#### Scenario: Planner disabled and history empty
+
+- **WHEN** the placement engine is disabled and no decision exists for the
+  selected worktree
+- **THEN** the GUI reports that the fresh plan is unavailable and that no
+  decision has been recorded
+
+#### Scenario: Selection changes before the reply
+
+- **WHEN** the user selects another worktree while placement inspection is in
+  flight
+- **THEN** the reply for the former selection does not open or replace the
+  current inspection
+
 ### Requirement: Placement decisions are pure, deterministic, and explainable
 
 thegn SHALL compute every placement decision (dedicated / packed /
@@ -82,6 +112,9 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
+Memory floors and optional memory ceilings MUST be persisted exactly; values
+outside SQLite's signed integer range MUST be rejected before the ledger is
+modified, including for forced pinned reservations.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -105,6 +138,13 @@ numeric boundary and is not covered by this in-memory guarantee.
 - **THEN** the reservation guard treats that ceiling as `i64::MAX` and admits
   a normal request whose floor fits, while refusing memory floors that exceed
   the representable range
+
+#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+
+- **WHEN** a reservation or forced pin requests a memory floor or optional
+  ceiling greater than `i64::MAX`
+- **THEN** the request is rejected without inserting or replacing a tenancy
+  row, and existing reserved totals remain intact
 
 ### Requirement: Hosts with unknown specs never pack
 
@@ -219,6 +259,26 @@ Independent host has no destroy capability by construction.
 - **WHEN** scale-down evaluates a pool containing an idle Independent host
   and an idle Managed host past the idle threshold
 - **THEN** only the Managed host is destroyed
+
+### Requirement: Autoscale revalidates managed host ownership before destroy
+
+thegn SHALL compare the current capacity ownership row with the row used to
+plan scale-down immediately before invoking the provider destroy operation. A
+missing, unreadable, or changed row MUST cancel that planned destroy and keep
+the host running for a later pass.
+The plan SHALL also bind the provider account and exact immutable resource
+generation. Immediately before mutation, the provider broker SHALL revalidate
+that identity and that the host remains drained; capacity, host and meter
+retirement SHALL be conditional on the same generation. Cost and capacity
+diagnostics SHALL show the credential-free owner, canonical account,
+generation and whether ownership is owned, legacy or quarantined.
+
+#### Scenario: A replaced capacity row cancels stale scale-down
+
+- **WHEN** the capacity row for a planned victim changes or disappears before
+  the provider mutation
+- **THEN** autoscale reports that the host was kept and does not invoke
+  destroy
 
 ### Requirement: The engine is inert when disabled and bypassed by pins
 
@@ -662,6 +722,29 @@ finite, non-negative amount in USD; zero means uncapped. Config validation and
 checked host config admission MUST reject negative or non-finite values and
 name `zone.<name>.budget.limit_compute_cost` in the diagnostic.
 
+The background placement sync and `placement budget` CLI MUST apply the same
+config reconciliation: positive global and zone caps are written, while
+non-positive global caps, configured zones without a positive cap, and capped
+zones removed from config are cleared. Config is authoritative for `global`
+and `zone:` scopes at each sync. A CLI `--set-limit` write can override those
+scopes until the next config sync, when the configured cap is restored.
+Provider and worktree ledger scopes are not changed by config reconciliation.
+
+#### Scenario: Config sync clears removed compute caps
+
+- **WHEN** the global cap becomes non-positive, a configured zone loses its
+  cap, or a capped zone is removed from config
+- **THEN** the next background placement sync or budget CLI sync clears the
+  corresponding ledger cap while preserving spend, reset time, and
+  kill-switch state
+
+#### Scenario: Config takes precedence after a CLI cap override
+
+- **WHEN** `placement budget --set-limit` changes the global or a zone cap
+- **THEN** that value remains effective until the next config sync, which
+  restores the configured cap (or clears it when the config has no positive
+  cap)
+
 #### Scenario: Cap breach stops paid lanes, not packing
 
 - **WHEN** the monthly compute cap is reached mid-period
@@ -811,6 +894,14 @@ job is admitted to the builder queue and before launching its recipe, thegn
 SHALL check each enabled `[env.<name>.builder]` resource floor. A floor that is
 below its minimum, or whose measurement cannot be read, MUST refuse the recipe.
 The job receipt SHALL report the recipe's observed exit status.
+Before sending the launch request, the SSH runner SHALL persist the attempt ID,
+runner and builder binding, recipe, pinned source digest, and remote job ID.
+When launch, poll, or stop acknowledgement is lost, the receipt SHALL carry
+that attempt ID and the attempt SHALL remain pending with its remote status
+files retained. The runner SHALL finalize a known exit, cancellation, timeout,
+or refusal durably before retryable cleanup.
+While terminal proof is unavailable, the attempt SHALL remain pending and its
+remote status files SHALL be retained for recovery.
 
 #### Scenario: Builder is below or cannot report an enabled floor
 
@@ -827,3 +918,46 @@ The job receipt SHALL report the recipe's observed exit status.
 
 - **WHEN** the recipe exits with a nonzero status on the builder
 - **THEN** the SSH job receipt includes that observed status
+
+#### Scenario: Launch acknowledgement is lost
+
+- **WHEN** the builder starts the recipe but the launch reply is lost
+- **THEN** the receipt identifies the persisted attempt, which stays pending
+  with its original remote job ID and status files available for recovery
+- **AND** because SSH jobs do not reattach, the runner stops the recipe and
+  releases the queue slot only when that stop is confirmed
+
+#### Scenario: Stop acknowledgement is lost
+
+- **WHEN** cancellation or the deadline stops a recipe but the stop reply is
+  lost
+- **THEN** the runner reports a terminal outcome only after polling or another
+  acknowledgement proves the process has exited; otherwise the attempt stays
+  pending and its remote status files remain available
+
+#### Scenario: Known exit is recorded before cleanup
+
+- **WHEN** the runner observes the recipe's exit status
+- **THEN** it persists that status before cleanup, and retrying cleanup is safe
+
+### Requirement: SSH job state is private and an unconfirmed job retains capacity
+
+SSH selected jobs SHALL use the effective host binding, with a defined named
+host taking precedence over inline SSH settings. The local staged Git repository
+and remote job state SHALL be owner-only. A reused checkout SHALL remove nested
+untracked Git repositories while preserving timestamps for unchanged tracked
+files. Thegn SHALL release an admitted queue slot only after the recipe exits or
+the remote process group is confirmed stopped. SSH recipes inherit the builder's
+login environment and home, and SSH jobs do not reattach after thegn restarts.
+
+#### Scenario: A named SSH host conflicts with inline settings
+
+- **WHEN** an SSH placement names a usable `[host.<name>]` whose target differs
+  from the inline SSH target
+- **THEN** dispatch and `job route` use the named host's target and jump host
+
+#### Scenario: A launched process cannot be confirmed stopped
+
+- **WHEN** thegn loses contact with a launched SSH job or its stop command fails
+- **THEN** the runner retains the builder queue slot and reports an indeterminate
+  result

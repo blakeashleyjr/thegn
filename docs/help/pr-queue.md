@@ -96,6 +96,10 @@ at a different head, or one not requested by thegn, is recorded as merged on
 the forge but is not counted as a thegn merge. Server merge-queue acceptance
 appears under `queued`; an ambiguous response appears under `merge_unknown`.
 Neither is included in `merged`, which contains confirmed completions only.
+If the PR was closed without merging while the request ran, the row is recorded
+`closed` ("closed on the forge without merging") and `thegn pr merge` reports
+that nothing was merged. A row another task holds `needs_human` after the pass
+read it receives no merge, rerun or agent; its hold reason is kept.
 
 Before a merge, CI rerun or agent dispatch, the PR queue re-attests a bound
 checkout and distinguishes a missing checkout from one Git could not read. A
@@ -150,7 +154,11 @@ Each PR-agent run holds a durable per-PR lease, so the PR queue and CI autofix c
 
 On native Windows, headless agent handoffs are rejected before activation or
 attempt accounting. CI, conflict, and review work stays held for a human; the
-queue does not dispatch an agent or spend an attempt for these handoffs.
+queue does not dispatch an agent or spend an attempt for these handoffs. PR
+queue rows show the `unsupported_headless_platform` capability code in the
+sidebar and JSON output, and `pr queue status` reports their count. A
+human-triggered CI autofix action reports the same code in its result, and
+automatic CI autofix records it in the notification.
 
 When pre-effect re-attestation observes a live PR-agent lease, that merge, re-run or agent dispatch is skipped without changing the row's status, and the pass reports it as `agent_running`, not `needs_human`.
 
@@ -191,6 +199,9 @@ Tasks appear under their PR with role, status, and revision. Select a queued
 task and press `h` (**handle**), or choose `pr-review-task-handle` / “PR review
 task: handle queued” in the palette. Refresh only creates or revises roster
 tasks; it never launches their agents automatically.
+If the platform has no headless runner, the action reports the typed
+`unsupported_headless_platform` hold and reason. The task stays queued, and its
+row displays the hold until the next model refresh.
 
 Handling runs the saved prompt off the event loop with the configured role.
 An agent exit alone is not success: thegn verifies that the PR head moved from

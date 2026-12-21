@@ -58,6 +58,7 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 mod termwiz_regression {
     use std::os::fd::AsRawFd;
     use termwiz::caps::{Capabilities, ProbeHints};
+    use termwiz::input::InputEvent;
     use termwiz::terminal::{Terminal, UnixTerminal};
 
     mod drop_tests {
@@ -1426,6 +1427,116 @@ impl GroupHandle {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let _ = (group, stopped);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PTY process-tree suspension requires Linux procfs ownership checks",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let signal = if stopped {
+        nix::sys::signal::Signal::SIGSTOP
+    } else {
+        nix::sys::signal::Signal::SIGCONT
+    };
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group.pgid), signal).map_err(|error| {
+        if error == nix::errno::Errno::ESRCH {
+            io::Error::new(io::ErrorKind::NotFound, error)
+        } else {
+            io::Error::from(error)
+        }
+    })?;
+    if stopped && !linux_process_tree_stays_in_group(group.pgid) {
+        // The shell is now stopped, so it cannot fork while we verify that
+        // every live descendant is covered by the same signal boundary.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group.pgid),
+            nix::sys::signal::Signal::SIGCONT,
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY shell has descendants outside its owned process group",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_tree_stays_in_group(pgid: i32) -> bool {
+    if linux_proc_mount_hides_processes().unwrap_or(true) {
+        return false;
+    }
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut rows = Vec::new();
+    for process in processes {
+        let Ok(process) = process else {
+            return false;
+        };
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(process.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let Some((parent, process_group, state)) = linux_process_parent_group(&stat) else {
+            return false;
+        };
+        if state != 'Z' && state != 'X' {
+            rows.push((pid, parent, process_group));
+        }
+    }
+    let Some((leader, _, _)) = rows
+        .iter()
+        .find(|(pid, _, process_group)| *pid == pgid && *process_group == pgid)
+    else {
+        return false;
+    };
+    let mut descendants = vec![*leader];
+    let mut index = 0;
+    while index < descendants.len() {
+        let parent = descendants[index];
+        for (pid, ppid, process_group) in &rows {
+            if *ppid == parent {
+                if *process_group != pgid {
+                    return false;
+                }
+                if !descendants.contains(pid) {
+                    descendants.push(*pid);
+                }
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_parent_group(stat: &[u8]) -> Option<(i32, i32, char)> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = stat
+        .get(close + 1..)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>();
+    Some((
+        std::str::from_utf8(fields.get(1)?).ok()?.parse().ok()?,
+        std::str::from_utf8(fields.get(2)?).ok()?.parse().ok()?,
+        *fields.first()?.first()? as char,
+    ))
+}
+
 /// `killpg(..., 0)` includes zombies, which may remain after their parent was
 /// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
 /// distinguish those dead members from processes that can still use the group.
@@ -2325,5 +2436,96 @@ mod host_provision_umask_tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+#[cfg(test)]
+mod paste_image_process_tests {
+    use crate::handlers::paste_image::drive_child;
+    use std::time::{Duration, Instant};
+
+    /// A descendant that inherits the output pipes must not hold the paste
+    /// worker past the deadline. The old driver killed only the direct child,
+    /// then joined its pipe readers, which waited for the grandchild's EOF.
+    #[test]
+    fn drive_child_deadline_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & exec sleep 20"]);
+        let started = Instant::now();
+
+        let outcome = drive_child(cmd, &[], Duration::from_millis(300), 4096)
+            .expect("timed-out child is reaped");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a grandchild holding the pipes must not extend the deadline, elapsed: {elapsed:?}"
+        );
+    }
+
+    /// The same holder after a successful exit: the path is reported promptly
+    /// instead of after the grandchild finishes.
+    #[test]
+    fn drive_child_success_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
+        let started = Instant::now();
+
+        let outcome =
+            drive_child(cmd, b"png", Duration::from_secs(15), 4096).expect("child completes");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
+    }
+
+    /// A remote that exits 0 without reading the image has not delivered it.
+    #[test]
+    fn drive_child_short_read_with_a_zero_exit_is_not_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; echo /remote/img.png"]);
+
+        let payload = vec![7_u8; 300_000];
+        let outcome = drive_child(cmd, &payload, Duration::from_secs(20), 4096)
+            .expect("child status is returned");
+
+        assert!(!outcome.success, "a truncated image must not be pasted");
+        assert!(!outcome.stderr.trim().is_empty());
+    }
+
+    /// The local transport consumes all input but forwards only a prefix to
+    /// the remote drop script. The receiver must reject its short file.
+    #[test]
+    fn drive_child_rejects_a_remote_file_shorter_than_the_payload() {
+        let dir = tempfile::tempdir().expect("temporary remote drop dir");
+        let payload = b"complete-payload";
+        let name = "img-short-test.png";
+        let script = thegn_core::paste_drop::remote_drop_script(
+            &dir.path().to_string_lossy(),
+            name,
+            24,
+            payload.len(),
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(
+                "tmp=$(mktemp); cat > \"$tmp\"; head -c 3 \"$tmp\" | sh -c \"$1\"; \
+                 result=$?; rm -f \"$tmp\"; exit \"$result\"",
+            )
+            .arg("transport")
+            .arg(script);
+
+        let outcome = drive_child(cmd, payload, Duration::from_secs(20), 4096)
+            .expect("transport process status is returned");
+
+        assert!(
+            !outcome.success,
+            "a truncated remote file must not be pasted"
+        );
+        assert!(outcome.stdout.trim().is_empty(), "no path on failure");
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
     }
 }

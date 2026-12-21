@@ -95,6 +95,16 @@ impl crate::provider::SpritesProvider {
             .client
             .get(url)
             .bearer_auth(http.token)
+            .headers(if http.api_version == 2 {
+                let mut headers = reqwest::header::HeaderMap::new();
+                headers.insert(
+                    reqwest::header::HeaderName::from_static("sprites-api-version"),
+                    reqwest::header::HeaderValue::from_static("2026-12-01"),
+                );
+                headers
+            } else {
+                reqwest::header::HeaderMap::new()
+            })
             .timeout(CONTROL_TIMEOUT)
             .send()
             .await

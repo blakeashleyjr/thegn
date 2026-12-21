@@ -15,7 +15,7 @@
 //! environment is not the caller's and nothing had composed the credentials.
 //!
 //! So this module does not reimplement any of it. It resolves the command and
-//! then calls [`crate::agent::launch_spec_full`] — literally the function the
+//! then calls `crate::agent::launch_spec_full` — literally the function the
 //! new-worktree wizard calls — which needs no `Session` and no `Panes`, opens
 //! its own DB handle, and returns an argv that is already sandbox-wrapped and
 //! already CPU-capped. A daemon-launched agent and a TUI-launched agent are the
@@ -32,10 +32,22 @@ use thegn_core::command_authority::{
 };
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::store::WorkspaceStore;
+use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
+
+/// Run launch preparation on a blocking thread without holding the daemon's
+/// shared DB mutex. Resolvers open any DB connection they need themselves.
+pub(crate) async fn resolve_off_db_lock<T, F>(resolve: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve)
+        .await
+        .context("launch resolution task failed")?
+}
 
 /// The worktree an [`OpenSpec`] launches in (`worktree`, else `cwd`).
 pub(crate) fn spec_worktree(spec: &OpenSpec) -> Option<String> {
@@ -258,6 +270,30 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
+pub(crate) fn ensure_configured_tool(cfg: &Config, name: &str) -> Result<()> {
+    configured_tool_command(cfg, name).map(|_| ())
+}
+
+#[derive(Debug)]
+pub(crate) enum AgentNameError {
+    ConfiguredTool(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for AgentNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfiguredTool(name) => write!(
+                f,
+                "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+            ),
+            Self::Unknown(name) => write!(f, "unknown configured agent `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for AgentNameError {}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -267,12 +303,15 @@ pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let registered_default = !tool_name
         && thegn_core::harness::harness(name)
             .is_some_and(|harness| harness.headless_template().is_some());
-    anyhow::ensure!(
-        configured || registered_default,
-        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
-         started, restart the daemon to load it)"
-    );
-    Ok(())
+    if configured || registered_default {
+        return Ok(());
+    }
+    let error = if tool_name {
+        AgentNameError::ConfiguredTool(name.to_owned())
+    } else {
+        AgentNameError::Unknown(name.to_owned())
+    };
+    Err(anyhow::Error::new(error))
 }
 
 /// Resolve a native fork while preserving the harness selected by the source
@@ -312,6 +351,15 @@ fn validate_fork_harness(
         );
     }
     Ok(())
+}
+
+pub(crate) fn ensure_fork_admissible(
+    cfg: &Config,
+    launch: &AgentLaunch,
+    source_harness: &str,
+) -> Result<()> {
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)
 }
 
 fn resolve_inner(
@@ -442,6 +490,25 @@ fn resolve_inner(
             crate::agent_run::MAX_RENDERED_COMMAND_BYTES,
         )
     });
+    let handoff_issue = if stage.is_some() {
+        match spec
+            .env
+            .iter()
+            .find(|(key, _)| key == thegn_core::issue::DISPATCH_ROW_ENV)
+        {
+            Some((_, value)) => {
+                let row = value
+                    .parse::<i64>()
+                    .context("pipeline launch has an invalid dispatch row id")?;
+                db.get_dispatch(row)?.and_then(|row| {
+                    crate::cmd::issue::handoff_issue_from_dispatch_id(&row.issue_id)
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // The one call that does everything: sandbox preparation, bundle/identity
     // env, credential directories, build-cache mounts, the CPU cap, and the
@@ -460,6 +527,7 @@ fn resolve_inner(
             stage,
             permissions: &launch.permissions,
             widen_permissions: launch.widen_permissions,
+            handoff_issue: handoff_issue.as_deref(),
             ..LaunchExtras::default()
         },
         db,
@@ -1030,6 +1098,17 @@ mod tests {
     }
 
     #[test]
+    fn configured_tool_name_has_a_typed_agent_refusal() {
+        let mut config = cfg();
+        config.tools.push(named("lazygit", "lazygit"));
+        let error = ensure_configured_agent(&config, "lazygit").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AgentNameError>(),
+            Some(AgentNameError::ConfiguredTool(name)) if name == "lazygit"
+        ));
+    }
+
+    #[test]
     fn ordinary_resolver_rejects_a_configured_tool_name_before_resolution() {
         let mut c = cfg();
         c.tools.push(named("tool-only", "codex"));
@@ -1050,7 +1129,10 @@ mod tests {
         };
         let err = resolve(&c, &db, &OpenSpec::default(), &launch, None, None)
             .expect_err("tool names are not native agents");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
         launch.agent = "claude".into();
         assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
     }
@@ -1061,6 +1143,7 @@ mod tests {
             argv: vec!["trusted-tool".into(), "--version".into()],
             cwd: Some("/workspace/project/packages/app".into()),
             env: vec![("TOOL_MODE".into(), "safe".into())],
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1086,6 +1169,7 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("/mnt/thegn-projection/project".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1110,6 +1194,7 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("sibling".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1129,6 +1214,7 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("/workspace/project/../sibling".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -1440,6 +1526,9 @@ mod tests {
             already_capped: false,
             automation_origin: None,
             pane_request_id: None,
+            secret_env_file_path: None,
+            program: None,
+            parent_session: None,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),
@@ -1658,7 +1747,10 @@ mod tests {
             None,
         )
         .expect_err("a configured tool is not a native agent");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
     }
 
     #[test]
@@ -2115,10 +2207,10 @@ mod tests {
         };
         let error =
             resolve(&config, &db, &spec, &launch, None, None).expect_err("unknown agent refuses");
-        assert_eq!(
-            error.to_string(),
-            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
-             added to config.toml after the daemon started, restart the daemon to load it)"
+        assert!(
+            error
+                .to_string()
+                .contains("unknown configured agent `pipeline-smoke-agent-that-is-not-configured`")
         );
     }
 
@@ -2760,6 +2852,7 @@ mod tests {
             argv: vec!["thegn".into(), "sprite-exec".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "provider".into(),
             warnings: Vec::new(),
             degraded,

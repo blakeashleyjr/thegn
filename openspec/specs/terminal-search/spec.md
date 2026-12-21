@@ -188,8 +188,27 @@ matching.
 The history overlay SHALL provide `all`, `errors`, `agents` and `commands`
 category chips. `Alt+e` SHALL toggle error lines, including common build error
 prefixes and the existing agent error signatures; `Alt+a` SHALL toggle output
-from panes whose configured program is an agent CLI. Commands SHALL be shown as
-unavailable with the reason `OSC 133` until prompt-mark capture is supported.
+from panes whose configured program is an agent CLI. `Alt+d` SHALL toggle
+captured command runs when any pane in the current scope has reported OSC 133
+prompt marks. The command category SHALL return one result per captured run,
+including the originating pane and stable run identity. Ordinary output that
+mentions the same text SHALL NOT create a command result. When no pane in scope
+has reported OSC 133 prompt marks, the commands chip SHALL remain visibly
+unavailable and name `OSC 133` as the missing capability.
+Pressing Enter on a command result SHALL offer copy and rerun choices. The
+confirmation SHALL show the pinned command and its originating pane; `v` SHALL
+open a command view that uses arrow keys to inspect multiline and horizontally
+clipped text. Copy SHALL send the exact captured command to the
+existing clipboard action. Rerun SHALL require a separate Enter confirmation
+and SHALL write the command only to the originating pane when that pane still
+exists, still holds the same complete run and pane incarnation, and OSC 133
+reports that its shell is at an untouched prompt. A prompt is not eligible after
+user input, command start, a foreground command, or a fresh-session fallback.
+The rerun SHALL use literal paste encoding in one queued write; if the command
+cannot be pasted literally by that terminal, only copy SHALL be offered. Closing
+the overlay or losing or replacing that pane or run SHALL cancel the rerun
+without writing input. A fresh-session fallback SHALL invalidate old command
+results and discard rerun input queued for the previous shell.
 
 #### Scenario: Error filter finds failed build lines
 
@@ -206,6 +225,31 @@ unavailable with the reason `OSC 133` until prompt-mark capture is supported.
 - **WHEN** shell prompt marks are unavailable
 - **THEN** the commands chip is visibly unavailable and names `OSC 133` as the
   missing capability
+
+#### Scenario: Commands find each captured run
+
+- **WHEN** the query matches a command captured from a pane with OSC 133 marks
+- **THEN** one result is listed for each captured run with the pane and run
+  identity
+- **AND** matching text in ordinary output does not create a command result
+
+#### Scenario: Commands enable only when shell integration is reported
+
+- **WHEN** at least one pane in the current scope has reported the OSC 133 `B` input-boundary mark
+- **THEN** the commands chip is enabled
+
+#### Scenario: Command result can be copied or deliberately rerun
+
+- **WHEN** the user presses Enter on a captured command result
+- **THEN** the overlay offers copy and rerun choices without sending pane input
+- **WHEN** the user chooses copy
+- **THEN** the exact captured command is sent to the clipboard
+- **WHEN** the user chooses rerun and confirms with Enter
+- **THEN** the command is sent only to its originating eligible pane
+- **AND** a closed overlay, removed or replaced pane, changed run, or unavailable capture
+  cancels the rerun without writing input
+- **AND** a busy shell or a prompt with user input rejects the rerun
+- **AND** a multiline command is replayed as one literal paste or remains copy-only
 
 ### Requirement: Search feedback explains empty and capped results
 

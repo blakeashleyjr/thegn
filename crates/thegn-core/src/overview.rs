@@ -69,6 +69,7 @@ pub struct QueueView {
     pub branch: String,
     pub status: String,
     pub detail: Option<String>,
+    pub headless_hold_code: Option<crate::agent_task::HeadlessCapabilityCode>,
     pub updated_at: i64,
 }
 
@@ -322,6 +323,37 @@ pub fn assemble(inputs: OverviewInputs, req: &OverviewRequest, now: i64) -> Over
     }
 }
 
+/// Build the `overview.get` reply visible to a device caller.
+///
+/// This is an allowlist: sections added to the ordinary reply stay hidden
+/// until they are explicitly added to this device view.
+pub fn filter_for_device(
+    reply: &serde_json::Value,
+    policy: &crate::device_policy::DevicePolicy,
+    limit: usize,
+) -> serde_json::Value {
+    let worktrees = reply
+        .get("worktrees")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|worktree| {
+            worktree
+                .get("worktree")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| crate::device_policy::allows_worktree(policy, path))
+        })
+        .take(limit)
+        .cloned()
+        .collect::<Vec<_>>();
+
+    serde_json::json!({
+        "generated_at": reply.get("generated_at").cloned().unwrap_or(serde_json::Value::Null),
+        "worktrees": worktrees,
+        "device_filtered": true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +432,7 @@ mod tests {
             branch: "b".into(),
             status: "open".into(),
             detail: None,
+            headless_hold_code: None,
             updated_at: 0,
         };
         let mut global = NotificationCounts {
@@ -450,6 +483,7 @@ mod tests {
                     branch: "b".into(),
                     status: "queued".into(),
                     detail: None,
+                    headless_hold_code: None,
                     updated_at: 0,
                 })
                 .collect(),
@@ -487,6 +521,55 @@ mod tests {
     }
 
     #[test]
+    fn filter_overview_for_device_keeps_only_listed_worktrees() {
+        let assembled = assemble(
+            OverviewInputs {
+                worktrees: vec![
+                    wt("/w/a", "/repo"),
+                    wt("/w/b", "/repo"),
+                    wt("/w/c", "/repo"),
+                ],
+                ..Default::default()
+            },
+            &OverviewRequest::default(),
+            123,
+        );
+        let mut reply = serde_json::to_value(assembled).expect("serialize overview reply");
+        reply["roster"] = serde_json::json!({"stage": [{"worktree": "/w/b"}]});
+        reply["merge_queue"] = serde_json::json!([{"worktree": "/w/b"}]);
+        reply["pr_queue"] = serde_json::json!([{"worktree": "/w/b"}]);
+        reply["ci_failing"] = serde_json::json!([{"worktree": "/w/b"}]);
+        reply["approvals_pending"] = serde_json::json!([{"worktree": "/w/b"}]);
+        reply["notifications"] = serde_json::json!({"unread": 1});
+        reply["calendar_today"] = serde_json::json!([{"title": "event"}]);
+        reply["partial"] = serde_json::json!(["merge_queue: unavailable"]);
+        let policy = crate::device_policy::DevicePolicy::phone_default(["/w/a/", "/w/c"]);
+
+        let filtered = filter_for_device(&reply, &policy, 500);
+        let paths: Vec<&str> = filtered["worktrees"]
+            .as_array()
+            .expect("worktrees array")
+            .iter()
+            .map(|worktree| worktree["worktree"].as_str().expect("worktree path"))
+            .collect();
+        assert_eq!(paths, ["/w/a", "/w/c"]);
+        let keys: BTreeSet<&str> = filtered
+            .as_object()
+            .expect("filtered object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["device_filtered", "generated_at", "worktrees"])
+        );
+        assert_eq!(filtered["device_filtered"], true);
+
+        let limited = filter_for_device(&reply, &policy, 1);
+        assert_eq!(limited["worktrees"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
     fn long_strings_truncate_on_a_char_boundary() {
         let long = "é".repeat(MAX_STRING_CHARS + 50);
         let clipped = clip(&long, MAX_STRING_CHARS);
@@ -499,6 +582,7 @@ mod tests {
                 branch: "b".into(),
                 status: "s".into(),
                 detail: Some(long.clone()),
+                headless_hold_code: None,
                 updated_at: 0,
             }],
             approvals_pending: vec![PendingApproval {

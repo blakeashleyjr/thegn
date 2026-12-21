@@ -1,11 +1,11 @@
 name: themes
-# Theme cycling: each Ctrl-Alt-t announces the preset in the statusbar, and a
-# STYLED snapshot of each proves the palette actually changed (text alone
-# can't tell themes apart).
+# Theme cycling and the Theme Builder: styled snapshots show the real palette
+# changes, including the picker preview and rollback. Central acceptance must
+# capture these baselines and record full-render and idle evidence at both sizes.
 case_tmp_env: XDG_STATE_HOME
 matrix:
   profiles: [xterm]
-  sizes: ["100x30"]
+  sizes: ["100x30", "80x24"]
 spawn:
   - sh
   - -c
@@ -14,6 +14,41 @@ spawn:
     # the same on every machine (the panel renders them). thegn runs in it.
     set -e
     repo="$XDG_STATE_HOME/repo"
+    mkdir -p "$XDG_CONFIG_HOME/thegn/themes"
+    cat > "$XDG_CONFIG_HOME/thegn/config.toml" <<'EOF'
+    [theme]
+    preset = "e2e-custom"
+    EOF
+    cat > "$XDG_CONFIG_HOME/thegn/themes/e2e-custom.toml" <<'EOF'
+    version = 1
+
+    [meta]
+    name = "e2e-custom"
+
+    [colors]
+    bg0 = "#161821"
+    bg1 = "#1c1f2a"
+    panel = "#222633"
+    panel2 = "#292e3d"
+    raise = "#343a4b"
+    border = "#454c60"
+    text = "#e7eaf2"
+    dim = "#b0b7c8"
+    faint = "#8992a7"
+    ghost = "#626b80"
+    accent = "#82aaff"
+    focus = "#c792ea"
+
+    [hues]
+    teal = "#89ddff"
+    magenta = "#ff7ab2"
+    purple = "#c792ea"
+    green = "#c3e88d"
+    amber = "#ffcb6b"
+    red = "#ff5370"
+    blue = "#82aaff"
+    orange = "#f78c6c"
+    EOF
     mkdir -p "$repo"; cd "$repo"
     git init -q -b main
     git config user.email e2e@example.invalid; git config user.name e2e
@@ -23,6 +58,7 @@ spawn:
     exec thegn
 env:
   XDG_STATE_HOME: "{case_tmp}"
+  XDG_CONFIG_HOME: "{case_tmp}/config"
   THEGN_LOG: warn
   MUSE_READY: "1"
   TERM: xterm-256color
@@ -60,6 +96,34 @@ steps:
   - sleep_ms: 30
   - expect_visible: {text: "Theme: ember", timeout_ms: 5000}
   - snapshot: {name: ember, kind: styled}
+  # A user theme is selected in the fixture config, so the builder opens with
+  # a saved custom palette and the adjacent built-in is one row above it.
+  - key: {key: "t", mods: [ctrl, alt, shift]}
+  - sleep_ms: 50
+  - expect_visible: {text: "theme builder", timeout_ms: 5000}
+  - snapshot: {name: builder_custom, kind: styled}
+  - key: {key: "up"}
+  - sleep_ms: 30
+  - snapshot: {name: builder_builtin, kind: styled}
+  # Switch to the element view and open the focused token's palette picker.
+  - key: {key: "v"}
+  - key: {key: "tab"}
+  - key: {key: "enter"}
+  - sleep_ms: 30
+  - snapshot: {name: picker_builtin, kind: styled}
+  - key: {key: "down"}
+  - sleep_ms: 30
+  - snapshot: {name: picker_live_preview, kind: styled}
+  # Wheel scrolling acts on the picker under the pointer; Escape rolls back
+  # the token preview, then closes the builder without applying the draft.
+  - mouse: {row: 15, col: 60, action: wheel_down}
+  - sleep_ms: 30
+  - snapshot: {name: picker_mouse_scroll, kind: styled}
+  - key: {key: "escape"}
+  - sleep_ms: 30
+  - snapshot: {name: picker_rollback, kind: styled}
+  - key: {key: "escape"}
+  - sleep_ms: 30
   - check_file:
       path: "{case_tmp}/thegn/logs/thegn.log"
       reject_re: "ERROR|thread '.*' panicked|WARN.*OOM|WARN.*corrupt|subtract with overflow|index out of bounds"

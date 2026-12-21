@@ -14,6 +14,8 @@ flow or replace useful cached state with fabricated zeros and empty lists.
   leaves existing flow state alone while the probe is unknown.
 - Stash, upstream, and bisect reads distinguish unavailable data from genuine
   absence or an empty result.
+- Submodule detection treats only a successfully observed absent `.gitmodules`
+  as empty.
 - Shared branch and panel header caches adopt only successful observations;
   failed reads retain last-known values and show a dim stale or unavailable
   marker.

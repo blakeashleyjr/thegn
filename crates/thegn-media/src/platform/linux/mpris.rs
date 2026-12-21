@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::task::Poll;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -82,6 +83,15 @@ pub struct MprisZbus {
 }
 
 impl MprisZbus {
+    /// Accepted for parity with the other backends' opt-in snapshot pinning.
+    /// This backend already pins every control to the owner its last snapshot
+    /// observed and fails stale when the selection moved (see
+    /// `selected_owner`), so there is nothing further to switch on.
+    #[must_use]
+    pub fn with_pinned_controls(self, _pin: bool) -> Self {
+        self
+    }
+
     /// Open the D-Bus **session** bus. `Err` ⇒ the caller falls back to
     /// `playerctl` (or shows nothing).
     pub async fn connect(priority: Vec<String>) -> Result<Self, MediaError> {
@@ -216,11 +226,11 @@ impl MprisZbus {
         let proxy = self.props_proxy(bus).await?;
         let iface = InterfaceName::try_from(PLAYLISTS_IFACE)
             .map_err(|e| MediaError::Backend(e.to_string()))?;
-        proxy
-            .get(iface, "PlaylistCount")
-            .await
-            .map(|count| u32::try_from(count).is_ok())
-            .map_err(|e| MediaError::Backend(e.to_string()))
+        match proxy.get(iface, "PlaylistCount").await {
+            Ok(count) => Ok(u32::try_from(count).is_ok()),
+            Err(error) if is_missing_tracklist_error(&error) => Ok(false),
+            Err(error) => Err(MediaError::Backend(error.to_string())),
+        }
     }
 
     async fn has_tracklist(&self, bus: &str) -> Result<bool, MediaError> {
@@ -343,11 +353,13 @@ impl MprisZbus {
                 "player does not permit {member}"
             )));
         }
-        self.conn
-            .call_method(Some(bus), MPRIS_PATH, Some(PLAYER_IFACE), member, &())
-            .await
-            .map(|_| ())
-            .map_err(map_mutation_method_error)
+        dispatch_fenced_write(
+            self.conn
+                .call_method(Some(bus), MPRIS_PATH, Some(PLAYER_IFACE), member, &()),
+            map_mutation_method_error,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Set a `Player` property.
@@ -367,10 +379,11 @@ impl MprisZbus {
         let proxy = self.props_proxy(bus).await?;
         let iface = InterfaceName::try_from(PLAYER_IFACE)
             .map_err(|e| MediaError::Backend(e.to_string()))?;
-        proxy
-            .set(iface, prop, value)
-            .await
-            .map_err(map_mutation_fdo_error)
+        dispatch_fenced_write(
+            proxy.set(iface, prop, value),
+            map_mutation_fdo_error,
+        )
+        .await
     }
 
     /// Build a push watcher over MPRIS-relevant D-Bus signals.
@@ -541,9 +554,9 @@ impl MediaBackend for MprisZbus {
                 Ok(available) => available,
                 Err(error) => {
                     if first_playlist_failure(&self.playlist_warned, &bus) {
-                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability unavailable");
+                        tracing::debug!(target: "thegn::media", bus = %bus, %error, "MPRIS playlist capability probe failed");
                     }
-                    false
+                    return Err(error);
                 }
             };
             let introspection = match introspection {
@@ -654,17 +667,22 @@ impl MediaBackend for MprisZbus {
             }
             let path =
                 OwnedObjectPath::try_from(path).map_err(|e| MediaError::Backend(e.to_string()))?;
-            self.conn
-                .call_method(
-                    Some(owner.as_str()),
-                    MPRIS_PATH,
-                    Some(PLAYLISTS_IFACE),
-                    "ActivatePlaylist",
-                    &(path,),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+            let args = (path,);
+            let mut call = std::pin::pin!(self.conn.call_method(
+                Some(owner.as_str()),
+                MPRIS_PATH,
+                Some(PLAYLISTS_IFACE),
+                "ActivatePlaylist",
+                &args,
+            ));
+            std::future::poll_fn(|cx| {
+                match crate::mpv::dispatch_mutation(|| call.as_mut().poll(cx)) {
+                    Ok(poll) => poll.map_err(map_mutation_method_error),
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            })
+            .await
+            .map(|_| ())
         })
     }
 
@@ -682,17 +700,18 @@ impl MediaBackend for MprisZbus {
             let micros = offset.as_micros().min(i64::MAX as u128) as i64;
             let signed = if forward { micros } else { -micros };
             // Player.Seek(Offset: x)
-            self.conn
-                .call_method(
+            dispatch_fenced_write(
+                self.conn.call_method(
                     Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(PLAYER_IFACE),
                     "Seek",
                     &(signed,),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+                ),
+                map_mutation_method_error,
+            )
+            .await
+            .map(|_| ())
         })
     }
 
@@ -728,17 +747,18 @@ impl MediaBackend for MprisZbus {
                 .map_err(|e| MediaError::Backend(e.to_string()))?;
             let micros = pos.as_micros().min(i64::MAX as u128) as i64;
             // Player.SetPosition(TrackId: o, Position: x)
-            self.conn
-                .call_method(
+            dispatch_fenced_write(
+                self.conn.call_method(
                     Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(PLAYER_IFACE),
                     "SetPosition",
                     &(path, micros),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+                ),
+                map_mutation_method_error,
+            )
+            .await
+            .map(|_| ())
         })
     }
 
@@ -904,17 +924,18 @@ impl MediaBackend for MprisZbus {
                 ));
             }
             // TrackList.GoTo(TrackId: o)
-            self.conn
-                .call_method(
+            dispatch_fenced_write(
+                self.conn.call_method(
                     Some(owner.as_str()),
                     MPRIS_PATH,
                     Some(TRACKLIST_IFACE),
                     "GoTo",
                     &(path,),
-                )
-                .await
-                .map(|_| ())
-                .map_err(map_mutation_method_error)
+                ),
+                map_mutation_method_error,
+            )
+            .await
+            .map(|_| ())
         })
     }
 
@@ -959,10 +980,11 @@ impl MediaBackend for MprisZbus {
                 iface,
                 next,
                 |iface, value| async move {
-                    proxy
-                        .set(iface, "Fullscreen", Value::Bool(value))
-                        .await
-                        .map_err(map_mutation_fdo_error)
+                    dispatch_fenced_write(
+                        proxy.set(iface, "Fullscreen", Value::Bool(value)),
+                        map_mutation_fdo_error,
+                    )
+                    .await
                 },
             )
             .await
@@ -1177,6 +1199,26 @@ where
         ));
     }
     write().await
+}
+
+/// Poll one provider mutation through the host generation fence so a stale
+/// dispatch cannot write after its operation was invalidated.
+async fn dispatch_fenced_write<F, T, E>(
+    future: F,
+    mut map_error: impl FnMut(E) -> MediaError,
+) -> Result<T, MediaError>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        match crate::mpv::dispatch_mutation(|| future.as_mut().poll(cx)) {
+            Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(&mut map_error)),
+            Ok(Poll::Pending) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    })
+    .await
 }
 
 fn is_owner_gone_name(name: &str) -> bool {
@@ -1808,6 +1850,41 @@ mod tests {
             }));
         assert_eq!(result, Ok(()));
         assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn fenced_mutation_refuses_stale_dispatch_without_polling_write() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polled = polls.clone();
+        let stale = crate::mpv::with_mutation_fence(
+            || false,
+            dispatch_fenced_write(
+                async move {
+                    polled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<(), &'static str>(())
+                },
+                |error| MediaError::Backend(error.to_string()),
+            ),
+        )
+        .await;
+        assert!(matches!(stale, Err(MediaError::Stale(_))));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polled = polls.clone();
+        let current = crate::mpv::with_mutation_fence(
+            || true,
+            dispatch_fenced_write(
+                async move {
+                    polled.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<(), &'static str>(())
+                },
+                |error| MediaError::Backend(error.to_string()),
+            ),
+        )
+        .await;
+        assert!(matches!(current, Ok(())));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

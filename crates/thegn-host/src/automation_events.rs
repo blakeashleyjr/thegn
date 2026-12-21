@@ -61,8 +61,28 @@ pub fn emit_with_facts(
     worktree: &str,
     facts: EventFacts,
 ) -> anyhow::Result<i64> {
+    emit_with_facts_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        crate::automation_runtime::submit,
+    )
+}
+
+pub(crate) fn emit_with_facts_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<i64> {
     let state = crate::notify::global();
-    emit_with_route(
+    emit_with_route_using(
         db,
         kind,
         source_ref,
@@ -70,9 +90,11 @@ pub fn emit_with_facts(
         worktree,
         facts,
         state.as_deref(),
+        submit,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn emit_with_route(
     db: &thegn_core::db::Db,
     kind: &str,
@@ -82,15 +104,41 @@ pub(crate) fn emit_with_route(
     facts: EventFacts,
     state: Option<&crate::notify::NotifyState>,
 ) -> anyhow::Result<i64> {
+    emit_with_route_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state,
+        crate::automation_runtime::submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the routed emitter keeps the notification fields explicit for tests and production"
+)]
+pub(crate) fn emit_with_route_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+    submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<i64> {
     if let Some(state) = state {
-        let (_, id) = crate::notify::try_record_with_facts(
-            db, state, kind, source_ref, message, worktree, facts,
+        let (_, id) = crate::notify::try_record_with_facts_using(
+            db, state, kind, source_ref, message, worktree, facts, submit,
         );
         return id?.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
     }
     let decision = fallback_decision(kind, source_ref, message, worktree);
-    insert_routed(
-        db, kind, source_ref, message, worktree, facts, &decision, false,
+    insert_routed_using(
+        db, kind, source_ref, message, worktree, facts, &decision, false, submit,
     )?
     .ok_or_else(|| anyhow::anyhow!("notification dropped by routing"))
 }
@@ -159,6 +207,34 @@ pub(crate) fn insert_routed(
     decision: &RouteDecision,
     once: bool,
 ) -> anyhow::Result<Option<i64>> {
+    insert_routed_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        decision,
+        once,
+        crate::automation_runtime::submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the canonical notification record preserves the routed/store field vocabulary"
+)]
+pub(crate) fn insert_routed_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    decision: &RouteDecision,
+    once: bool,
+    mut submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<Option<i64>> {
     if !decision.record {
         return Ok(None);
     }
@@ -168,7 +244,7 @@ pub(crate) fn insert_routed(
         Some(db.put_notification(kind, source_ref, message, worktree)?)
     };
     if let Some(id) = id {
-        submit_notification(
+        submit_notification_using(
             id,
             kind,
             source_ref,
@@ -176,6 +252,7 @@ pub(crate) fn insert_routed(
             worktree,
             decision.effective_priority,
             facts,
+            &mut submit,
         );
     }
     Ok(id)
@@ -252,9 +329,27 @@ pub fn submit_fact(
     message: Option<String>,
     facts: EventFacts,
 ) {
+    submit_fact_using(
+        kind,
+        key,
+        worktree,
+        message,
+        facts,
+        crate::automation_runtime::submit,
+    );
+}
+
+pub(crate) fn submit_fact_using(
+    kind: AutomationEventKind,
+    key: impl Into<String>,
+    worktree: Option<String>,
+    message: Option<String>,
+    facts: EventFacts,
+    mut submit: impl FnMut(AutomationEvent),
+) {
     let occurred_at = thegn_core::util::now();
     let key = key.into();
-    crate::automation_runtime::submit(AutomationEvent {
+    submit(AutomationEvent {
         id: event_id(kind, &key, occurred_at),
         occurred_at,
         key: EventKey(key),
@@ -303,13 +398,39 @@ fn submit_notification(
     priority: Priority,
     facts: EventFacts,
 ) {
+    submit_notification_using(
+        row_id,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        priority,
+        facts,
+        &mut crate::automation_runtime::submit,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notification event preserves the canonical routed fields"
+)]
+fn submit_notification_using(
+    row_id: i64,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    priority: Priority,
+    facts: EventFacts,
+    submit: &mut impl FnMut(AutomationEvent),
+) {
     // Inbox item text is third-party content: rules see it only through the
     // producer's `inbox_item` fact (review-capped, baseline-aware), never as a
     // generic `notification` event.
     if kind == NotificationKind::InboxItem.as_str() {
         return;
     }
-    crate::automation_runtime::submit(notification_event(
+    submit(notification_event(
         row_id, kind, source_ref, message, worktree, priority, facts,
     ));
 }

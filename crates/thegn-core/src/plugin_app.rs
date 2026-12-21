@@ -653,6 +653,9 @@ impl AppView {
                                 || c.y >= *height
                                 || c.span.text.is_empty()
                                 || c.span.text.chars().any(char::is_control)
+                                || c.span.slot.as_deref().is_some_and(|slot| {
+                                    slot.len() > 128 || slot.chars().any(char::is_control)
+                                })
                                 || {
                                     let display =
                                         unicode_width::UnicodeWidthStr::width(c.span.text.as_str());
@@ -770,5 +773,38 @@ mod tests {
             serde_json::from_str::<AppView>(&serde_json::to_string(&view).unwrap()).unwrap(),
             view
         );
+    }
+    #[test]
+    fn grid_cell_slot_is_bounded_like_an_id() {
+        let grid = |slot: Option<String>| AppView {
+            state_scope: String::new(),
+            revision: 1,
+            status: "".into(),
+            root: Widget::Grid {
+                id: "grid".into(),
+                width: 4,
+                height: 1,
+                cells: vec![GridCell {
+                    x: 0,
+                    y: 0,
+                    span: crate::plugin_api::Span {
+                        text: "a".into(),
+                        role: crate::plugin_api::StyleRole::Default,
+                        slot,
+                    },
+                }],
+                cursor: None,
+            },
+        };
+        assert!(grid(None).validate().is_ok());
+        assert!(grid(Some("accent".into())).validate().is_ok());
+        assert!(grid(Some("s".repeat(128))).validate().is_ok());
+        for bad in ["s".repeat(129), "acc\u{1b}[31ment".into(), "a\nb".into()] {
+            assert_eq!(
+                grid(Some(bad.clone())).validate(),
+                Err("invalid grid frame".into()),
+                "{bad:?}"
+            );
+        }
     }
 }

@@ -100,8 +100,18 @@ fn op_error(error: WorkerOpError) -> ControlError {
         WorkerOpError::Unrecorded(_) => ControlError::NotFound(message),
         WorkerOpError::CollectFirst(_)
         | WorkerOpError::WrongState { .. }
-        | WorkerOpError::ApprovalNotPending { .. } => {
-            ControlError::Conflict(message)
+        | WorkerOpError::ApprovalNotPending { .. } => ControlError::Conflict(message),
+        WorkerOpError::Budget(refusal) => {
+            use thegn_core::worker_budget::BudgetRefusal as B;
+            match refusal {
+                B::InvalidAmount => ControlError::InvalidArgument(message),
+                B::DailyCapReached { .. } | B::SlotsFull { .. } => {
+                    ControlError::ResourceExhausted(message)
+                }
+                B::MissingBudget | B::MeteredDisabled | B::RaiseNotAllowed => {
+                    ControlError::FailedPrecondition(message)
+                }
+            }
         }
         WorkerOpError::Provider(P::NotFound) => ControlError::NotFound(message),
         WorkerOpError::Provider(P::RateLimited { .. } | P::Transient(_)) => {
@@ -181,9 +191,13 @@ impl DaemonService {
                     .open_approvals(&req.id)
                     .await
                     .map_err(ledger_error)?;
-                if !open.iter().any(|(request_id, _)| request_id == &req.request_id) {
+                if !open
+                    .iter()
+                    .any(|(request_id, _)| request_id == &req.request_id)
+                {
                     return Err(ControlError::NotFound(format!(
-                        "open approval {} for worker {}", req.request_id, req.id
+                        "open approval {} for worker {}",
+                        req.request_id, req.id
                     )));
                 }
                 runtime
@@ -336,7 +350,12 @@ impl DaemonService {
             )));
         }
         if billing == BillingClass::Metered {
-            let rows = self.worker_ledger().await?.list(None).await.map_err(ledger_error)?;
+            let rows = self
+                .worker_ledger()
+                .await?
+                .list(None)
+                .await
+                .map_err(ledger_error)?;
             let now = thegn_core::util::now_ms();
             let day_start = now.div_euclid(86_400_000) * 86_400_000;
             let spent_today: f64 = rows
@@ -378,6 +397,8 @@ impl DaemonService {
             bundle_ref: None,
             output_branch: None,
             billing,
+            max_turns: None,
+            timeout_secs: None,
         };
         let issue_id = req.issue_id.clone().unwrap_or_default();
         let id = runtime
@@ -430,7 +451,10 @@ impl DaemonService {
             let registered = self
                 .with_db(move |db| {
                     use thegn_core::store::WorkspaceStore;
-                    Ok(db.worktrees()?.iter().any(|worktree| worktree.worktree == target))
+                    Ok(db
+                        .worktrees()?
+                        .iter()
+                        .any(|worktree| worktree.worktree == target))
                 })
                 .await?;
             if !registered {
@@ -452,8 +476,8 @@ impl DaemonService {
                 tokio::task::spawn_blocking(move || {
                     land_bundle(Path::new(&worktree), &bundle, &worker_id)
                 })
-                    .await
-                    .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
+                .await
+                .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
             }
         };
         encode(WorkerCollectReply {
@@ -519,14 +543,14 @@ fn land_bundle(worktree: &Path, bundle: &str, worker_id: &str) -> (bool, Option<
             .args(["-c", "core.hooksPath=/dev/null"]);
         command
     };
-    let verified = fenced_git()
-        .args(["bundle", "verify"])
-        .arg(path)
-        .output();
+    let verified = fenced_git().args(["bundle", "verify"]).arg(path).output();
     if !verified.is_ok_and(|out| out.status.success()) {
         return (false, Some("git bundle verification failed".into()));
     }
-    let heads = fenced_git().args(["bundle", "list-heads"]).arg(path).output();
+    let heads = fenced_git()
+        .args(["bundle", "list-heads"])
+        .arg(path)
+        .output();
     let advertised = match heads {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
@@ -563,7 +587,10 @@ fn land_bundle(worktree: &Path, bundle: &str, worker_id: &str) -> (bool, Option<
     if !imported.is_ok_and(|out| {
         out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == commit
     }) {
-        return (false, Some("imported bundle commit did not match its advertised tip".into()));
+        return (
+            false,
+            Some("imported bundle commit did not match its advertised tip".into()),
+        );
     }
     let merge = fenced_git()
         .args(["merge", "--ff-only", &import_ref])

@@ -7,8 +7,9 @@
 thegn SHALL read a remote sandbox's live health with one short read-only exec
 inside it, reporting CPU load and cores, memory used against the limit (the
 cgroup v2 limit when set, else the VM's total) with memory pressure, disk use
-of `/`, uptime, boot id, kernel OOM kills in the current boot, and the time
-left before the env's `max_lifetime_secs`. A fact the sandbox cannot report
+of `/` including available space, uptime, boot id, kernel OOM kills in the
+current boot, and the time left before the env's `max_lifetime_secs`. A fact
+the sandbox cannot report
 MUST be shown as unknown, never invented. When the probe cannot run or prints
 output that is not a probe's, the health MUST be `unknown` with the reason.
 

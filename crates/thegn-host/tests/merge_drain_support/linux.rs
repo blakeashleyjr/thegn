@@ -971,7 +971,7 @@ fn assert_summary(doc: &Value, ready: &[&str], deferred: &[&str], agent_blocked:
     assert_eq!(
         doc["ready"],
         json!(ready),
-        "drain summary ready list must be {ready:?}"
+        "drain summary ready list must be {ready:?}; summary: {doc}"
     );
     assert_eq!(
         doc["deferred"],
@@ -1266,6 +1266,30 @@ fn exercise(case: Case) {
         rows,
         "repair must not reset queue or attempt count"
     );
+    // A tip moved outside the claimed fixer stays held until `merge add`
+    // captures the intended tip (merge-queue spec, THE-230-S2): the operator
+    // re-enqueues the repaired branch, which re-arms the same row.
+    let drift_hold = f.json(&["merge", "drain", "--json"]);
+    assert_summary(&drift_hold, &[], &[], &["held"]);
+    let drifted = row(&f.rows(), "held").clone();
+    assert_eq!(
+        drifted.agent_attempts, blocked.agent_attempts,
+        "a candidate-drift hold must not spend an attempt"
+    );
+    f.cli(&["merge", "add", held.to_str().unwrap()]);
+    let requeued = row(&f.rows(), "held").clone();
+    assert_eq!(
+        requeued.status, "queued",
+        "re-enqueue must re-arm the held row"
+    );
+    assert_eq!(
+        requeued.agent_attempts, 0,
+        "re-enqueue of a held row resets its attempt budget"
+    );
+    assert!(
+        requeued.queued_at >= blocked.queued_at,
+        "re-enqueue must not move the enqueue time backwards"
+    );
     let sql = Connection::open(f.db_path()).unwrap();
     sql.execute("DELETE FROM fixture_status_audit", []).unwrap();
     drop(sql);
@@ -1324,8 +1348,8 @@ fn exercise(case: Case) {
     let ready = row(&final_rows, "held");
     assert_eq!(ready.status, "ready", "recovered held row must be ready");
     assert_eq!(
-        ready.agent_attempts, 1,
-        "recovered held row must keep its consumed agent attempt"
+        ready.agent_attempts, 0,
+        "recovered held row must keep the attempt budget its re-enqueue reset"
     );
     assert!(
         ready.conflict_paths.is_none(),
@@ -1337,8 +1361,8 @@ fn exercise(case: Case) {
         "recovered held row must report gated green, awaiting land"
     );
     assert_eq!(
-        ready.queued_at, blocked.queued_at,
-        "recovered held row must keep its original enqueue time"
+        ready.queued_at, requeued.queued_at,
+        "recovered held row must keep its re-enqueue time"
     );
     assert_eq!(
         ready.worktree, blocked.worktree,
@@ -1390,12 +1414,12 @@ fn exercise(case: Case) {
 }
 
 #[test]
-fn real_cli_conflict_hold_continues_then_plain_drain_recovers_same_row() {
+fn real_cli_conflict_hold_continues_then_re_enqueue_recovers_same_row() {
     exercise(Case::Conflict);
 }
 
 #[test]
-fn real_cli_red_gate_hold_continues_then_plain_drain_recovers_same_row() {
+fn real_cli_red_gate_hold_continues_then_re_enqueue_recovers_same_row() {
     exercise(Case::RedGate);
 }
 

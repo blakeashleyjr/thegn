@@ -225,6 +225,45 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
 pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
+    // v144: value-free credential inventory, lease metadata, and audit history.
+    // Secret material has no column in any of these tables.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS credentials (
+           id TEXT PRIMARY KEY,
+           kind TEXT NOT NULL,
+           label TEXT NOT NULL,
+           secret_ref TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           expires_at INTEGER,
+           verified_at INTEGER,
+           health TEXT NOT NULL DEFAULT 'unknown',
+           origin TEXT NOT NULL DEFAULT 'projection'
+         );
+         CREATE TABLE IF NOT EXISTS credential_leases (
+           id TEXT PRIMARY KEY,
+           credential_id TEXT NOT NULL,
+           worktree TEXT,
+           sandbox TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           issued_at INTEGER NOT NULL,
+           expires_at INTEGER,
+           revoked_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_leases_live
+           ON credential_leases(credential_id, expires_at) WHERE revoked_at IS NULL;
+         CREATE TABLE IF NOT EXISTS credential_audit (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           at INTEGER NOT NULL,
+           actor TEXT NOT NULL,
+           action TEXT NOT NULL,
+           credential_id TEXT,
+           worktree TEXT,
+           sandbox TEXT,
+           outcome TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_audit_time
+           ON credential_audit(at DESC, id DESC);",
+    )?;
     // v131: `has_notification` checks this exact pair when deduplicating a
     // source notification. The base schema only runs on full initialization;
     // keep this in the additive migration for existing state databases.
@@ -328,6 +367,10 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
          )",
         [],
     );
+    // v139: keep provider snapshot records distinct from live-pane suspension
+    // intents. Existing rows become snapshots via the column default; propagate
+    // failures so init cannot stamp a schema missing the identity fence.
+    migrate_hibernations_v139(conn)?;
     // best-effort: idempotent additive migration: the ignore is the already-applied no-op
     let _ = conn.execute(
         "ALTER TABLE worktrees ADD COLUMN provider_sandbox_id TEXT",
@@ -805,6 +848,35 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
             [],
         );
     }
+    Ok(())
+}
+
+/// Add the pane identity fence to the v39 snapshot table. The default keeps
+/// rows created before v139 visible to provider snapshot readers.
+pub(crate) fn migrate_hibernations_v139(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("record_kind", "TEXT NOT NULL DEFAULT 'snapshot'"),
+        ("session_id", "TEXT"),
+        ("daemon_id", "TEXT"),
+        ("generation", "INTEGER"),
+    ] {
+        if !has_column(conn, "worktree_hibernations", column) {
+            conn.execute(
+                &format!("ALTER TABLE worktree_hibernations ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    verify_hibernations_v139_schema(conn)
+}
+
+pub(crate) fn verify_hibernations_v139_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT record_kind, session_id, daemon_id, generation FROM worktree_hibernations LIMIT 0",
+    )
+    .map_err(|error| {
+        anyhow::anyhow!("schema v139 worktree_hibernations is incomplete ({error})")
+    })?;
     Ok(())
 }
 
@@ -2997,6 +3069,57 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v141: persist the immutable client intent for a stage launch on its roster row.
+pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
+    for (column, definition) in [
+        ("stage_launch_id", "TEXT"),
+        ("stage_launch_run_gen", "INTEGER"),
+        ("stage_launch_config_digest", "TEXT"),
+        ("stage_launch_issuer", "TEXT"),
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            conn.execute(
+                &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
+                [],
+            )?;
+        }
+    }
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_dispatch_stage_launch_id \
+         ON agent_dispatches(stage_launch_id) WHERE stage_launch_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v141_schema(conn: &Connection) -> Result<()> {
+    for column in [
+        "stage_launch_id",
+        "stage_launch_run_gen",
+        "stage_launch_config_digest",
+        "stage_launch_issuer",
+    ] {
+        if !has_column(conn, "agent_dispatches", column) {
+            bail!("schema v141 migration did not add agent_dispatches.{column}");
+        }
+    }
+    let index_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='index' \
+             AND name='idx_agent_dispatch_stage_launch_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let normalized_index = index_sql.unwrap_or_default().to_ascii_lowercase();
+    if !normalized_index.contains("create unique index")
+        || !normalized_index.contains("on agent_dispatches(stage_launch_id)")
+        || !normalized_index.contains("where stage_launch_id is not null")
+    {
+        bail!("schema v141 migration did not add the unique stage launch id index");
+    }
+    Ok(())
+}
+
 /// v123: quarantine legacy lease rows whose identity cannot pass the DB API's
 /// printable non-whitespace ASCII and 128-byte contract, then enforce it in
 /// SQLite as well. Quarantine stores the original identity bytes so malformed
@@ -3736,6 +3859,231 @@ pub(crate) fn verify_v135_schema(conn: &Connection) -> Result<()> {
             bail!("schema v135 migration did not add merge_queue.{column}");
         }
     }
+    Ok(())
+}
+
+/// v137: worker budgets and slots (THE-2879). Rebuilds `cloud_workers` so its
+/// state CHECK admits `paused_budget` and adds the per-worker budget columns,
+/// then adds the slot-lease and per-day spend tables. Idempotent.
+pub(crate) fn migrate_v137(conn: &Connection) -> Result<()> {
+    let sql = table_sql(conn, "cloud_workers")?.unwrap_or_default();
+    if !sql.contains("paused_budget") {
+        // The rebuild drops the parent of the event, approval and id tables.
+        // With foreign keys on (the bundled default) that DROP would cascade
+        // and delete every worker's event log, so switch them off for the
+        // rebuild. The pragma is a no-op inside a transaction: refuse rather
+        // than lose rows.
+        let enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        conn.pragma_update(None, "foreign_keys", false)?;
+        let still_enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        let rebuilt = if !still_enforced {
+            rebuild_cloud_workers_v137(conn)
+        } else {
+            Err(anyhow::anyhow!(
+                "schema v137 cannot rebuild cloud_workers inside a transaction"
+            ))
+        };
+        conn.pragma_update(None, "foreign_keys", enforced)?;
+        rebuilt?;
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_cloud_workers_provider_scope_ref
+           ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;
+         CREATE TABLE IF NOT EXISTS cloud_worker_slots (
+           worker_id TEXT PRIMARY KEY REFERENCES cloud_workers(id) ON DELETE CASCADE,
+           env TEXT NOT NULL,
+           acquired_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_cloud_worker_slots_env ON cloud_worker_slots(env);
+         CREATE TABLE IF NOT EXISTS cloud_worker_spend (
+           day INTEGER NOT NULL,
+           worker_id TEXT NOT NULL,
+           billing TEXT NOT NULL CHECK(billing IN ('included','metered')),
+           usd REAL NOT NULL DEFAULT 0,
+           PRIMARY KEY(day, worker_id)
+         );
+         INSERT OR IGNORE INTO cloud_worker_slots(worker_id, env, acquired_ms)
+           SELECT id, env, created_ms FROM cloud_workers
+            WHERE state IN ('queued','starting','running','paused_budget');",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn rebuild_cloud_workers_v137(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    {
+        tx.execute_batch(
+            "CREATE TABLE cloud_workers_v137 (
+               id TEXT PRIMARY KEY,
+               env TEXT NOT NULL,
+               provider TEXT NOT NULL,
+               provider_account TEXT NOT NULL DEFAULT 'default',
+               provider_ref TEXT,
+               worktree TEXT NOT NULL DEFAULT '',
+               base_sha TEXT NOT NULL DEFAULT '',
+               state TEXT NOT NULL CHECK(state IN
+                 ('queued','starting','running','paused_budget','completed','failed','cancelled')),
+               waiting_approval INTEGER NOT NULL DEFAULT 0,
+               roster_id INTEGER,
+               cost_usd REAL NOT NULL DEFAULT 0,
+               events_cursor TEXT,
+               collected INTEGER NOT NULL DEFAULT 0,
+               archived INTEGER NOT NULL DEFAULT 0,
+               cancel_pending INTEGER NOT NULL DEFAULT 0,
+               note TEXT,
+               created_ms INTEGER NOT NULL,
+               updated_ms INTEGER NOT NULL,
+               billing TEXT NOT NULL DEFAULT 'included' CHECK(billing IN ('included','metered')),
+               budget_usd REAL,
+               max_turns INTEGER,
+               timeout_ms INTEGER,
+               cost_reported_ms INTEGER
+             );
+             INSERT INTO cloud_workers_v137
+               (id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected, archived,
+                cancel_pending, note, created_ms, updated_ms)
+             SELECT id, env, provider, provider_account, provider_ref, worktree, base_sha, state,
+                waiting_approval, roster_id, cost_usd, events_cursor, collected, archived,
+                cancel_pending, note, created_ms, updated_ms
+             FROM cloud_workers;
+             DROP TABLE cloud_workers;
+             ALTER TABLE cloud_workers_v137 RENAME TO cloud_workers;",
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v137_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT billing, budget_usd, max_turns, timeout_ms, cost_reported_ms FROM cloud_workers LIMIT 0",
+    )
+    .map_err(|e| anyhow::anyhow!("schema v137 cloud_workers budget columns are unusable ({e})"))?;
+    if !table_sql(conn, "cloud_workers")?
+        .unwrap_or_default()
+        .contains("paused_budget")
+    {
+        bail!("schema v137 cloud_workers does not admit the paused_budget state");
+    }
+    conn.prepare("SELECT worker_id, env, acquired_ms FROM cloud_worker_slots LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v137 cloud_worker_slots is unusable ({e})"))?;
+    conn.prepare("SELECT day, worker_id, billing, usd FROM cloud_worker_spend LIMIT 0")
+        .map_err(|e| anyhow::anyhow!("schema v137 cloud_worker_spend is unusable ({e})"))?;
+    Ok(())
+}
+
+/// v138: shared invalidation epoch for sandbox backend hints (THE-3109).
+pub(crate) fn migrate_v138(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sandbox_backend_recheck_epoch (
+           id INTEGER PRIMARY KEY CHECK(id=1),
+           epoch INTEGER NOT NULL CHECK(epoch >= 0)
+         );
+         INSERT OR IGNORE INTO sandbox_backend_recheck_epoch (id, epoch) VALUES (1, 0);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v138_schema(conn: &Connection) -> Result<()> {
+    let epoch: i64 = conn
+        .query_row(
+            "SELECT epoch FROM sandbox_backend_recheck_epoch WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("schema v138 sandbox backend recheck epoch is unusable ({error})")
+        })?;
+    if epoch < 0 {
+        bail!("schema v138 sandbox backend recheck epoch is negative");
+    }
+    Ok(())
+}
+
+/// v140: preserve separate CI log rows for each provider run attempt.
+pub(crate) fn migrate_v140(conn: &Connection) -> Result<()> {
+    if has_column(conn, "ci_log_cache", "attempt_key") {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE ci_log_cache_v140 (
+           worktree TEXT NOT NULL,
+           run_id TEXT NOT NULL,
+           job_id TEXT NOT NULL,
+           job_name TEXT NOT NULL,
+           head_sha TEXT NOT NULL DEFAULT '',
+           text TEXT NOT NULL,
+           truncated INTEGER NOT NULL DEFAULT 0,
+           redacted INTEGER NOT NULL DEFAULT 1,
+           fetched_at INTEGER NOT NULL,
+           context TEXT NOT NULL DEFAULT '',
+           attempt INTEGER,
+           redaction_changed INTEGER,
+           attempt_key INTEGER NOT NULL DEFAULT -1,
+           PRIMARY KEY (worktree, run_id, job_id, attempt_key)
+         );
+         INSERT INTO ci_log_cache_v140
+           (worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+            fetched_at, context, attempt, redaction_changed, attempt_key)
+         SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, COALESCE(attempt, -1)
+         FROM ci_log_cache;
+         DROP TABLE ci_log_cache;
+         ALTER TABLE ci_log_cache_v140 RENAME TO ci_log_cache;
+         CREATE INDEX IF NOT EXISTS idx_ci_log_cache_worktree
+           ON ci_log_cache(worktree, fetched_at);",
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v140_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT worktree, run_id, job_id, job_name, head_sha, text, truncated, redacted,
+                fetched_at, context, attempt, redaction_changed, attempt_key
+         FROM ci_log_cache LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v140 ci_log_cache is unusable ({error})"))?;
+    let mut statement = conn.prepare("PRAGMA table_info('ci_log_cache')")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, i64>(5)?))
+    })?;
+    let primary_key = rows
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .filter(|(_, position)| *position > 0)
+        .collect::<Vec<_>>();
+    if primary_key
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>()
+        != ["worktree", "run_id", "job_id", "attempt_key"]
+    {
+        anyhow::bail!("schema v140 ci_log_cache is missing its attempt-qualified primary key");
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_v144_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, kind, label, secret_ref, scope_json, expires_at, verified_at, health, origin
+         FROM credentials LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credentials is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, credential_id, worktree, sandbox, scope_json, issued_at, expires_at, revoked_at
+         FROM credential_leases LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_leases is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, at, actor, action, credential_id, worktree, sandbox, outcome
+         FROM credential_audit LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_audit is unusable ({error})"))?;
     Ok(())
 }
 
@@ -5644,10 +5992,18 @@ mod tests {
         current.attempt = Some(2);
         current.redaction_changed = Some(false);
         upgraded.put_ci_log(&current).unwrap();
-        let stored = upgraded.get_ci_log("/wt/v102", "7", "9").unwrap().unwrap();
+        let stored = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", Some(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(stored.attempt, Some(2));
         assert_eq!(stored.redaction_changed, Some(false));
-        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 1);
+        let legacy = upgraded
+            .get_ci_log_for_attempt("/wt/v102", "7", "9", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.attempt, None);
+        assert_eq!(upgraded.list_ci_logs("/wt/v102").unwrap().len(), 2);
         super::verify_v103_schema(upgraded.conn()).unwrap();
     }
 
@@ -6076,7 +6432,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        assert!(version >= 110);
+        assert!(version >= 110, "v110 is part of every current schema");
         let conn = Connection::open_in_memory().unwrap();
         assert!(super::verify_v110_schema(&conn).is_err());
         conn.execute_batch(
@@ -8561,6 +8917,66 @@ mod tests {
     }
 
     #[test]
+    fn v137_rebuild_keeps_worker_events_and_admits_paused_budget() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        super::migrate_v126(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cloud_workers (id, env, provider, state, created_ms, updated_ms)
+               VALUES ('live', 'build-host-1', 'fake-worker', 'running', 1, 1),
+                      ('done', 'build-host-1', 'fake-worker', 'completed', 2, 2);
+             INSERT INTO cloud_worker_events (worker_id, provider_event_id, at_ms, kind)
+               VALUES ('live', 'e1', 1, 'output');
+             INSERT INTO cloud_worker_event_ids (worker_id, provider_event_id) VALUES ('live', 'e1');
+             INSERT INTO cloud_worker_approvals (worker_id, request_id) VALUES ('live', 'a1');",
+        )
+        .unwrap();
+        assert!(super::verify_v137_schema(&conn).is_err());
+        super::migrate_v137(&conn).unwrap();
+        super::migrate_v137(&conn).unwrap();
+        super::verify_v137_schema(&conn).unwrap();
+        super::verify_v126_schema(&conn).unwrap();
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            count("cloud_worker_events"),
+            1,
+            "the rebuild must not cascade"
+        );
+        assert_eq!(count("cloud_worker_event_ids"), 1);
+        assert_eq!(count("cloud_worker_approvals"), 1);
+        let enforced: bool = conn
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap();
+        assert!(enforced, "foreign keys are restored after the rebuild");
+        let slots: Vec<String> = conn
+            .prepare("SELECT worker_id FROM cloud_worker_slots")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(slots, ["live"], "live workers keep a slot lease");
+        conn.execute(
+            "UPDATE cloud_workers SET state='paused_budget' WHERE id='live'",
+            [],
+        )
+        .unwrap();
+        let billing: String = conn
+            .query_row(
+                "SELECT billing FROM cloud_workers WHERE id='done'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(billing, "included");
+    }
+
+    #[test]
     fn v124_creates_durable_lane_queue_and_event_tables_idempotently() {
         let conn = Connection::open_in_memory().unwrap();
         super::migrate_v124(&conn).unwrap();
@@ -9015,5 +9431,140 @@ mod tests {
         super::migrate_v132(&conn).unwrap();
         super::migrate_v132(&conn).unwrap();
         super::verify_v132_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn v140_preserves_ci_log_attempt_and_rekeys_cache_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ci_log_cache (
+               worktree TEXT NOT NULL, run_id TEXT NOT NULL, job_id TEXT NOT NULL,
+               job_name TEXT NOT NULL, head_sha TEXT NOT NULL DEFAULT '', text TEXT NOT NULL,
+               truncated INTEGER NOT NULL DEFAULT 0, redacted INTEGER NOT NULL DEFAULT 1,
+               fetched_at INTEGER NOT NULL, context TEXT NOT NULL DEFAULT '', attempt INTEGER,
+               redaction_changed INTEGER, PRIMARY KEY (worktree, run_id, job_id)
+             );
+             CREATE INDEX idx_ci_log_cache_worktree ON ci_log_cache(worktree, fetched_at);
+             INSERT INTO ci_log_cache
+               (worktree, run_id, job_id, job_name, text, fetched_at, attempt)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt three', 1, 3);",
+        )
+        .unwrap();
+
+        super::migrate_v140(&conn).unwrap();
+        super::migrate_v140(&conn).unwrap();
+        super::verify_v140_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO ci_log_cache
+             (worktree, run_id, job_id, job_name, text, fetched_at, attempt, attempt_key)
+             VALUES ('/wt/ci', 'run', 'job', 'tests', 'attempt four', 2, 4, 4)",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ci_log_cache WHERE worktree='/wt/ci' AND run_id='run' AND job_id='job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2);
+        let legacy_attempt_key: i64 = conn
+            .query_row(
+                "SELECT attempt_key FROM ci_log_cache WHERE attempt=3",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_attempt_key, 3);
+    }
+
+    #[test]
+    fn v141_adds_immutable_stage_launch_identity_columns_and_unique_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE agent_dispatches (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(super::verify_v141_schema(&conn).is_err());
+        super::migrate_v141(&conn).unwrap();
+        super::migrate_v141(&conn).unwrap();
+        super::verify_v141_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (1, 'launch-1')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO agent_dispatches (id, stage_launch_id) VALUES (2, 'launch-1')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn open_at_upgrades_populated_v124_database_and_enforces_unique_launch_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("thegn.db");
+        let db = Db::open_at(&path).unwrap();
+        let row_id = db
+            .put_agent_dispatch(crate::issue::NewDispatch::new(
+                "linear:THE-272",
+                "/wt/legacy",
+                "claude",
+            ))
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "DROP INDEX idx_agent_dispatch_stage_launch_id;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_issuer;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_config_digest;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_run_gen;
+                 ALTER TABLE agent_dispatches DROP COLUMN stage_launch_id;
+                 PRAGMA user_version=124;",
+            )
+            .unwrap();
+        drop(db);
+
+        let upgraded = Db::open_at(&path).unwrap();
+        let version: i64 = upgraded
+            .conn()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let legacy: (String, String, String) = upgraded
+            .conn()
+            .query_row(
+                "SELECT issue_id, worktree_path, agent_name FROM agent_dispatches WHERE id=?1",
+                [row_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy,
+            (
+                "linear:THE-272".into(),
+                "/wt/legacy".into(),
+                "claude".into()
+            )
+        );
+        upgraded
+            .conn()
+            .execute(
+                "UPDATE agent_dispatches SET stage_launch_id='launch-1' WHERE id=?1",
+                [row_id],
+            )
+            .unwrap();
+        assert!(
+            upgraded
+                .conn()
+                .execute(
+                    "INSERT INTO agent_dispatches (issue_id, worktree_path, agent_name, \
+                 dispatched_at_ms, status, stage_launch_id) \
+                 VALUES ('linear:THE-273', '/wt/other', 'codex', 1, 'queued', 'launch-1')",
+                    [],
+                )
+                .is_err()
+        );
     }
 }

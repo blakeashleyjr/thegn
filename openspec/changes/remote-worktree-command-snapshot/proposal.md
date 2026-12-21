@@ -1,6 +1,6 @@
 # Remote worktree command snapshots
 
-Linear: THE-2966
+Linear: THE-2966, THE-2967-S2-S1
 
 ## Why
 
@@ -23,6 +23,13 @@ modes while refusing paths or inputs that cannot safely be replayed elsewhere.
   encodings are refused instead of rewritten.
 - The source tree pin must equal the Git tree object ID produced by replaying the
   manifest onto the base. It is distinct from the transport identity.
+- An internal exact-commit source resolves a claimed full commit id and
+  captures only that commit's files, independent of branch, index, or working
+  tree state. Unknown ids and ids that do not resolve exactly are refused
+  before runner admission.
+- Exact-commit capture includes the reviewed project workflow files
+  `.claude/settings.json` and `.envrc`; all other protected credential and
+  agent-state paths remain excluded.
 
 ## Slice status
 

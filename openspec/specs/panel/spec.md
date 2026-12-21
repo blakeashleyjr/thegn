@@ -109,6 +109,64 @@ navigates.
 - **THEN** the panel renders that tab's sections without resizing the panel or
   other chrome
 
+### Requirement: Ambient Pipeline section with lane-scoped expansions
+
+The Work tab SHALL include a `pipeline` section that renders the dispatch
+roster through the shared `monitor_pipeline::ordered_rows` model and uses the
+sidebar's lane identity. Normal width SHALL show lane and stage counts with a
+waiting-human cue; Half width SHALL list lanes with their active row, age, and
+stage; Full width SHALL show lane rows, worktrees, artifact pointers, verdicts,
+and composed My Work, merge queue, CI, and tasks sections. The section SHALL
+remain a read-only view and SHALL NOT start, advance, stop, enforce
+concurrency, or time out pipeline rows.
+
+Selecting a lane SHALL scope available worktree-linked rows to that lane, and
+clearing the selection SHALL restore the repository view. Selection SHALL be
+reconciled against the latest fresh roster, while a failed sample SHALL retain
+the last-known selection and rows. A closed Pipeline section SHALL add no
+sampling demand; while open, it SHALL share the board's fenced sampler and
+cadence. Roster changes SHALL use the existing full chrome recomposition path.
+This accepts that cost because roster changes occur at agent or human pace,
+while preserving the existing render-decision work shape for unchanged samples.
+The one-open-section accordion invariant SHALL remain unchanged.
+Configured task runs do not carry a lane or worktree identity, so the lane-
+scoped tasks body SHALL state that no task run is linked to the selected lane
+rather than showing unrelated repository-wide run state.
+
+#### Scenario: Read the pipeline without opening an overlay
+
+- **WHEN** the Pipeline section is open and the board overlay is closed
+- **THEN** the panel shows its width-specific lane view and samples through the
+  existing roster fence
+
+#### Scenario: Select and clear a lane
+
+- **WHEN** the operator selects a lane in the Pipeline section
+- **THEN** Full width composes the available work sections using that lane's
+  worktree scope
+- **AND** selecting it again or choosing clear scope restores repo-scoped rows
+
+#### Scenario: Selected lane vanishes from a fresh roster
+
+- **WHEN** a fresh roster removes the selected lane
+- **THEN** the selection is cleared and the Pipeline section safely renders the
+  remaining lanes
+
+#### Scenario: Roster sample fails
+
+- **WHEN** a roster sample fails while a lane is selected
+- **THEN** the last-known rows and selection remain visible with stale status
+
+### Requirement: Telemetry marks unavailable CPU readings
+
+The Telemetry section SHALL render an unavailable CPU percentage as `—` in
+Half and Full views, rather than presenting it as a measured zero.
+
+#### Scenario: Memory arrives before CPU
+
+- **WHEN** memory statistics are present and the CPU percentage is unavailable
+- **THEN** Half and Full telemetry views show `—` for CPU
+
 ### Requirement: Panel summaries and list windows preserve actionable state
 
 Change summaries SHALL identify binary-only changes as `bin` instead of
@@ -116,6 +174,10 @@ reporting zero added and deleted lines. When panel height limits an overflowing
 list, the selected actionable row SHALL remain visible whenever a body row is
 available, and spare rows SHALL identify hidden rows above or below; an
 expandable accordion overflow indicator SHALL retain its expand hit target.
+The Full-width Files detail and stash regions SHALL stay within their allocated
+row budgets; the Files detail SHALL keep its `enter to stage lines` hint visible
+when a file is selected. Commit file summaries SHALL display decoded Git-quoted
+paths.
 
 #### Scenario: Binary-only change summary
 
@@ -134,6 +196,16 @@ expandable accordion overflow indicator SHALL retain its expand hit target.
   item is selected
 - **THEN** the spare row identifies hidden rows above and carries the expand
   action
+
+#### Scenario: Full-width Files detail fits its region
+
+- **WHEN** the selected file has more hunk rows than the Full-width detail region can show
+- **THEN** the detail shows only rows that fit and keeps `enter to stage lines` visible
+
+#### Scenario: Commit path requires Git quoting
+
+- **WHEN** a changed path contains characters Git quotes in its patch output
+- **THEN** the commit file summary displays the decoded path
 
 ### Requirement: Sandbox state stays visible at every panel width
 
@@ -315,11 +387,24 @@ invariant. Git hunk and submodule preview jobs SHALL share a small global
 concurrency bound, coalesce repeated submodule scans to one active and one
 pending request per worktree generation, and discard results whose worktree,
 generation, operation, or path ownership is no longer current.
+Panel hunk, submodule preview, and submodule scan reads for a provider-backed
+worktree SHALL use that worktree's registered bridge authority and exact
+provider workdir. They SHALL carry typed outcomes and a shared cancellation
+signal; a canceled provider read SHALL complete only after the bridge confirms
+process-tree cleanup. Providers without the acknowledged cancellable bridge
+read SHALL report unavailable, and SSH command-prefix reads SHALL remain
+unavailable.
 
 #### Scenario: Background refresh
 
 - **WHEN** panel data is refreshed
 - **THEN** the work runs off-loop and wakes the loop only when new data is ready
+
+#### Scenario: Read panel Git data in a provider worktree
+
+- **WHEN** a provider worktree has a connected bridge that supports acknowledged cancellable reads
+- **THEN** hunk, submodule preview, and submodule scan commands run through that authority at its recorded workdir
+- **AND** cancellation does not complete until the bridge acknowledges process cleanup
 
 ### Requirement: Rollback confirms current change state
 
@@ -471,6 +556,11 @@ MUST NOT render as a zero-line edit.
 
 - **WHEN** the new gitlink object is unavailable locally
 - **THEN** the panel shows old and new pointers and no network operation occurs
+
+#### Scenario: Submodule paths with spaces remain intact
+
+- **WHEN** recursive submodule status reports a path containing spaces
+- **THEN** the panel retains the full path while ignoring optional describe metadata
 
 ### Requirement: Panel staging treats gitlinks atomically
 

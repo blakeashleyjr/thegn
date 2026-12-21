@@ -10,11 +10,13 @@ actions:
     move-item-up,
     move-item-down,
     move-worktree-to-folder,
+    close-worktree,
     toggle-region,
     sidebar-narrower,
     sidebar-wider,
     open-info,
     mark-unread,
+    explain-config,
   ]
 ---
 
@@ -25,7 +27,9 @@ terminals. `Alt-s` (or `Ctrl-←` from the leftmost pane) focuses it;
 `Ctrl-Alt-s` cycles it through three states: **full → rail → hidden**. The
 rail is a slim strip that keeps each row's activity dot and initial visible
 while reclaiming the columns; press `Alt-s` to grow it back into the full
-tree. `q` or `Esc` returns to the terminal.
+tree. `q` or `Esc` returns to the terminal. In the Info screen, press `c` to
+explain a configuration key for that project or worktree. The command palette
+also finds **Explain configuration key…**.
 
 Workspace headers show the workspace's zone after its name (`zone work`).
 `zone ?` means the zone catalog could not be read; a trailing `!` (amber)
@@ -72,6 +76,21 @@ above each header, which cost a screen row per repo; the tint says the same
 thing for nothing, so unlike the gap it also applies in the rail and while a `/`
 filter is active.
 
+Worktree names are bold by default when an unread agent has finished its turn
+or is waiting for your input. Gate and merge-queue states keep their own status
+indicators without bolding the name. Set `[sidebar] emphasize = "attention"`
+for the previous blocked/failed emphasis, `activity` for any unread work, or
+`off` to disable name emphasis. The selected row shows a short reason beside
+the name when it is bold.
+
+`[sidebar] inactive_workspaces = "main"` keeps inactive workspace blocks
+compact: each shows its header and `home` worktree, plus a `+N` count for the
+hidden worktrees. The header keeps the most urgent hidden activity marker.
+Enter or click the header to expand it for the current active workspace; it
+folds again when you switch away. The default, `"all"`, shows every row.
+This option applies to the grouped workspace tree; flat layout has no workspace
+headers to fold.
+
 When a project has active merge-queue entries, its full-mode header shows a
 compact token immediately before the warm-pool token: the count followed by a
 red blocked, amber working, or dim populated marker. Landed-only and empty
@@ -92,6 +111,10 @@ menu, **Forget all gone worktrees** clears every such local row in that repo;
 both actions leave files and branches alone.
 
 ## Navigate
+
+The command palette finds **Move worktree to folder** with `wt folder` and
+**Remove worktree** with `wt rm`. Both actions use the selected worktree; the
+remove action keeps the existing close/delete confirmation choices.
 
 - `↑↓` / `j` `k` — move; `↵` opens the row (or folds a header; on the
   empty TERMINALS hint it creates a terminal)
@@ -172,8 +195,9 @@ gesture below has a keyboard equivalent.
 - **Right-click** opens that row's action menu, anchored under it; the menu
   then takes clicks and the wheel until you pick an entry or click away. On a
   short sidebar, the menu scrolls to keep the selected entry visible
-- **Wheel** scrolls the tree, walking the selection with it (and focuses
-  the sidebar, like a click)
+- **Wheel** scrolls the tree without moving the selection or taking focus;
+  a later cursor-relative key handled by the sidebar first brings the
+  selection back onto a visible row
 - **Drag** a worktree to reorder it. Release **on** a row to put the dragged
   worktree in that row's place — the row you drop on moves aside. Drop on the
   **last** row to land at the end. This works _inside_ a folder too, which
@@ -554,7 +578,9 @@ three sorts never move on their own, so it does nothing there.
 
 ## Width
 
-Four ways to set it, all persisted, all writing the same width:
+Four ways to set it, all persisted (with the rest of the sidebar's view
+state, in `client-prefs.json` under your state directory), all writing the same
+width:
 
 - `<` / `>` (or `,` / `.`) — 2 columns a press, while the sidebar has focus
 - `Ctrl-Alt-,` / `Ctrl-Alt-.` — the same nudge from any zone, so you can

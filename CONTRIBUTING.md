@@ -76,15 +76,43 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
-allow` to auto-enter per-cd). The pre-commit / pre-push git hooks are generated
-and installed by the dev shell — a bare clone that never enters it silently has
-no local gates, so formatting and the heavy gates won't run until you push into
-CI. The dev shell does not install a `post-checkout` hook: checkout and
+allow` to auto-enter per-cd). The dev shell exposes the generated prek config
+as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`. Keep a durable
+checkout copy and install the hooks explicitly:
+
+```sh
+cp "$THEGN_PRE_COMMIT_CONFIG" .pre-commit-config.yaml
+test ! -e .git/hooks/pre-push || { echo "review existing pre-push hook first" >&2; exit 1; }
+test ! -e .git/hooks/pre-push.legacy || { echo "review existing pre-push.legacy first" >&2; exit 1; }
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+# thegn THE-3201 pre-push guard
+exec python3 nix/pre-push-merge-base-guard.py
+EOF
+chmod +x .git/hooks/pre-push
+prek install -c "$PWD/.pre-commit-config.yaml" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push
+```
+
+The guard is installed first so `prek install` migrates it to
+`.git/hooks/pre-push.legacy`; it receives Git's complete ref-update stream
+before prek selects refs for configured gates. Before setup, inspect existing
+`.git/hooks/pre-push` and `.git/hooks/pre-push.legacy` entries. If the legacy
+entry is the known Thegn guard from a prior setup (its contents are exactly the
+three lines above), remove only that file with
+`rm -- .git/hooks/pre-push.legacy` before reinstalling. Preserve every other
+legacy hook; stop and review it before retrying setup. Do not overwrite an
+existing direct pre-push hook: review and compose it with the guard first.
+A bare clone without that step has no local gates, so checks run when you push
+into CI. The dev shell does not install a `post-checkout` hook: checkout and
 worktree creation never execute scripts from the selected branch. Linked
 worktrees may not have the generated, gitignored prek config; review the
 worktree first and seed/configure it explicitly if you want optional local
 prek hooks there. These developer hooks are convenience gates only; CI and
 explicit merge gates remain authoritative.
+
+The pre-push hook refuses branch refs with no merge base with `origin/main`.
+Set `THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate unrelated-history push;
+tags and branch deletions are exempt.
 
 If upgrading a checkout that already has the old Thegn `post-checkout` hook,
 retire it explicitly after reviewing the path and its digest. The shell reports
@@ -165,7 +193,7 @@ Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 
 ### Early integration of dependent branches
 
-When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
+When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. It runs the shared `just release-gate`, which builds a candidate from that combined checkout before reporting success. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
 
 ## Programme conventions (sandbox + remote, 2026-11)
 

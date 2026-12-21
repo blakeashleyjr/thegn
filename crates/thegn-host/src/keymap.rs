@@ -229,6 +229,8 @@ pub enum Action {
     PlacementExplain,
     /// Return a seen (hollow) activity dot to its filled unread state.
     MarkUnread,
+    /// Explain a setting key for the selected repository.
+    ExplainConfig,
     /// Open the tabbed system monitor.
     OpenMonitor,
     /// Open the system monitor straight onto the agent-pipeline board.
@@ -757,6 +759,7 @@ impl Action {
             Action::PlacementPlan => "placement-plan",
             Action::PlacementExplain => "placement-explain",
             Action::MarkUnread => "mark-unread",
+            Action::ExplainConfig => "explain-config",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
             Action::OpenCalendar => "open-calendar",
@@ -935,6 +938,7 @@ impl Action {
             "placement-plan" => Action::PlacementPlan,
             "placement-explain" => Action::PlacementExplain,
             "mark-unread" => Action::MarkUnread,
+            "explain-config" | "config-explain" => Action::ExplainConfig,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
             "open-calendar" => Action::OpenCalendar,
@@ -1098,12 +1102,7 @@ pub enum CompositeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCustomAction {
     /// A shell command (`[[actions]] run = "…"`).
-    Shell {
-        name: String,
-        run: String,
-        floating: bool,
-        close_on_exit: bool,
-    },
+    Shell { name: String, run: String },
     /// A built-in composite operation (`[[actions]] action = "…"`).
     Composite {
         name: String,
@@ -1240,6 +1239,7 @@ pub struct KeyMap {
     custom_actions: Vec<HostCustomAction>,
     config: thegn_core::config::Config,
     keybind_layers: Vec<thegn_core::config::KeybindConfig>,
+    repo_keybind_warnings: Vec<String>,
     /// Per-program host-action overlay: `program → [(single chord, Action)]`.
     /// Single-chord only (consulted before the mode matcher, so it stays
     /// stateless and can't desync the sequence matchers). A small Vec rather
@@ -1264,6 +1264,7 @@ impl KeyMap {
             custom_actions: Vec::new(),
             config,
             keybind_layers: Vec::new(),
+            repo_keybind_warnings: Vec::new(),
             program_overlays: std::collections::HashMap::new(),
             program_remaps: std::collections::HashMap::new(),
         }
@@ -1291,6 +1292,16 @@ impl KeyMap {
 
     pub fn config(&self) -> &thegn_core::config::Config {
         &self.config
+    }
+
+    /// A concise interactive warning for repo-overlay bindings rejected as unsafe.
+    pub fn repo_keybind_warning_summary(&self) -> Option<String> {
+        (!self.repo_keybind_warnings.is_empty()).then(|| {
+            format!(
+                "⚠ ignored {} unsafe repo keybind(s)",
+                self.repo_keybind_warnings.len()
+            )
+        })
     }
 
     /// Core registry resolved from the same cached layers used by this map.
@@ -2026,8 +2037,6 @@ pub fn default_keymap_for(
             (Some(run), None) => HostCustomAction::Shell {
                 name: action.name.clone(),
                 run: run.clone(),
-                floating: action.floating,
-                close_on_exit: action.close_on_exit,
             },
             (None, Some(act)) => match parse_composite(cfg, &action.name, act, &action.params) {
                 Some(composite) => HostCustomAction::Composite {
@@ -2056,7 +2065,12 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    map.keybind_layers = cfg.effective_keybinds(repo_root, slug);
+    let (layers, warnings) = cfg.effective_keybinds_with_warnings(repo_root, slug);
+    for warning in &warnings {
+        thegn_core::msg::warn(warning);
+    }
+    map.keybind_layers = layers;
+    map.repo_keybind_warnings = warnings;
     for layer in map.keybind_layers.clone() {
         apply_keybind_layer(&mut map, &layer);
     }
@@ -2766,6 +2780,18 @@ mod tests {
         assert_eq!(Action::OpenInfo.key(), "open-info");
     }
 
+    #[test]
+    fn explain_config_key_round_trips_as_a_searchable_palette_action() {
+        assert_eq!(
+            Action::from_key("explain-config"),
+            Some(Action::ExplainConfig)
+        );
+        assert_eq!(Action::ExplainConfig.key(), "explain-config");
+        let spec = action_spec("explain-config").expect("palette action spec");
+        assert!(spec.palette);
+        assert!(spec.keywords.contains(&"configuration"));
+    }
+
     /// The registry is complete: every `Action::key()` id that `from_key`
     /// can parse back is an `ACTION_SPECS` entry, so every action has a label,
     /// keywords, a palette row and a help-page obligation. Parametric
@@ -3399,6 +3425,88 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_cannot_bind_enter_to_git_push() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Enter\"\ndetach = \"e\"\nfocus-down = \"Enter Ctrl j\"\nfocus-up = \"Space\"\nfocus-left = \"Leader\"\nfocus-right = \"Ctrl Alt j\"\n",
+        )
+        .unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char(' ')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('e')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::FocusRight)
+        );
+        assert!(
+            map.repo_keybind_warning_summary()
+                .is_some_and(|summary| summary.contains("ignored 5 unsafe repo keybind(s)"))
+        );
+    }
+
+    #[test]
+    fn repo_overlay_rejects_sensitive_modified_actions_and_preserves_trusted_chord() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Ctrl Alt f\"\ngit-fetch = \"Ctrl Alt g\"\nfetch = \"Ctrl Alt h\"\nclose-pane = \"Ctrl Alt x\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("git-push".into(), "Alt u".into());
+        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+        // Rejected repo entries leave each chord with its trusted (default)
+        // meaning, whatever that is.
+        let mut trusted = default_keymap_for(&cfg, None, None);
+
+        let key = Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('g'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('h'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('u'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Push)
+        );
+    }
+
+    #[test]
     fn program_overlay_binds_action_for_focused_program() {
         let mut cfg = thegn_core::config::Config::default();
         let mut binds = thegn_core::config::KeybindConfig::default();
@@ -3516,6 +3624,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shared_decoder_replaces_a_default_host_chord_with_config() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-down".into(), "Ctrl j".into());
+        let mut map = default_keymap_with_config(&cfg);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('j')),
+            MatchResult::None,
+            "the default j binding is displaced"
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('j')),
+            MatchResult::Matched(Action::FocusDown)
+        );
+    }
+
     /// Build a config with a single composite `[[actions]]` entry.
     fn cfg_with_composite(action: &str, params: &[(&str, &str)]) -> thegn_core::config::Config {
         let mut cfg = thegn_core::config::Config::default();
@@ -3530,8 +3655,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         cfg
     }
@@ -3629,8 +3752,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let mut map = default_keymap_for(&cfg, None, None);
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
@@ -3677,8 +3798,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         };
         let mut cfg = thegn_core::config::Config::default();
         cfg.actions.push(mk("a", "Alt m f r", "Ready to merge"));

@@ -5,7 +5,8 @@
 Every thegn action is reachable through a rebindable keymap registry that
 supports modal keymaps, a leader/prefix layer, and chorded sequences. Bindings
 layer from presets through user, profile, and workspace overrides; conflicts are
-detected at load; and pending sequences surface which-key hints.
+detected at load; and pending sequences surface which-key hints. Repo overlays
+are the highest layer but are constrained as untrusted input.
 
 ## Requirements
 
@@ -34,7 +35,11 @@ The keymap SHALL detect binding conflicts when configuration is loaded.
 
 ### Requirement: Bindings layer from presets through workspace overrides
 
-Bindings SHALL layer in order — preset (IDE/vim/emacs) → user `[keybinds]` → per-profile → per-workspace — so that more specific layers win, and a first-launch picker MAY choose a preset that persists.
+Bindings SHALL layer in order — preset (IDE/vim/emacs) → profile → user
+`[keybinds]` → per-workspace → repo-root overlay — so that more specific
+layers win, and a first-launch picker MAY choose a preset that persists. Repo
+overlays MUST NOT bind sensitive actions and MUST use a modifier or leader for
+other actions.
 
 #### Scenario: Per-workspace override wins
 
@@ -111,3 +116,17 @@ modifier bits, and match outcomes without changing dispatched or forwarded input
 
 - **WHEN** an input event resolves to an action carrying a custom payload
 - **THEN** the log reports a match without serializing the action payload
+
+### Requirement: Custom action dispatch
+
+Configured `[[actions]]` shell actions SHALL run as detached commands with
+stdin, stdout and stderr disconnected from the terminal UI. They SHALL NOT
+expose pane placement or close-on-exit options.
+
+#### Scenario: A custom shell action runs
+
+- **WHEN** a configured `[[actions]]` shell action is invoked
+- **THEN** the host runs it as a detached command with stdin, stdout and stderr
+  disconnected from the terminal UI
+- **AND** the action configuration does not expose pane placement or
+  close-on-exit options

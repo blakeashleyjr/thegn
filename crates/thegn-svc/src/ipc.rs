@@ -922,34 +922,48 @@ fn bind_lock(sock: &Path) -> io::Result<std::fs::File> {
     bind_lock_with_wait(sock, BIND_LOCK_WAIT)
 }
 
-/// Remove a Unix socket only when it is still the bound endpoint identified by
-/// `dev` and `ino`. The identity check and unlink share the bind lock with
-/// endpoint creation, so cleanup cannot remove a replacement daemon's socket.
+/// Remove a bound Unix socket only when the path still names the captured
+/// socket, serialized with binders' probe→unlink→bind critical section.
+/// Callers must run this blocking filesystem operation off their async loop.
 #[cfg(unix)]
-pub async fn remove_bound_unix_socket_if_unchanged(
+pub fn remove_bound_unix_socket_if_unchanged(
     sock: &Path,
-    dev: u64,
-    ino: u64,
+    identity: (u64, u64, i64, i64),
 ) -> io::Result<bool> {
-    let sock = sock.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    remove_bound_unix_socket_if_unchanged_with(sock, identity, || {})
+}
 
-        let _lock = bind_parent_and_lock(&sock)?;
-        let metadata = match std::fs::symlink_metadata(&sock) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
-        };
-        if metadata.file_type().is_socket() && metadata.dev() == dev && metadata.ino() == ino {
-            std::fs::remove_file(&sock)?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    })
-    .await
-    .map_err(io::Error::other)?
+#[cfg(unix)]
+fn remove_bound_unix_socket_if_unchanged_with(
+    sock: &Path,
+    identity: (u64, u64, i64, i64),
+    after_identity_check: impl FnOnce(),
+) -> io::Result<bool> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let _lock = bind_parent_and_lock(sock)?;
+    let Ok(metadata) = std::fs::symlink_metadata(sock) else {
+        return Ok(false);
+    };
+    let current = metadata.file_type().is_socket().then_some((
+        metadata.dev(),
+        metadata.ino(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    ));
+    if current != Some(identity) {
+        return Ok(false);
+    }
+    after_identity_check();
+    match std::fs::remove_file(sock) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io_error_with_path_context(
+            error,
+            "remove control socket",
+            sock,
+        )),
+    }
 }
 
 /// Verify the control socket's parent directory, then take the bind lock. An
@@ -2010,7 +2024,7 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
     if cfg!(windows) {
         return Ok(());
     }
-    std::fs::create_dir_all(path).map_err(|error| {
+    create_private_directories(path).map_err(|error| {
         io_error_with_path_context(
             error,
             "prepare control socket directory; move [daemon] socket into a private directory",
@@ -2037,6 +2051,67 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             path,
         )
     })
+}
+
+/// Create `path` and every missing ancestor with an explicit `0700` mode.
+///
+/// `create_dir_all` takes its mode from the umask, and under `umask 002` (the
+/// default of many distributions' user-private groups) it makes the
+/// `$XDG_RUNTIME_DIR/thegn` ancestor `0775`. The compositor's socket check
+/// rejects a group-writable ancestor, so such a daemon was silently ignored and
+/// every pane fell back to in-process. A umask can only remove bits, so asking
+/// for `0700` yields `0700` under any umask.
+///
+/// Only `$XDG_RUNTIME_DIR/thegn` may be repaired, and it is opened without
+/// following symlinks so owner/mode checks and chmod target the same inode.
+fn create_private_directories(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+        let configured_runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|root| root.join("thegn"));
+        if let Some(runtime) = path
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "thegn"))
+            && let (Some(configured), Some(uid)) = (configured_runtime, effective_uid())
+        {
+            repair_runtime_root(runtime, &configured, uid)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)
+    }
+}
+
+#[cfg(unix)]
+fn repair_runtime_root(runtime: &Path, configured: &Path, uid: u32) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    if runtime != configured {
+        return Ok(());
+    }
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(runtime)?;
+    let metadata = dir.metadata()?;
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 == 0 {
+        return Ok(());
+    }
+    // SAFETY: `dir` is an open directory descriptor; fchmod does not follow a
+    // path and the ownership check above came from fstat on this same fd.
+    if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Read-only hardening status used by `thegn doctor`.
@@ -2120,15 +2195,19 @@ mod tests {
         let sock = dir.path().join("daemon.sock");
         let original = std::os::unix::net::UnixListener::bind(&sock).expect("original bind");
         let metadata = std::fs::symlink_metadata(&sock).expect("original socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
 
         // Model the daemon dropping its listener while a competing binder
         // replaces the stale path before teardown gets the bind lock.
         std::fs::remove_file(&sock).expect("unlink original socket");
         let replacement = std::os::unix::net::UnixListener::bind(&sock).expect("replacement bind");
         assert!(
-            !remove_bound_unix_socket_if_unchanged(&sock, identity.0, identity.1)
-                .await
+            !remove_bound_unix_socket_if_unchanged(&sock, identity)
                 .expect("identity-checked cleanup")
         );
         // The probe blocks on the runtime handle, so run it where production does.
@@ -2140,6 +2219,60 @@ mod tests {
 
         drop(replacement);
         drop(original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn teardown_socket_cleanup_serializes_identity_check_with_production_binder() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::time::Duration;
+
+        let dir = private_tempdir();
+        let sock = dir.path().join("daemon.sock");
+        let ep = IpcEndpoint::for_socket_path(&sock);
+        let old = match IpcListener::bind_exclusive(&ep).await.unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => panic!("fresh socket must bind"),
+        };
+        let metadata = std::fs::symlink_metadata(&sock).unwrap();
+        let identity = (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        );
+        drop(old);
+
+        let (checked_tx, checked_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let cleanup_sock = sock.clone();
+        let cleanup = tokio::task::spawn_blocking(move || {
+            remove_bound_unix_socket_if_unchanged_with(&cleanup_sock, identity, || {
+                checked_tx.send(()).unwrap();
+                continue_rx.recv().unwrap();
+            })
+        });
+        checked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cleanup reaches its locked identity check");
+
+        let mut successor_bind = tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut successor_bind)
+                .await
+                .is_err(),
+            "the production binder must wait while teardown owns the sidecar lock"
+        );
+        continue_tx.send(()).unwrap();
+        assert!(cleanup.await.unwrap().unwrap());
+        let successor = match successor_bind.await.unwrap().unwrap() {
+            BindOutcome::Bound(listener) => listener,
+            BindOutcome::AlreadyRunning => {
+                panic!("teardown removes the old socket before successor bind")
+            }
+        };
+        assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+        drop(successor);
     }
 
     #[test]
@@ -2161,6 +2294,43 @@ mod tests {
         assert!(!pipe_bind_access_denied(&setup_error));
         let bind_error = PipeCreateError::bind(io::Error::from_raw_os_error(5)).into_io();
         assert!(pipe_bind_access_denied(&bind_error));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_repair_refuses_symlinks_and_ignores_other_thegn_directories() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let root = private_tempdir();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let link = root.path().join("thegn");
+        symlink(&victim, &link).unwrap();
+        assert!(repair_runtime_root(&link, &link, effective_uid().unwrap()).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let unrelated = root.path().join("custom/thegn");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let configured = root.path().join("runtime/thegn");
+        assert!(repair_runtime_root(&unrelated, &configured, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&unrelated).unwrap().permissions().mode() & 0o777,
+            0o777
+        );
+
+        let repairable = root.path().join("runtime/thegn");
+        std::fs::create_dir_all(&repairable).unwrap();
+        std::fs::set_permissions(&repairable, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(repair_runtime_root(&repairable, &repairable, effective_uid().unwrap()).is_ok());
+        assert_eq!(
+            std::fs::metadata(&repairable).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]

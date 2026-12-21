@@ -174,6 +174,23 @@ fn forward_allow_external_bind_defaults_off_and_parses() {
 }
 
 #[test]
+fn remote_passthrough_drops_configured_provider_homes_and_keeps_api_keys() {
+    let _env = crate::testenv::EnvGuard::set(&[
+        ("CODEX_HOME", "/home/example/.codex"),
+        ("ANTHROPIC_API_KEY", "confidential-test-value"),
+    ]);
+    let sandbox = SandboxConfig {
+        env_passthrough: vec!["CODEX_HOME".into(), "ANTHROPIC_API_KEY".into()],
+        ..SandboxConfig::default()
+    };
+
+    assert_eq!(
+        sandbox.passthrough_env_remote(),
+        vec![("ANTHROPIC_API_KEY".into(), "confidential-test-value".into())]
+    );
+}
+
+#[test]
 fn forward_reverse_tunnel_deadlines_default_parse_and_zero_rules() {
     let defaults = ForwardConfig::default();
     assert_eq!(defaults.reverse_write_stall_secs, 60);
@@ -1020,6 +1037,21 @@ fn sandbox_profile_defaults_and_env_overlay() {
     let mut base = SandboxConfig::default();
     o.sandbox.apply(&mut base);
     assert_eq!(base.profile, SandboxProfile::Open);
+}
+
+#[test]
+fn sidebar_inactive_workspaces_env_overlay_applies_to_config() {
+    let overlay = env_overlay(&map_env(&[("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main")]));
+    assert_eq!(
+        overlay.sidebar_inactive_workspaces,
+        Some(crate::config::InactiveWorkspaces::Main)
+    );
+    let mut config = Config::default();
+    overlay.apply(&mut config);
+    assert_eq!(
+        config.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
 }
 
 #[test]
@@ -2133,6 +2165,8 @@ fn env_overlay_covers_every_knob() {
         ("THEGN_WORKTREE_AUTO_SUSPEND_SECS", "420"),
         ("THEGN_REPO_SCAN_DEPTH", "9"),
         ("THEGN_PROFILE", "vim"),
+        ("THEGN_SIDEBAR_INACTIVE_WORKSPACES", "main"),
+        ("THEGN_PALETTE_ATUIN_HISTORY", "yes"),
         ("THEGN_THEME_ACCENT", "#abcdef"),
         ("THEGN_PR_TTL", "11"),
         ("THEGN_WATCH_PR_INTERVAL", "13"),
@@ -2229,6 +2263,11 @@ fn env_overlay_covers_every_knob() {
     assert_eq!(c.worktree.auto_suspend_secs, 420);
     assert_eq!(c.repo_scan_depth, 9);
     assert_eq!(c.profile, "vim");
+    assert_eq!(
+        c.sidebar.inactive_workspaces,
+        crate::config::InactiveWorkspaces::Main
+    );
+    assert!(c.palette.atuin_history);
     assert_eq!(c.theme.accent, "#abcdef");
     assert_eq!(c.pr.ttl_secs, 11);
     assert_eq!(c.watch.pr_interval_secs, 13);
@@ -4014,6 +4053,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4024,6 +4064,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4075,6 +4116,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 EnvConfig {
                     placement: PlacementMode::Provider,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4085,6 +4127,7 @@ fn clamp_to_channel_drops_k8s_and_provider_envs_in_stable() {
                 "hinted".into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "fly".into(),
                         ..Default::default()
                     },
@@ -4118,6 +4161,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-cloud".into(),
                         ..Default::default()
                     },
@@ -4129,7 +4173,32 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -4144,6 +4213,9 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
     );
     assert!(!stable.env.contains_key("cloud-dev"));
     assert!(!stable.env.contains_key("other-worker"));
+    assert!(!stable.env.contains_key("codex-cloud"));
+    assert!(!stable.env.contains_key("openai-agents"));
+    assert!(stable.env.is_empty());
 
     let mut dev = Config {
         env: BTreeMap::from([
@@ -4152,6 +4224,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-cloud".into(),
                         ..Default::default()
                     },
@@ -4163,7 +4236,32 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
                 EnvConfig {
                     placement: PlacementMode::AgentOnly,
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: "claude-managed".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "codex-cloud".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "codex-cloud".into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+            (
+                "openai-agents".into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        api_version: None,
+                        provider: "openai-agents".into(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -4173,6 +4271,7 @@ fn cloud_workers_clamp_agent_only_envs_on_stable_and_keep_them_on_dev() {
         ..Default::default()
     };
     assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
+    assert_eq!(dev.env.len(), 4);
     assert!(dev.env.contains_key("cloud-dev"));
     assert!(dev.env.contains_key("other-worker"));
 }

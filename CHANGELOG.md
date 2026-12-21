@@ -7,6 +7,113 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.183] — 2026-12-19
+
+### Fixed
+
+- Fast mouse-wheel or trackpad scrolling no longer types stray characters such as `[<65;40;12M` into a pane. A mouse report split across a full terminal read is now held until it completes.
+
+## [0.1.0-alpha.182] — 2026-12-18
+
+### Fixed
+
+- Release admission accepts a recorded native macOS build of the release commit while the CI workflow is off. alpha.181 was tagged but never built, so this release carries everything listed under alpha.181.
+
+## [0.1.0-alpha.181] — 2026-12-18
+
+### Added
+
+- `thegn serve` can listen on an Iroh relay, and control clients can opt in to dialing configured relays.
+- Workers can be configured for Codex Cloud and OpenAI Agents (each needs a secret reference and an explicit egress opt-in).
+- Search results for commands can be copied, or re-run after a confirmation.
+- Live-pane hibernation keeps typed suspension records.
+
+### Changed
+
+- Phone pairings carry a device policy, and the control API enforces it at the authorization gate.
+- Repo config overlays with an ambiguous or unsafe format are refused instead of guessed.
+- The reaper quarantines autoscale orphans that have no ownership evidence instead of destroying them.
+
+### Fixed
+
+- Dragging in the sidebar (for example, moving a workspace) keeps autoscroll and the drop indicator stable.
+- Dotfile uploads to providers that resolve outside your home directory or the Nix store are refused.
+- Hardened sandbox, devcontainer, Compose, SSH job recovery, rsync delivery, LSP request IDs, CI log caching, media playlists and the merge/pipeline launch paths against races and lost errors.
+
+## [0.1.0-alpha.180] — 2026-12-17
+
+### Fixed
+
+- The macOS (Apple silicon) build compiles again; alpha.179 was tagged but its macOS build failed, so this release carries everything listed under alpha.179.
+
+## [0.1.0-alpha.179] — 2026-12-17
+
+### Changed
+
+- `thegn pair list` shows a device column (`phone`, or `-` for an ordinary token), and `--json` includes each
+  pairing's device kind, device policy and bound peer.
+
+### Fixed
+
+- The merge queue keeps retrying when a fixer leaves the branch unchanged, returns a cancelled fixer's row to the queue, and holds a deleted branch for drift instead of reporting a gate error.
+- Stopping a remote SSH job checks the job is still alive; a stop that fails leaves the job marked indeterminate and keeps its slot. Job attempt records are written owner-only.
+- A split pane opens in the worktree of the pane it splits.
+- Control API observers need only read scope, and worker budget refusals return precise error codes.
+- A config schema that refers to itself no longer crashes the config reader.
+- Fixes and hardening from 62 lanes across Sprites, sandboxes, devcontainers, panes, the sidebar, search, the Lead, releases and packaging.
+
+## [0.1.0-alpha.178] — 2026-12-17
+
+### Fixed
+
+- A running thegn no longer exhausts the GitHub API quota. CI cache reads ran `gh api user` for every worktree on every refresh (about 10,000 calls an hour); the account is now looked up once per 10 minutes and not at all while GitHub is rate-limiting.
+- The daemon gives in-flight control requests 10 seconds to finish on shutdown, and `thegn daemon stop` waits long enough for it.
+- Agent sessions open for the right worktree when several launch at once, and named agent launches keep their identity.
+- Sandboxed agents get the SSH config and host keys they need, CPU caps stay within what systemd accepts, and secrets stay owned by the daemon until a pane has started.
+- Git reads on the host never touch a nested submodule's working tree.
+- A dirty worktree is never force-removed, and prune stages and targets the right branch.
+- The SSH config snapshot never copies a private key.
+- Fixes from bug hunts in remote polling and sync, image paste into remote panes, the PR queue, the calendar and CI drill-down, search, previews, the MCP proxy, plugins, integration queues, release retries and the Sprites exec bridge.
+
+## [0.1.0-alpha.177] — 2026-12-16
+
+### Fixed
+
+- New Sprites and other provider worktrees finish provisioning again. Since alpha.165 the last setup step reported "another thegn process is finishing this sandbox's background setup" and destroyed the new sandbox.
+- Re-opening a provider worktree uploads only what its sandbox lacks: nothing when it already has the branch tip, or just the newer commits. Before, it uploaded the full repository history, which large repositories could not fit under the provider's upload limit.
+- A new provider or SSH checkout is seeded from the git remote plus the local commits only, so the full history no longer crosses a slow link (shipped in alpha.176, listed here).
+
+## [0.1.0-alpha.176] — 2026-12-16
+
+### Added
+
+- Sprites and ssh worktrees of a large repository now provision over a slow link. A new remote checkout fetches what the git remote already has itself, and only the local commits are uploaded; if the remote is unreachable, only the branch tip is sent (23 MB for thegn instead of a 480 MB bundle that Sprites refused). An existing remote checkout still only fast-forwards.
+- Click the CPU or memory widget for a breakdown by project, worktree and process.
+- `thegn doctor` checks the non-interactive Codex Cloud CLI.
+
+### Fixed
+
+- The macOS release smoke detects processes left running after quit; it compared uids in two formats and matched none. alpha.175 was never published; this release carries its changes.
+- The daemon now ends its sessions on SIGTERM even while an events client is connected. Control requests keep being answered until shutdown starts.
+- Logs (stderr, tracing and audit) are created and reopened with owner-only permissions.
+- Control gRPC authentication runs asynchronously; a broken control-store lock returns an error instead of crashing the daemon.
+- Local OCI archive staging is serialized per digest, so parallel creates no longer race.
+- Pipeline roster retention is bounded, and dispatch no longer scans the whole table.
+- The statusbar and the masthead tab strip keep their fit and truncation priorities; stale repaints and overflow are fixed.
+- Fixes from bug hunts in toolchain and theme trust detection, SSH credentials, snapshot metadata, plugin sync, the usage overlay and panel caches, panel sections and telemetry, the VPS registry, Jira issues, the pool reconcile and loading splash, pipeline reaping and merge admission, and zone and parity capture.
+
+## [0.1.0-alpha.175] — 2026-12-16
+
+### Fixed
+
+- The macOS release smoke runs from a staging directory the unprivileged test user can read, so the macOS build publishes. alpha.173 and alpha.174 were never published; this release carries their changes.
+
+## [0.1.0-alpha.174] — 2026-12-16
+
+### Fixed
+
+- The macOS release smoke now finds the built binary when it runs as an unprivileged user, so the macOS build publishes. alpha.173 was never published; this release carries its changes.
+
 ## [0.1.0-alpha.173] — 2026-12-16
 
 ### Fixed
@@ -195,7 +302,6 @@ batch of security and reliability fixes.
   and the publication ledger).
 - The release workflow records external publications in a ledger and supports break-glass release retirement.
 
-||||||| 09075e465b
 ## [0.1.0-alpha.164] — 2026-12-14
 
 A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core

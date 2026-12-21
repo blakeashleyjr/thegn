@@ -231,6 +231,7 @@ pub(super) fn open(
         screen_cap: None,
 
         max_rows: ctx.screen.rows.saturating_sub(3).max(1),
+        info_repo: None,
     })
 }
 
@@ -369,10 +370,18 @@ pub(crate) fn hit(
                 &g.week_dates(),
                 g.week_numbers.is_some(),
                 crate::seg::cells(&g.title),
-                chip_width,
+                if g.status.is_some() { 0 } else { chip_width },
             );
             if let Some(lay) = lay
-                && let Some(h) = layout::hit_grid(inner, &lay, x, y)
+                && let Some(h) = layout::hit_grid(
+                    inner,
+                    &lay,
+                    x,
+                    y,
+                    // Status text is painted in the chip slot only when it
+                    // fits; it is never a navigation control.
+                    if g.status.is_some() { chip_width } else { 0 },
+                )
             {
                 return Some(h);
             }
@@ -517,45 +526,59 @@ mod request_tests {
             screen_cap: None,
 
             max_rows: usize::MAX,
+            info_repo: None,
         }
     }
 
     #[test]
-    fn late_weather_delivery_after_disable_keeps_model_and_open_calendar_clear() {
-        let mut cfg = thegn_core::config_weather::WeatherConfig {
-            enabled: true,
-            ..Default::default()
-        };
-        let key = crate::hydrate_weather::live_key(&cfg, None);
-        let mut model = crate::chrome::FrameModel::default();
-        let mut slot = Some(overlay((2026, 10)));
-        cfg.enabled = false;
-        let snap = thegn_core::weather::WeatherSnapshot {
-            provider: "wttr_in".into(),
-            place: "Reykjavik".into(),
-            sky: thegn_core::weather::Sky::Partly,
-            description: "Partly cloudy".into(),
-            temp: 7.5,
-            feels_like: 3.0,
-            hi: 9.0,
-            lo: 2.0,
-            humidity_pct: 81,
-            wind: 24.0,
-            units: thegn_core::weather::Units::Metric,
-            fetched_at: 1_760_000_000,
-            forecast: Vec::new(),
-        };
+    fn short_screen_keeps_calendar_grid_focus_when_agenda_is_clipped() {
+        use termwiz::input::{KeyCode, Modifiers};
+        use termwiz::surface::Surface;
+        use thegn_core::calendar::{CalEvent, EventTime};
 
-        let (bars_changed, popup_changed) =
-            crate::run::apply_weather_result(&mut model, &mut slot, &cfg, None, &key, snap);
-
-        assert!(!bars_changed && !popup_changed);
-        assert!(model.weather.is_none());
-        let super::super::DetailContent::Calendar(calendar) = &slot.as_ref().unwrap().content
-        else {
-            panic!("calendar overlay expected");
+        let month = (2026, 8);
+        let date = NaiveDate::from_ymd_opt(month.0, month.1, 1).unwrap();
+        let mut ov = overlay(month);
+        ov.cols = 44;
+        ov.rows = 24;
+        let super::super::DetailContent::Calendar(c) = &mut ov.content else {
+            unreachable!()
         };
-        assert!(calendar.st.weather.is_none());
+        c.st.ui.has_sources = true;
+        c.st.ui.show_agenda = true;
+        c.st.ui.six_weeks = true;
+        let mut event = CalEvent::new(
+            "short-screen",
+            "Clipped event",
+            EventTime::Date { date },
+            EventTime::Date {
+                date: date.succ_opt().unwrap(),
+            },
+        );
+        event.url = "https://example.invalid/event".into();
+        c.st.events.insert(date, vec![Arc::new(event)]);
+
+        let screen = Rect::full(60, 12);
+        assert_eq!(ov.inner_rect(screen).map(|r| r.rows), Some(9));
+        let mut surface = Surface::new(screen.cols, screen.rows);
+        ov.render(&mut surface, screen);
+        let pending = super::super::DetailOutcome::Pending;
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, screen),
+            pending
+        );
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Tab, Modifiers::NONE, screen),
+            pending
+        );
+        assert_eq!(
+            ov.handle_key_on_screen(&KeyCode::Enter, Modifiers::NONE, screen),
+            pending
+        );
+        let super::super::DetailContent::Calendar(c) = &ov.content else {
+            unreachable!()
+        };
+        assert_eq!(c.st.pane, CalPane::Grid);
     }
 
     fn payload(month: (i32, u32), request: u64) -> CalendarPayload {
@@ -684,7 +707,7 @@ mod request_tests {
             ov.handle_key(&KeyCode::Char(']'), Modifiers::NONE);
             assert_eq!(ov.rows, cal_height(&ov), "key paging must refit the box");
             heights.insert(ov.rows);
-            ov.handle_wheel(1);
+            ov.handle_wheel(1, screen(60));
             assert_eq!(ov.rows, cal_height(&ov), "wheel paging must refit the box");
             heights.insert(ov.rows);
         }

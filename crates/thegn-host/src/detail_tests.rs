@@ -1467,8 +1467,7 @@ fn status_modal_distinguishes_probe_states() {
     use crate::detail::DaemonSessions;
     let sc = Rect::full(120, 40);
     for (state, want) in [
-        (DaemonSessions::Probing, "probing"),
-        (DaemonSessions::NoDaemon, "inline panes only"),
+        (DaemonSessions::Unknown, "unavailable"),
         (DaemonSessions::Live(vec![]), "none"),
     ] {
         let text = rendered_text(&status_modal_on(&state, sc), sc);
@@ -1716,6 +1715,49 @@ fn sections_cursor_on_its_last_row_scrolls_to_trailing_sections() {
     assert_eq!(ov.sel, 28);
     let off = cursor_row_offset(28);
     assert!(ov.scroll <= off && off < ov.scroll + ov.rows);
+}
+
+#[test]
+fn sections_click_uses_the_scrolled_cursor_table_row() {
+    let screen = Rect::full(40, 8);
+    let rows = (0..6)
+        .map(|i| RowActs {
+            id: format!("worktree-{i}"),
+            enter: Some(DetailAction::FocusWorktree(format!("/wt/{i}"))),
+            keys: Vec::new(),
+        })
+        .collect();
+    let table = Section::Table(TableSection {
+        header: vec!["worktree".into()],
+        rows: (0..6)
+            .map(|i| vec![Cell::Text(format!("wt-{i}"), Tok::Slot(S::Text))])
+            .collect(),
+        sel: Some(2),
+    });
+    let mut overlay = sections_detail(
+        "Attribution",
+        30,
+        SectionsDetail {
+            sections: vec![
+                Section::Heading {
+                    label: "by workspace".into(),
+                    note: None,
+                },
+                table,
+            ],
+            cursor: Some(SectionsCursor { table: 1, rows }),
+        },
+        Placement::Center,
+        screen,
+    );
+    overlay.sel = 2;
+    overlay.scroll = 3;
+    let inner = overlay.inner_rect(screen).expect("popup interior");
+
+    assert_eq!(
+        overlay.handle_click(inner.x + 1, inner.y + 1, screen),
+        DetailOutcome::Act(DetailAction::FocusWorktree("/wt/2".into()))
+    );
 }
 
 #[test]
@@ -2874,4 +2916,107 @@ fn grouped_overlay_renders_counts_groups_older_and_key_footer() {
     ] {
         assert!(text.contains(want), "missing {want:?} in:\n{text}");
     }
+}
+
+fn painted_text(s: &mut Surface) -> String {
+    s.screen_cells()
+        .iter()
+        .map(|row| row.iter().map(|c| c.str().to_string()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn log_view_keeps_the_pinned_newest_line_visible_on_a_short_screen() {
+    // Regression: the log drill asks for 18 rows, but the layer clamps the box
+    // to the screen. The tail pin scrolled against the requested 17 body rows,
+    // so on a short terminal the newest error — the line the drill exists to
+    // show — was scrolled past the bottom of the drawn window.
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 10);
+    ov.enter_log_view(lines);
+    let short = Rect::full(100, 16);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(text.contains("err-29"), "newest line not drawn:\n{text}");
+    // On a screen tall enough for the requested box nothing changes.
+    let mut tall = Surface::new(120, 40);
+    ov.render(&mut tall, screen());
+    assert!(painted_text(&mut tall).contains("err-29"));
+}
+
+#[test]
+fn actionable_list_cursor_stays_visible_when_the_box_is_clamped() {
+    // The same mismatch for an actionable list opened unclamped (`list()` does
+    // not fit to the screen): the `❯` row must be painted.
+    let rows: Vec<DetailRow> = (0..20)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("row-{i:02}")).on_enter(
+                DetailAction::OpenUrl(format!("https://example.invalid/{i}")),
+            )
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    for _ in 0..13 {
+        ov.handle_key(&KeyCode::DownArrow, Modifiers::NONE);
+    }
+    assert_eq!(ov.sel, 13);
+    let short = Rect::full(100, 12);
+    let mut s = Surface::new(short.cols, short.rows);
+    ov.render(&mut s, short);
+    let text = painted_text(&mut s);
+    assert!(
+        text.lines()
+            .any(|l| l.contains('❯') && l.contains("row-13")),
+        "cursor row not drawn:\n{text}"
+    );
+}
+
+#[test]
+fn wheel_scroll_keeps_actionable_list_cursor_with_the_painted_window() {
+    let rows: Vec<DetailRow> = (0..30)
+        .map(|i| {
+            DetailRow::new(Tok::Slot(S::Text), "·", format!("run-{i:02}"))
+                .on_enter(DetailAction::OpenUrl(format!("https://example.invalid/{i}")))
+        })
+        .collect();
+    let mut ov = list("CI runs", rows, "", 60, 14);
+    let screen = screen();
+    assert_eq!(ov.handle_wheel(1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.scroll, 1);
+    assert_eq!(ov.sel, 1);
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(
+        text.lines()
+            .any(|line| line.contains('❯') && line.contains("run-01")),
+        "wheel did not move the painted cursor:\n{text}"
+    );
+}
+
+#[test]
+fn wheel_scroll_unpins_log_cursor_from_the_tail() {
+    let lines: Vec<LogLine> = (0..30).map(|i| err_line(&format!("err-{i:02}"))).collect();
+    let mut ov = list("Notifications", Vec::new(), "", 60, 18);
+    ov.enter_log_view(lines);
+    let screen = screen();
+    assert_eq!(ov.sel, 29);
+    assert_eq!(ov.handle_wheel(-1, screen), DetailOutcome::Pending);
+    assert_eq!(ov.sel, ov.scroll);
+    assert!(matches!(&ov.content, DetailContent::Log(log) if !log.tail));
+    let mut surface = Surface::new(screen.cols, screen.rows);
+    ov.render(&mut surface, screen);
+    let text = painted_text(&mut surface);
+    assert!(text.contains("err-12"), "wheel-up row not drawn:\n{text}");
+    assert!(!text.contains("err-29"), "tail pin overrode wheel-up:\n{text}");
+}
+
+#[test]
+fn keep_row_visible_follows_the_drawn_window() {
+    assert_eq!(keep_row_visible(0, 5, 10), 0);
+    assert_eq!(keep_row_visible(0, 12, 10), 3);
+    assert_eq!(keep_row_visible(8, 3, 10), 3);
+    assert_eq!(keep_row_visible(4, 7, 0), 4);
 }

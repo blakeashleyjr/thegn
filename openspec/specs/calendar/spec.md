@@ -89,6 +89,9 @@ day-of-month when paging on to a month long enough for it.
   scrolls the wheel over the popup
 - **THEN** the selection, month, or both change accordingly, and the popup stays
   open
+- **AND** when the today chip is omitted or replaced by a month status, only
+  controls that are visibly painted remain clickable; the replacement status
+  and any truncated keycap area do not navigate
 
 #### Scenario: Clicking an agenda row
 
@@ -108,6 +111,17 @@ make its payload stale rather than allow it to overwrite newer data.
 
 - **WHEN** the user navigates through more months than the request-fence limit
 - **THEN** tracking remains bounded and the latest request remains current
+
+#### Scenario: Clipped agenda stays unfocused
+
+- **WHEN** the popup viewport is filled by the month grid on a short terminal
+- **THEN** Enter and Tab keep focus on the grid, and no clipped agenda row can
+  open a link
+
+#### Scenario: Month status is not a navigation control
+
+- **WHEN** stale, incomplete or unavailable status text replaces the Today chip
+- **THEN** clicking the status text does not navigate to Today or change month
 
 ### Requirement: World clocks are configurable and timezone-accurate
 
@@ -199,6 +213,10 @@ For iCalendar events, `updated_at_ms` MUST use a successfully parsed
 `LAST-MODIFIED` value, including the Unix epoch value of zero, and MUST fall
 back to a successfully parsed `DTSTAMP` only when `LAST-MODIFIED` is absent or
 invalid. If neither timestamp parses, it MUST be zero.
+
+Embedded iCalendar `VTIMEZONE` observance offsets MUST accept signed `HHMM` and
+`HHMMSS` forms, preserving their exact offset in seconds when matching rules to
+the bundled timezone database.
 
 Each account MUST be independent — one account failing MUST NOT discard,
 overwrite, or delay another account's events — and every event MUST carry the

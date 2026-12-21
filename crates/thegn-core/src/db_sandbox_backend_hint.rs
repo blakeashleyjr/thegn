@@ -140,12 +140,57 @@ impl Db {
             .context("read sandbox backend hint generation fence")
     }
 
+    /// Return the process-shared sandbox recheck epoch.
+    ///
+    /// Hint writes advance their own generation fence without changing this
+    /// value, so normal backend use does not look like a recheck.
+    pub fn sandbox_backend_recheck_epoch(&self) -> Result<i64> {
+        self.conn()
+            .query_row(
+                "SELECT epoch FROM sandbox_backend_recheck_epoch WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .context("read sandbox backend recheck epoch")
+    }
+
+    /// Clear durable sandbox backend hints and advance the shared recheck
+    /// epoch in one transaction. A writer holding a generation from before
+    /// this call cannot publish after the transaction commits.
+    pub fn recheck_sandbox_backend_hints(&self) -> Result<i64> {
+        self.transaction_immediate(|db| {
+            let current_epoch = db.sandbox_backend_recheck_epoch()?;
+            let next_epoch = current_epoch
+                .checked_add(1)
+                .context("sandbox backend recheck epoch exhausted")?;
+            let current_generation: i64 = db.conn().query_row(
+                "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
+                [],
+                |row| row.get(0),
+            )?;
+            let next_generation = current_generation
+                .checked_add(1)
+                .context("sandbox backend hint generation exhausted")?;
+            db.conn().execute(
+                "UPDATE sandbox_backend_hint_fence SET last_generation=?1 WHERE id=1",
+                [next_generation],
+            )?;
+            db.conn().execute(
+                "UPDATE sandbox_backend_recheck_epoch SET epoch=?1 WHERE id=1",
+                [next_epoch],
+            )?;
+            db.conn().execute("DELETE FROM sandbox_backend_hints", [])?;
+            Ok(next_epoch)
+        })
+    }
+
     /// Atomically publish a hint only if the matching row still has
     /// expected_generation. For a missing or cache-miss row, pass None; the
     /// cache-miss row can be replaced only while it remains malformed, future,
     /// or expired. Generations are globally fenced across row eviction.
     pub fn compare_and_update_sandbox_backend_hint(
         &self,
+        expected_epoch: i64,
         expected_generation: Option<i64>,
         now_ms: i64,
         hint: &SandboxBackendHint,
@@ -161,6 +206,10 @@ impl Db {
         }
         let changed = self
             .transaction_immediate(|db| {
+                let epoch = db.sandbox_backend_recheck_epoch()?;
+                if epoch != expected_epoch {
+                    return Ok(false);
+                }
                 let fence: i64 = db.conn().query_row(
                     "SELECT last_generation FROM sandbox_backend_hint_fence WHERE id=1",
                     [],
@@ -252,8 +301,13 @@ mod tests {
     }
 
     fn put(db: &Db, expected: Option<i64>, row: &SandboxBackendHint) -> bool {
-        db.compare_and_update_sandbox_backend_hint(expected, row.succeeded_at_ms, row)
-            .unwrap()
+        db.compare_and_update_sandbox_backend_hint(
+            db.sandbox_backend_recheck_epoch().unwrap(),
+            expected,
+            row.succeeded_at_ms,
+            row,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -438,9 +492,15 @@ mod tests {
             None
         );
         let future = hint(Backend::Podman, 2_000, 2);
-        assert!(db
-            .compare_and_update_sandbox_backend_hint(Some(1), 1_999, &future)
-            .is_err());
+        assert!(
+            db.compare_and_update_sandbox_backend_hint(
+                db.sandbox_backend_recheck_epoch().unwrap(),
+                Some(1),
+                1_999,
+                &future,
+            )
+            .is_err()
+        );
         assert_eq!(
             db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 1_001)
                 .unwrap(),
@@ -495,5 +555,106 @@ mod tests {
                 .unwrap(),
             Some(reinserted)
         );
+    }
+
+    #[test]
+    fn recheck_is_shared_and_fences_a_previously_started_hint_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let writer = Db::open_at(&path).unwrap();
+        let observer = Db::open_at(&path).unwrap();
+        let current = hint(Backend::Docker, 10_000, 1);
+        assert!(put(&writer, None, &current));
+        let mut other_current = hint(Backend::Podman, 10_000, 2);
+        other_current.host_identity = "host-id-b".into();
+        assert!(put(&writer, None, &other_current));
+
+        let observed_epoch = observer.sandbox_backend_recheck_epoch().unwrap();
+        let stale_write = hint(Backend::Podman, 10_001, 3);
+        assert_eq!(observer.next_sandbox_backend_hint_generation().unwrap(), 3);
+
+        let new_epoch = writer.recheck_sandbox_backend_hints().unwrap();
+        assert_eq!(new_epoch, observed_epoch + 1);
+        assert_eq!(observer.sandbox_backend_recheck_epoch().unwrap(), new_epoch);
+        assert_eq!(
+            observer
+                .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_002)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            observer
+                .sandbox_backend_hint("host-id-b", "config-fp-a", "podman-id-a", 10_002)
+                .unwrap(),
+            None
+        );
+        assert!(
+            !observer
+                .compare_and_update_sandbox_backend_hint(
+                    observed_epoch,
+                    None,
+                    stale_write.succeeded_at_ms,
+                    &stale_write,
+                )
+                .unwrap()
+        );
+
+        let fresh = hint(
+            Backend::Podman,
+            10_003,
+            observer.next_sandbox_backend_hint_generation().unwrap(),
+        );
+        assert!(put(&observer, None, &fresh));
+        assert_eq!(
+            writer
+                .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_004)
+                .unwrap(),
+            Some(fresh)
+        );
+    }
+
+    #[test]
+    fn proof_started_before_recheck_cannot_publish_with_a_fresh_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let proof = Db::open_at(&path).unwrap();
+        let rechecker = Db::open_at(&path).unwrap();
+        let observed_epoch = proof.sandbox_backend_recheck_epoch().unwrap();
+        rechecker.recheck_sandbox_backend_hints().unwrap();
+
+        let retry_generation = proof.next_sandbox_backend_hint_generation().unwrap();
+        let late_proof = hint(Backend::Docker, 10_001, retry_generation);
+        assert!(
+            !proof
+                .compare_and_update_sandbox_backend_hint(
+                    observed_epoch,
+                    None,
+                    late_proof.succeeded_at_ms,
+                    &late_proof,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            rechecker
+                .sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_002)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn normal_hint_use_does_not_advance_the_recheck_epoch() {
+        let db = Db::open_memory().unwrap();
+        let before = db.sandbox_backend_recheck_epoch().unwrap();
+        let current = hint(Backend::Docker, 10_000, before + 1);
+        assert!(put(&db, None, &current));
+
+        assert_eq!(db.sandbox_backend_recheck_epoch().unwrap(), before);
+        assert_eq!(
+            db.sandbox_backend_hint("host-id-a", "config-fp-a", "podman-id-a", 10_001)
+                .unwrap(),
+            Some(current)
+        );
+        assert_eq!(db.sandbox_backend_recheck_epoch().unwrap(), before);
     }
 }

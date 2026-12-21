@@ -146,7 +146,12 @@ impl MediaPanelState {
     pub(crate) fn begin_request(&mut self, state: Option<&MediaState>) {
         self.generation = self.generation.wrapping_add(1);
         self.snapshot_identity = state.map(Self::identity);
-        self.clear_queue();
+        // A refresh of the same player/track keeps the last good rows visible
+        // (THE-497); clearing `queue_identity` keeps them non-dispatchable until
+        // a fresh page or a failed read re-binds them.
+        if self.queue_identity.is_none() || self.queue_identity != state.map(Self::identity) {
+            self.clear_queue();
+        }
         self.queue_identity = None;
         self.queue_request = state
             .map(Self::identity)
@@ -226,8 +231,8 @@ impl MediaPanelState {
                     self.queue_error = None;
                 }
                 Err(error) => {
-                    self.queue.clear();
-                    self.queue_truncated = 0;
+                    // Keep the last known rows visible for this identity, but
+                    // mark the read as unavailable and refuse to dispatch them.
                     self.queue_error = Some(error);
                 }
             }
@@ -350,6 +355,9 @@ impl MediaPanelState {
     }
 
     pub(crate) fn queue_lease_at(&self, index: usize) -> Option<QueueItemLease> {
+        if self.queue_error.is_some() {
+            return None;
+        }
         let item = self.queue_at(index)?;
         let (player, _) = self.queue_identity.as_ref()?;
         Some(QueueItemLease {
@@ -686,6 +694,44 @@ mod tests {
 
         assert_eq!(panel.queue.len(), 3);
         assert_eq!(panel.queue_truncated, 897);
+    }
+
+    #[test]
+    fn failed_queue_refresh_keeps_last_good_rows_but_disables_them() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.begin_request(Some(&current));
+        let first = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue(
+            first,
+            Some(&current),
+            Ok(vec![QueueItem {
+                id: "q1".into(),
+                ..Default::default()
+            }]),
+        );
+
+        panel.begin_request(Some(&current));
+        let refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(refresh, Some(&current), Err("provider unavailable".into()));
+
+        assert_eq!(panel.queue.len(), 1);
+        assert_eq!(panel.queue[0].id, "q1");
+        assert_eq!(panel.queue_error.as_deref(), Some("provider unavailable"));
+        assert_eq!(panel.queue_lease_at(0), None);
+
+        panel.begin_request(Some(&current));
+        let empty_refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(
+            empty_refresh,
+            Some(&current),
+            Ok(QueuePage {
+                items: Vec::new(),
+                total: 0,
+            }),
+        );
+        assert!(panel.queue.is_empty());
+        assert_eq!(panel.queue_error, None);
     }
 
     #[test]

@@ -673,6 +673,8 @@ name = \"worker\"
         schema_leaf_names_inner(defs, value, out, &mut BTreeSet::new());
     }
 
+    /// Track active schema objects so recursive definitions terminate while
+    /// still allowing a shared definition to be visited from another branch.
     fn schema_leaf_names_inner(
         defs: &serde_json::Map<String, Value>,
         value: &Value,

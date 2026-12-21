@@ -86,7 +86,15 @@ pub(crate) fn live_for_worktree(
         // Tombstones (finished sessions held readable for their roster) are
         // not attachable: `exited_at_ms` set means the child is gone.
         .filter(|s| s.exited_at_ms.is_none())
-        .filter(|s| s.worktree.as_deref() == Some(worktree))
+        // Compare as paths, not strings: the CLI records `--worktree` as typed,
+        // so `/wt/a/` (shell completion's trailing slash) or `/wt//a` must
+        // still match the group's `/wt/a`. `Path` equality compares
+        // components, which ignores redundant separators and a trailing `/`.
+        .filter(|s| {
+            s.worktree
+                .as_deref()
+                .is_some_and(|w| std::path::Path::new(w) == std::path::Path::new(worktree))
+        })
         .filter(|s| !shown.contains(&s.id))
         .collect();
     // Newest first: the most recent session is the one most likely still
@@ -283,6 +291,23 @@ mod tests {
             ids(&live_for_worktree(&sessions, "/wt/a", &[])),
             vec!["live"],
             "tombstones and other worktrees' sessions are not attachable"
+        );
+    }
+
+    #[test]
+    fn worktree_spelling_differences_still_match() {
+        // `thegn session open --worktree /wt/a/` records the path as typed;
+        // the group's path has no trailing slash. The session must still
+        // attach instead of staying invisible behind a fresh shell.
+        let sessions = vec![
+            sess("slash", "/wt/a/", 2_000),
+            sess("double", "/wt//a", 1_000),
+            sess("sibling", "/wt/ab", 3_000),
+        ];
+        assert_eq!(
+            ids(&live_for_worktree(&sessions, "/wt/a", &[])),
+            vec!["slash", "double"],
+            "path spelling must not hide a live session; a sibling prefix must not match"
         );
     }
 

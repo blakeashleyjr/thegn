@@ -802,12 +802,23 @@ mod tests {
     }
 
     #[test]
-    fn fenced_argv_leaves_fsmonitor_to_the_shared_git_command() {
+    fn fenced_argv_disables_fsmonitor_hooks_and_submodule_recursion() {
+        // THE-390-S1-S3: the read fence now pins core.fsmonitor=false itself
+        // instead of relying only on the shared git command.
         let local = GitLoc::Local(Path::new("/repo").to_path_buf());
         let args = ["update-ref", "--stdin"];
         assert_eq!(
             fenced(&local, &args),
-            ["-c", "core.hooksPath=/dev/null", "update-ref", "--stdin"]
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
+                "update-ref",
+                "--stdin"
+            ]
         );
 
         let provider = GitLoc::provider(vec!["sh".into()], "/remote/repo");

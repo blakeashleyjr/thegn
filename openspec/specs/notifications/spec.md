@@ -6,6 +6,38 @@ The aggregated notification and event bus: user-defined routing rules, DND / qui
 
 ## Requirements
 
+### Requirement: Pipeline sandboxes receive a worktree-bound notification grant
+
+The `pipeline` sandbox SHALL receive a notification-only daemon grant bound to
+the worktree that launched it. The grant SHALL accept only the CLI notification
+fields and the notification push operation. The daemon SHALL derive the
+authorized worktree from the grant and reject an explicit different worktree
+before persistence or event emission. `thegn notify push` inside the sandbox
+SHALL return the persisted notification id while the host database remains
+read-only and the general control socket remains unavailable in the sandbox.
+The ordinary host-side CLI SHALL retain its existing local database behavior.
+
+#### Scenario: Pipeline worker pushes a notification
+
+- **WHEN** a pipeline worker runs `thegn notify push` with its authorized
+  worktree
+- **THEN** the daemon persists one notification with the submitted kind,
+  source, message, and authorized worktree, emits its notification event, and
+  returns that row's id
+
+#### Scenario: Pipeline worker names a different worktree
+
+- **WHEN** a pipeline worker submits a notification with an explicit worktree
+  different from the worktree bound to its launch grant
+- **THEN** the daemon refuses the request without persisting a row or emitting
+  an event
+
+#### Scenario: Notification grant cannot call another operation
+
+- **WHEN** a pipeline worker uses its notification grant for another daemon
+  operation
+- **THEN** the daemon refuses the request without notification side effects
+
 ### Requirement: Desktop delivery attempts to terminate overdue helpers
 
 Desktop notifications SHALL run on the dedicated dispatcher thread. When an
@@ -529,6 +561,35 @@ next hydration.
 - **THEN** the live per-session attention state for that worktree is deleted and
   the worktree does not return to the needs-you state on the next hydration
 
+### Requirement: Native inbox rows stay scoped to their account
+
+The Notifications section SHALL display native inbox rows with the account
+parsed from each row's source reference. Provider item ids SHALL be scoped by
+account, so equal ids from different accounts remain distinct. A failed account
+refresh SHALL preserve its last good rows and read state, expose that account's
+error beside other accounts' rows, and leave their rows and state unchanged.
+These rows and read states SHALL remain account-scoped after the database is
+reopened.
+
+#### Scenario: Repeated item ids survive a cross-account failed refresh and restart
+
+- **WHEN** `work` and `personal` contain an item with the same provider id,
+  `work`'s row is marked read, `personal` fails its next refresh, and `empty`
+  successfully returns no items
+- **THEN** reopening the database preserves both account-specific rows and
+  their separate read states; `work` and `empty` record the second tick as
+  their latest successful refresh while `personal` retains the first tick;
+  the Notifications section resolves each visible selection to its own account
+  and item, displays `personal`'s error beside `work`'s row, and adds no row
+  for `empty`
+
+#### Scenario: An empty account and a failed account do not hide good rows
+
+- **WHEN** one account returns no items, another account refreshes successfully,
+  and a third account fails
+- **THEN** the empty account adds no item row, the successful account's rows
+  remain visible, and the failed account's error is visible in the section
+
 ### Requirement: Per-event sound mapping
 
 `[notifications.sound.per_kind]` SHALL map the snake_case names from
@@ -631,11 +692,21 @@ For a lane approval request, the full requested commit SHALL match the exact
 missing or otherwise unreadable checkout SHALL not veto a match at another
 readable checkout.
 
+The Notifications section SHALL show an Approvals group header and `y`/`n`
+approval hints in Full view whenever an approval request is visible.
+
 #### Scenario: Lead requests approval
 
 - **WHEN** the Lead calls `approvals.request`
 - **THEN** a pending `agent_attention` notification exists and `approvals.list`
   shows it
+
+#### Scenario: Approval is visible in Full panel view
+
+- **WHEN** an approval request is visible in the Notifications section at Full
+  width
+- **THEN** the list labels the Approvals group and the footer explains the `y`
+  approve and `n` reject actions
 
 #### Scenario: Public notification topic cannot carry an approval nonce
 

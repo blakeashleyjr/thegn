@@ -11,7 +11,7 @@ fn remote_script_refuses_to_write_when_the_dir_cannot_be_restricted() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("drop");
     std::fs::create_dir(&dir).unwrap();
-    let script = remote_drop_script(dir.to_str().unwrap(), "img-1-ab.png", 24);
+    let script = remote_drop_script(dir.to_str().unwrap(), "img-1-ab.png", 24, 3);
     // Shadow `chmod` with one that fails, as it does on a dir we do not own.
     let output = std::process::Command::new("sh")
         .arg("-c")
@@ -29,7 +29,7 @@ fn remote_script_refuses_to_write_when_the_dir_cannot_be_restricted() {
 fn remote_script_writes_stdin_and_prints_the_path() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("drop");
-    let script = remote_drop_script(dir.to_str().unwrap(), "img-1-ab.png", 24);
+    let script = remote_drop_script(dir.to_str().unwrap(), "img-1-ab.png", 24, 3);
     let mut child = std::process::Command::new("sh")
         .arg("-c")
         .arg(script)

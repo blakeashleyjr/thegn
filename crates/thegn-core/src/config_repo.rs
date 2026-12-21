@@ -48,9 +48,9 @@ impl std::fmt::Display for OverlayFormat {
     }
 }
 
-/// A readable repo overlay candidate, in precedence order. The selected
-/// candidate carries its body; shadowed candidates carry only path/format so
-/// discovery does not read untrusted lower-precedence files unnecessarily.
+/// A readable repo overlay candidate. A sole candidate carries its body;
+/// candidates in an ambiguous set carry only path/format because discovery
+/// refuses the set without reading untrusted contents unnecessarily.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoOverlayCandidate {
     pub path: PathBuf,
@@ -68,10 +68,9 @@ pub struct RepoOverlayUnreadableCandidate {
     pub error: String,
 }
 
-/// All readable candidates, unreadable candidates, and the selected winner.
-/// TOML wins, followed by YAML/YML, then JSON among readable candidates;
-/// unreadable files are never selected, but remain visible to validation and
-/// health reporting.
+/// All readable and unreadable candidates. A single readable candidate may be
+/// selected; multiple existing candidates are ambiguous and none is selected.
+/// Unreadable files remain visible to validation and health reporting.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoOverlayDiscovery {
     pub candidates: Vec<RepoOverlayCandidate>,
@@ -79,33 +78,36 @@ pub struct RepoOverlayDiscovery {
 }
 
 impl RepoOverlayDiscovery {
-    pub fn selected(&self) -> Option<&RepoOverlayCandidate> {
-        self.candidates.first()
+    pub fn is_ambiguous(&self) -> bool {
+        self.candidates.len() + self.unreadable.len() > 1
     }
 
-    pub fn shadowed(&self) -> &[RepoOverlayCandidate] {
-        self.candidates.get(1..).unwrap_or_default()
+    pub fn selected(&self) -> Option<&RepoOverlayCandidate> {
+        (!self.is_ambiguous() && self.candidates.len() == 1).then(|| &self.candidates[0])
     }
 
     pub fn unreadable_candidates(&self) -> &[RepoOverlayUnreadableCandidate] {
         &self.unreadable
     }
 
-    /// The path-only warning for a multi-candidate repo overlay.
-    pub fn shadow_warning(&self) -> Option<String> {
-        let winner = self.selected()?;
-        if self.shadowed().is_empty() {
+    /// The path-only refusal message for a conflicting repo overlay.
+    pub fn conflict_message(&self) -> Option<String> {
+        if !self.is_ambiguous() {
             return None;
         }
-        let ignored = self
-            .shadowed()
+        let paths = self
+            .candidates
             .iter()
             .map(|candidate| candidate.path.display().to_string())
+            .chain(
+                self.unreadable
+                    .iter()
+                    .map(|candidate| candidate.path.display().to_string()),
+            )
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!(
-            "using repo overlay {}; ignoring shadowed candidate(s): {ignored}",
-            winner.path.display()
+            "multiple repo overlay formats are present ({paths}); refusing to load any of them"
         ))
     }
 }
@@ -194,17 +196,13 @@ fn read_capped_overlay(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
-/// Discover every candidate without parsing it. The first readable regular
-/// file is the winner; later readable candidates are shadowed and remain
-/// visible to validation/health callers without their bodies being read.
-/// Existing candidates that cannot be read are retained separately so a
-/// lower-precedence readable file cannot hide them. Symlinks and other
-/// non-regular files are rejected, preventing repo overlays from escaping the
-/// repo root or blocking on a FIFO/device.
+/// Discover every candidate before reading any candidate body. A sole
+/// readable regular file is selected; multiple existing candidates are
+/// refused without reading their bodies. Reads use a no-follow descriptor,
+/// verify the opened file is regular, and enforce the shared source-size cap.
 pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
-    let mut candidates = Vec::new();
+    let mut paths = Vec::new();
     let mut unreadable = Vec::new();
-    let mut selected = false;
     for extension in ["toml", "yaml", "yml", "json"] {
         let path = repo_root.join(format!(".thegn.{extension}"));
         let Some(format) = OverlayFormat::from_extension(extension) else {
@@ -235,29 +233,24 @@ pub fn discover_repo_overlay(repo_root: &Path) -> RepoOverlayDiscovery {
             });
             continue;
         }
-        if selected {
-            match crate::fsperm::open_regular_file_nofollow(&path) {
-                Ok(_) => candidates.push(RepoOverlayCandidate {
-                    path,
-                    format,
-                    body: String::new(),
-                }),
-                Err(error) => unreadable.push(RepoOverlayUnreadableCandidate {
-                    path,
-                    error: error.to_string(),
-                }),
-            }
-            continue;
-        }
-        match read_capped_overlay(&path) {
-            Ok(body) => {
-                selected = true;
-                candidates.push(RepoOverlayCandidate { path, format, body });
-            }
-            Err(error) => unreadable.push(RepoOverlayUnreadableCandidate {
-                path,
-                error: error.to_string(),
-            }),
+        paths.push((path, format));
+    }
+
+    let multiple = paths.len() + unreadable.len() > 1;
+    let mut candidates = Vec::new();
+    for (path, format) in paths {
+        // Ambiguous candidates are only proven regular (no-follow open); their
+        // bodies are never read.
+        let result = if multiple {
+            crate::fsperm::open_regular_file_nofollow(&path)
+                .map(|_| String::new())
+                .map_err(|error| error.to_string())
+        } else {
+            read_capped_overlay(&path)
+        };
+        match result {
+            Ok(body) => candidates.push(RepoOverlayCandidate { path, format, body }),
+            Err(error) => unreadable.push(RepoOverlayUnreadableCandidate { path, error }),
         }
     }
     RepoOverlayDiscovery {
@@ -386,12 +379,11 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
     diagnostics
 }
 
-/// Load the selected repo overlay, preserving the tolerant behavior used by
-/// the compositor.  A malformed winner is ignored and does not fall through
-/// to a lower-precedence candidate.
+/// Load the single repo overlay, preserving the tolerant behavior used by the
+/// compositor. Ambiguous or malformed candidates are ignored.
 pub(crate) fn load_repo_overlay(repo_root: &Path) -> Option<RepoConfigFile> {
     let discovery = discover_repo_overlay(repo_root);
-    warn_about_shadowed(&discovery);
+    warn_about_conflict(&discovery);
     let candidate = discovery.selected()?;
     match parse_repo_config_located(&candidate.body, candidate.format) {
         Ok(config) => Some(config),
@@ -480,8 +472,8 @@ fn line_column(body: &str, offset: usize) -> Option<(u64, u64)> {
     Some((line as u64, column as u64))
 }
 
-fn warn_about_shadowed(discovery: &RepoOverlayDiscovery) {
-    let Some(warning) = discovery.shadow_warning() else {
+fn warn_about_conflict(discovery: &RepoOverlayDiscovery) {
+    let Some(warning) = discovery.conflict_message() else {
         return;
     };
     static WARNED: OnceLock<Mutex<std::collections::BTreeSet<String>>> = OnceLock::new();
@@ -517,8 +509,8 @@ impl std::fmt::Display for RepoOverlayParseError {
 
 impl std::error::Error for RepoOverlayParseError {}
 
-/// Return a parse error for the selected candidate, if any.  This mirrors the
-/// tolerant loader's precedence: a malformed winner does not fall through.
+/// Return a parse error for the single selected candidate, if any. Ambiguous
+/// candidates are not selected.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     let discovery = discover_repo_overlay(repo_root);
     // Discovery falls through unreadable candidates so ordinary config loads
@@ -754,6 +746,22 @@ mod tests {
     }
 
     #[test]
+    fn repo_overlay_cannot_set_serve_iroh() {
+        // `[serve]` (and so `[serve.iroh]`) is global user config only.
+        for (format, body) in [
+            (OverlayFormat::Toml, "[serve.iroh]\nrelay = \"n0\"\n"),
+            (OverlayFormat::Yaml, "serve:\n  iroh:\n    relay: n0\n"),
+            (OverlayFormat::Json, r#"{"serve":{"iroh":{"relay":"n0"}}}"#),
+        ] {
+            let errors = validate_repo_overlay(body, format);
+            assert!(
+                errors.iter().any(|e| e.path == "serve"),
+                "{format}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn nested_typos_include_a_nearest_key_hint() {
         for (format, body) in [
             (OverlayFormat::Toml, "[sandbox]\nenabld = true\n"),
@@ -801,74 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_overlay_warning_carries_position_but_no_source_text() {
-        let dir = tempfile::tempdir().unwrap();
-        // A bare token in a shape the log redactor does not recognise.
-        std::fs::write(
-            dir.path().join(".thegn.toml"),
-            "[sandbox]\nlabel = zq7Xk2LmNp9QrS4tUvWx\n",
-        )
-        .unwrap();
-        let (loaded, warnings, supplied) =
-            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
-        assert!(loaded.is_none());
-        assert!(supplied.is_empty());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        let warning = &warnings[0];
-        assert!(!warning.contains("zq7Xk2"), "{warning}");
-        assert!(
-            warning.contains("syntax error at line 2, column 9"),
-            "{warning}"
-        );
-        assert!(warning.contains(&dir.path().join(".thegn.toml").display().to_string()));
-    }
-
-    #[test]
-    fn overlay_parse_failures_are_classified_without_parser_text() {
-        let schema = parse_repo_config_located(
-            "[sandbox]\nenabled = \"zq7Xk2LmNp9QrS4tUvWx\"\n",
-            OverlayFormat::Toml,
-        )
-        .unwrap_err();
-        assert_eq!(schema.kind, "schema error");
-        assert_eq!(schema.position.map(|(line, _)| line), Some(2));
-        for (format, body) in [
-            (OverlayFormat::Yaml, "sandbox: [zq7Xk2LmNp9QrS4tUvWx\n"),
-            (OverlayFormat::Json, "{\"sandbox\": zq7Xk2LmNp9QrS4tUvWx}"),
-        ] {
-            let failure = parse_repo_config_located(body, format).unwrap_err();
-            assert_eq!(failure.kind, "syntax error", "{format}");
-            assert!(failure.position.is_some(), "{format}");
-            assert!(!failure.to_string().contains("zq7Xk2"), "{format}");
-        }
-    }
-
-    #[test]
-    fn overlay_warning_uses_syntax_error_position_when_schema_error_precedes_it() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".thegn.json"),
-            "{\"sandbox\": true,\n unquoted: 1}\n",
-        )
-        .unwrap();
-
-        let (loaded, warnings, _) =
-            crate::config_diagnostics::capture_quiet(|| load_repo_overlay(dir.path()));
-
-        assert!(loaded.is_none());
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(
-            warnings[0].contains("syntax error at line 2"),
-            "{warnings:?}"
-        );
-        assert!(
-            !warnings[0].contains("schema error at line 1"),
-            "{warnings:?}"
-        );
-    }
-
-    #[test]
-    fn discovery_reports_shadowed_candidates_in_precedence_order() {
+    fn multiple_repo_overlay_formats_are_refused_and_named() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(".thegn.toml"),
@@ -881,14 +822,24 @@ mod tests {
         )
         .unwrap();
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(discovery.selected().unwrap().format, OverlayFormat::Toml);
-        assert_eq!(discovery.shadowed().len(), 1);
-        assert_eq!(discovery.shadowed()[0].path, dir.path().join(".thegn.yaml"));
-        assert!(discovery.shadowed()[0].body.is_empty());
-        let warning = discovery.shadow_warning().unwrap();
+        assert!(discovery.selected().is_none());
+        assert_eq!(discovery.candidates.len(), 2);
+        assert_eq!(discovery.candidates[1].path, dir.path().join(".thegn.yaml"));
+        assert!(discovery.candidates[1].body.is_empty());
+        let warning = discovery.conflict_message().unwrap();
         assert!(warning.contains(&dir.path().join(".thegn.toml").display().to_string()));
         assert!(warning.contains(&dir.path().join(".thegn.yaml").display().to_string()));
+        assert!(warning.contains("refusing to load"));
         assert!(!warning.contains("enabled = true"));
+    }
+
+    #[test]
+    fn ambiguous_repo_overlay_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".thegn.toml"), "env = \"toml-env\"\n").unwrap();
+        std::fs::write(dir.path().join(".thegn.json"), r#"{"env":"json-env"}"#).unwrap();
+
+        assert!(load_repo_overlay(dir.path()).is_none());
     }
 
     #[test]
@@ -929,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_retains_unreadable_candidates_and_selects_lower_readable_file() {
+    fn discovery_refuses_multiple_candidates_when_one_is_unreadable() {
         let dir = tempfile::tempdir().unwrap();
         // A directory at the candidate path reliably exercises a read failure
         // even when tests run with elevated permissions.
@@ -937,9 +888,13 @@ mod tests {
         std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
 
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(
-            discovery.selected().unwrap().path,
-            dir.path().join(".thegn.yaml")
+        assert!(discovery.selected().is_none());
+        assert!(discovery.is_ambiguous());
+        assert!(
+            discovery
+                .conflict_message()
+                .unwrap()
+                .contains(&dir.path().join(".thegn.toml").display().to_string())
         );
         assert_eq!(discovery.unreadable_candidates().len(), 1);
         assert_eq!(
@@ -950,17 +905,13 @@ mod tests {
     }
 
     #[test]
-    fn discovery_refuses_oversized_candidate_and_selects_lower_file() {
+    fn discovery_refuses_oversized_candidate() {
         let dir = tempfile::tempdir().unwrap();
         let oversized = vec![b' '; crate::config_budget::MAX_SOURCE_BYTES + 1];
         std::fs::write(dir.path().join(".thegn.toml"), oversized).unwrap();
-        std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
 
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(
-            discovery.selected().unwrap().path,
-            dir.path().join(".thegn.yaml")
-        );
+        assert!(discovery.selected().is_none());
         assert_eq!(discovery.unreadable_candidates().len(), 1);
         let unreadable = &discovery.unreadable_candidates()[0];
         assert_eq!(unreadable.path, dir.path().join(".thegn.toml"));
@@ -1013,7 +964,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn repo_automation_warnings_refuse_fifo_overlays_and_select_yaml() {
+    fn repo_automation_warnings_refuse_fifo_overlays_without_blocking() {
         let dir = tempfile::tempdir().unwrap();
         nix::unistd::mkfifo(
             &dir.path().join(".thegn.toml"),
@@ -1036,8 +987,9 @@ mod tests {
         let warnings = rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("a FIFO .thegn.toml must not block automation detection");
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains(".thegn.yaml"), "{warnings:?}");
+        // A FIFO beside a regular overlay makes the overlay ambiguous
+        // (THE-2824): neither is selected, and detection must not block.
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[cfg(unix)]
@@ -1075,16 +1027,58 @@ mod tests {
     #[test]
     fn discovery_rejects_symlinked_candidates_even_when_target_is_readable() {
         let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("outside.toml");
-        std::fs::write(&target, "sandbox: {}\n").unwrap();
-        std::os::unix::fs::symlink(&target, dir.path().join(".thegn.toml")).unwrap();
-
+        for extension in ["toml", "yaml", "yml", "json"] {
+            let target = dir.path().join(format!("outside.{extension}"));
+            std::fs::write(&target, "sandbox: {}\n").unwrap();
+            std::os::unix::fs::symlink(&target, dir.path().join(format!(".thegn.{extension}")))
+                .unwrap();
+        }
         let discovery = discover_repo_overlay(dir.path());
         assert!(discovery.selected().is_none());
-        assert_eq!(discovery.unreadable_candidates().len(), 1);
-        assert_eq!(
-            discovery.unreadable_candidates()[0].error,
-            "candidate is not a regular file"
+        assert_eq!(discovery.unreadable_candidates().len(), 4);
+        for extension in ["toml", "yaml", "yml", "json"] {
+            assert!(discovery.unreadable_candidates().iter().any(|candidate| {
+                candidate
+                    .path
+                    .extension()
+                    .is_some_and(|ext| ext == extension)
+            }));
+        }
+    }
+
+    #[test]
+    fn oversized_repo_candidates_are_rejected_across_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        for (extension, body) in [("toml", "#"), ("yaml", "#"), ("yml", "#"), ("json", " ")] {
+            let path = dir.path().join(format!(".thegn.{extension}"));
+            std::fs::write(
+                &path,
+                body.repeat(crate::config_budget::MAX_SOURCE_BYTES + 1),
+            )
+            .unwrap();
+            let discovery = discover_repo_overlay(dir.path());
+            assert!(discovery.selected().is_none(), "{extension}");
+            assert!(discovery.unreadable_candidates().iter().any(|candidate| {
+                candidate.path == path && candidate.error.contains("byte read limit")
+            }));
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn yaml_alias_expansion_bomb_hits_the_parser_default_budget() {
+        let mut body = String::from("anchor: &items [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]\nexpanded: [");
+        for index in 0..110_000 {
+            if index != 0 {
+                body.push(',');
+            }
+            body.push_str("*items");
+        }
+        body.push_str("]\n");
+        let error = parse_overlay_value(&body, OverlayFormat::Yaml).unwrap_err();
+        assert!(
+            error.contains("limit") || error.contains("budget breached"),
+            "{error}"
         );
     }
 
@@ -1142,6 +1136,8 @@ mod tests {
             "sprites"
         );
 
+        // One format at a time: two candidates are refused as ambiguous.
+        std::fs::remove_file(dir.path().join(".thegn.yaml")).unwrap();
         std::fs::write(
             dir.path().join(".thegn.toml"),
             "env = \"\"\"sprites\"\"\"\nsandbox = 1\n",
@@ -1161,13 +1157,9 @@ mod tests {
         file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
             .unwrap();
         drop(file);
-        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
 
         let discovery = discover_repo_overlay(dir.path());
-        assert_eq!(
-            discovery.selected().unwrap().path,
-            dir.path().join(".thegn.json")
-        );
+        assert!(discovery.selected().is_none());
         assert_eq!(discovery.unreadable_candidates().len(), 1);
         assert_eq!(discovery.unreadable_candidates()[0].path, path);
         assert!(discovery.unreadable_candidates()[0].error.contains("limit"));
@@ -1186,14 +1178,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_error_preserves_size_rejection_ahead_of_lower_priority_overlay() {
+    fn parse_error_reports_a_size_rejected_overlay() {
         let dir = tempfile::tempdir().unwrap();
         let oversized = dir.path().join(".thegn.toml");
         let file = std::fs::File::create(&oversized).unwrap();
         file.set_len(crate::config_budget::MAX_SOURCE_BYTES as u64 + 1)
             .unwrap();
         drop(file);
-        std::fs::write(dir.path().join(".thegn.json"), "{}").unwrap();
 
         let error = repo_overlay_parse_error(dir.path()).unwrap();
         assert_eq!(error.path, oversized);

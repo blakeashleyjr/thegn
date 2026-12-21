@@ -397,6 +397,11 @@ pub const CATALOG: &[Slot] = &[
         "name",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot(
+        "env disown",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // A sprite name as the Sprites API lists it: listing would be a network
     // call on <TAB>, so it stays free text.
     slot(
@@ -416,7 +421,8 @@ pub const CATALOG: &[Slot] = &[
         "deadline",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`).
+    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`,
+    // `cargo-clippy`, `cargo-nextest`).
     slot("job run", "recipe", SourceKind::Structural),
     // A shell line to classify: free text, nothing to enumerate.
     slot(
@@ -597,6 +603,8 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "timeout", SourceKind::Structural),
     slot("fleet lanes add", "brief_file", SourceKind::Structural),
     slot("fleet lanes add", "issue", SourceKind::Structural),
+    // THE-3117: `issue handoff` takes a free-form issue key.
+    slot("issue handoff", "issue", SourceKind::Structural),
     slot("fleet lanes show", "id", SourceKind::Structural),
     slot("fleet lanes status", "queue", SourceKind::Structural),
     slot("issue tracker close", "account", SourceKind::Structural),
@@ -728,6 +736,8 @@ pub const CATALOG: &[Slot] = &[
     slot("attach", "session", SourceKind::Session),
     slot("dispatch put", "session", SourceKind::Session),
     slot("events tail", "session", SourceKind::Session),
+    // THE-111: `events layout` streams one live session's semantic layout.
+    slot("events layout", "session", SourceKind::Session),
     slot("session attach", "session", SourceKind::Session),
     slot("session attach", "session_pos", SourceKind::Session),
     slot("session fork", "session", SourceKind::Session),
@@ -774,6 +784,7 @@ pub const CATALOG: &[Slot] = &[
     slot("env test", "name", SourceKind::Env),
     slot("fleet list", "env", SourceKind::Env),
     slot("fleet inspect", "env", SourceKind::Env),
+    slot("vps-ssh", "provider_env", SourceKind::Env),
     slot(
         "fleet remotes",
         "filter",
@@ -795,6 +806,8 @@ pub const CATALOG: &[Slot] = &[
     // A `global = true` arg: classified once at the root, and clap propagates
     // the binding into every subcommand with the arg itself.
     slot("", "profile", SourceKind::Profile),
+    // `--connect ORIGIN`: a remote daemon URL, typed or pasted; no local source.
+    slot("", "connect", SourceKind::Reserved(Reserved::Freeform)),
     slot("session move", "to_profile", SourceKind::Profile),
     // --- agent (`[[agents]]`) ----------------------------------------------
     // Both slots also accept an `[[tools]]` name or a bare provider id; the
@@ -1044,6 +1057,8 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
+    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
+    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend
@@ -1070,6 +1085,10 @@ pub const CATALOG: &[Slot] = &[
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
+    slot("views tail", "topics", SourceKind::Structural),
+    // View topic names are a small closed registry (`usage`, `weather`, ...);
+    // like `views tail --topic` there is no shell-side source for them yet.
+    slot("pair new", "allow_topics", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

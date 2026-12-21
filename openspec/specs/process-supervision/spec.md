@@ -50,3 +50,25 @@ may block; callers that need a bounded outcome SHALL use explicit stop.
 - **WHEN** the process group remains observable after the forced-stop budget
 - **THEN** the owner returns an unverified outcome within its bounded teardown
   phases
+
+### Requirement: Streaming child startup owns both output readers
+
+The process crate SHALL provide a startup operation that returns a contained
+child only after both bounded output reader starters succeed. If spawning,
+either reader start, or cancellation fails after spawn, startup SHALL stop the
+contained process tree and join every reader already started within the
+remaining startup deadline. The returned typed error SHALL preserve the
+startup error and report any unverified process or reader cleanup.
+
+#### Scenario: The second reader cannot start
+
+- **WHEN** stdout reader startup succeeds but stderr reader startup fails
+- **THEN** startup stops the contained process, joins stdout's reader, and
+  returns the stderr startup error with its cleanup outcome
+
+#### Scenario: Startup is cancelled while a descendant holds a pipe
+
+- **WHEN** startup is cancelled after a reader starts and a contained
+  descendant still holds an output pipe
+- **THEN** startup terminates the process group, joins the reader after the
+  pipe closes, and does not return a successful child

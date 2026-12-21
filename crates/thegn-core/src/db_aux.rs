@@ -1385,6 +1385,39 @@ impl WorktreeAuxStore for Db {
         Ok(changed == 1)
     }
 
+    fn record_merge_candidate_claimed(
+        &self,
+        claim: &MergeClaim,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> Result<bool> {
+        let candidate = MergeCandidate {
+            branch_ref: expected.branch_ref.clone(),
+            candidate_oid: candidate_oid.to_owned(),
+        };
+        Self::validate_merge_candidate(&claim.branch, &candidate)?;
+        let tx = Transaction::new_unchecked(self.conn(), TransactionBehavior::Immediate)?;
+        let now = util::now_ms();
+        let changed = tx.execute(
+            "UPDATE merge_queue SET candidate_oid=?1,updated_at=?2 \
+             WHERE worktree=?3 AND branch_ref=?4 AND candidate_oid=?5 \
+             AND claim_owner=?6 AND claim_generation=?7 AND claim_phase='claimed_no_child' \
+             AND claim_lease_until_ms>?8 AND status='agent_running'",
+            params![
+                candidate_oid,
+                util::now(),
+                claim.worktree,
+                expected.branch_ref,
+                expected.candidate_oid,
+                claim.owner_token,
+                claim.generation,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     fn observe_merge_outcome(&self, worktree: &str) -> Result<MergeOutcomeObservation> {
         let tx = self.conn().unchecked_transaction()?;
         let observed = merge_outcome_observation(&tx, worktree)?;
@@ -2573,6 +2606,45 @@ impl WorktreeAuxStore for Db {
         Ok(())
     }
 
+    fn update_pr_status_if_unsettled(
+        &self,
+        key: &str,
+        status: &str,
+        blocker: Option<&str>,
+        detail: Option<&str>,
+        last_head_oid: Option<&str>,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE pr_queue SET
+               status=?2,
+               blocker=COALESCE(?3, blocker),
+               detail=COALESCE(?4, detail),
+               ci_rerun_head=CASE WHEN ?5 IS NOT NULL AND last_head_oid IS NOT ?5
+                                  THEN NULL ELSE ci_rerun_head END,
+               admission_refusal=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal END,
+               admission_refusal_head=CASE
+                   WHEN ?5 IS NOT NULL AND admission_refusal_head IS NOT ?5
+                   THEN NULL ELSE admission_refusal_head END,
+               last_head_oid=COALESCE(?5, last_head_oid),
+               updated_at=?6
+             WHERE key=?1 AND status NOT IN ('merged', 'closed', 'needs_human')
+               AND (agent_claim_owner IS NULL OR agent_claim_lease_until_ms IS NULL
+                    OR agent_claim_lease_until_ms < ?7)",
+            params![
+                key,
+                status,
+                blocker,
+                detail,
+                last_head_oid,
+                util::now(),
+                util::now_ms()
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
     fn record_pr_agent_refusal(
         &self,
         key: &str,
@@ -2700,6 +2772,11 @@ impl WorktreeAuxStore for Db {
             return Ok(PrAgentAdmission::Refused(refusal));
         }
         if let Some(candidate) = request.ci_candidate {
+            let Some(attempt_key) = crate::db_ci::ci_autofix_attempt_key(candidate) else {
+                return Ok(PrAgentAdmission::Refused(
+                    PrAgentRefusal::DuplicateCandidate,
+                ));
+            };
             let inserted = tx.execute(
                 crate::db_ci::CLAIM_CI_AUTOFIX_SQL,
                 params![
@@ -2709,7 +2786,7 @@ impl WorktreeAuxStore for Db {
                     candidate.head_sha,
                     util::now(),
                     candidate.context,
-                    crate::db_ci::ci_autofix_attempt_key(candidate)
+                    attempt_key
                 ],
             )?;
             if inserted == 0 {
@@ -2914,6 +2991,7 @@ impl WorktreeAuxStore for Db {
                         ELSE admission_refusal_head END,
                     updated_at=?4
              WHERE key=?1 AND last_head_oid IS ?2
+               AND status NOT IN ('merged', 'closed', 'needs_human')
                AND (ci_rerun_head IS NULL OR ci_rerun_head <> ?3)",
             params![key, expected_head, head, util::now()],
         )?;

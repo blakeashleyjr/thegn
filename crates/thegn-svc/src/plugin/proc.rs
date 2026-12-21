@@ -109,6 +109,8 @@ impl std::fmt::Display for PluginError {
     }
 }
 
+impl std::error::Error for PluginError {}
+
 fn timeout_error(secs: u64, outcome: RunOutcome) -> PluginError {
     #[cfg(test)]
     LAST_TIMEOUT_OUTCOME.with(|last| last.set(Some(outcome)));
@@ -1480,7 +1482,53 @@ pub(crate) fn set_process_group(_cmd: &mut Command) {}
 /// unbounded helper. Callers promising a deadline must refuse before spawn
 /// when this is false; the legacy taskkill path does not provide that contract.
 pub(crate) const fn bounded_group_termination_supported() -> bool {
-    cfg!(unix)
+    cfg!(target_os = "linux")
+}
+
+/// Whether a process group still has any live members. Linux reports a
+/// group containing only zombies as present to `kill(-pgid, 0)`, so inspect
+/// `/proc` and ignore exited-but-unreaped entries when settling bridge reads.
+#[cfg(target_os = "linux")]
+pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool> {
+    let entries = std::fs::read_dir("/proc")?;
+    for entry in entries {
+        let entry = entry?;
+        let Some(_pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let Some((_, fields)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let mut fields = fields.split_whitespace();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        let _parent = fields.next();
+        let Some(group) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if group == pgid && !matches!(state, "Z" | "X") {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn process_group_has_live_members(_pgid: u32) -> std::io::Result<bool> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "live process-group inspection needs Linux /proc",
+    ))
 }
 
 /// Whether the (direct, still-unreaped) child `pid` has exited, observed with

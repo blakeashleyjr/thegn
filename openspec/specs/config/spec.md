@@ -28,6 +28,29 @@ detection/refusal table. A malformed trusted file or profile MUST refuse
 admission; a malformed repo overlay remains trust-clamped according to its
 own policy.
 
+Repo-overlay keybinds SHALL be treated as untrusted. They MUST NOT bind
+sensitive actions (including remote Git operations, merge queue operations,
+quit, detach, key lock, pane synchronization, deletion, rollback, and port
+sharing), and other repo keybinds MUST have a modified first stroke or a leader
+first stroke followed by another stroke. Each ignored binding SHALL produce a
+warning.
+
+#### Scenario: Unsafe repo keybinds are ignored
+
+- **WHEN** a repo overlay binds `git-push` to `Enter` or `detach` to `e`
+- **THEN** neither binding is applied and the user receives an unsafe-keybind
+  warning
+
+#### Scenario: Safe repo keybind uses a modified chord
+
+- **WHEN** a repo overlay binds a non-sensitive action to `Ctrl Alt j`
+- **THEN** the binding is applied in that repo
+
+#### Scenario: A repo keybind's first stroke is safe
+
+- **WHEN** a repo overlay binds a non-sensitive action to `Enter Ctrl j`, `Space`, or `Leader`
+- **THEN** the binding is ignored and the interactive host displays an unsafe-keybind warning
+
 #### Scenario: Numeric-looking optional string override
 
 - **WHEN** `default_folder` is unset and `--set default_folder=1.5` is supplied
@@ -243,16 +266,22 @@ resume that state.
 `thegn config validate` SHALL strict-check every configuration layer it can
 locate — the main file, the active profile overlay, and (when run inside a
 repository or given `--repo <path>`) the repo `.thegn.*` overlay in whichever
-of its supported formats it is written — reporting every key present in a
-document but absent from that layer's schema as `path: unknown key`, with a
-nearest-key hint when one is within two edits. Type failures MUST name the
-dotted key and expected/actual type. Every problem MUST be prefixed with the
-file that carries it. Map-valued tables accept any name; legacy sections the
-loader already warns about are not double-reported; an absent layer is
-skipped without comment. The exit code MUST be non-zero when any layer has a
-problem. Syntax diagnostics MUST identify their source format. Lenient load
-MUST keep dropping unknown keys with at most a warning, but a failure to
-deserialize the remaining configuration MUST still be reported as an error.
+of its supported formats it is written — reporting every genuine key absent
+from that layer's schema as `path: unknown key`, with a nearest-key hint when
+one is within two edits. A marker appearing inside an enum or other value
+diagnostic MUST NOT change that diagnostic's classification. Type failures
+MUST name the dotted key and expected/actual type. Every problem MUST be
+prefixed with the file that carries it. Map-valued tables accept any name;
+legacy sections the loader already warns about are not double-reported; an
+absent layer is skipped without comment. The exit code MUST be non-zero when
+any layer has a problem. Syntax diagnostics MUST identify their source
+format. Lenient load MUST keep dropping unknown keys with at most a warning,
+but a failure to deserialize the remaining configuration MUST still be
+reported as an error. The declared `metrics` serde aliases SHALL be accepted
+in trusted layers and compose as their canonical fields. Non-finite display
+floats in trusted layers SHALL be retained with warnings, while non-finite
+duration values and literal null for required numeric fields SHALL be
+rejected.
 
 #### Scenario: Typo'd key
 
@@ -291,14 +320,51 @@ deserialize the remaining configuration MUST still be reported as an error.
 - **THEN** validation warns about the unknown key and reports the deserialization
   failure as an error
 
+#### Scenario: Metrics aliases compose in trusted layers
+
+- **WHEN** the base file uses `metrics.interval-secs` and
+  `metrics.max-body-bytes` and the selected profile uses `metrics.timeout-ms`
+- **THEN** admission applies their values to the canonical metrics fields
+  without treating a serialized default and alias as duplicate fields
+
+#### Scenario: Non-finite display floats are retained with warnings
+
+- **WHEN** trusted layers set `media.volume_step` or an entry in
+  `stats.refresh_rates` to a non-finite float
+- **THEN** admission retains the effective value and reports a warning for
+  that display setting
+- **AND** a non-finite duration remains an admission error
+
+#### Scenario: Literal null is invalid for required numeric fields
+
+- **WHEN** a JSON or YAML repo overlay sets
+  `notifications.sound.volume` to `null`
+- **THEN** validation reports a numeric type error for that field
+
 ### Requirement: The home-manager module derives from the schema
 
-`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema and SHALL offer, for every `lib.types.enum` option, only values some `config_enum!` accepts (canonical or alias).
+`nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields. The exposed notification rule and mode containers and their string values SHALL respect the corresponding TOML admission budgets.
 
 #### Scenario: Stale option
 
 - **WHEN** the module renders a key the schema no longer has
 - **THEN** `hm_module_drift` fails naming the key
+
+#### Scenario: Notification rules and modes retain their configured shape
+
+- **WHEN** a Home Manager configuration declares ordered notification rules and named modes
+- **THEN** generated TOML preserves the complete configured rule and mode structures, including order, empty values and modes without labels
+- **AND** `thegn config validate` accepts the generated file
+
+#### Scenario: Unsafe notification values are refused
+
+- **WHEN** a Home Manager rule declares a sound override or a push route
+- **THEN** Home Manager evaluation rejects the declaration
+
+#### Scenario: Notification admission limits
+
+- **WHEN** a Home Manager notification rule list, mode map or exposed string exceeds the Rust admission budget
+- **THEN** Home Manager evaluation rejects the declaration before writing the TOML file
 
 ### Requirement: Config command diagnostics carry source context
 
@@ -356,29 +422,23 @@ the in-app writer; `thegn config` has no `unset` action.
 
 The trusted layers (main file, profile overlay) SHALL be TOML only. The
 repo-root overlay SHALL be read from `.thegn.toml`, `.thegn.yaml`,
-`.thegn.yml`, or `.thegn.json` in that precedence order. The first existing
-readable regular file wins; absent paths, symlinks, special files, and other
-unreadable candidates are skipped and reported as unreadable. A selected
-regular file wins even when its syntax is invalid; it MUST NOT fall through to
-a lower-precedence file. When more than one readable candidate exists, the
-load MUST warn once, naming the file used and the readable file(s) ignored, by
-path only (never echoing file contents). A candidate over the source size
-limit is unreadable, and existing unreadable candidates MUST remain visible to
-config validation and health reporting. Queue agent admission MUST refuse to
-proceed when a higher-priority candidate was rejected for exceeding this
-limit, since the omitted file may contain sandbox policy.
+`.thegn.yml`, or `.thegn.json`. Exactly one readable regular candidate may be
+loaded; symlinks, special files, and other unreadable candidates are reported
+as unreadable. When more than one `.thegn.*` candidate exists in a repo root,
+the load MUST refuse all of them and report the candidate paths without
+echoing file contents, and queue agent admission MUST refuse to proceed. A
+candidate over the source size limit is unreadable, and existing unreadable
+candidates MUST remain visible to config validation and health reporting.
 
-#### Scenario: A shadowed overlay is named
+#### Scenario: Multiple repo overlay formats are refused
 
 - **WHEN** a repo root contains both `.thegn.toml` and `.thegn.yaml`
-- **THEN** the `.thegn.toml` is applied and a warning names `.thegn.yaml` as
-  ignored
+- **THEN** neither file is applied and the diagnostic names both paths
 
 #### Scenario: An oversized overlay is skipped and reported
 
-- **WHEN** a repo root contains an oversized `.thegn.toml` and a readable
-  `.thegn.yaml`
-- **THEN** the `.thegn.yaml` is applied
+- **WHEN** a repo root contains only an oversized `.thegn.toml`
+- **THEN** no repo overlay is applied
 - **AND** config health reports the oversized `.thegn.toml` path as unreadable
 
 #### Scenario: YAML is not read at the trusted layers

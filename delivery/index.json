@@ -63,6 +63,18 @@
       "summary": "Runtime model selection and pipeline-board presentation delivered; archive reconciliation remains."
     },
     {
+      "change": "add-agent-presets",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2132",
+          "project": "Sandbox & Remote 11: Agent presets and UX"
+        }
+      ],
+      "summary": "Specify data-only agent presets, evidence, split agent homes, nesting, truthful exposure, login sync, and help behavior before implementation."
+    },
+    {
       "change": "add-automation-rules",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -72,7 +84,7 @@
           "project": "Spec & Tracker Reconciliation"
         }
       ],
-      "summary": "Reconcile the shipped typed-event automation engine with its accepted contract."
+      "summary": "Typed-event and catalog-action contract recorded, including shipped issue/inbox extensions and evaluation/runtime guarantees; session-state production, explicit run, per-rule CLI overrides, config-rule override scope, doctor diagnostics, end-to-end coverage, and docs reconciliation remain."
     },
     {
       "change": "add-batteries-included-bundles",
@@ -193,6 +205,10 @@
       "disposition": "alpha-delivery",
       "owners": [
         {
+          "issue": "THE-2851",
+          "project": "Client API & Remote Access"
+        },
+        {
           "issue": "THE-2874",
           "project": "Thegn hosted execution — pools and recovery"
         },
@@ -223,9 +239,13 @@
         {
           "issue": "THE-2875",
           "project": "Thegn hosted execution — pools and recovery"
+        },
+        {
+          "issue": "THE-2887",
+          "project": "Thegn hosted execution — pools and recovery"
         }
       ],
-      "summary": "Substrate-free worker model and routing contract, with verified result landing and retained uncollected refs."
+      "summary": "Substrate-free worker contract and routing policy, with Codex Cloud and OpenAI Agents kind registration, config, admission, and channel gating; provider adapters and transport verification remain open."
     },
     {
       "change": "add-command-authority",
@@ -256,13 +276,25 @@
       "summary": "Crash core shipped; fallback notification and end-to-end evidence remain."
     },
     {
-      "change": "add-egress-policy-core",
+      "change": "add-egress-host-pattern-grammar",
       "lifecycle": "archived",
       "disposition": "alpha-delivery",
       "owners": [],
-      "untracked_rationale": "Linear THE-2112 (Sandbox & Remote 04) owns the one host-pattern grammar requirement, but that project is outside the checked-in delivery inventory, so it is not mapped here.",
-      "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered; archive once the egress policy-core programme folds it.",
-      "archive_path": "openspec/changes/archive/2026-12-01-add-egress-policy-core/"
+      "untracked_rationale": "Sandbox & Remote 04 is now a listed delivery project; Linear THE-2112 owns delivery of the one host-pattern grammar requirement.",
+      "summary": "One host-pattern grammar for egress allow/block/clamp entries is delivered.",
+      "archive_path": "openspec/changes/archive/2026-12-01-add-egress-host-pattern-grammar/"
+    },
+    {
+      "change": "add-egress-policy-core",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2094",
+          "project": "Sandbox & Remote 04"
+        }
+      ],
+      "summary": "Pure egress policy contract for host patterns, post-resolution guards, precedence, versioned presets, and fail-closed allowlist routing."
     },
     {
       "change": "add-first-run-tour",
@@ -376,6 +408,10 @@
         {
           "issue": "THE-2208",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2367",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Daemon-hosted tracker, PR, mention and PR-queue producers under leases so rules fire with no window; live verification open."
@@ -465,14 +501,14 @@
     {
       "change": "add-multi-repo-projects",
       "lifecycle": "active",
-      "disposition": "strategic-unstarted",
+      "disposition": "alpha-delivery",
       "owners": [
         {
           "issue": "THE-132",
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Program storage exists; multi-repository navigation and feature-set workflows remain."
+      "summary": "Program storage and feature creation are delivered; exact feature hydration, grouped navigation, scoped aggregation, and batch merge enqueue remain open under THE-132."
     },
     {
       "change": "add-native-client",
@@ -833,6 +869,18 @@
       "summary": "The local viewed-file cache and additive schema migration are implemented; GitHub synchronization, PR view actions, stacked review, and user documentation remain outstanding."
     },
     {
+      "change": "add-pre-push-merge-base-guard",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3201",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Refuse pre-push branch refs with no merge base with origin/main while leaving tags and deletions unaffected."
+    },
+    {
       "change": "add-private-workspaces",
       "lifecycle": "proposed",
       "disposition": "strategic-unstarted",
@@ -855,6 +903,22 @@
         }
       ],
       "summary": "Nine experimental programme release-channel features; stubs landed in W0, each filled by its owning item."
+    },
+    {
+      "change": "add-relay-capable-iroh-control",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3131",
+          "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3133",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Relay-capable Iroh control listener and opt-in client dialing with direct mode preserved and address lookup cleared; daemon invitation wiring remains follow-up work."
     },
     {
       "change": "add-remote-provision-hooks",
@@ -957,6 +1021,10 @@
         {
           "issue": "THE-2200",
           "project": "Agent & Workflow Platform"
+        },
+        {
+          "issue": "THE-2367",
+          "project": "Agent & Workflow Platform"
         }
       ],
       "summary": "Sealed merge gate implementation is present and defaults to sealed; unattended merge is not yet enabled in this release pending security review and live verification."
@@ -967,23 +1035,11 @@
       "disposition": "residual-split",
       "owners": [
         {
-          "issue": "THE-133",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-134",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-136",
-          "project": "Agent & Workflow Platform"
-        },
-        {
-          "issue": "THE-137",
+          "issue": "THE-2459",
           "project": "Agent & Workflow Platform"
         }
       ],
-      "summary": "Background signing safety is delivered; four bounded SCM workflow capabilities remain deferred."
+      "summary": "Four implementation slices are closed and remain historical evidence; THE-2459 owns shared qualification. The change stays active pending fixture, documentation, and final-gate results."
     },
     {
       "change": "add-seatbelt-backend",
@@ -1008,6 +1064,19 @@
       "owners": [],
       "untracked_rationale": "Linear THE-2416 owns this fix round, but that issue is outside the checked-in active delivery inventory (the thegn daemon and Linear read were unavailable in the lane that produced it), so it is not mapped here.",
       "summary": "Typed selected-runner submission, refusal/lost-after-submit split and JobResult readback are delivered as a contract slice; the terminal adapter, config lookup, recursion guard and argv/cwd forwarding remain open."
+    },
+    {
+      "change": "add-serve-iroh-relay-config",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3130",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Add the global [serve.iroh] relay mode and indexed URL validation; M-REL-3 owns listener mapping.",
+      "delivered_at": "2026-12-13"
     },
     {
       "change": "add-session-input-idempotency",
@@ -1655,6 +1724,18 @@
       "summary": "Harness-aware failure classification is partially implemented; trusted retry wiring, real captures, fake harness, reset parsing, and Rust verification remain open."
     },
     {
+      "change": "close-laptop-cloud-handoff",
+      "lifecycle": "active",
+      "disposition": "strategic-unstarted",
+      "owners": [
+        {
+          "issue": "THE-2723",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Design durable cloud handoff, reconnectable task status, notifications and revocable read-only sharing; implementation remains split into follow-up slices."
+    },
+    {
       "change": "compare-worktree-image",
       "lifecycle": "active",
       "disposition": "verification-gated",
@@ -1719,6 +1800,18 @@
         }
       ],
       "summary": "Installer output and filesystem boundaries are hardened; authenticated registry brokering, artifact provenance, and contained acquisition acceptance remain open."
+    },
+    {
+      "change": "cost-per-agent-run",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2721",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Design per-run token and remote-compute accounting, scoped budgets, 80% warnings, optional hard actions, and idempotent issue/PR cost reporting before implementation slices."
     },
     {
       "change": "decide-plugin-ui-extension-surfaces",
@@ -1793,6 +1886,42 @@
         }
       ],
       "summary": "Classify active Ethernet, Wi-Fi, and generic network fallback semantics truthfully."
+    },
+    {
+      "change": "device-session-target-fence",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3146",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device snapshot, wait and input targets are fenced to allowed worktrees, with agent-pane input and bounded waits; remote verification remains open."
+    },
+    {
+      "change": "device-list-filter",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3147",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Filter device session and overview list replies to the paired worktree allowlist; remote verification remains open."
+    },
+    {
+      "change": "device-token-peer-binding",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3149",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Device bearer authentication is bound to its Iroh endpoint; remote verification remains open."
     },
     {
       "change": "disable-unsafe-plugin-merge-add",
@@ -1895,6 +2024,18 @@
       "summary": "The stale overlay and cava draft must be rewritten around the accepted docked media panel."
     },
     {
+      "change": "expire-device-tokens",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3150",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Expire paired-device tokens after a 30-day idle window and a 90-day hard cap."
+    },
+    {
       "change": "expose-repo-map-ui",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",
@@ -1942,6 +2083,18 @@
         }
       ],
       "summary": "Make interactive rebase planning, prepared todo consumption, live todo edits, and outcome classification fail closed against exact repository generations."
+    },
+    {
+      "change": "fence-media-playlist-writes",
+      "lifecycle": "active",
+      "disposition": "verification-gated",
+      "owners": [
+        {
+          "issue": "THE-497",
+          "project": "Workspace Product & Observability"
+        }
+      ],
+      "summary": "Bind playlist activation to the current capability and generation through the mpv provider write boundary; broader media actor and outcome correlation work remains."
     },
     {
       "change": "fence-merge-queue-transitions",
@@ -2429,6 +2582,10 @@
         {
           "issue": "THE-395",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-2351",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Journaled sync pull-back, exec account routing, stderr on failed exec, merge provenance and remote runtimes; live checks open."
@@ -2441,9 +2598,13 @@
         {
           "issue": "THE-2234",
           "project": "Client API & Remote Access"
+        },
+        {
+          "issue": "THE-3712",
+          "project": "Client API & Remote Access"
         }
       ],
-      "summary": "Sprites ledger-before-create ownership, proof-before-delete reap, headless keep-awake hold, no background creates, live script --keep-going with a real in-sprite pull commit and cost JSON; live verification open."
+      "summary": "Sprites ledger-before-create ownership, proof-before-delete reap, headless keep-awake hold, no background creates, ledger-only disown and the ws-3 to server handover runbook; live script --keep-going with a real in-sprite pull commit and cost JSON; live verification open."
     },
     {
       "change": "harden-remote-teardown-proof",
@@ -2453,6 +2614,10 @@
         {
           "issue": "THE-97",
           "project": "Alpha Reliability & State Compatibility"
+        },
+        {
+          "issue": "THE-2351",
+          "project": "Client API & Remote Access"
         }
       ],
       "summary": "Inventory-proven sandbox teardown, fail-closed wt rm, doctor remote readiness and quit confirmation."
@@ -2576,6 +2741,14 @@
       "delivered_at": "2026-11-28"
     },
     {
+      "change": "implement-native-gui-recorder-lifecycle",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [],
+      "untracked_rationale": "Native client programme slice carried from the pre-rewrite history; no Linear issue was supplied for the recorder lifecycle.",
+      "summary": "Make the native GUI toggle-recorder start, write and finalize a playable asciicast with reported failures and a separate recording per start."
+    },
+    {
       "change": "isolate-cargo-targets-by-worktree",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -2611,6 +2784,18 @@
         }
       ],
       "summary": "Separate SSH projection directories and ownership records by selected environment; worktree-scoped generation ownership remains open."
+    },
+    {
+      "change": "issue-triggered-agent-dispatch",
+      "lifecycle": "proposed",
+      "disposition": "strategic-unstarted",
+      "owners": [
+        {
+          "issue": "THE-2720",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Provider-neutral issue trigger intake and durable agent dispatch are designed; implementation remains split into reviewed slices."
     },
     {
       "change": "keep-usage-history-and-discovery-admission",
@@ -2720,7 +2905,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "The scannable UI partially shipped; compact defaults and a read-only snapshot remain."
+      "summary": "Global compact account rows and offline Codex rollout parsing are delivered in this lane; tabs, expansion, cache-only usage.snapshot, macOS navigation, width verification, and snapshots remain pending."
     },
     {
       "change": "mark-unverified-backends",
@@ -2848,7 +3033,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "THE-2486 owns direct Iroh control pairing; all proposal tasks remain unchecked, so delivery and protocol acceptance stay active."
+      "summary": "THE-2486 direct Iroh control pairing and protocol coverage are implemented; same-LAN Apple-silicon macOS-to-Linux acceptance evidence remains open."
     },
     {
       "change": "pairing-device-columns",
@@ -2864,7 +3049,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "THE-3141 at d5508b40bc is the shared storage prerequisite, canonically integrated in trial schema v131; pair-list work remains separate and remote verification remains open."
+      "summary": "THE-3141 storage is integrated as schema v136 through THE-3142; the THE-3141 pair-list device column and JSON fields are implemented; remote verification remains open."
     },
     {
       "change": "pane-memory-watch",
@@ -3458,6 +3643,19 @@
       "summary": "Restore descriptor-relative pinned directory listings for managed-home rollback on Darwin; strict native and ARM proof remains pending."
     },
     {
+      "change": "restrict-zone-names",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-41",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Zone creation and rename reject whitespace-only and ambiguous unassign names; non-repository assignment leaves the workspace registry untouched.",
+      "delivered_at": "2026-12-12"
+    },
+    {
       "change": "resumable-vps-image-bake",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3507,6 +3705,18 @@
       ],
       "summary": "The dynamic completion engine shipped; the primary verifies packaged bash/zsh/fish files for both names with a nix build; the static proposal was retired 2026-10-12.",
       "archive_path": "openspec/changes/archive/2026-10-12-rework-shell-completions/"
+    },
+    {
+      "change": "route-sandbox-notify-push",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3117",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Route pipeline sandbox notification pushes through a worktree-bound notification-only daemon grant; launch routing, custom-kind projection and acceptance regressions remain open."
     },
     {
       "change": "safe-merged-worktree-cleanup",
@@ -3626,6 +3836,18 @@
       "summary": "Select stable or dev installations before startup and run commands with isolated paths, credentials and native argv."
     },
     {
+      "change": "select-sprites-api-generation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3687",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Select Sprites 1 or 2 per environment and implement the supported Sprites 2 core API with bounded reporting and explicit unsupported operations."
+    },
+    {
       "change": "self-maintaining-state",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3649,6 +3871,18 @@
       ],
       "summary": "Typed FRP serialization, validation before secret resolution, strict reparse and equality verified by 16 focused FRP tests plus strict all-target lint. Credential transport and filesystem custody remain THE-325/THE-328.",
       "archive_path": "openspec/changes/archive/2026-09-30-serialize-validate-frp-configuration/"
+    },
+    {
+      "change": "serve-iroh-relay-flag",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3132",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Wire the serve Iroh relay flag to [serve.iroh], keeping relay mode dev-channel only and direct mode unchanged."
     },
     {
       "change": "share-issue-feed-across-repo-worktrees",
@@ -3920,6 +4154,18 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
+      "change": "the-2425-worktree-preview-identity",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2425",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Specify worktree-bound browser file previews, scoped file grants, isolated browser origins, bounded resources and release behavior; implementation and browser/provider qualification remain open."
+    },
+    {
       "change": "the-250c-compose-runtime-attestation",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -3930,6 +4176,18 @@
         }
       ],
       "summary": "Compose-backed sandboxes are attested by exact container ID before hardened policy is trusted."
+    },
+    {
+      "change": "the-2524-connections-view",
+      "lifecycle": "active",
+      "disposition": "residual-split",
+      "owners": [
+        {
+          "issue": "THE-2524",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Shared credential-free account inventory and verification status are specified and modeled; provider population, owner actions, and UI wiring remain open."
     },
     {
       "change": "the-2596-connection-owner-actions",
@@ -3954,6 +4212,30 @@
         }
       ],
       "summary": "Help pages audited against the current CLI, keys and config keys for launch."
+    },
+    {
+      "change": "the-2722-ci-fix-until-green",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2722",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Design a reviewable workflow-derived job profile, durable capped CI repair loop, CI panel projection, and optional pinned agent-review gate."
+    },
+    {
+      "change": "the-2724-run-record-and-steering",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2724",
+          "project": "Agent & Workflow Platform"
+        }
+      ],
+      "summary": "Specify durable, shareable agent run records, a focused-worktree timeline, and stop, steer, or fork controls."
     },
     {
       "change": "the-2754-builder-policy",
@@ -4053,6 +4335,18 @@
         }
       ],
       "summary": "The host-relation helper is implemented; authenticated host identity, connection integration, and named-host attach remain pending."
+    },
+    {
+      "change": "the-2822-s1-client-perf-caps",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2822",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "A UI-owned performance sampler resolves local placement from client scope and host relation, parks after first visible demand, and stays outside control and daemon dispatch."
     },
     {
       "change": "the-2972-host-hygiene",
@@ -4214,6 +4508,18 @@
       "delivered_at": "2026-12-14"
     },
     {
+      "change": "the-3710-server-image",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3710",
+          "project": "Distribution & Release Readiness"
+        }
+      ],
+      "summary": "Build a versioned host-neutral server OCI image with supervised startup and a host-selected registry publication target."
+    },
+    {
       "change": "the-527-s1-s1-version-warm-spares",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
@@ -4264,7 +4570,7 @@
           "project": "Workspace Product & Observability"
         }
       ],
-      "summary": "Git panel reads retain bounded last-known values with per-worktree eviction on close; remote Rust verification remains."
+      "summary": "Git panel reads retain bounded last-known values with per-worktree eviction on close; bridge batching, cross-backend submodule failures, full fan-out generation fences, and remote verification remain open."
     },
     {
       "change": "truthful-usage-account-states",
@@ -4469,11 +4775,23 @@
       "disposition": "alpha-delivery",
       "owners": [
         {
-          "issue": "THE-97",
-          "project": "Alpha Reliability & State Compatibility"
+          "issue": "THE-2457",
+          "project": "Spec & Tracker Reconciliation"
         }
       ],
       "summary": "Continuously prove staged workers can commit without escaping configured containment."
+    },
+    {
+      "change": "version-iroh-invitation",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3135",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Version direct Iroh invitations, accept legacy v1 files, carry relay URLs through redemption and profiles, and parse QR text invitations."
     },
     {
       "change": "worktree-delete-stops-programs",

@@ -1381,6 +1381,40 @@ mod tests {
 
     static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn console_signal_registration_keeps_successful_events_after_a_failure() {
+        let (ctrl_c, close, shutdown) = keep_console_events(
+            Ok("ctrl-c"),
+            Err::<&str, _>(io::Error::other("registration failed")),
+            Ok("shutdown"),
+        );
+
+        assert_eq!(ctrl_c, Some("ctrl-c"));
+        assert_eq!(close, None);
+        assert_eq!(shutdown, Some("shutdown"));
+    }
+
+    #[test]
+    fn shared_console_registration_failure_warns_for_each_event() {
+        let mut warnings = Vec::new();
+        let (ctrl_c, close, shutdown) = keep_console_events_with(
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            |event, error| warnings.push((event, error.to_string())),
+        );
+
+        assert_eq!((ctrl_c, close, shutdown), (None, None, None));
+        assert_eq!(
+            warnings,
+            [
+                ("ctrl_c", "shared registration failure".to_string()),
+                ("ctrl_close", "shared registration failure".to_string()),
+                ("ctrl_shutdown", "shared registration failure".to_string()),
+            ]
+        );
+    }
+
     /// A pid past `u32::MAX` must not wrap onto a live process: our own pid
     /// plus 2^32 used to truncate back to this process and report alive.
     #[test]
@@ -1534,17 +1568,24 @@ mod tests {
 pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
     tokio::spawn(async move {
         use tokio::signal::windows;
-        let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = (
+        let (mut ctrl_c, mut close, mut shut) = keep_console_events(
             windows::ctrl_c(),
             windows::ctrl_close(),
             windows::ctrl_shutdown(),
-        ) else {
-            return;
-        };
+        );
         tokio::select! {
-            _ = ctrl_c.recv() => {}
-            _ = close.recv() => {}
-            _ = shut.recv() => {}
+            _ = async { match ctrl_c.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match close.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match shut.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -1569,6 +1610,43 @@ pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Sen
             std::future::pending::<()>().await;
         }
     }
+}
+
+fn keep_console_events<C, F, S>(
+    ctrl_c: io::Result<C>,
+    close: io::Result<F>,
+    shutdown: io::Result<S>,
+) -> (Option<C>, Option<F>, Option<S>) {
+    keep_console_events_with(ctrl_c, close, shutdown, |event, error| {
+        tracing::warn!(event, %error, "failed to register Windows shutdown signal");
+    })
+}
+
+fn keep_console_events_with<C, F, S>(
+    ctrl_c: io::Result<C>,
+    close: io::Result<F>,
+    shutdown: io::Result<S>,
+    mut warn: impl FnMut(&'static str, &io::Error),
+) -> (Option<C>, Option<F>, Option<S>) {
+    fn keep<T>(
+        event: &'static str,
+        result: io::Result<T>,
+        warn: &mut impl FnMut(&'static str, &io::Error),
+    ) -> Option<T> {
+        match result {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                warn(event, &error);
+                None
+            }
+        }
+    }
+
+    (
+        keep("ctrl_c", ctrl_c, &mut warn),
+        keep("ctrl_close", close, &mut warn),
+        keep("ctrl_shutdown", shutdown, &mut warn),
+    )
 }
 
 /// Forward a registered console-control event to the daemon shutdown token.

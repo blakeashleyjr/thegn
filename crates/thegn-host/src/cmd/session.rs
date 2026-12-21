@@ -87,7 +87,7 @@ pub enum SessionAction {
     /// composition (same sandbox/credentials/cap as a TUI launch). Prints the
     /// new session id (THE-57).
     Open {
-        /// An `[[agents]]`/`[[tools]]` name, or a provider id (`claude`,
+        /// An `[[agents]]` name, or a provider id (`claude`,
         /// `codex`) when no entry is named that. Required without `--stage`
         /// or `--resume-work`; with `--stage` it defaults to the stage's
         /// configured `agent` — an explicit `--agent` still wins, so a Lead
@@ -1370,12 +1370,11 @@ pub(crate) struct PlainOpen<'a> {
 /// `--stage` without `--issue` applies that stage's `model`/`env`/
 /// `permissions` (THE-83) and defaults the agent to the stage's configured
 /// one. A promptless open stays an interactive launch. Returns the opened
-/// session and, with `track`, the dispatch row written for it. With `track`
-/// the duplicate-issue refusal runs before the session is opened
-/// (THE-2681); the post-open insert re-runs the same gate, so a row admitted
-/// in the gap still tears the opened session down. Shared by `session open`
-/// and `agent run` (THE-2005); prints nothing itself beyond the private-/tmp
-/// warning, so each caller owns its output shape.
+/// session and, with `track`, the dispatch row written for it. With `track`,
+/// an atomic dispatch reservation is written before opening the session and
+/// the daemon session id is published before the roster is checked. Shared
+/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
+/// private-/tmp warning, so each caller owns its output shape.
 pub(crate) async fn open_plain(
     cfg: &Config,
     client: &ControlClient,
@@ -1407,6 +1406,9 @@ pub(crate) async fn open_plain(
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
     let spec = OpenSpec {
         automation_origin: None,
+        secret_env_file_path: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -1441,24 +1443,49 @@ pub(crate) async fn open_plain(
         already_capped: false,
         pane_request_id: None,
     };
-    // A duplicate issue is knowable before the session exists (THE-2681):
-    // refuse it here rather than opening a worker only to kill it when the
-    // post-open insert runs the same active-row gate. `track_opened` still
-    // re-runs that gate after the open, so a row admitted in the gap is
-    // caught and the opened session torn down.
-    if let Some(track_issue) = track {
-        let db = Db::open()?;
-        crate::cmd::session_track::refuse_duplicate_track(&db, track_issue, &wt)?;
-    }
-    let info = client.open(&spec).await?;
-    confirm_opened(client, &info.id).await?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse.
     let tracked_row = match track {
-        Some(track_issue) => Some(
-            crate::cmd::session_track::track_opened(client, track_issue, &wt, &agent, &info.id)
-                .await?,
-        ),
+        Some(track_issue) => {
+            let db = Db::open()?;
+            Some(crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+            )?)
+        }
         None => None,
     };
+    let info = match client.open(&spec).await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(row_id) = tracked_row {
+                let db = Db::open()?;
+                match crate::cmd::session_track::fail_reservation(
+                    &db,
+                    row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(row_id) = tracked_row {
+        let db = Db::open()?;
+        crate::cmd::session_track::publish_reserved(&db, row_id, &info.id)?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
     Ok((info, tracked_row))
 }
 
@@ -1759,30 +1786,101 @@ fn resolve_branch(wt: &str) -> String {
     crate::worktree_snapshot::current_branch(Path::new(wt)).unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn persist_stage_launch_intent(
+    db: &Db,
+    cfg: &Config,
+    row_id: i64,
+    worktree: &str,
+    agent_name: &str,
+    stage_name: &str,
+    issuer: &str,
+    reserved_launch_id: Option<&str>,
+) -> Result<thegn_core::db::StageLaunchIntent> {
+    let config_digest =
+        thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
+            .map_err(anyhow::Error::msg)?;
+    let launch_id = match reserved_launch_id {
+        Some(launch_id) => launch_id.to_string(),
+        None => crate::daemon::stage_launch::mint_launch_id()
+            .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?,
+    };
+    let run = db
+        .dispatch_run_ref(row_id)?
+        .ok_or_else(|| anyhow::anyhow!("dispatch {row_id} disappeared before launch"))?;
+    db.claim_stage_launch_intent(
+        &thegn_core::db::StageLaunchIntent {
+            dispatch_id: row_id,
+            launch_id,
+            run_gen: run.run_gen,
+            worktree_path: worktree.to_string(),
+            stage: stage_name.to_string(),
+            config_digest,
+            issuer: issuer.to_string(),
+        },
+        agent_name,
+    )
+}
+
+fn stage_launch_issuer(
+    automation_origin: Option<&thegn_svc::control::AutomationOrigin>,
+    proof: LeadProof<'_>,
+) -> Result<String> {
+    let authority = if let Some(origin) = automation_origin {
+        serde_json::to_string(&(
+            "automation",
+            &origin.root_event_id,
+            &origin.rule_id,
+            &origin.run_id,
+        ))?
+    } else {
+        match proof {
+            LeadProof::Fenced {
+                name,
+                owner,
+                generation,
+            } => serde_json::to_string(&("lead-fenced", name, owner, generation))?,
+            LeadProof::Lease { name, owner } => {
+                serde_json::to_string(&("lead-lease", name, owner))?
+            }
+            LeadProof::Admin { why } => serde_json::to_string(&("admin", why))?,
+            LeadProof::Unbound => "interactive".to_string(),
+        }
+    };
+    Ok(authority)
+}
+
 fn stage_dispatch_env(
     cfg: &Config,
     agent_name: &str,
     stage_name: &str,
     row_id: i64,
-    launch_id: Option<&str>,
+    run_gen: i64,
+    launch_id: &str,
+    config_digest: &str,
 ) -> Result<Vec<(String, String)>> {
-    let config_digest =
+    let current_digest =
         thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
             .map_err(anyhow::Error::msg)?;
-    let launch = match launch_id {
-        Some(launch_id) => launch_id.to_string(),
-        None => crate::daemon::stage_launch::mint_launch_id()
-            .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?,
-    };
+    if current_digest != config_digest {
+        anyhow::bail!("stage launch config changed after its intent was persisted");
+    }
     Ok(vec![
         (
             thegn_core::issue::DISPATCH_ROW_ENV.into(),
             row_id.to_string(),
         ),
-        (crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(), launch),
+        (
+            crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(),
+            launch_id.to_string(),
+        ),
+        (
+            crate::daemon::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            run_gen.to_string(),
+        ),
         (
             thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV.into(),
-            config_digest,
+            config_digest.to_string(),
         ),
     ])
 }
@@ -2128,7 +2226,26 @@ pub(crate) async fn open_stage_dispatch(
         // behavior for an unknown override. This is deliberately after claim:
         // resolution failures belong to the named failed roster row.
         crate::daemon::agent_open::ensure_configured_agent(cfg, &agent_name)?;
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, row_id, d.launch_id)?;
+        let issuer = stage_launch_issuer(d.automation_origin.as_ref(), proof)?;
+        let intent = persist_stage_launch_intent(
+            &db,
+            cfg,
+            row_id,
+            &wt,
+            &agent_name,
+            &stage.name,
+            &issuer,
+            d.launch_id,
+        )?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            row_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let vars = stage_task_vars(
             &facts,
             &branch,
@@ -2141,6 +2258,8 @@ pub(crate) async fn open_stage_dispatch(
         let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2170,6 +2289,7 @@ pub(crate) async fn open_stage_dispatch(
             adopt: d.adopt,
             already_capped: false,
             pane_request_id: None,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2636,9 +2756,30 @@ async fn resume_work(
     // 7. Open — the same headless, stage-layered launch a fresh dispatch
     //    builds, seeded with the finisher prompt instead of the bare task.
     let opened = async {
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row, None)?;
+        let issuer = stage_launch_issuer(None, proof)?;
+        let intent = persist_stage_launch_intent(
+            &db,
+            cfg,
+            new_row,
+            &wt,
+            &agent_name,
+            &stage.name,
+            &issuer,
+            None,
+        )?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            new_row,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let spec = OpenSpec {
             automation_origin: None,
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2670,6 +2811,7 @@ async fn resume_work(
             adopt,
             already_capped: false,
             pane_request_id: None,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2735,6 +2877,39 @@ pub(crate) fn missing_open_worktree_error() -> anyhow::Error {
 
 pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SessionRequestError>().is_some()
+}
+
+pub(crate) fn valid_control_request_id(id: &str) -> bool {
+    let Some((timestamp, sequence)) = id.split_once('-') else {
+        return false;
+    };
+    !timestamp.is_empty()
+        && !sequence.is_empty()
+        && id.len() <= 64
+        && timestamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && sequence.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn configured_tool_refusal(
+    error: &thegn_svc::control::client::ControlRequestError,
+) -> Option<String> {
+    if error.code() != Some(thegn_svc::control::ControlErrorCode::BadRequest) {
+        return None;
+    }
+    let prefix = "invalid argument: `";
+    let suffix = "` is configured as a tool; `--agent` accepts configured agents or provider ids";
+    let name = error.message().strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+    ))
 }
 
 pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
@@ -3297,13 +3472,17 @@ mod session_line_tests {
 mod open_stage_tests {
     use super::{
         IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
-        open_preflight, policy_admission, required_open_worktree, required_resolved_prompt,
-        resolve_open_agent, session_info_object, stage_or_bail, stage_task_vars,
+        open_preflight, persist_stage_launch_intent, policy_admission, required_open_worktree,
+        required_resolved_prompt, resolve_open_agent, session_info_object, stage_or_bail,
+        stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
     use thegn_core::config::Config;
     use thegn_core::config_pipeline::PipelineStage;
+    use thegn_core::db::Db;
+    use thegn_core::issue::NewDispatch;
+    use thegn_core::store::NotificationStore as _;
 
     fn cfg_with_stage() -> Config {
         let mut cfg = Config::default();
@@ -3693,26 +3872,66 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
-        let env =
-            super::stage_dispatch_env(&cfg, "claude", "code", 42, None).expect("dispatch env");
-        assert_eq!(env.len(), 3);
-        assert!(
-            env.iter().any(|(key, value)| {
-                key == thegn_core::issue::DISPATCH_ROW_ENV && value == "42"
+        let db = Db::open_memory().expect("memory DB");
+        let row_id = db
+            .put_agent_dispatch(NewDispatch {
+                stage: Some("code"),
+                ..NewDispatch::new("linear:THE-272", "/wt/launch", "claude")
             })
-        );
+            .expect("persist queued stage row");
+        let intent = persist_stage_launch_intent(
+            &db,
+            &cfg,
+            row_id,
+            "/wt/launch",
+            "claude",
+            "code",
+            "interactive",
+            None,
+        )
+        .expect("persist stage launch intent");
+        let digest =
+            thegn_core::pipeline_launch_digest::stage_launch_digest(&cfg, "claude", "code")
+                .expect("digest");
+        assert_eq!(intent.config_digest, digest);
+        let env = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "code",
+            intent.dispatch_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )
+        .expect("dispatch env");
+        assert_eq!(env.len(), 4);
+        assert!(env.iter().any(|(key, value)| {
+            key == thegn_core::issue::DISPATCH_ROW_ENV && value == &intent.dispatch_id.to_string()
+        }));
         let spec = thegn_svc::control::OpenSpec {
             env: env.clone(),
             ..Default::default()
         };
         assert!(matches!(
             crate::daemon::stage_launch::launch_id_of(&spec),
-            Some(Ok(_))
+            Some(Ok(ref id)) if id == &intent.launch_id
         ));
-        let reserved = super::stage_dispatch_env(&cfg, "claude", "code", 42, Some("reserved-id"))
-            .expect("reserved launch id");
+        let reserved = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "code",
+            42,
+            intent.run_gen,
+            "reserved-id",
+            &intent.config_digest,
+        )
+        .expect("reserved launch id");
         assert!(reserved.iter().any(|(key, value)| {
             key == crate::daemon::stage_launch::STAGE_LAUNCH_ENV && value == "reserved-id"
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            key == crate::daemon::stage_launch::STAGE_RUN_GEN_ENV
+                && value == &intent.run_gen.to_string()
         }));
         let digest = env
             .iter()
@@ -3726,8 +3945,17 @@ mod open_stage_tests {
 
     #[test]
     fn stage_dispatch_env_refuses_an_unknown_stage() {
-        let error = super::stage_dispatch_env(&cfg_with_stage(), "claude", "missing", 42, None)
-            .expect_err("unknown stage refuses");
+        let cfg = cfg_with_stage();
+        let error = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "missing",
+            42,
+            0,
+            "0123456789abcdef0123456789abcdef",
+            "digest",
+        )
+        .expect_err("unknown stage refuses");
         assert!(
             error
                 .to_string()
@@ -4198,6 +4426,8 @@ pub fn cli_control_caps() -> Vec<&'static str> {
     // Streaming caps driven by dedicated verbs, not the generic client.
     v.push("sessions.attach"); // thegn attach / session attach
     v.push("events.subscribe"); // thegn events tail
+    v.push("session.subscribe_layout"); // semantic layout stream
+    v.push("views.subscribe"); // thegn views tail
     v.push("launch.preset"); // thegn open --preset (intents mailbox, not a route)
     // Local operator verbs driven by a dedicated `thegn` subcommand (not the
     // generic control client): the debug bundle reads local files directly.

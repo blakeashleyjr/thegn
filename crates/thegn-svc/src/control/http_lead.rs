@@ -22,7 +22,9 @@ use futures_util::future::BoxFuture;
 use serde_json::Value;
 use thegn_core::control::{RouteToHostTokenBinding, Scope, Verb};
 
-use super::http::{ControlState, RequestAuth, authed_shaped, authed_target, bad_request};
+use super::http::{
+    ControlState, RequestAuth, authed_shaped, authed_target, bad_request, forbidden_topic_response,
+};
 use super::{ControlApi, ControlError, ControlResult, ProfileEnvCaller};
 
 /// One Lead verb's trait method, as a plain function pointer (non-capturing
@@ -45,6 +47,23 @@ fn lead_target(verb: Verb, body: &Value) -> String {
     String::new()
 }
 
+/// The user-level view topic whose data a Lead-surface verb returns, if any.
+/// `notifications.list` is the inbox itself and `overview.get` folds the same
+/// rows into its attention list, so a pairing needs the `notifications` topic
+/// for either, exactly as `views.get notifications` does.
+const INBOX_TOPIC: &str = "notifications";
+
+/// Whether `ctx` may not call `verb` because it would read the notification
+/// inbox without the pairing's `--allow-topic notifications` grant. The local
+/// OWNER and the Lead (confined by design, never topic-scoped) are exempt; an
+/// in-process dispatch admitted for a remote sender is neither.
+fn inbox_refused(verb: Verb, ctx: &super::auth::AuthCtx) -> bool {
+    matches!(verb, Verb::NotificationsList | Verb::OverviewGet)
+        && !ctx.is_local_owner()
+        && !ctx.lead_confined
+        && !ctx.allows_user_topic(INBOX_TOPIC)
+}
+
 /// Authenticate, refuse confined tokens and non-object bodies, then call the
 /// verb's trait method and serialize its reply.
 async fn lead_post(
@@ -62,6 +81,9 @@ async fn lead_post(
     if RouteToHostTokenBinding::parse_label(&ctx.label).is_some() {
         return ControlError::FailedPrecondition("confined token".into()).into_response();
     }
+    if inbox_refused(verb, &ctx) {
+        return forbidden_topic_response(INBOX_TOPIC);
+    }
     if matches!(verb, Verb::ApprovalsRedeem)
         && !super::auth::implicit_local_admin(
             state.local_admin,
@@ -70,19 +92,35 @@ async fn lead_post(
         )
     {
         return ControlError::FailedPrecondition(
-            "approvals.redeem is answered only through the signed push inbox".into(),
+            "approvals.redeem is answered only on the local transport or through the signed push inbox; a token cannot redeem".into(),
         )
         .into_response();
     }
-    if matches!(verb, Verb::MergeDrain)
-        && !thegn_core::control::route_to_host_token_allows_worktree(
-            ctx.scopes, &ctx.label, &target,
-        )
-    {
+    if matches!(verb, Verb::MergeDrain) && !ctx.may_route_merge(&target) {
         return ControlError::NoScope { need: Scope::Git }.into_response();
     }
     if !body.is_object() {
         return bad_request("request body must be a JSON object");
+    }
+    if verb == Verb::OverviewGet && let Some(device) = &ctx.device {
+        let mut request_body = body;
+        if let Some(object) = request_body.as_object_mut() {
+            drop(object.remove("workspace"));
+        }
+        let requested: thegn_core::overview::OverviewRequest =
+            serde_json::from_value(request_body).unwrap_or_default();
+        let limit = requested.effective_limit();
+        // Fetch the full bounded set so filtering happens before the caller's limit.
+        let full = serde_json::json!({ "limit": thegn_core::overview::MAX_LIMIT });
+        return match state.api.overview_get(full).await {
+            Ok(reply) => axum::Json(thegn_core::overview::filter_for_device(
+                &reply,
+                &device.policy,
+                limit,
+            ))
+            .into_response(),
+            Err(error) => error.into_response(),
+        };
     }
     match call(state.api.as_ref(), body).await {
         Ok(reply) => axum::Json(reply).into_response(),
@@ -143,7 +181,9 @@ pub(super) async fn mcp_proxy_profile_env(
         Verb::McpProxyProfileEnv,
         "",
         &thegn_core::lead_confine::RequestShape::DaemonGated,
-    ).await {
+    )
+    .await
+    {
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
@@ -170,19 +210,74 @@ fn profile_env_caller(ctx: &super::auth::AuthCtx) -> ProfileEnvCaller {
 
 #[cfg(test)]
 mod tests {
-    use super::{lead_target, profile_env_caller};
+    use super::{inbox_refused, lead_target, profile_env_caller};
     use crate::control::auth::AuthCtx;
-    use thegn_core::control::ScopeSet;
+    use thegn_core::control::{ScopeSet, Verb};
+
+    fn pairing(label: &str, lead_confined: bool, allow_topics: &[&str]) -> AuthCtx {
+        AuthCtx {
+            pairing_id: "p".into(),
+            label: label.into(),
+            scopes: ScopeSet::parse("read"),
+            device: None,
+            lead_confined,
+            allow_topics: allow_topics.iter().map(|t| (*t).to_string()).collect(),
+            admitted: None,
+        }
+    }
+
+    #[test]
+    fn inbox_reads_need_the_notifications_topic_for_a_remote_pairing() {
+        for verb in [Verb::NotificationsList, Verb::OverviewGet] {
+            // A read-scoped remote pairing with no grant is refused.
+            assert!(inbox_refused(verb, &pairing("phone", false, &[])));
+            // An unrelated topic grant does not help.
+            assert!(inbox_refused(verb, &pairing("phone", false, &["calendar"])));
+            // The grant, or the wildcard, does.
+            assert!(!inbox_refused(
+                verb,
+                &pairing("phone", false, &["notifications"])
+            ));
+            assert!(!inbox_refused(verb, &pairing("phone", false, &["*"])));
+            // The local peer and the Lead are exempt by design.
+            assert!(!inbox_refused(verb, &AuthCtx::local_admin()));
+            assert!(!inbox_refused(verb, &pairing("lead:g/0", true, &[])));
+            // An envelope admitted for a remote sender is neither: refused.
+            assert!(inbox_refused(
+                verb,
+                &AuthCtx::admitted(verb_capability(verb))
+            ));
+        }
+        // Verbs that do not read the inbox are never refused here.
+        assert!(!inbox_refused(
+            Verb::ProducersStatus,
+            &pairing("phone", false, &[])
+        ));
+    }
+
+    fn verb_capability(verb: Verb) -> &'static str {
+        match verb {
+            Verb::NotificationsList => "notifications.list",
+            Verb::OverviewGet => "overview.get",
+            other => panic!("no capability fixture for {other:?}"),
+        }
+    }
 
     #[test]
     fn profile_env_caller_comes_from_the_token_only() {
         let admin = profile_env_caller(&AuthCtx::local_admin());
         assert!(admin.admin && admin.lead_label.is_none());
+        // An envelope admitted for a remote sender never overrides as admin.
+        let admitted = profile_env_caller(&AuthCtx::admitted("mcp_proxy.profile_env"));
+        assert!(!admitted.admin && admitted.lead_label.is_none());
         let lead = profile_env_caller(&AuthCtx {
             pairing_id: "p".into(),
             label: "lead:g/0".into(),
             scopes: ScopeSet::parse("read,write"),
+            device: None,
             lead_confined: true,
+            allow_topics: Vec::new(),
+            admitted: None,
         });
         assert_eq!(lead.lead_label.as_deref(), Some("lead:g/0"));
         assert!(!lead.admin);
@@ -190,7 +285,10 @@ mod tests {
             pairing_id: "p".into(),
             label: "phone".into(),
             scopes: ScopeSet::parse("read"),
+            device: None,
             lead_confined: false,
+            allow_topics: Vec::new(),
+            admitted: None,
         });
         assert!(!phone.admin && phone.lead_label.is_none());
         // A confined caller is never admin, even with an admin grant.
@@ -198,12 +296,14 @@ mod tests {
             pairing_id: "p".into(),
             label: "lead".into(),
             scopes: ScopeSet::parse("admin"),
+            device: None,
             lead_confined: true,
+            allow_topics: Vec::new(),
+            admitted: None,
         });
         assert!(!odd.admin);
     }
     use serde_json::json;
-    use thegn_core::control::Verb;
 
     #[test]
     fn lead_target_prefers_worktree_then_automation_name() {

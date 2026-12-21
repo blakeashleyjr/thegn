@@ -73,9 +73,13 @@ legacy, malformed, or unreadable labels SHALL leave the candidate unverified.
 
 When preparing SSH configuration for sandboxed Git, thegn SHALL inline
 well-formed top-level `Include` arguments, including double-quoted paths with
-spaces. It SHALL leave an `Include` inside a `Host` or `Match` section live so
-OpenSSH preserves the conditional scope and evaluates the included file. It
-SHALL preserve an include directive whose arguments it cannot safely parse.
+spaces. It SHALL decline to prepare the generated config when an `Include`
+occurs inside a `Host` or `Match` section, because flattening can change the
+scope and keeping the directive live can reference a file unavailable in the
+sandbox. After inlining each top-level include, it SHALL restore the all-host
+scope before processing following top-level directives, because included files
+may end inside a `Host` or `Match` section. It SHALL preserve a top-level
+include directive whose arguments it cannot safely parse.
 
 #### Scenario: Quoted top-level include is available to sandboxed SSH
 
@@ -83,12 +87,58 @@ SHALL preserve an include directive whose arguments it cannot safely parse.
   include can be read by the host
 - **THEN** the included settings remain in the prepared SSH config
 
-#### Scenario: Conditional include does not leak its host settings
+#### Scenario: Conditional include is declined instead of changing scope
 
 - **WHEN** `Include=extra` occurs under `Host a`, `extra` contains `Host *`,
   and a `Port` directive follows the include
-- **THEN** the prepared config leaves the include within `Host a` scope so
-  unrelated hosts do not inherit that port
+- **THEN** thegn does not create a generated SSH config and warns that the
+  config could not be safely flattened
+
+### Requirement: Atuin history is isolated from pane credentials
+
+A local standard pane MAY write to the host Atuin history directory, but it
+MUST NOT read Atuin key, session, or metadata files. The writable directory SHALL follow
+Atuin's selected data layout, including `ATUIN_HOME`, `data_dir` in its
+configuration, `~/.atuin/data`, and the legacy XDG fallback, and SHALL respect
+explicit Atuin data-root environment overrides.
+Symlinked data leaves SHALL be followed only when their resolved target stays
+inside the host home. A sealed local worktree file-access pane SHALL receive a
+private writable Atuin home per worktree with automatic sync disabled and no
+host history mounted. Other sealed placements SHALL not receive a host Atuin
+store.
+Provisioning SHALL copy only Atuin configuration and authentication files and
+MUST NOT copy history databases.
+
+#### Scenario: Standard can append without using host Atuin credentials
+
+- **WHEN** an Atuin-enabled standard pane writes history
+- **THEN** the selected host history store is writable while the key and session
+  files are hidden
+
+#### Scenario: Atuin legacy and current layouts work
+
+- **WHEN** the current `~/.atuin/data` layout exists, or only the legacy XDG
+  Atuin directory exists
+- **THEN** the existing selected data directory is mounted writable
+
+#### Scenario: Symlinked Atuin data leaf stays in the home
+
+- **WHEN** the selected Atuin data leaf is a symlink to a directory inside the
+  host home
+- **THEN** the resolved directory is writable at the selected namespace path
+  and the report does not create or modify host directories
+
+#### Scenario: Sealed Atuin state is private
+
+- **WHEN** a sealed pane starts Atuin
+- **THEN** it writes to a per-worktree private store with automatic sync disabled
+  and cannot read the host's history or credentials
+
+#### Scenario: Provisioning omits history databases
+
+- **WHEN** Atuin authentication is provisioned
+- **THEN** authentication files may be copied but history databases are absent
+  from the staged payload
 
 ### Requirement: Escape hatches are owner-controlled and visible
 
@@ -253,8 +303,10 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **WHEN** `thegn doctor` probes a reachable SSH env without `dtach`, and the
   env is not configured to use an available `mosh-server`
 - **THEN** doctor warns that the SSH pane will be refused and names
-  `brew install dtach`, `apt install dtach`, or installing `mosh-server` and
-  setting `transport = "mosh"` as fixes
+  `brew install dtach`, `apt install dtach` with `dtach` on the non-interactive
+  SSH PATH as fixes; when mosh is already configured, it also mentions the
+  local mosh client and remote `mosh-server`, and gives generic `dtach` and
+  PATH guidance
 
 #### Scenario: SSH pane refuses when neither persistence tool is available
 
@@ -535,9 +587,12 @@ thegn manages directly, thegn SHALL verify that its `thegn.worktree` label
 matches the versioned digest of the requested sandbox's encoded worktree path.
 A foreign, missing, or unreadable owner SHALL cause launch refusal while
 leaving the live container untouched. Legacy containers without an owner label
-require explicit migration. Compose-managed and Apple containers remain outside
-this guarantee; Compose has a separate lifecycle path, and Apple's runtime has
-no verified label interface.
+require explicit migration. Compose-managed containers remain outside this
+guarantee because Compose has a separate lifecycle path. Apple's runtime has no
+verified owner label or complete live-policy interface, so a running Apple
+container MUST NOT be reused or removed automatically. thegn SHALL refuse the
+launch and leave the container and workspace data untouched. A fresh Apple
+container remains usable after the create path verifies its mounts.
 
 The `thegn.policy` reuse label SHALL cover every static input that changes
 container isolation, including the host home root used to derive sealed-home
@@ -576,6 +631,22 @@ wait; completion of other piped streams continues to determine the wait.
 - **WHEN** a fallback reader encounters a non-interrupted read error
 - **THEN** that stream stops contributing to the reader-grace wait and its
   capture does not report EOF
+
+### Requirement: Fallback subprocess stdin writers have bounded shutdown
+
+The fallback subprocess supervisor SHALL stop and join its stdin feeder before
+returning, even when a descendant survives and retains the stdin pipe. Shutdown
+SHALL cancel a pending synchronous pipe write, preserve the number of bytes
+accepted and the terminal feed status observed before cancellation, and release
+the caller's input before return. Deliberate detach SHALL leave descendants
+running while closing only the supervisor's stdin writer.
+
+#### Scenario: A detached descendant retains stdin without reading
+
+- **WHEN** the leader exits and a surviving descendant retains stdin without
+  reading it
+- **THEN** the supervisor returns within the bounded shutdown interval, the
+  feeder has stopped and released its input, and the descendant remains alive
 
 ### Requirement: Projection transports have bounded process ownership
 
@@ -658,6 +729,39 @@ synced-state record untouched until the transfer completes.
 - **WHEN** a retry targets another authority, destination, or source generation
 - **THEN** the incomplete staging tree and marker are retained for reconciliation
 
+### Requirement: Remote worktree promotion and cleanup reject symlinked ownership paths
+
+SSH remote worktree promotion and attempt-marker cleanup SHALL reject a
+symlinked worktree root, staging directory, Git metadata entry, or ownership
+marker. Cleanup SHALL read and remove only regular ownership files whose
+contents match the current attempt identity. Cleanup SHALL validate every
+present owner before removing any of them, require the incomplete marker to
+match the current attempt, and remove that marker only after owner cleanup
+succeeds. Refresh SHALL validate a synced-state record as a regular non-symlink
+file before fetching or changing the checkout.
+Cleanup SHALL require both owner markers for a new staging attempt while
+allowing them to be absent for a reused destination.
+
+#### Scenario: Promotion parent changes to a symlink
+
+- **WHEN** the remote worktree root or staging path is a symlink at promotion
+- **THEN** promotion fails and keeps the staged tree for reconciliation
+
+#### Scenario: Attempt marker is a symlink
+
+- **WHEN** an attempt marker or owner file is a symlink during cleanup
+- **THEN** cleanup leaves it and its target untouched
+
+#### Scenario: A later owner belongs to another attempt
+
+- **WHEN** cleanup finds a valid incomplete marker and an owner for another attempt
+- **THEN** cleanup fails without removing the incomplete marker or any owner
+
+#### Scenario: A synced-state record is a dangling symlink
+
+- **WHEN** refresh finds a dangling synced-state record
+- **THEN** refresh fails before fetching and preserves the checkout and record
+
 ### Requirement: Sandboxing is per-worktree
 
 Isolation SHALL be configurable per worktree and MUST NOT be a single global setting for the whole session.
@@ -681,6 +785,20 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
 
 A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted read-only while objects, refs, index, and the per-worktree `worktrees/<name>/config` stay writable, so commits work but no sandboxed process can pollute the shared config.
 
+Host-side automatic fetch SHALL treat the worktree configuration as untrusted
+input. It MUST NOT execute `core.sshCommand` from a writable repository or
+worktree config; SSH identity commands may come from user-owned global Git
+configuration (including `includeIf`) or another explicitly approved source.
+The fetch MUST force non-interactive OpenSSH options ahead of user options and
+finish within a finite deadline. An unsupported Git SSH variant SHALL be
+reported as a failed automatic fetch without executing its repository-configured
+command.
+
+Remote worktree sync SHALL count every archive entry, including directories,
+before streaming untracked files. Its local pre-stream scan MUST stop when the
+entry limit is exceeded and MUST interpret Git's NUL-delimited path output as
+raw OS path bytes where supported.
+
 #### Scenario: In-sandbox commit works
 
 - **WHEN** a sandboxed process commits
@@ -691,6 +809,19 @@ A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted 
 - **WHEN** a sandboxed process runs `git config`/`git remote add` against the
   shared config
 - **THEN** the write fails by design
+
+#### Scenario: Automatic fetch rejects a worktree SSH command
+
+- **WHEN** a sandboxed process writes a command to the worktree's Git config
+  and a host-side automatic fetch runs
+- **THEN** the fetch uses only an approved user-owned SSH command and the
+  worktree-configured executable is not started
+
+#### Scenario: Remote sync refuses a directory-heavy untracked tree before streaming
+
+- **WHEN** an untracked nested repository exceeds the archive-entry limit
+- **THEN** the local scan stops at the first exceeded entry and refuses the
+  sync before starting the tar stream
 
 ### Requirement: Host-executed agent config stays read-only in sandboxes
 
@@ -721,6 +852,36 @@ launch proceeds. Remote placements SHALL NOT create local placeholders.
 - **THEN** the incomplete placeholder is never published, the installed config
   remains untouched, and a later launch can retry creation if the destination
   is absent
+
+### Requirement: Host CPU ceilings use bounded systemd quotas
+
+Linux automatic aggregate CPU ceilings SHALL count online processors first,
+then `/proc/cpuinfo`, and use the sysfs `possible` hotplug mask only when those
+sources are unavailable or invalid. CPU values SHALL preserve systemd's
+hundredth-percent quota precision and SHALL omit values outside the parser's
+supported range. Scope usability probes SHALL have a deadline and expiring
+verdicts; control-plane launch requests SHALL use only a fresh cached verdict
+and SHALL return promptly while a probe is cold or in flight.
+
+#### Scenario: `online` is invalid and `possible` includes hotplug slots
+
+- **WHEN** Linux `online` is unreadable or invalid, `cpuinfo` lists four
+  processors, and `possible` lists 64 slots
+- **THEN** the aggregate automatic ceiling is based on the four processors
+
+#### Scenario: Fractional CPU limits fit systemd's supported precision
+
+- **WHEN** a pane or aggregate CPU limit is configured as `0.004` cores
+- **THEN** the emitted systemd quota is `0.4%`
+- **AND** inputs outside systemd's supported range are omitted
+
+#### Scenario: A control request arrives while the scope probe is cold
+
+- **WHEN** a control-plane launch request arrives before or during the bounded
+  user-manager probe
+- **THEN** it uses a fresh cached verdict if available, otherwise it returns
+  promptly using the soft or uncapped fallback
+- **AND** later blocking callers can refresh the verdict after the cache expires
 
 ### Requirement: Sealed profiles hide the host HOME
 
@@ -776,10 +937,29 @@ set. The enabled profiles from `COMPOSE_PROFILES` SHALL be captured once,
 comma-separated, trimmed, deduplicated, and passed explicitly to inspection
 and launch. The inspected JSON model SHALL be written to a private
 invocation-owned snapshot and used for launch so interpolation values resolved
-during inspection cannot drift before startup. For local Compose,
-runtime inspection SHALL attest every container ID returned by the project
-listing before the requested isolation class is reported; missing, extra, or
-mismatched inspected IDs SHALL downgrade the report to host-process isolation.
+during inspection cannot drift before startup. For local Compose, runtime
+inspection SHALL attest every listed container ID and confirm it is running
+before the requested isolation class is reported. Missing, extra, mismatched,
+or stopped inspected IDs SHALL refuse hardened and sealed launches; open
+launches SHALL report host-process isolation. The policy label SHALL be checked
+on those same inspected IDs before a project is reused or its requested
+isolation is reported. Runtime policy attestation SHALL
+compare root, temporary and runtime mounts, networking, capabilities,
+privilege, resource limits, environment, UID, ports, and required mounts with
+the resolved sandbox policy. Missing or unsupported inspect fields SHALL be
+treated as unverified; hardened or sealed Compose launches SHALL refuse
+unverified or weaker runtime state. A stale or weaker running project SHALL be
+safely recreated and re-attested before pane entry, or refused when recreation
+cannot be verified.
+Docker Compose, rootless Podman Compose, and rootful Podman Compose SHALL use
+separate capability rows for runtime inspection and hardening support. Backend
+mode alone does not identify the selected Compose implementation, including a
+Podman external provider. Container listing, inspection, policy verification,
+and service identity claims SHALL remain unsupported until the selected
+implementation's command and output contracts are verified. Requested
+hardening that Compose cannot enforce SHALL be refused before launch, while
+open launches SHALL report host-process isolation. Unrecognized engine/provider
+combinations SHALL remain unsupported for inspection and isolation claims.
 OCI preflight and Compose startup refusals SHALL retain distinct timeout,
 output-limit, spawn, supervision, wait, and read failure classes; captured output
 exceeding its bound SHALL be reported as an output-limit refusal. A nonzero
@@ -856,6 +1036,21 @@ attach SHALL be refused before provider sync or remote worktree transfer.
 
 - **WHEN** a sealed spec gains a bound identity's ssh key, `GH_CONFIG_DIR`, `GNUPGHOME` or an ambient agent home after resolution
 - **THEN** none of those paths appear in the launch argv
+
+#### Scenario: Standard bwrap agent can use the user's SSH config
+
+- **WHEN** a standard local bwrap agent has a readable `~/.ssh/config` and
+  `~/.ssh/known_hosts`, including a configured public identity or certificate
+- **THEN** the sandbox mounts a complete user-owned snapshot at `~/.ssh` with
+  `0600` client files accepted by OpenSSH, leaves private keys out, and retains
+  SSH-agent forwarding when `SSH_AUTH_SOCK` is admitted and live
+
+#### Scenario: Standard bwrap agent forwards only the admitted SSH socket
+
+- **WHEN** a standard local bwrap agent has a live admitted `SSH_AUTH_SOCK`
+  under `/tmp` or `/run/user`
+- **THEN** bwrap binds that socket at its configured path without exposing the
+  containing temporary or runtime directory
 
 ### Requirement: Per-worktree tunnel via a sidecar leaves the host untouched
 
@@ -963,6 +1158,16 @@ responsible for any later environment work.
 
 The daemon socket grants sandbox processes authority to ask the host daemon to build arbitrary derivations and access paths in the host Nix store. It is a trust grant, not a sandbox security boundary.
 
+Automatic package caches, including `~/.cache/nix`, SHALL remain read-only in
+standard sandboxes because the host may later execute cached content.
+
+#### Scenario: Nix cache is cold inside a sandbox
+
+- **WHEN** a sandboxed command such as `nix develop` needs to populate
+  `~/.cache/nix`
+- **THEN** the cache write is refused and the user-facing sandbox help explains
+  that target-side Nix setup may need to run outside the sandbox
+
 #### Scenario: Omitted setting on a local NixOS developer pane
 
 - **WHEN** `nix_daemon` is omitted, a standalone local interactive terminal resolves to native local `bwrap` or `systemd`, the host is NixOS with a compatible daemon socket, the effective network mode is NAT with no allow/block/audit or VPN policy, and the profile is not sealed
@@ -996,10 +1201,14 @@ instance via the vendor's REST API (cloud-init user-data, the managed ssh key,
 and thegn identity labels), wait until it is reachable over ssh, and run the
 standard provisioning pipeline over an ssh exec/files transport that satisfies
 the provider `files` capability. Panes and control-plane git/fs reads MUST
-attach through a `thegn vps-ssh <name> --` self-bridge (the default
-control/interactive prefix when no `exec_command` is configured) — no vendor
-CLI is required. Secrets MUST NOT appear on any command line (host or remote);
-provisioning env rides the ssh transport's stdin.
+attach through a `thegn vps-ssh --provider-env <env> <name> --` self-bridge
+(the default control/interactive prefix when no `exec_command` is configured)
+— no vendor CLI is required. Name-only bridge invocations remain valid only
+when exactly one configured VPS/Fly environment can own that name. Endpoint,
+managed SSH custody, and the host-key pin MUST use the selected environment's
+provider authority, account, and controller identity. Secrets MUST NOT appear
+on any command line (host or remote); provisioning env rides the ssh
+transport's stdin.
 
 #### Scenario: Provisioning a VPS env yields an interactive pane
 
@@ -1013,13 +1222,26 @@ provisioning env rides the ssh transport's stdin.
 
 - **WHEN** a VPS provider env has no `exec_command` configured
 - **THEN** the placement's control and interactive prefixes are the
-  `thegn vps-ssh <resolved-id> --` self-bridge, and chrome git/fs reads and
-  the persisted worktree location route through it
+  `thegn vps-ssh --provider-env <env> <resolved-id> --` self-bridge, and chrome
+  git/fs reads and the persisted worktree location route through it
 
-#### Scenario: A stale instance IP self-heals
+#### Scenario: Name-only bridge invocation is unambiguous
+
+- **WHEN** `vps-ssh` is invoked without `--provider-env` and exactly one
+  configured VPS/Fly environment can own the instance name
+- **THEN** the bridge resolves that environment's scoped endpoint, account
+  custody, and host-key pin
+
+#### Scenario: Name-only bridge invocation is ambiguous
+
+- **WHEN** multiple configured VPS/Fly environments can own the instance name
+- **THEN** the bridge refuses before selecting an endpoint, SSH key, or pin
+
+#### Scenario: A stale instance IP resolves within its configured scope
 
 - **WHEN** the attach bridge finds no usable ledger record for an instance
-- **THEN** it re-resolves the IP via the vendor API and re-persists the record
+- **THEN** it resolves the IP through the selected vendor account without
+  reading or writing the shared name-only IP cache
 
 ### Requirement: Provider exec resolves the worktree's configured environment
 
@@ -1098,8 +1320,9 @@ record retirement. Creates MUST be refused beyond the env's
 `max_instances` cap (default 5).
 VPS and Fly registry transactions SHALL identify scoped rows by provider kind,
 canonical API authority, account fingerprint, controller id, and validated
-resource name. Scoped rows SHALL use contained paths and exact-key compare
-updates/removals under the shared registry lock. Capacity checks SHALL include
+resource name (the canonical Fly app name for Fly). Scoped rows SHALL use
+contained paths and exact-key compare updates/removals under the shared registry
+lock. Capacity checks SHALL include
 all controllers in the same provider authority and account, plus unreadable or
 ambiguous rows that may belong to that scope. Legacy name-keyed rows remain
 available to Sprites and Vercel and may be migrated only after the caller's
@@ -1109,6 +1332,34 @@ and credential-bearing authority inputs refused. Migration SHALL durably sync
 the scoped directory and its parent before retiring the legacy row, including
 when retrying an already published destination. Strict scoped reads SHALL take
 the shared registry lock so they cannot observe an in-progress migration.
+VPS create reservations, readiness publication, cached address lookup and
+updates, owner checks, rollback, and confirmed retirement SHALL use that same
+exact scoped key. A legacy VPS row without matching account, immutable vendor
+id, and live controller-label proof SHALL remain unresolved and SHALL NOT
+authorize name-only cleanup. Until the reaper uses scoped keys, resources
+represented only by scoped rows SHALL be quarantined from its legacy
+name-keyed destructive decisions.
+Fly
+create, resolve, owner checks, and confirmed destroy SHALL use the exact scoped
+key. An ambiguous legacy Fly row SHALL remain intact and block reuse, and a
+scoped creating intent SHALL not enter the legacy name-only reaper's destructive
+candidate set.
+VPS and Sprites registry intent guards SHALL remove records through the
+registry lock only while the record still exactly matches the reserved intent.
+New guarded intents SHALL carry a unique identity so same-second replacements
+remain distinguishable, while older rows without one remain readable.
+Definite create-rejection cleanup SHALL retain the reservation identity and
+whether the reservation inherited prior ownership through the provider request.
+It SHALL remove only the matching fresh `creating` record under the ledger lock
+and SHALL preserve inherited ownership evidence. VPS SSH-key and definite
+provider-rejection cleanup SHALL use the same exact-record check.
+Replacing an existing Sprites record owned by the same controller and account
+SHALL exclude that record from the capacity count.
+SSH-backed remote file writes SHALL decode and chmod a same-directory
+owner-only temporary file with a bounded name before atomically renaming it to
+the exact destination. A directory at the destination SHALL cause the write to
+fail without placing the staged file inside it. Remote directory listings
+SHALL use NUL-delimited entries so names containing newlines remain intact.
 
 #### Scenario: Missing ledger state cannot authorize deletion
 
@@ -1155,6 +1406,50 @@ the shared registry lock so they cannot observe an in-progress migration.
   `creating` record left by a lost provider response
 - **THEN** a new create with that name is refused until reconciliation or
   destruction settles the existing record
+
+#### Scenario: Fly lifecycle operations isolate identical names by scope
+
+- **WHEN** Fly rows share an app name but differ by provider authority, account,
+  or controller id
+- **THEN** reservation, ready publication, IP resolution, owner checks, and
+  confirmed retirement address only the exact scope
+- **AND** an ambiguous legacy Fly row remains intact and blocks a new create
+- **AND** a scoped in-flight create is not a destructive candidate for the
+  legacy name-only Fly reaper
+
+#### Scenario: A stale intent guard preserves a replacement record
+
+- **WHEN** another create replaces the same-name intent before an armed guard
+  is dropped
+- **THEN** the guard removes the record only if it still equals the intent it
+  reserved, under the registry lock
+
+#### Scenario: Rejected create cleanup preserves a newer Sprites reservation
+
+- **WHEN** one Sprites create receives a definite rejection after another
+  reservation replaced its intent
+- **THEN** cleanup removes only the rejected create's matching fresh record and
+  leaves the replacement reservation intact
+- **AND** a rejected retry leaves ownership evidence inherited from an earlier
+  attempt intact
+
+#### Scenario: Re-reserving an owned Sprites name at the cap
+
+- **WHEN** a controller with two recorded Sprites at `max_instances = 2`
+  re-reserves one of those names
+- **THEN** the reservation succeeds without counting the same record twice
+
+#### Scenario: SSH file writes and listings preserve existing data and names
+
+- **WHEN** an SSH file write is interrupted before its temporary file is
+  complete, or a listed filename contains a newline
+- **THEN** the destination remains intact until a complete chmodded file is
+  renamed into place, and the listing returns the filename as one entry
+
+#### Scenario: SSH file writes reject directory destinations
+
+- **WHEN** the SSH write destination is a directory
+- **THEN** the write fails and leaves the directory without a staged file
 
 #### Scenario: Scoped VPS capacity is shared across controllers
 
@@ -1245,8 +1540,11 @@ is required.
 
 - **WHEN** a DigitalOcean droplet is created
 - **THEN** an intent record is ledgered before the create call and the
-  label/tag-scoped reaper enforces `max_lifetime_secs` and destroys unledgered
-  managed droplets — identical to the Hetzner path
+  label/tag-scoped reaper enforces `max_lifetime_secs` only for a readable
+  ledger record whose provider kind, account and immutable object id match;
+  unledgered managed droplets are quarantined for reconciliation, and the
+  name-only reapers quarantine droplets whose scoped ledger state they cannot
+  verify
 
 ### Requirement: Fly.io is a CLI-free managed sandbox provider
 
@@ -1299,9 +1597,14 @@ near-free (unlike a billing stopped VPS): an idle Fly sandbox is **stopped**
 (not destroyed), and start/stop MUST poll the Machine's real state so a
 still-transitioning machine is never treated as ready. The env's
 `max_lifetime_secs` remains the hard destroy ceiling. A dedicated Fly reaper
-(Fly is not a `VpsKind`) SHALL reconcile the `provider = "fly"` ledger records:
-destroy a record past `max_lifetime_secs`, and reap a stale-`creating` record
-whose create crashed between the intent write and finalize.
+(Fly is not a `VpsKind`) MAY inspect legacy name-keyed `provider = "fly"`
+records, but SHALL NOT destroy or retire a legacy-only row through scoped
+lifecycle operations. Legacy reconciliation requires an explicit migration
+or legacy cleanup path with fresh provider evidence. The name-only reaper
+SHALL NOT treat scoped Fly rows as candidates or remove in-flight scoped
+reservations. Scoped-row lifetime and stale-intent reconciliation require
+exact-key provider identity checks and remain assigned to the scoped Fly
+reaper lane.
 
 #### Scenario: An idle Fly sandbox stops instead of being destroyed
 
@@ -1317,13 +1620,13 @@ whose create crashed between the intent write and finalize.
   waiting for a control-plane permit, and succeeds if a later status reports
   `started`; a non-transient status failure is returned immediately
 
-#### Scenario: The Fly reaper enforces the spend ceiling
+#### Scenario: The legacy Fly reaper enforces the spend ceiling
 
 - **WHEN** a `provider = "fly"` ledger record exceeds `max_lifetime_secs`
 - **THEN** the Fly reaper destroys the app/Machine (a running machine bills) and
   clears the record
 
-#### Scenario: A crashed Fly create cannot leak
+#### Scenario: A crashed legacy Fly create cannot leak
 
 - **WHEN** a Fly `creating` ledger record is older than the stale-creating grace
   age (the create crashed before finalize)
@@ -1420,6 +1723,16 @@ headlessly.
 - **WHEN** resolving `$HOME` over SSH fails while seeding a local worktree
 - **THEN** the CLI error includes the bounded, sanitized SSH stderr tail
 
+#### Scenario: `env create` refuses a name `env set` would refuse
+
+- **WHEN** `thegn env create <name>` runs with an empty name, a name starting
+  with `-`, or one containing `..`, `/`, `\` or a control character
+- **THEN** it validates the raw name and then the trimmed name, refusing before
+  storing any token or writing config; surrounding whitespace is trimmed, as
+  `env set` trims it
+- **AND** a padded name that trims to an existing env name is refused, while an
+  exact spelling may still update that env
+
 #### Scenario: A repo file cannot define an env
 
 - **WHEN** the write path is asked to define `[env.<name>]` in a repo
@@ -1500,6 +1813,22 @@ with a fresh probe MUST perform zero transfers and zero installs.
   again
 - **THEN** provisioning resumes from the last durable checkpoint (a partial
   image transfer continues from its recorded byte offset)
+
+#### Scenario: A stalled cat transfer retains its partial
+
+- **WHEN** the SSH cat transfer stops making byte progress and its stall
+  deadline expires, including after stdin has closed
+- **THEN** the transfer returns a transient error, reaps its child, and keeps
+  the remote partial so the next provisioning attempt resumes at its byte
+  offset
+
+#### Scenario: A stalled rsync transfer retains its partial
+
+- **WHEN** rsync stops increasing its parsed progress2 byte count, including
+  when an exited child has a descendant retaining stdout
+- **THEN** the transfer returns a transient error within the stall deadline,
+  reaps rsync, and drains stderr independently while keeping `--partial --inplace`
+  resume behavior
 
 ### Requirement: Concurrent provisioning of one host is single-flight
 
@@ -1646,6 +1975,24 @@ via an implicit anonymous host whose install consent is `never`.
 - **WHEN** an env has `[env.<name>.ssh]` connection details and no `host` key
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
+
+### Requirement: SSH remote scripts are opaque to the login shell
+
+SSH control-plane commands, remote worktree commands, SSH build jobs, remote
+home probes, seeding, and interactive SSH or mosh launch scripts SHALL use a
+fixed, login-shell-safe wrapper that carries the actual script as encoded data
+and runs it with `/bin/sh`. User data embedded in a POSIX shell script MUST NOT
+be parsed by the remote login shell on these command surfaces. Native SSH
+bridge startup and SSH-backed resident bridge argv are outside this requirement.
+The wrapper SHALL leave the SSH stdin stream available to commands that read
+input.
+
+#### Scenario: Hostile git metadata stays an argument on a fish host
+
+- **WHEN** an SSH worktree command contains a commit subject or file name with
+  shell metacharacters and backslashes
+- **THEN** the remote login shell passes only the fixed wrapper to the script
+  interpreter, and the value reaches the command as literal data
 
 ### Requirement: SSH worktree commits can be pulled back and cleaned up
 
@@ -1823,6 +2170,31 @@ a path that cannot exist on the host because an intermediate component is a
 file, remains an in-sandbox `sh <path>` command. Clean strategy MUST omit
 setup-script resolution entirely. A resolution failure MUST NOT skip other
 host provisioning steps or record the success marker.
+The host provisioning generation marker MUST be published only after every
+required step and file-delivery attestation succeeds. Marker inspection and
+publication MUST use stable home-directory and file descriptors, refuse
+symlinks and unexpected file types without following them, and write through
+the exclusively created owner-only temporary file descriptor inside a private
+temporary directory. Publication
+MUST use an atomic replacement and sync both the file and HOME directory. If
+publication is interrupted after rename or HOME sync fails, a later probe of
+the matching generation MUST sync HOME before accepting it; if that sync
+fails, the probe MUST request a retry. An existing marker that is not a
+regular non-symlink file MUST be refused. A matching generation marker MUST
+also have owner-only permissions to be accepted.
+
+#### Scenario: A visible marker from an interrupted rename is recovered
+
+- **WHEN** publication is interrupted after the marker rename but before HOME
+  is synced
+- **THEN** the next same-generation probe syncs HOME before returning `HAVE`
+- **AND** a failed HOME sync leaves the generation eligible for reprovisioning
+
+#### Scenario: A substituted marker entry is refused
+
+- **WHEN** another writer substitutes a symlink at the marker entry during
+  publication
+- **THEN** publication refuses the changed entry without following it
 
 When the host control channel cannot connect or its initial probe fails, the
 provisioning pipeline MUST skip personal-layer work and warn with the concrete
@@ -1834,6 +2206,13 @@ connect or probe cause.
   fails
 - **THEN** the probe is skipped after a connect failure, and the warning names
   the failing cause in either case
+
+Dotfile uploads SHALL read only regular files whose resolved targets are
+confined beneath the canonical host home or `/nix/store`. Missing entries are
+skipped; resolution, confinement, and read failures SHALL be warned without
+including file contents and remain best-effort. Reads SHALL use a verified
+regular-file handle anchored beneath the allowed root so replacing a dotfile
+entry after validation cannot redirect bytes into the provider upload.
 
 #### Scenario: Agent logins ride into a host sandbox
 
@@ -1848,6 +2227,16 @@ connect or probe cause.
 - **THEN** thegn removes only its marked MCP entries because the in-environment
   agent has no scoped control endpoint; the host remains responsible for
   dispatch and reporting, and user-owned MCP entries are preserved
+
+#### Scenario: A remote placement never receives a host provider home path
+
+- **WHEN** an agent launches on a non-local placement (a Sprite, a provider
+  VM, an ssh host) and the active bundle or account selection names a
+  provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …)
+- **THEN** that host path and the mounts carved for it are not exported into
+  the target; native provider exec uses the selected remote account path when
+  one exists, otherwise the agent uses the target's default home, where an
+  uploaded login lands
 
 #### Scenario: Host parity without Nix skips Nix-dependent personal-layer steps
 
@@ -1878,12 +2267,30 @@ delete-released spares by restoring them to their checkpoint in place instead
 of destroying and rebuilding, guarded by lockfile freshness, falling back to
 destroy on any restore failure.
 
+Pool reconciliation SHALL acquire the per-spare lease and re-read a candidate
+before recycling or destroying it. It SHALL act only while the ledger row still
+matches the observed ready generation. An undated or future-dated `claiming`
+row SHALL be quarantined when its spare lease is free.
+
 #### Scenario: A stale spare recycles in seconds
 
 - **WHEN** the pool maintainer finds a ready spare past its idle TTL with a
   fresh checkpoint
 - **THEN** the spare is restored to its checkpoint and returned to `ready`
   without a from-scratch rebuild
+
+#### Scenario: A concurrent claim wins over stale reconciliation
+
+- **WHEN** a worktree tries to claim the candidate after reconciliation's last
+  ledger read while reconciliation holds that spare's lease
+- **THEN** the claim leaves the row `ready` while the lease is held, so
+  reconciliation completes or skips its provider action before any later claim
+
+#### Scenario: An undated claim is not retried forever
+
+- **WHEN** reconciliation finds a `claiming` row with an unusable timestamp and
+  no process holds that spare's lease
+- **THEN** the row is quarantined for operator review
 
 #### Scenario: Lock-stale spares do not displace usable pool spares
 
@@ -1967,6 +2374,39 @@ the clamped repo base.
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
 
+### Requirement: The sandbox shell override is a literal program behind a containing boundary
+
+A configured `[sandbox] shell` or `[env.<name>.sandbox] shell` SHALL be treated
+as a literal shell program name or absolute path, never as shell syntax or a
+snippet. Whenever the override is honored, the launcher SHALL shell-quote it as
+a single program token in the login-shell command (`exec <quoted> -l`) so
+metacharacters, quotes, spaces, and operators cannot become syntax or extra
+arguments. The override SHALL be honored only when the effective launch
+confinement boundary genuinely contains the pane: a containing local backend, a
+selected devcontainer provider session, or a managed placement that owns its
+own isolation (including a provider pane such as Sprites with `exec = "cli"`
+and a Kubernetes pod) even when that placement's nested sandbox backend is
+`none`. Host-process launches — including the bare host fallback, local
+`backend = "none"`, a Windows Job Object or AppContainer launch, and an
+uncontained SSH spec — MUST ignore the override and use the normal login-shell
+or in-sandbox probe chain without it, so a repository overlay cannot inject
+shell operators into a host command interpreter.
+
+#### Scenario: A host-process launch ignores a hostile shell override
+
+- **WHEN** a repository `.thegn.toml` sets `[sandbox] shell = "x&whoami&rem"`
+  and the launch settles on a bare host fallback, Windows Job Object, or an
+  uncontained SSH spec
+- **THEN** the composed argv contains neither the override nor its shell
+  operators and runs the normal login shell instead
+
+#### Scenario: A managed placement preserves its shell preference
+
+- **WHEN** a Sprites env with `exec = "cli"`, a Kubernetes pod with no nested
+  backend, or a selected devcontainer session sets `shell = "/bin/bash"`
+- **THEN** the composed command honors `exec /bin/bash -l` as one quoted
+  program token
+
 ### Requirement: Zone egress ceilings preserve only fully covered member rules
 
 When a zone ceiling narrows a member's non-empty `network_allow`, thegn SHALL
@@ -2037,6 +2477,13 @@ replace the trusted list.
 The system SHALL provide `thegn config explain <key>` reporting the effective
 value, the trust layer that set it, and — for `sandbox.*` keys with a repo path
 — the clamp trace (which requests were denied or are pending, and why).
+The project/worktree Info popup and command palette SHALL expose the same
+read-only explanation for a supplied key in the active or explicitly selected
+repository. The display SHALL preserve the CLI's redaction for the effective
+value and every contributing layer, and SHALL show reload or clamp status plus a
+clear result for invalid or unavailable keys. The lookup MUST run off the UI
+event loop, and a result MUST be discarded if its request or selected repository
+is no longer current.
 
 #### Scenario: Explain shows why egress was clamped
 
@@ -2044,6 +2491,31 @@ value, the trust layer that set it, and — for `sandbox.*` keys with a repo pat
   a repo whose overlay requested `network = "host"`
 - **THEN** the output shows the effective value, its origin layer, and the denial
   reason for the repo request
+
+#### Scenario: Explain a key from project Info
+
+- **WHEN** the user opens Info for a project or worktree, presses `c`, and enters
+  a setting key
+- **THEN** the popup shows its effective value, contributing layers, and
+  applicable reload or clamp status
+
+#### Scenario: Explain a key from the command palette
+
+- **WHEN** the user selects Explain configuration key from the palette and
+  enters a setting key
+- **THEN** the explanation uses the active worktree or the explicitly selected
+  project/worktree as its repository context
+
+#### Scenario: A stale explanation is discarded
+
+- **WHEN** a repository-aware explanation finishes after the selected repository
+  changes
+- **THEN** the old result does not replace the current popup
+
+#### Scenario: A secret stays masked in every layer
+
+- **WHEN** an explained setting or one of its parent keys is sensitive
+- **THEN** the effective value and every displayed layer mask the secret
 
 ### Requirement: Backends are described by one profile table
 
@@ -2252,6 +2724,13 @@ diagnostics.
   `mise.ci.toml` and `mise.staging.toml`
 - **THEN** both local and remote detection include both files in the identity,
   so editing either one invalidates an earlier approval
+
+#### Scenario: Environment-specific config variants are trust-bound
+
+- **WHEN** a selected `MISE_ENV` profile has a `.local.toml`, dotfile, or
+  nested config variant supported by mise
+- **THEN** local and remote detection include each readable variant in the
+  identity, so editing any loaded file invalidates an earlier approval
 
 #### Scenario: MISE_ENV selector order is part of the activation identity
 
@@ -2669,7 +3148,10 @@ Sandbox composition SHALL resolve one effective compiler-cache policy from an
 explicit `[sandbox]` setting: `off` (the default) or fail-soft `auto`.
 Inherited dev-shell and `[disk]` cache values MAY provide wrapper/transport
 inputs but SHALL NOT enable sandbox cache use. Off SHALL remove inherited
-sccache wrapper and endpoint environment and SHALL add no cache-specific grant.
+sccache or kache wrapper and endpoint environment, including kache runtime,
+cache configuration and remote-cache credentials, the alternate
+`KACHE_HOST_CONFIG` selector, and explicit kache credential values from the
+resolved sandbox environment; it SHALL add no cache-specific grant.
 Auto SHALL verify the wrapper and transport through the effective containment;
 when that probe is unreachable or unwritable, launch SHALL remove the wrapper,
 compile directly, and expose a degradation diagnostic rather than fail solely
@@ -2706,10 +3188,15 @@ destinations, even when their display or sanitized names match.
 - **WHEN** sccache and its endpoint are usable on the host but not through the effective sandbox grants
 - **THEN** auto mode falls back to direct rustc and reports the contained failure separately from the successful host check
 
-#### Scenario: The configured cache is reachable
+#### Scenario: The configured sccache is reachable
 
 - **WHEN** auto mode's contained probe can execute the wrapper and write through its narrowly granted transport/data path
 - **THEN** the sandboxed build uses sccache and a repeated smoke build can observe a cache hit
+
+#### Scenario: Kache is not admitted by auto
+
+- **WHEN** an inherited wrapper is `kache` and the implementation cannot prove its private store, runtime socket, and transport fallback
+- **THEN** doctor reports kache as unsupported and the sandbox uses direct rustc without forwarding kache state or remote-cache credentials
 
 ### Requirement: Doctor explains sandbox build-cache authority
 
@@ -2917,6 +3404,30 @@ record the environment as unreachable until its normal refresh interval expires.
 - **THEN** the warning reports authentication rejection as a non-retryable
   failure without exposing raw SSH stderr
 
+### Requirement: SSH staging attempts have an isolated durable journal record
+
+Each SSH worktree staging attempt SHALL be persisted as a versioned transfer
+record with its owning worktree, remote authority and destination, staging
+identity, and typed retry classification. SSH staging records SHALL use a
+separate journal identity from provider pull-back records, and reading an
+existing provider record SHALL remain compatible with its original format.
+Interrupted attempts SHALL retain their staging identity and retryable class;
+authentication failures SHALL retain their staging identity and fatal class.
+
+#### Scenario: Interrupted SSH staging resumes the owned identity
+
+- **WHEN** an SSH staging transfer is interrupted
+- **THEN** its durable record contains the same staging identity used by the
+  remote marker, identifies the owning SSH target, and remains retryable after
+  reload without changing provider progress
+
+#### Scenario: Authentication failure remains fatal after reload
+
+- **WHEN** SSH rejects authentication during staging
+- **THEN** the durable SSH record retains the owning target and staging
+  identity with a fatal retry class, while any provider journal row remains
+  readable and unchanged
+
 ### Requirement: Host-sourced secrets never ride a command line
 
 thegn SHALL treat an env pair whose value equals the launcher's own environment
@@ -2944,10 +3455,38 @@ with `\`, `"`, `$` and backtick backslash-escaped, so systemd's parser reads
 each value back byte-for-byte (no quote stripping, escape processing or
 whitespace trimming).
 
+The Linux systemd secret-exec helper SHALL read its payload from the explicitly
+assigned descriptor, with a limit of 128 variables and 64 KiB. It SHALL refuse
+missing descriptors, malformed records, and oversized payloads before starting
+the target command. Secret values SHALL NOT appear in the helper arguments or
+diagnostics. The helper SHALL close the descriptor before replacing itself
+with the target command, preserving the command's standard input, output, and
+error streams.
+
+The producer SHALL pass the payload on an open file descriptor above 2, with
+EOF marking completion. The payload SHALL be UTF-8 `NAME=value\n` records, one
+per variable, with unique shell-identifier names and a final LF. The producer
+SHALL keep the payload descriptor separate from the command's standard input,
+output, and error descriptors.
+
 #### Scenario: Systemd env-file preserves a quoted, backslashed secret
 
 - **WHEN** a local systemd pane inherits a host secret `TOKEN='ab\cd'`
 - **THEN** the env-file holds `TOKEN="'ab\\cd'"` and the pane sees `'ab\cd'`
+
+#### Scenario: Systemd secret helper refuses invalid descriptor payloads
+
+- **WHEN** the Linux systemd secret-exec helper receives a missing descriptor,
+  a malformed payload, or a payload larger than its bound
+- **THEN** it exits before the target command runs and emits no secret value in
+  its diagnostics
+
+#### Scenario: Systemd secret helper closes its descriptor before exec
+
+- **WHEN** the Linux systemd secret-exec helper accepts a valid secret payload
+- **THEN** the target command receives the validated values in its environment,
+  inherits standard input, output, and error, and cannot access the secret
+  descriptor
 
 #### Scenario: Multi-line secret is omitted, not split
 
@@ -2982,9 +3521,27 @@ whitespace trimming).
   value, too many variables, or too many bytes
 - **THEN** the launch is refused with an error that names no secret value
 
+#### Scenario: A pane launch plan owns its secret input through spawn completion
+
+- **WHEN** a pane launch plan is dropped before spawning, a pane backend fails
+  before starting the child, or a spawned child exits
+- **THEN** the launch-scoped secret input is removed; a local or daemon PTY
+  backend owns it after accepting the spawn and releases it after child reap,
+  independently of the client relay's lifetime
+- **AND** a request that is refused before backend acceptance leaves cleanup
+  with the caller
+- **AND** secret values stay out of argv and diagnostics
+
 ### Requirement: Interactive env up opens before background setup finishes
 
-`thegn env up` on a provider env run from a terminal SHALL return once a shell can open and SHALL finish the deferred steps (agent install, agent logins, history sync, snapshot) in a detached `env up --wait`, whose failure is recorded in the deferred journal and shown by `env show`. `--wait` and any non-terminal run SHALL wait for every step; `--shell-ready` SHALL return without starting the background run.
+`thegn env up` on a provider env run from a terminal SHALL return once a shell can open and SHALL finish the deferred steps (agent install, agent logins, history sync, snapshot) in a detached `env up --wait`, whose failure is recorded in the deferred journal and shown by `env show`. `--wait` and any non-terminal run SHALL wait for every step; `--shell-ready` SHALL return without starting the background run. `env down` SHALL leave the deferred journal unchanged when provider-construction preflight fails before teardown begins.
+
+#### Scenario: Teardown preflight preserves deferred setup
+
+- **WHEN** `thegn env down` cannot construct the configured provider before
+  starting teardown
+- **THEN** it reports the preflight error and preserves the deferred journal
+  unchanged so deferred setup can still resume
 
 #### Scenario: Bare env up in a terminal
 

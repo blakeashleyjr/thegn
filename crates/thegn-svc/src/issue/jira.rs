@@ -1,7 +1,8 @@
-//! Jira Cloud/Server REST v3 backend.
+//! Jira Cloud/Server REST backend.
 //!
-//! Auth: `Authorization: Basic base64(email:api_token)`.
-//! All requests target `/rest/api/3/…` endpoints.
+//! Auth: Jira Cloud uses Basic auth; Server/Data Center uses Basic auth or a
+//! Bearer personal access token when the configured email/username is empty.
+//! Jira Cloud uses `/rest/api/3/…`; Server/Data Center can use `/rest/api/2/…`.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,8 @@ pub struct JiraBackend {
     /// Configured instance URL, retained for provider-independent browse links.
     base_url: String,
     project_key: Option<String>,
+    api_version: String,
+    issue_type: String,
 }
 
 impl JiraBackend {
@@ -48,8 +51,32 @@ impl JiraBackend {
         project_key: Option<String>,
         budget: std::sync::Arc<TrackerHttpBudget>,
     ) -> Self {
-        let creds = format!("{email}:{api_token}");
-        let auth = format!("Basic {}", B64.encode(creds.as_bytes()));
+        Self::new_with_options_and_budget(
+            base_url,
+            email,
+            api_token,
+            project_key,
+            "3".into(),
+            "Task".into(),
+            budget,
+        )
+    }
+
+    pub(crate) fn new_with_options_and_budget(
+        base_url: String,
+        email: String,
+        api_token: String,
+        project_key: Option<String>,
+        api_version: String,
+        issue_type: String,
+        budget: std::sync::Arc<TrackerHttpBudget>,
+    ) -> Self {
+        let auth = if api_version == "2" && email.is_empty() {
+            format!("Bearer {api_token}")
+        } else {
+            let creds = format!("{email}:{api_token}");
+            format!("Basic {}", B64.encode(creds.as_bytes()))
+        };
         let (http, http_error) = match TrackerHttpClient::new("jira", &base_url, auth, budget) {
             Ok(http) => (Some(http), None),
             Err(IssueError::Policy(message)) => (None, Some(message)),
@@ -60,7 +87,17 @@ impl JiraBackend {
             http_error,
             base_url,
             project_key,
+            api_version,
+            issue_type,
         }
+    }
+
+    fn api_path(&self, path: &str) -> String {
+        format!(
+            "/rest/api/{}/{}",
+            self.api_version,
+            path.trim_start_matches('/')
+        )
     }
 
     fn http(&self) -> Result<&TrackerHttpClient, IssueError> {
@@ -70,51 +107,42 @@ impl JiraBackend {
     }
 
     async fn get<R: for<'de> Deserialize<'de>>(
+        &self,
         op: &mut TrackerHttpOperation<'_>,
         path: &str,
     ) -> Result<R, IssueError> {
-        op.get(&format!("/rest/api/3/{}", path.trim_start_matches('/')))
-            .await
+        op.get(&self.api_path(path)).await
     }
 
     async fn post<B: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
         op: &mut TrackerHttpOperation<'_>,
         path: &str,
         body: &B,
     ) -> Result<R, IssueError> {
-        op.json(
-            reqwest::Method::POST,
-            &format!("/rest/api/3/{}", path.trim_start_matches('/')),
-            body,
-        )
-        .await
+        op.json(reqwest::Method::POST, &self.api_path(path), body)
+            .await
     }
 
     async fn put<B: Serialize>(
+        &self,
         op: &mut TrackerHttpOperation<'_>,
         path: &str,
         body: &B,
     ) -> Result<(), IssueError> {
-        op.json_empty(
-            reqwest::Method::PUT,
-            &format!("/rest/api/3/{}", path.trim_start_matches('/')),
-            body,
-        )
-        .await
-        .map(|_| ())
+        op.json_empty(reqwest::Method::PUT, &self.api_path(path), body)
+            .await
+            .map(|_| ())
     }
 
     async fn post_empty<B: Serialize>(
+        &self,
         op: &mut TrackerHttpOperation<'_>,
         path: &str,
         body: &B,
     ) -> Result<(), IssueError> {
-        op.json_empty(
-            reqwest::Method::POST,
-            &format!("/rest/api/3/{}", path.trim_start_matches('/')),
-            body,
-        )
-        .await
+        op.json_empty(reqwest::Method::POST, &self.api_path(path), body)
+            .await
     }
 }
 
@@ -127,6 +155,10 @@ struct SearchResult {
     issues: Vec<JiraIssue>,
     #[serde(default)]
     total: Option<usize>,
+    #[serde(default)]
+    next_page_token: Option<String>,
+    #[serde(default)]
+    is_last: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +356,44 @@ fn extract_text(val: &serde_json::Value) -> String {
     match val {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Object(m) => {
+            let node_type = m.get("type").and_then(|t| t.as_str());
+            let attrs = m.get("attrs");
+            match node_type {
+                Some("mention" | "status") => {
+                    if let Some(text) = attrs
+                        .and_then(|attrs| attrs.get("text"))
+                        .and_then(|text| text.as_str())
+                    {
+                        return text.to_string();
+                    }
+                }
+                Some("emoji") => {
+                    if let Some(text) = attrs
+                        .and_then(|attrs| attrs.get("shortName"))
+                        .and_then(|text| text.as_str())
+                    {
+                        return text.to_string();
+                    }
+                }
+                Some("date") => {
+                    if let Some(timestamp) = attrs
+                        .and_then(|attrs| attrs.get("timestamp"))
+                        .and_then(|timestamp| timestamp.as_str())
+                    {
+                        if let Ok(date) = chrono::DateTime::parse_from_rfc3339(timestamp) {
+                            return date.format("%Y-%m-%d").to_string();
+                        }
+                        if let Ok(milliseconds) = timestamp.parse::<i64>()
+                            && let Some(date) =
+                                chrono::DateTime::from_timestamp_millis(milliseconds)
+                        {
+                            return date.format("%Y-%m-%d").to_string();
+                        }
+                        return timestamp.to_string();
+                    }
+                }
+                _ => {}
+            }
             // Atlassian Document Format (ADF) — walk `content` array.
             if let Some(content) = m.get("content").and_then(|c| c.as_array()) {
                 // Inline runs concatenate verbatim; block nodes stay separated.
@@ -469,6 +539,7 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 };
 
 async fn collect_jira_pages(
+    backend: &JiraBackend,
     op: &mut TrackerHttpOperation<'_>,
     base_url: &str,
     jql: &str,
@@ -478,6 +549,7 @@ async fn collect_jira_pages(
     let mut start_at = 0;
     let mut issues = Vec::new();
     let mut total = None;
+    let mut next_page_token: Option<String> = None;
     let mut seen_keys = std::collections::HashSet::new();
     for page in 0..MAX_LIST_PAGES {
         let page_size = if limit == 0 {
@@ -488,11 +560,22 @@ async fn collect_jira_pages(
         if page_size == 0 {
             return Ok(issues);
         }
-        let path = format!(
-            "search?jql={}&fields={JIRA_FIELDS}&startAt={start_at}&maxResults={page_size}",
-            urlencoding_simple(jql)
-        );
-        let result: SearchResult = match JiraBackend::get(op, &path).await {
+        let path = if backend.api_version == "2" {
+            format!(
+                "search?jql={}&fields={JIRA_FIELDS}&startAt={start_at}&maxResults={page_size}",
+                urlencoding_simple(jql)
+            )
+        } else {
+            let token = next_page_token
+                .as_deref()
+                .map(|token| format!("&nextPageToken={}", urlencoding_simple(token)))
+                .unwrap_or_default();
+            format!(
+                "search/jql?jql={}&fields={JIRA_FIELDS}&maxResults={page_size}{token}",
+                urlencoding_simple(jql)
+            )
+        };
+        let result: SearchResult = match backend.get(op, &path).await {
             Ok(result) => result,
             Err(IssueError::Timeout(_)) if !issues.is_empty() => {
                 return Err(IssueError::PartialList {
@@ -511,6 +594,8 @@ async fn collect_jira_pages(
             Err(error) => return Err(error),
         };
         total = result.total.or(total);
+        let is_last = result.is_last.unwrap_or(false);
+        next_page_token = result.next_page_token;
         let received = result.issues.len();
         for issue in result.issues {
             checked_jira_key(&issue.key)?;
@@ -523,16 +608,24 @@ async fn collect_jira_pages(
             return Ok(issues);
         }
         if received == 0 {
-            if total.is_some_and(|total| start_at < total) {
+            if backend.api_version == "2" && total.is_some_and(|total| start_at < total) {
                 return Err(IssueError::PartialList {
                     issues,
                     reason: reasons.empty_before_total,
                 });
             }
-            return Ok(issues);
+            if backend.api_version == "3" && !is_last && next_page_token.is_some() {
+                // A valid continuation token can point past an empty page.
+                // Keep walking; the shared page cap still bounds the scan.
+            } else {
+                return Ok(issues);
+            }
         }
         start_at += received;
-        if total.is_some_and(|total| start_at >= total) {
+        if backend.api_version == "2" && total.is_some_and(|total| start_at >= total) {
+            return Ok(issues);
+        }
+        if backend.api_version == "3" && (is_last || next_page_token.is_none()) {
             return Ok(issues);
         }
         if page + 1 == MAX_LIST_PAGES {
@@ -599,7 +692,15 @@ impl IssueBackend for JiraBackend {
                 format!("{} ORDER BY updated DESC", jql_parts.join(" AND "))
             };
 
-            collect_jira_pages(&mut op, &self.base_url, &jql, filter.limit, &LIST_REASONS).await
+            collect_jira_pages(
+                self,
+                &mut op,
+                &self.base_url,
+                &jql,
+                filter.limit,
+                &LIST_REASONS,
+            )
+            .await
         })
     }
 
@@ -610,11 +711,12 @@ impl IssueBackend for JiraBackend {
             op.prepare().await?;
             let key = id.strip_prefix("jira:").unwrap_or(id);
             checked_jira_key(key)?;
-            let mut ji: JiraIssue = Self::get(
-                &mut op,
-                &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
-            )
-            .await?;
+            let mut ji: JiraIssue = self
+                .get(
+                    &mut op,
+                    &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
+                )
+                .await?;
             let mut comment_section = ji.fields.comment.take().unwrap_or(JiraCommentSection {
                 start_at: 0,
                 max_results: 0,
@@ -633,7 +735,7 @@ impl IssueBackend for JiraBackend {
                         "{}?startAt={start_at}&maxResults=100&orderBy=created",
                         jira_path(key, "/comment")?
                     );
-                    let page_result: JiraCommentSection = Self::get(&mut op, &path).await?;
+                    let page_result: JiraCommentSection = self.get(&mut op, &path).await?;
                     let received = page_result.comments.len();
                     if received == 0 {
                         return Err(IssueError::Parse(
@@ -705,6 +807,7 @@ impl IssueBackend for JiraBackend {
             if let Some(body) = draft.body.as_deref() {
                 ensure_dynamic_input(body)?;
             }
+            ensure_dynamic_input(&self.issue_type)?;
             super::identity::jira_project(project_key).map_err(IssueError::Parse)?;
 
             // No priority leaves the project's scheme default in place: a
@@ -726,8 +829,9 @@ impl IssueBackend for JiraBackend {
             struct CreateFields<'a> {
                 project: ProjectKey<'a>,
                 summary: &'a str,
-                description: Option<Description<'a>>,
-                issuetype: IssueType,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                description: Option<serde_json::Value>,
+                issuetype: IssueType<'a>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 priority: Option<PriorityName>,
             }
@@ -736,27 +840,8 @@ impl IssueBackend for JiraBackend {
                 key: &'a str,
             }
             #[derive(Serialize)]
-            struct Description<'a> {
-                #[serde(rename = "type")]
-                kind: &'static str,
-                version: u8,
-                content: [DescriptionBlock<'a>; 1],
-            }
-            #[derive(Serialize)]
-            struct DescriptionBlock<'a> {
-                #[serde(rename = "type")]
-                kind: &'static str,
-                content: [DescriptionText<'a>; 1],
-            }
-            #[derive(Serialize)]
-            struct DescriptionText<'a> {
-                #[serde(rename = "type")]
-                kind: &'static str,
-                text: &'a str,
-            }
-            #[derive(Serialize)]
-            struct IssueType {
-                name: &'static str,
+            struct IssueType<'a> {
+                name: &'a str,
             }
             #[derive(Serialize)]
             struct PriorityName {
@@ -771,33 +856,39 @@ impl IssueBackend for JiraBackend {
                 fields: CreateFields {
                     project: ProjectKey { key: project_key },
                     summary: &draft.title,
-                    // ADF rejects an empty text node, so an empty body is
-                    // sent as no description at all.
+                    // Empty descriptions are omitted rather than sent as an
+                    // invalid ADF text node or a blank Server/Data Center value.
                     description: draft.body.as_deref().filter(|body| !body.is_empty()).map(
-                        |body| Description {
-                            kind: "doc",
-                            version: 1,
-                            content: [DescriptionBlock {
-                                kind: "paragraph",
-                                content: [DescriptionText {
-                                    kind: "text",
-                                    text: body,
-                                }],
-                            }],
+                        |body| {
+                            if self.api_version == "2" {
+                                serde_json::Value::String(body.to_string())
+                            } else {
+                                serde_json::json!({
+                                    "type": "doc",
+                                    "version": 1,
+                                    "content": [{
+                                        "type": "paragraph",
+                                        "content": [{ "type": "text", "text": body }]
+                                    }]
+                                })
+                            }
                         },
                     ),
-                    issuetype: IssueType { name: "Task" },
+                    issuetype: IssueType {
+                        name: &self.issue_type,
+                    },
                     priority: priority_name.map(|name| PriorityName { name }),
                 },
             };
 
-            let created: CreateResponse = Self::post(&mut op, "issue", &body).await?;
+            let created: CreateResponse = self.post(&mut op, "issue", &body).await?;
             checked_jira_key(&created.key)?;
-            let ji: JiraIssue = Self::get(
-                &mut op,
-                &format!("{}?fields={JIRA_FIELDS}", jira_path(&created.key, "")?),
-            )
-            .await?;
+            let ji: JiraIssue = self
+                .get(
+                    &mut op,
+                    &format!("{}?fields={JIRA_FIELDS}", jira_path(&created.key, "")?),
+                )
+                .await?;
             checked_jira_key(&ji.key)?;
             Ok(jira_issue_to_domain(ji, &self.base_url))
         })
@@ -831,7 +922,7 @@ impl IssueBackend for JiraBackend {
                 struct UpdateFields {
                     summary: String,
                 }
-                Self::put(
+                self.put(
                     &mut op,
                     &jira_path(key, "")?,
                     &UpdateBody {
@@ -852,7 +943,7 @@ impl IssueBackend for JiraBackend {
             if let Some(status) = patch.status {
                 let target_cat = target_status_category(status);
                 let transitions: JiraTransitions =
-                    match Self::get(&mut op, &jira_path(key, "/transitions")?).await {
+                    match self.get(&mut op, &jira_path(key, "/transitions")?).await {
                         Ok(transitions) => transitions,
                         Err(error) if !applied.is_empty() => {
                             return Err(partial_update(&applied, &["status"], &[], error));
@@ -884,16 +975,17 @@ impl IssueBackend for JiraBackend {
                         struct TransitionId {
                             id: String,
                         }
-                        if let Err(error) = Self::post_empty(
-                            &mut op,
-                            &jira_path(key, "/transitions")?,
-                            &TransitionBody {
-                                transition: TransitionId {
-                                    id: trans.id.clone(),
+                        if let Err(error) = self
+                            .post_empty(
+                                &mut op,
+                                &jira_path(key, "/transitions")?,
+                                &TransitionBody {
+                                    transition: TransitionId {
+                                        id: trans.id.clone(),
+                                    },
                                 },
-                            },
-                        )
-                        .await
+                            )
+                            .await
                         {
                             if is_definitive_transition_rejection(&error) {
                                 if !applied.is_empty() {
@@ -921,11 +1013,12 @@ impl IssueBackend for JiraBackend {
                 }
             }
 
-            let ji: JiraIssue = match Self::get(
-                &mut op,
-                &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
-            )
-            .await
+            let ji: JiraIssue = match self
+                .get(
+                    &mut op,
+                    &format!("{}?fields={JIRA_FIELDS}", jira_path(key, "")?),
+                )
+                .await
             {
                 Ok(ji) => ji,
                 Err(error) => {
@@ -1048,7 +1141,7 @@ impl IssueBackend for JiraBackend {
                 "text ~ \"{}\" ORDER BY updated DESC",
                 escape_jql_str(query_str)
             );
-            collect_jira_pages(&mut op, &self.base_url, &jql, limit, &SEARCH_REASONS).await
+            collect_jira_pages(self, &mut op, &self.base_url, &jql, limit, &SEARCH_REASONS).await
         })
     }
 }
@@ -1073,11 +1166,22 @@ fn status_category_jql(statuses: &[IssueStatus]) -> String {
 }
 
 /// Escape a user string for embedding inside a JQL double-quoted literal.
-/// JQL escapes with a backslash; a raw `"` or trailing `\` would otherwise
-/// terminate/break the literal, and newlines are illegal inside one.
+/// Escape Lucene query syntax first, then quote the result for JQL. JQL
+/// backslashes must be doubled so Jira passes the Lucene escape through once.
 fn escape_jql_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut lucene = String::with_capacity(s.len());
     for c in s.chars() {
+        match c {
+            '\\' | '+' | '-' | '&' | '|' | '!' | '(' | ')' | '{' | '}' | '[' | ']' | '^' | '~'
+            | '*' | '?' | ':' => {
+                lucene.push('\\');
+                lucene.push(c);
+            }
+            _ => lucene.push(c),
+        }
+    }
+    let mut out = String::with_capacity(lucene.len());
+    for c in lucene.chars() {
         match c {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
@@ -1239,6 +1343,35 @@ mod tests {
     }
 
     #[test]
+    fn extract_text_renders_adf_mention_emoji_date_and_status_attributes() {
+        let doc = json!({
+            "type": "doc",
+            "content": [{ "type": "paragraph", "content": [
+                { "type": "text", "text": "ping " },
+                { "type": "mention", "attrs": { "text": "@Dana" } },
+                { "type": "text", "text": " " },
+                { "type": "emoji", "attrs": { "shortName": ":thumbsup:" } },
+                { "type": "text", "text": " " },
+                { "type": "date", "attrs": { "timestamp": "2026-12-16T00:00:00.000Z" } },
+                { "type": "text", "text": " " },
+                { "type": "status", "attrs": { "text": "In Review" } }
+            ]}]
+        });
+
+        assert_eq!(
+            extract_text(&doc),
+            "ping @Dana :thumbsup: 2026-12-16 In Review"
+        );
+        assert_eq!(
+            extract_text(&json!({
+                "type": "date",
+                "attrs": { "timestamp": "1700000000000" }
+            })),
+            "2023-11-14"
+        );
+    }
+
+    #[test]
     fn issue_to_domain_maps_all_fields_and_derives_browse_url() {
         let ji: JiraIssue = serde_json::from_value(json!({
             "id": "10001",
@@ -1321,9 +1454,22 @@ mod tests {
     #[test]
     fn escape_jql_str_neutralizes_quote_backslash_newline() {
         assert_eq!(escape_jql_str(r#"say "hi""#), r#"say \"hi\""#);
-        assert_eq!(escape_jql_str(r"trailing\"), r"trailing\\");
+        assert_eq!(escape_jql_str(r"trailing\"), r"trailing\\\\");
         assert_eq!(escape_jql_str("line1\nline2\rx"), "line1\\nline2\\rx");
         assert_eq!(escape_jql_str("plain"), "plain");
+        assert_eq!(escape_jql_str(r"foo\("), format!("foo{}(", "\\".repeat(6)));
+    }
+
+    #[test]
+    fn escape_jql_str_escapes_every_lucene_reserved_character() {
+        for character in [
+            '+', '-', '&', '|', '!', '(', ')', '{', '}', '[', ']', '^', '~', '*', '?', ':',
+        ] {
+            assert_eq!(
+                escape_jql_str(&character.to_string()),
+                format!("\\\\{character}")
+            );
+        }
     }
 
     #[test]
@@ -1412,6 +1558,7 @@ mod tests {
     struct RecordedRequest {
         call: String,
         body: serde_json::Value,
+        authorization: String,
     }
 
     type RecordedCalls = Arc<std::sync::Mutex<Vec<RecordedRequest>>>;
@@ -1431,6 +1578,12 @@ mod tests {
                 let route_calls = Arc::clone(&route_calls);
                 async move {
                     let route = format!("{} {}", request.method(), request.uri().path());
+                    let authorization = request
+                        .headers()
+                        .get(reqwest::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
                     let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
                         .await
                         .unwrap();
@@ -1438,7 +1591,11 @@ mod tests {
                     let call = {
                         let mut calls = route_calls.lock().unwrap();
                         let call = calls.len();
-                        calls.push(RecordedRequest { call: route, body });
+                        calls.push(RecordedRequest {
+                            call: route,
+                            body,
+                            authorization,
+                        });
                         call
                     };
                     let fixture = route_responses.get(call).cloned().unwrap_or_else(|| {
@@ -1500,6 +1657,7 @@ mod tests {
     async fn run_list(
         filter: IssueFilter,
         responses: Vec<FixtureResponse>,
+        api_version: &str,
         budget: Arc<TrackerHttpBudget>,
     ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
         use std::sync::Mutex;
@@ -1534,11 +1692,13 @@ mod tests {
             }));
             axum::serve(listener, app).await.unwrap();
         });
-        let backend = JiraBackend::new_with_budget(
+        let backend = JiraBackend::new_with_options_and_budget(
             format!("http://{address}"),
             "user@example.test".into(),
             "jira-secret".into(),
             None,
+            api_version.into(),
+            "Task".into(),
             budget,
         );
         let result = backend.list_issues(&filter).await;
@@ -1552,6 +1712,7 @@ mod tests {
         query: &str,
         limit: usize,
         responses: Vec<FixtureResponse>,
+        api_version: &str,
         budget: Arc<TrackerHttpBudget>,
     ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
         use std::sync::Mutex;
@@ -1586,11 +1747,13 @@ mod tests {
             }));
             axum::serve(listener, app).await.unwrap();
         });
-        let backend = JiraBackend::new_with_budget(
+        let backend = JiraBackend::new_with_options_and_budget(
             format!("http://{address}"),
             "user@example.test".into(),
             "jira-secret".into(),
             None,
+            api_version.into(),
+            "Task".into(),
             budget,
         );
         let result = backend.search(query, limit).await;
@@ -1840,6 +2003,7 @@ mod tests {
                 jira_search_page(0, 150, 100),
                 jira_search_page(100, 150, 50),
             ],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1850,11 +2014,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cloud_search_uses_jql_endpoint_and_next_page_token_without_total() {
+        let cloud_page = |key: &str, next_page_token: Option<&str>, is_last: bool| {
+            let mut page = json!({
+                "issues": [{
+                    "id": key,
+                    "key": key,
+                    "self": "https://jira.example/rest/api/3/issue/1",
+                    "fields": { "summary": key }
+                }],
+                "isLast": is_last
+            });
+            if let Some(token) = next_page_token {
+                page["nextPageToken"] = json!(token);
+            }
+            FixtureResponse::new(StatusCode::OK, page.to_string())
+        };
+        let (result, requests) = run_search(
+            "needle",
+            0,
+            vec![
+                cloud_page("PROJ-1", Some("page two"), false),
+                cloud_page("PROJ-2", None, true),
+            ],
+            "3",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+
+        let issues = result.unwrap();
+        assert_eq!(
+            issues
+                .iter()
+                .map(|issue| issue.number.as_str())
+                .collect::<Vec<_>>(),
+            ["PROJ-1", "PROJ-2"]
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0].starts_with("/rest/api/3/search/jql?"),
+            "{}",
+            requests[0]
+        );
+        assert!(
+            requests[1].contains("nextPageToken=page+two"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_search_follows_token_after_empty_nonterminal_page() {
+        let empty_page = FixtureResponse::new(
+            StatusCode::OK,
+            json!({
+                "issues": [],
+                "nextPageToken": "after-empty",
+                "isLast": false
+            })
+            .to_string(),
+        );
+        let populated_page = FixtureResponse::new(
+            StatusCode::OK,
+            json!({
+                "issues": [{
+                    "id": "1",
+                    "key": "PROJ-1",
+                    "self": "https://jira.example/rest/api/3/issue/1",
+                    "fields": { "summary": "Issue" }
+                }],
+                "isLast": true
+            })
+            .to_string(),
+        );
+        let (result, requests) = run_search(
+            "needle",
+            0,
+            vec![empty_page, populated_page],
+            "3",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+
+        assert_eq!(
+            result
+                .unwrap()
+                .iter()
+                .map(|issue| issue.number.as_str())
+                .collect::<Vec<_>>(),
+            ["PROJ-1"]
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("nextPageToken=after-empty"),
+            "{}",
+            requests[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_search_page_cap_keeps_collected_rows_as_partial() {
+        let responses = (0..MAX_LIST_PAGES)
+            .map(|page| {
+                FixtureResponse::new(
+                    StatusCode::OK,
+                    json!({
+                        "issues": [{
+                            "id": page.to_string(),
+                            "key": format!("PROJ-{}", page + 1),
+                            "self": "https://jira.example/rest/api/3/issue/1",
+                            "fields": { "summary": "Issue" }
+                        }],
+                        "nextPageToken": format!("page-{}", page + 1),
+                        "isLast": false
+                    })
+                    .to_string(),
+                )
+            })
+            .collect();
+        let (result, requests) = run_search(
+            "needle",
+            0,
+            responses,
+            "3",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(issues.len(), MAX_LIST_PAGES);
+                assert_eq!(reason, "Jira search page cap reached");
+            }
+            other => panic!("expected capped partial search, got {other:?}"),
+        }
+        assert_eq!(requests.len(), MAX_LIST_PAGES);
+    }
+
+    #[tokio::test]
     async fn search_dedupes_a_key_repeated_on_a_later_page() {
         let (result, requests) = run_search(
             "needle",
             0,
             vec![jira_search_page(0, 4, 2), jira_search_page(1, 4, 2)],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1873,6 +2176,7 @@ mod tests {
             "needle",
             3,
             vec![jira_search_page(0, 10, 2), jira_search_page(1, 10, 2)],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1892,6 +2196,7 @@ mod tests {
             "needle",
             0,
             vec![jira_search_page(0, 0, 0)],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1907,6 +2212,7 @@ mod tests {
             "needle",
             1,
             vec![jira_search_page(0, 2, 2)],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1923,6 +2229,7 @@ mod tests {
             (0..MAX_LIST_PAGES)
                 .map(|page| jira_search_page(page * 100, usize::MAX, 100))
                 .collect(),
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1941,12 +2248,46 @@ mod tests {
         let (result, requests) = run_list(
             IssueFilter::default(),
             vec![jira_search_page(0, 0, 0)],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
         assert!(result.unwrap().is_empty());
         assert_eq!(requests.len(), 1);
         assert!(requests[0].contains("maxResults=100"), "{}", requests[0]);
+    }
+
+    #[tokio::test]
+    async fn cloud_listing_uses_search_jql_without_total() {
+        let response = FixtureResponse::new(
+            StatusCode::OK,
+            json!({
+                "issues": [{
+                    "id": "1",
+                    "key": "PROJ-1",
+                    "self": "https://jira.example/rest/api/3/issue/1",
+                    "fields": { "summary": "Issue" }
+                }],
+                "isLast": true
+            })
+            .to_string(),
+        );
+        let (result, requests) = run_list(
+            IssueFilter::default(),
+            vec![response],
+            "3",
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].starts_with("/rest/api/3/search/jql?"),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[0].contains("startAt="), "{}", requests[0]);
     }
 
     #[tokio::test]
@@ -1960,6 +2301,7 @@ mod tests {
                 jira_search_page(0, 150, 100),
                 jira_search_page(100, 150, 50),
             ],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -1976,6 +2318,7 @@ mod tests {
             (0..MAX_LIST_PAGES)
                 .map(|page| jira_search_page(page * 100, usize::MAX, 100))
                 .collect(),
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -2002,6 +2345,7 @@ mod tests {
                 jira_search_page(100, 900, 50),
                 jira_search_page(150, 900, 100),
             ],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -2023,6 +2367,7 @@ mod tests {
                 jira_search_page(100, 120, 100),
                 jira_search_page(200, 120, 100),
             ],
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -2037,6 +2382,7 @@ mod tests {
             (0..MAX_LIST_PAGES)
                 .map(|page| jira_search_page(page * 100, (page + 2) * 100, 100))
                 .collect(),
+            "2",
             Arc::new(TrackerHttpBudget::with_permits(1)),
         )
         .await;
@@ -2057,6 +2403,7 @@ mod tests {
         let (result, requests) = run_list(
             IssueFilter::default(),
             vec![jira_search_page(0, 250, 100)],
+            "2",
             budget,
         )
         .await;
@@ -2080,6 +2427,7 @@ mod tests {
         let (result, requests) = run_list(
             IssueFilter::default(),
             vec![first_page, second_page],
+            "2",
             budget,
         )
         .await;
@@ -2223,18 +2571,22 @@ mod tests {
                 RecordedRequest {
                     call: "PUT /rest/api/3/issue/PROJ-1".into(),
                     body: json!({"fields": {"summary": "new title"}}),
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1/transitions".into(),
                     body: serde_json::Value::Null,
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "POST /rest/api/3/issue/PROJ-1/transitions".into(),
                     body: json!({"transition": {"id": "31"}}),
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1".into(),
                     body: serde_json::Value::Null,
+                    authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
             ]
         );
@@ -2658,6 +3010,29 @@ mod tests {
         (result, calls)
     }
 
+    async fn run_create_with_settings(
+        draft: IssueDraft,
+        responses: Vec<FixtureResponse>,
+        api_version: &str,
+        issue_type: &str,
+    ) -> (Result<Issue, IssueError>, Vec<RecordedRequest>) {
+        let (base_url, calls, server) = spawn_recording_server(responses).await;
+        let backend = JiraBackend::new_with_options_and_budget(
+            base_url,
+            "user@example.test".into(),
+            "jira-secret".into(),
+            None,
+            api_version.into(),
+            issue_type.into(),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        );
+        let result = backend.create_issue(&draft).await;
+        server.abort();
+        let _ = server.await;
+        let calls = calls.lock().unwrap().clone();
+        (result, calls)
+    }
+
     fn created_fixture() -> Vec<FixtureResponse> {
         vec![
             FixtureResponse::new(StatusCode::CREATED, json!({"key": "PROJ-1"}).to_string()),
@@ -2711,10 +3086,63 @@ mod tests {
         .await;
         result.expect("create succeeds");
         assert!(
-            calls[0].body["fields"]["description"].is_null(),
+            calls[0].body["fields"].get("description").is_none(),
             "{}",
             calls[0].body
         );
+    }
+
+    #[tokio::test]
+    async fn server_create_uses_configured_issue_type_and_plain_description() {
+        let (result, calls) = run_create_with_settings(
+            IssueDraft {
+                title: "created".into(),
+                body: Some("plain description".into()),
+                project_id: Some("PROJ".into()),
+                ..Default::default()
+            },
+            created_fixture(),
+            "2",
+            "Story",
+        )
+        .await;
+
+        result.expect("create succeeds");
+        assert_eq!(calls[0].call, "POST /rest/api/2/issue");
+        assert_eq!(calls[0].body["fields"]["issuetype"]["name"], "Story");
+        assert_eq!(calls[0].body["fields"]["description"], "plain description");
+        assert_eq!(calls[1].call, "GET /rest/api/2/issue/PROJ-1");
+    }
+
+    #[tokio::test]
+    async fn server_create_uses_bearer_pat_under_configured_base_path() {
+        let (base_url, calls, server) = spawn_recording_server(created_fixture()).await;
+        let account = thegn_core::config::IssueAccount {
+            provider: thegn_core::config::IssueProviderKind::Jira,
+            base_url: format!("{base_url}/company/jira"),
+            token: "jira-pat".into(),
+            api_version: thegn_core::config::JiraApiVersion::V2,
+            ..Default::default()
+        };
+        let backend = super::super::backend_from_account(
+            &account,
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .expect("configured Jira account builds a backend");
+        let result = backend
+            .create_issue(&IssueDraft {
+                title: "created".into(),
+                project_id: Some("PROJ".into()),
+                ..Default::default()
+            })
+            .await;
+        server.abort();
+        let _ = server.await;
+        result.expect("create succeeds");
+        let calls = calls.lock().unwrap().clone();
+        assert_eq!(calls[0].call, "POST /company/jira/rest/api/2/issue");
+        assert_eq!(calls[0].authorization, "Bearer jira-pat");
     }
 
     #[tokio::test]

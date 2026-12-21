@@ -322,6 +322,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -392,6 +393,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 50,
@@ -417,6 +419,7 @@ mod tests {
             ..Default::default()
         };
         let normal_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &normal,
             cols: 50,
@@ -441,6 +444,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -473,6 +477,7 @@ mod tests {
             ..Default::default()
         };
         let full_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &full_ui,
             cols: 120,
@@ -495,6 +500,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 120,
@@ -537,6 +543,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 80,
@@ -574,6 +581,7 @@ mod tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 100,

@@ -9,11 +9,13 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use sha2::{Digest as Sha2Digest, Sha256};
 
 const CLI_NAME: &str = "devcontainer";
+const SUPPORTED_CLI_VERSION: &str = "0.70.0";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const START_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_DEVCONTAINER_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -775,6 +777,9 @@ impl DevcontainerProvider for CliProvider {
             );
         }
         let executable = self.executable()?.to_path_buf();
+        // Local config checks first, so a stale or swapped config is named as
+        // such whatever CLI is installed; the CLI pin still precedes every
+        // provider command (preflight and `up`).
         ensure_config_identity(workspace_folder, config_path, config_identity)?;
         let snapshot = snapshot_config(config_path, config_digest, config_content)?;
         let provider_config_path = snapshot.path().to_path_buf();
@@ -783,6 +788,22 @@ impl DevcontainerProvider for CliProvider {
         cli_path_string(&executable)?;
         cli_path_string(workspace_folder)?;
         cli_path_string(&provider_config_path)?;
+        let mut version_command = Command::new(&executable);
+        version_command.arg("--version");
+        let version = probe_command(&executable, version_command, PROBE_TIMEOUT);
+        anyhow::ensure!(
+            version.ready() && version.version.as_deref() == Some(SUPPORTED_CLI_VERSION),
+            "unsupported `{CLI_NAME}` version; expected {SUPPORTED_CLI_VERSION}"
+        );
+        let allowlisted_env = env.to_vec();
+        let provider_env = provider_env(env);
+        preflight_merged_configuration(
+            &executable,
+            endpoint,
+            workspace_folder,
+            &provider_config_path,
+            &provider_env,
+        )?;
         let mut command = Command::new(&executable);
         command
             .args(["up", "--docker-path"])
@@ -799,8 +820,6 @@ impl DevcontainerProvider for CliProvider {
         // before restoring only safe runtime plumbing and the effective
         // sandbox allowlist, so vendor parsing cannot read an arbitrary host
         // secret.
-        let allowlisted_env = env.to_vec();
-        let provider_env = provider_env(env);
         command.env_clear();
         for (key, value) in &provider_env {
             command.env(key, value);
@@ -1167,12 +1186,20 @@ fn verify_config_digest(path: &Path, expected: &[u8; 32]) -> anyhow::Result<()> 
 /// The capture layer returns the actual exit status and both bounded streams.
 fn probe_command(executable: &Path, command: Command, timeout: Duration) -> ProbeReport {
     match crate::bounded_git_probe::capture_capability(command, timeout, 16 * 1024) {
-        Ok(output) if output.status.success() => ProbeReport {
-            state: ProbeState::Ready,
-            executable: Some(executable.display().to_string()),
-            version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
-            reason: None,
-        },
+        Ok(output)
+            if output.status.success()
+                && first_line(&output.stdout)
+                    .or_else(|| first_line(&output.stderr))
+                    .as_deref()
+                    == Some(SUPPORTED_CLI_VERSION) =>
+        {
+            ProbeReport {
+                state: ProbeState::Ready,
+                executable: Some(executable.display().to_string()),
+                version: first_line(&output.stdout).or_else(|| first_line(&output.stderr)),
+                reason: None,
+            }
+        }
         Ok(output) => ProbeReport {
             state: ProbeState::Degraded,
             executable: Some(executable.display().to_string()),
@@ -1189,6 +1216,74 @@ fn probe_command(executable: &Path, command: Command, timeout: Duration) -> Prob
             reason: Some(format!("bounded version probe failed: {error}")),
         },
     }
+}
+
+fn preflight_merged_configuration(
+    executable: &Path,
+    endpoint: &OciEndpoint,
+    workspace_folder: &Path,
+    config_path: &Path,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> anyhow::Result<()> {
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "read-configuration",
+            "--include-merged-configuration",
+            "--docker-path",
+        ])
+        .arg(&endpoint.executable)
+        .args(["--workspace-folder"])
+        .arg(workspace_folder)
+        .args(["--config"])
+        .arg(config_path)
+        .stdin(Stdio::null());
+    command.env_clear();
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    endpoint.context.apply_to_command(&mut command, endpoint);
+    let limits = thegn_proc::Limits {
+        stdout: thegn_proc::Stream::HeadOrFail { cap: 1024 * 1024 },
+        stderr: thegn_proc::Stream::Head { cap: 16 * 1024 },
+        ..thegn_proc::Limits::silent(START_TIMEOUT)
+    };
+    let output = thegn_proc::run(&mut command, &limits, &AtomicBool::new(false));
+    anyhow::ensure!(
+        output.success(),
+        "devcontainer merged-configuration preflight failed"
+    );
+    anyhow::ensure!(
+        !output.stdout.truncated,
+        "devcontainer merged-configuration output exceeded 1 MiB"
+    );
+    let merged: serde_json::Value = serde_json::from_slice(&output.stdout.bytes).map_err(|_| {
+        anyhow::anyhow!("devcontainer merged-configuration output was invalid JSON")
+    })?;
+    let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let mut sockets = thegn_core::sandbox_runtime_escape::engine_socket_paths(
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        runtime_dir.as_deref(),
+    );
+    let state_dir = thegn_core::util::xdg_state_home().join("thegn");
+    sockets.push(state_dir);
+    if let Some(runtime_dir) = runtime_dir {
+        sockets.push(runtime_dir.join("thegn"));
+    }
+    let requests = thegn_core::devcontainer_privilege::requests_from_merged(&merged, &sockets)
+        .map_err(|_| {
+            anyhow::anyhow!("devcontainer merged configuration was incomplete or invalid")
+        })?;
+    let requests: Vec<_> = requests
+        .into_iter()
+        .map(|(request, _origin)| request)
+        .collect();
+    anyhow::ensure!(
+        thegn_core::devcontainer_privilege::compare(&requests, &[])
+            == thegn_core::devcontainer_privilege::PrivilegeVerdict::Allowed,
+        "devcontainer merged configuration requested disallowed privileges"
+    );
+    Ok(())
 }
 
 fn first_line(bytes: &[u8]) -> Option<String> {
@@ -1249,6 +1344,22 @@ mod tests {
         .expect("one available supported engine is unambiguous");
         assert_eq!(endpoint.executable, PathBuf::from("/fixtures/podman"));
         assert_eq!(endpoint.context, OciEndpointContext::Local);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_probe_requires_the_pinned_version() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("devcontainer");
+        std::fs::write(&script, "#!/bin/sh\nprintf '0.71.0\\n'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(&script);
+        command.arg("--version");
+        let report = probe_command(&script, command, PROBE_TIMEOUT);
+        assert_eq!(report.state, ProbeState::Degraded);
+        assert_eq!(report.version.as_deref(), Some("0.71.0"));
     }
 
     #[test]
@@ -1532,17 +1643,26 @@ mod tests {
         std::fs::write(&config_path, content).unwrap();
         let digest = config_digest(&config_path).unwrap();
         let config_identity = identity(&ws, &config_path);
+        // A pinned fake CLI: preparation probes `--version` and runs the
+        // merged-configuration preflight before building the `up` command.
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("devcontainer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"approved\"},\"mergedConfiguration\":{\"image\":\"approved\"}}'; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let prepared =
-            CliProvider::with_executable("/bin/devcontainer").prepare_start(ProviderStartInput {
-                endpoint: &endpoint(),
-                workspace_folder: &ws,
-                config_path: &config_path,
-                config_identity: &config_identity,
-                config_digest: &digest,
-                config_content: content,
-                env: &[],
-            });
+        let prepared = CliProvider::with_executable(&script).prepare_start(ProviderStartInput {
+            endpoint: &endpoint(),
+            workspace_folder: &ws,
+            config_path: &config_path,
+            config_identity: &config_identity,
+            config_digest: &digest,
+            config_content: content,
+            env: &[],
+        });
         let prepared = prepared.expect("an unchanged in-workspace config prepares");
         let args: Vec<String> = prepared
             .command
@@ -1685,7 +1805,7 @@ mod tests {
         std::fs::write(
             &script,
             format!(
-                "#!/bin/sh\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\nprintf '{{\"image\":\"changed\"}}' > '{}'\n\
                  while [ $# -gt 1 ]; do [ \"$1\" = --config ] && cat \"$2\" > '{}'; shift; done\n",
                 config_path.display(),
                 report.display()
@@ -1791,7 +1911,10 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\n/usr/bin/env > '{}'\n", report.display()),
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{{\"configuration\":{{\"image\":\"repo\"}},\"mergedConfiguration\":{{\"image\":\"repo\"}}}}'; exit 0; fi\n/usr/bin/env > '{}'\n",
+                report.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1844,7 +1967,7 @@ mod tests {
         let script = dir.path().join("devcontainer");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'provider broke\\n' >&2\nexit 23\n",
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '0.70.0\\n'; exit 0; fi\nif [ \"$1\" = read-configuration ]; then printf '{\"configuration\":{\"image\":\"repo\"},\"mergedConfiguration\":{\"image\":\"repo\"}}'; exit 0; fi\nprintf 'provider broke\\n' >&2\nexit 23\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();

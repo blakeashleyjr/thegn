@@ -85,8 +85,30 @@ fn strip_git_scrub_prefix(argv: &[String]) -> Option<&[String]> {
     (!tail.is_empty()).then_some(tail)
 }
 
-fn spawn_failure_line(err: &anyhow::Error) -> String {
-    thegn_core::log_redact::redact_text_line(&format!("{err:#}"))
+pub(crate) fn spawn_failure_line(err: &anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    // portable-pty 0.9 includes the complete CreateProcessW command line in
+    // its error string. Pattern redaction cannot catch positional secrets, so
+    // remove the embedded command and cwd while retaining the OS failure cause.
+    let message = if let Some(start) = message.find("CreateProcessW `") {
+        let error_start = start + "CreateProcessW ".len();
+        if let Some(relative_cause) = message[error_start..].rfind(" failed: ") {
+            let cause_start = error_start + relative_cause + " failed: ".len();
+            format!(
+                "{}CreateProcessW [command line redacted] failed: {}",
+                &message[..start],
+                &message[cause_start..]
+            )
+        } else {
+            format!(
+                "{}CreateProcessW [command line redacted]",
+                &message[..start]
+            )
+        }
+    } else {
+        message
+    };
+    thegn_core::log_redact::redact_text_line(&message)
 }
 
 /// Which pane-daemon fallback a notice describes.
@@ -612,7 +634,7 @@ pub(crate) fn terminal_launch_spec_for_group(
             Ok(None) => {
                 let mut warnings = Vec::new();
                 let admission = match admit_terminal(
-                    &cfg.sandbox,
+                    &terminal_sandbox_config(&cfg.sandbox, backend),
                     backend,
                     TerminalOutcome::HostFallback,
                     &mut warnings,
@@ -645,6 +667,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                     "host".to_string(),
                     warnings,
                     true,
+                    None,
                 ));
             }
         };
@@ -657,7 +680,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         if !truth.degraded {
             let mut warnings = Vec::new();
             let admission = admit_terminal(
-                &cfg.sandbox,
+                &terminal_sandbox_config(&cfg.sandbox, backend),
                 backend,
                 TerminalOutcome::Wrapped(wrapped.isolation),
                 &mut warnings,
@@ -673,6 +696,7 @@ pub(crate) fn terminal_launch_spec_for_group(
                 truth.label,
                 warnings,
                 degraded,
+                wrapped.secret_env_file,
             ));
         }
         // THE-215: a sealed terminal that came back uncontained is refused, not
@@ -690,7 +714,7 @@ pub(crate) fn terminal_launch_spec_for_group(
         }
         let mut warnings = truth.warning.into_iter().collect::<Vec<_>>();
         let admission = admit_terminal(
-            &cfg.sandbox,
+            &terminal_sandbox_config(&cfg.sandbox, backend),
             backend,
             TerminalOutcome::DegradedToHost,
             &mut warnings,
@@ -705,12 +729,14 @@ pub(crate) fn terminal_launch_spec_for_group(
             "host".to_string(),
             warnings,
             true,
+            None,
         ));
     }
     Ok(crate::agent::LaunchSpec {
         argv: cap_local_shell(connection, argv),
         cwd: None,
         env: vec![],
+        secret_env_file: None,
         backend: "host".to_string(),
         warnings: vec![],
         degraded: false,
@@ -734,6 +760,7 @@ fn admitted_terminal_spec(
     backend: String,
     warnings: Vec<String>,
     degraded: bool,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
 ) -> crate::agent::LaunchSpec {
     tracing::debug!(
         target: "thegn::sandbox",
@@ -745,6 +772,7 @@ fn admitted_terminal_spec(
         argv,
         cwd: None,
         env: vec![],
+        secret_env_file,
         backend,
         warnings,
         degraded,
@@ -776,6 +804,17 @@ fn admit_terminal(
         .map_err(|error| error.context(format!("requested terminal sandbox `{requested}`")))
 }
 
+fn terminal_sandbox_config(
+    sandbox: &thegn_core::config::SandboxConfig,
+    backend: &str,
+) -> thegn_core::config::SandboxConfig {
+    let mut effective = sandbox.clone();
+    effective.enabled = true;
+    effective.backend = thegn_core::config::SandboxBackend::from_str_validated(backend)
+        .unwrap_or(thegn_core::config::SandboxBackend::Auto);
+    effective
+}
+
 /// Apply the resource ceiling to a terminal pane that is running **uncontained**
 /// on the host — either because no runtime was asked for (`host`/`none`) or
 /// because the one that was asked for could not be delivered.
@@ -798,6 +837,7 @@ fn cap_local_shell(connection: &str, argv: Vec<String>) -> Vec<String> {
 #[derive(Debug)]
 struct WrappedShell {
     argv: Vec<String>,
+    secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     isolation: thegn_core::capabilities::IsolationClass,
     network_note: Option<String>,
 }
@@ -1008,11 +1048,15 @@ fn wrap_prepared_shell(
     // `enter_argv` execs `inner` as the pane's foreground program; the shell
     // argv (path + login flags) is the interactive shell that owns the pane.
     let inner = shell_words_join(shell_argv);
-    Ok(WrappedShell {
-        argv: thegn_core::sandbox::enter_argv(&prepared.spec, &inner).map_err(|error| {
+    let entered =
+        thegn_core::sandbox::enter_argv_guarded(&prepared.spec, &inner).map_err(|error| {
             let hint = error.remediation_hint();
             anyhow::Error::new(error).context(hint)
-        })?,
+        })?;
+    let (argv, secret_env_file) = entered.into_parts();
+    Ok(WrappedShell {
+        argv,
+        secret_env_file,
         isolation: prepared.isolation,
         network_note: prepared.network_note,
     })
@@ -1439,6 +1483,18 @@ impl Panes {
         env: &[(String, String)],
         center: Rect,
     ) -> Result<u32> {
+        self.spawn_argv_env_in_with_secret(argv, cwd, root, env, None, center)
+    }
+
+    pub(crate) fn spawn_argv_env_in_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        root: Option<&std::path::Path>,
+        env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
+        center: Rect,
+    ) -> Result<u32> {
         let _phase = self.active_request_id.map_or_else(
             || crate::perf_timing::LaunchPhase::start("pane.host_spawn_and_session_schedule"),
             |request_id| {
@@ -1460,7 +1516,16 @@ impl Panes {
             if let Some(request_id) = self.active_request_id {
                 crate::perf_timing::pane_request_phase(request_id, "pane_spawn_transport", None);
             }
-            match self.spawn_daemon_backed(argv, cwd, root, &env, center, None, None) {
+            match self.spawn_daemon_backed_with_secret(
+                argv,
+                cwd,
+                root,
+                &env,
+                center,
+                None,
+                None,
+                secret_env_file.clone(),
+            ) {
                 Ok(id) => return Ok(id),
                 Err(e) => {
                     let line = spawn_failure_line(&e);
@@ -1477,7 +1542,7 @@ impl Panes {
                 }
             }
         }
-        self.spawn_in_process(argv, cwd, &env, center)
+        self.spawn_in_process(argv, cwd, &env, secret_env_file, center)
     }
 
     /// As [`Panes::spawn_argv_env`], but ALWAYS in-process — never
@@ -1493,7 +1558,7 @@ impl Panes {
         center: Rect,
     ) -> Result<u32> {
         let (argv, env, _admission) = admit_scrubbed_open(argv, env, cwd)?;
-        self.spawn_in_process(argv, cwd, &env, center)
+        self.spawn_in_process(argv, cwd, &env, None, center)
     }
 
     /// The in-process PTY spawn shared by the chokepoint's fallback and the
@@ -1503,11 +1568,12 @@ impl Panes {
         argv: &[String],
         cwd: Option<&std::path::Path>,
         env: &[(String, String)],
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
         center: Rect,
     ) -> Result<u32> {
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_with_env(
+        let pane = PtyPane::spawn_with_env_and_secret(
             id,
             argv,
             cwd,
@@ -1516,6 +1582,7 @@ impl Panes {
             center.cols.max(1) as u16,
             self.tx.clone(),
             self.waker.clone(),
+            secret_env_file,
         )?;
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1542,6 +1609,30 @@ impl Panes {
         center: Rect,
         attach: Option<String>,
         label: Option<&str>,
+    ) -> Result<u32> {
+        self.spawn_daemon_backed_with_secret(
+            argv,
+            cwd,
+            admission_root,
+            env,
+            center,
+            attach,
+            label,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_daemon_backed_with_secret(
+        &mut self,
+        argv: &[String],
+        cwd: Option<&std::path::Path>,
+        admission_root: Option<&std::path::Path>,
+        env: &[(String, String)],
+        center: Rect,
+        attach: Option<String>,
+        label: Option<&str>,
+        secret_env_file: Option<thegn_core::sandbox::SecretEnvFile>,
     ) -> Result<u32> {
         #[cfg(test)]
         if self.test_daemon_spawn.is_some() {
@@ -1610,6 +1701,10 @@ impl Panes {
                 .active_request_id
                 .map(crate::perf_timing::PaneRequestId::value),
             admission_root: admission_root.map(std::path::Path::to_path_buf),
+            secret_env_file_path: secret_env_file
+                .as_ref()
+                .map(|owner| owner.path().to_string_lossy().into_owned()),
+            secret_env_file: secret_env_file.clone(),
             // Fresh cell per pane: this pane's emulator is empty, so its first
             // attach takes the scrollback tail even if another pane in this
             // process already attached the same session.
@@ -1622,7 +1717,7 @@ impl Panes {
         });
         let id = self.next_id;
         self.next_id += 1;
-        let pane = PtyPane::spawn_stream(
+        let pane = PtyPane::spawn_stream_with_secret(
             id,
             source,
             "daemon".to_string(),
@@ -1638,6 +1733,7 @@ impl Panes {
             self.waker.clone(),
             &rt,
             self.active_request_id,
+            secret_env_file,
         );
         self.table.insert(id, pane);
         self.spawn_times.insert(id, std::time::Instant::now());
@@ -1736,6 +1832,11 @@ impl Panes {
     /// Used by the crash debounce: exits within 5s of spawn are fast-crashes.
     pub(crate) fn pane_age(&self, id: u32) -> Option<std::time::Duration> {
         self.spawn_times.get(&id).map(|t| t.elapsed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_spawn_time_for_test(&mut self, id: u32, at: std::time::Instant) {
+        self.spawn_times.insert(id, at);
     }
 
     /// Remove the spawn-time entry for a pane that has exited.
@@ -2016,7 +2117,7 @@ impl Panes {
                             }
                         };
                     match self.spawn_for_leaf(*old, |panes| {
-                        panes.spawn_daemon_backed(
+                        panes.spawn_daemon_backed_with_secret(
                             argv,
                             attach_cwd,
                             admission_root,
@@ -2024,6 +2125,7 @@ impl Panes {
                             center,
                             Some(session),
                             label,
+                            spec.secret_env_file.clone(),
                         )
                     }) {
                         Ok(fresh) => {
@@ -2219,7 +2321,14 @@ impl Panes {
                 .or(spec.cwd.as_deref())
                 .or(cwd.as_deref());
             match self.spawn_for_leaf(*old, |panes| {
-                panes.spawn_argv_env(&spec.argv, spawn_cwd, &spec.env, center)
+                panes.spawn_argv_env_in_with_secret(
+                    &spec.argv,
+                    spawn_cwd,
+                    spawn_cwd,
+                    &spec.env,
+                    spec.secret_env_file.clone(),
+                    center,
+                )
             }) {
                 Ok(fresh) => {
                     // Repaint this leaf's captured scrollback so the restored pane
@@ -3232,6 +3341,7 @@ mod tests {
             argv: vec!["/bin/sh".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -3269,6 +3379,7 @@ mod tests {
             argv: argv.iter().map(|a| (*a).to_string()).collect(),
             cwd: None,
             env,
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -4082,6 +4193,19 @@ mod tests {
     }
 
     #[test]
+    fn spawn_failure_line_redacts_embedded_command_line_and_keeps_os_cause() {
+        let err = anyhow::anyhow!(
+            "CreateProcessW `\"C:\\tools\\watcher.exe\" --token positional-secret in cwd failed: injected` in cwd `C:\\work` failed: The system cannot find the file specified (os error 2)"
+        );
+        let line = spawn_failure_line(&err);
+        assert!(line.contains("The system cannot find the file specified"));
+        assert!(line.contains("os error 2"));
+        assert!(line.contains("command line redacted"));
+        assert!(!line.contains("positional-secret"));
+        assert!(!line.contains("watcher.exe"));
+    }
+
+    #[test]
     fn daemon_fallback_notice_names_the_degradation_and_never_carries_secrets() {
         let err = anyhow::anyhow!("connect refused").context("GH_TOKEN=ghp_secret exec failed");
         let line = spawn_failure_line(&err);
@@ -4433,6 +4557,34 @@ mod tests {
     }
 
     #[test]
+    fn terminal_requested_backend_uses_effective_policy_for_fallback_admission() {
+        for (enabled, global_backend) in [
+            (false, thegn_core::config::SandboxBackend::Bwrap),
+            (true, thegn_core::config::SandboxBackend::None),
+        ] {
+            let mut cfg = thegn_core::config::Config::default();
+            cfg.sandbox.enabled = enabled;
+            cfg.sandbox.backend = global_backend;
+            cfg.sandbox.profile = thegn_core::config::SandboxProfile::Hardened;
+            let error = terminal_launch_spec_for_group(
+                &cfg,
+                "",
+                "definitely-not-a-backend",
+                "terminal-effective-policy",
+            )
+            .expect_err("requested sandbox must not fall back to host under implicit floor");
+            assert!(error.downcast_ref::<crate::agent::SandboxHalt>().is_some());
+        }
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = false;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::None;
+        let deliberate_host = terminal_launch_spec_for_group(&cfg, "", "host", "terminal-host")
+            .expect("explicit host selection remains available");
+        assert_eq!(deliberate_host.backend, "host");
+    }
+
+    #[test]
     fn terminal_unknown_backend_with_degrade_floor_is_labelled_degraded() {
         let mut cfg = thegn_core::config::Config::default();
         // Host-fallback semantics need a non-sealed profile (name it explicitly).
@@ -4598,6 +4750,7 @@ mod tests {
     fn wrapped_terminal_carries_dns_only_note_without_degrading() {
         let wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: Some("network_allow/network_block are advisory".into()),
         };
@@ -4627,6 +4780,7 @@ mod tests {
 
         let no_note_wrapped = WrappedShell {
             argv: vec!["bwrap".into()],
+            secret_env_file: None,
             isolation: thegn_core::capabilities::IsolationClass::SharedKernel,
             network_note: None,
         };

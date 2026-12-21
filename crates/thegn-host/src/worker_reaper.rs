@@ -353,7 +353,9 @@ async fn reap_envs(
                 .read(registered_worktrees)
                 .await
                 .context("worktree registry unreadable; refusing worker archives")?;
-            entry.outcomes = runtime.reap_apply(&entry.plan, &registered, opts.idle, opts.now_ms).await;
+            entry.outcomes = runtime
+                .reap_apply(&entry.plan, &registered, opts.idle, opts.now_ms)
+                .await;
         }
     }
     Ok(report)
@@ -485,6 +487,8 @@ mod tests {
             bundle_ref: None,
             output_branch: None,
             billing: BillingClass::Included,
+            max_turns: None,
+            timeout_secs: None,
         }
     }
 

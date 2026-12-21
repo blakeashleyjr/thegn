@@ -60,6 +60,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
         },
         ip: String::new(),
         created_at,
+        intent_id: None,
         owner: scope.owner.clone(),
         account: scope.account.clone(),
         worktree: String::new(),
@@ -68,6 +69,7 @@ fn record(scope: &OwnerScope, name: &str, state: &str, created_at: i64) -> VpsRe
 
 fn in_scope(record: &VpsRecord, scope: &OwnerScope) -> bool {
     record.provider == LEDGER_PROVIDER
+        && record.state != "disowned"
         && !scope.owner.is_empty()
         && !scope.account.is_empty()
         && record.owner == scope.owner
@@ -104,7 +106,8 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
         bail!("sprites: no owner scope; refusing to create an unrecorded sprite");
     }
     let cap = if cap == 0 { usize::MAX } else { cap };
-    let intent = record(scope, name, "creating", thegn_core::util::now());
+    let mut intent = record(scope, name, "creating", thegn_core::util::now());
+    intent.intent_id = Some(registry::new_intent_id()?);
     // The other-provider refusal runs under the reserve lock, on the same
     // single strict read as the owner/account checks.
     let mut foreign = None;
@@ -132,9 +135,34 @@ pub fn reserve_at(dir: &Path, scope: &OwnerScope, name: &str, cap: usize) -> Res
     Ok(if inherited {
         // A retry owns this name already. If cancelled before its POST, keep
         // the replacement creating record as the durable ownership evidence.
-        IntentGuard::disarmed(name)
+        let mut guard = IntentGuard::for_record_at(dir, &intent);
+        guard.mark_inherited();
+        guard
     } else {
-        IntentGuard::at(dir, name)
+        IntentGuard::for_record_at(dir, &intent)
+    })
+}
+
+/// Remove only this fresh create reservation after a definite provider rejection.
+/// A retry that inherited an earlier ownership record always keeps that evidence.
+pub fn forget_reservation_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    inherited: bool,
+) -> Result<()> {
+    if inherited {
+        return Ok(());
+    }
+    registry::remove_locked_at(dir, &expected.name, |current| {
+        Ok(current == expected && current.state == "creating" && in_scope(current, scope))
+    })
+    .map(|_| ())
+    .with_context(|| {
+        format!(
+            "sprites: cannot forget rejected reservation for {}",
+            expected.name
+        )
     })
 }
 
@@ -352,19 +380,82 @@ pub fn forget_at(dir: &Path, scope: &OwnerScope, name: &str) -> Result<()> {
     forget_where(dir, scope, name, |_| Ok(()))
 }
 
+/// Disown a sprite recorded by this controller, without contacting the provider.
+///
+/// Unlike [`forget_at`], a missing record is an error: disown is an explicit
+/// handover action, so a typo must not look like a successful transfer.
+pub fn disown(name: &str, owner: &str) -> Result<()> {
+    disown_at(&registry::dir(), name, owner)
+}
+
+/// [`disown`] against an explicit ledger directory. The provider, controller,
+/// and existence checks happen under the ledger lock; the record becomes a
+/// non-owning tombstone so this controller's reaper can hide the handed-over
+/// sprite while continuing to report other unrecorded inventory.
+pub fn disown_at(dir: &Path, name: &str, owner: &str) -> Result<()> {
+    registry::checked_name(name).context("sprites: invalid sprite name")?;
+    if owner.is_empty() {
+        bail!("sprites: no controller id; refusing to disown {name}");
+    }
+    let mut found = false;
+    registry::update_locked_at(dir, name, |existing| {
+        let Some(mut existing) = existing else {
+            return Ok(None);
+        };
+        if existing.provider != LEDGER_PROVIDER {
+            bail!(
+                "sprites: the ledger name {name} belongs to another provider ({}); left alone",
+                existing.provider
+            );
+        }
+        if existing.owner != owner {
+            bail!("sprites: {name} is recorded by another controller; left alone");
+        }
+        if existing.state == "disowned" {
+            bail!("sprites: {name} is already disowned");
+        }
+        if existing.state != "ready" {
+            bail!("sprites: {name} is not ready; refusing to disown an unresolved create");
+        }
+        found = true;
+        existing.state = "disowned".into();
+        existing.instance_id.clear();
+        Ok(Some(existing))
+    })
+    .with_context(|| format!("sprites: cannot disown {name} in the ledger"))?;
+    if !found {
+        bail!("sprites: no ledger record for {name}; refusing to disown an unknown sprite");
+    }
+    Ok(())
+}
+
 /// The reaper's removal: [`forget_at`], additionally refusing unless the
-/// record is still `creating` (`creating == true`, a stale intent) or still
-/// not `creating` (`creating == false`, an orphan record) - the state the
-/// pass judged, re-checked under the lock.
-pub fn forget_reaped(scope: &OwnerScope, name: &str, creating: bool) -> Result<()> {
-    forget_reaped_at(&registry::dir(), scope, name, creating)
+/// current record exactly matches the row the pass observed and is still
+/// `creating` (`creating == true`, a stale intent) or not `creating`
+/// (`creating == false`, an orphan record), re-checked under the lock.
+pub fn forget_reaped(scope: &OwnerScope, expected: &VpsRecord, creating: bool) -> Result<()> {
+    forget_reaped_at(&registry::dir(), scope, expected, creating)
 }
 
 /// [`forget_reaped`] against an explicit ledger directory.
-pub fn forget_reaped_at(dir: &Path, scope: &OwnerScope, name: &str, creating: bool) -> Result<()> {
-    forget_where(dir, scope, name, |existing| {
+pub fn forget_reaped_at(
+    dir: &Path,
+    scope: &OwnerScope,
+    expected: &VpsRecord,
+    creating: bool,
+) -> Result<()> {
+    forget_where(dir, scope, &expected.name, |existing| {
+        if existing != expected {
+            bail!(
+                "sprites: the ledger record for {} changed; left alone",
+                expected.name
+            );
+        }
         if (existing.state == "creating") != creating {
-            bail!("sprites: the ledger record for {name} changed state; left alone");
+            bail!(
+                "sprites: the ledger record for {} changed state; left alone",
+                expected.name
+            );
         }
         Ok(())
     })
@@ -507,15 +598,18 @@ mod tests {
     fn reserve_retry_of_a_recorded_name_does_not_count_itself_against_the_cap() {
         let (_state, dir) = ledger();
         // An earlier attempt left its intent (an ambiguous create kept it).
-        reserve_at(dir.path(), &scope(), "sx-a", 1)
+        reserve_at(dir.path(), &scope(), "sx-a", 2)
+            .unwrap()
+            .preserve();
+        reserve_at(dir.path(), &scope(), "sx-b", 2)
             .unwrap()
             .preserve();
         // The retry replaces that record; it is not a second sprite.
-        let retry = reserve_at(dir.path(), &scope(), "sx-a", 1)
-            .expect("re-reserving the same name at cap 1 replaces its own record");
-        // Cancellation before POST must leave the only ownership record intact.
+        let retry = reserve_at(dir.path(), &scope(), "sx-a", 2)
+            .expect("re-reserving one of two names at cap 2 replaces its own record");
+        // Cancellation before POST must leave both ownership records intact.
         drop(retry);
-        assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 1);
+        assert_eq!(owned_at(dir.path(), &scope()).unwrap().recorded.len(), 2);
         assert_eq!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()
@@ -523,10 +617,10 @@ mod tests {
                 .state,
             "creating"
         );
-        // A different name is still over the cap.
-        let error = reserve_at(dir.path(), &scope(), "sx-b", 1)
+        // A new name is still over the cap.
+        let error = reserve_at(dir.path(), &scope(), "sx-c", 2)
             .err()
-            .expect("a second sprite is over the cap");
+            .expect("a third sprite is over the cap");
         assert!(format!("{error:#}").contains("max_instances"), "{error:#}");
     }
 
@@ -692,6 +786,44 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn disown_stops_owning_sprite_and_refuses_unknown_names() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &scope(), "sx-handover", 0)
+            .unwrap()
+            .preserve();
+        commit_at(dir.path(), &scope(), "sx-handover").unwrap();
+
+        disown_at(dir.path(), "sx-handover", "ctl-a").unwrap();
+        let tombstone = registry::read_checked_at(dir.path(), "sx-handover")
+            .unwrap()
+            .unwrap();
+        assert_eq!(tombstone.state, "disowned");
+        assert!(scoped_record_at(dir.path(), &scope(), "sx-handover")
+            .unwrap()
+            .is_none());
+        let error = disown_at(dir.path(), "sx-unknown", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("unknown sprite"), "{error:#}");
+    }
+
+    #[test]
+    fn disown_refuses_another_controllers_or_providers_records() {
+        let (_state, dir) = ledger();
+        reserve_at(dir.path(), &other_owner(), "sx-foreign", 0)
+            .unwrap()
+            .preserve();
+        let error = disown_at(dir.path(), "sx-foreign", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("another controller"), "{error:#}");
+        assert!(registry::read_checked_at(dir.path(), "sx-foreign").unwrap().is_some());
+
+        let mut vercel = record(&scope(), "vx-foreign", "ready", 1);
+        vercel.provider = "vercel".into();
+        registry::write_at(dir.path(), &vercel).unwrap();
+        let error = disown_at(dir.path(), "vx-foreign", "ctl-a").unwrap_err();
+        assert!(format!("{error:#}").contains("another provider"), "{error:#}");
+        assert!(registry::read_checked_at(dir.path(), "vx-foreign").unwrap().is_some());
     }
 
     #[test]
@@ -906,13 +1038,16 @@ mod tests {
             .preserve();
         commit_at(dir.path(), &scope(), "sx-a").unwrap();
         // Judged a stale intent, but it is `ready` now: left alone.
-        assert!(forget_reaped_at(dir.path(), &scope(), "sx-a", true).is_err());
+        let expected = registry::read_checked_at(dir.path(), "sx-a")
+            .unwrap()
+            .unwrap();
+        assert!(forget_reaped_at(dir.path(), &scope(), &expected, true).is_err());
         assert!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()
                 .is_some()
         );
-        forget_reaped_at(dir.path(), &scope(), "sx-a", false).unwrap();
+        forget_reaped_at(dir.path(), &scope(), &expected, false).unwrap();
         assert!(
             registry::read_checked_at(dir.path(), "sx-a")
                 .unwrap()

@@ -115,7 +115,9 @@ pub fn seatbelt_profile(
     let guarded_paths = canonical_paths(guarded_roots);
     for root in &guarded_paths {
         if !lexically_clean(root)
-            || temp_dirs.iter().any(|temp| within(temp, root) || within(root, temp))
+            || temp_dirs
+                .iter()
+                .any(|temp| within(temp, root) || within(root, temp))
         {
             return Err(SbplError::PathOverlap(format!(
                 "temp directory {} overlaps guarded path {}",
@@ -245,9 +247,54 @@ pub fn seatbelt_profile(
             })
         })
         .collect::<Vec<_>>();
-    let readable_filters = literals(&readable)?;
+    // Readable directories (registered repositories) need a subpath grant so
+    // files below the root are accessible. Individual readable files retain
+    // literal grants. Reapply any more specific mask inside an approved
+    // directory after its grant so the exception cannot punch through it.
+    let readable_dirs = readable
+        .iter()
+        .filter(|path| path.is_dir())
+        .cloned()
+        .collect::<Vec<_>>();
+    let readable_files = readable
+        .iter()
+        .filter(|path| !path.is_dir())
+        .cloned()
+        .collect::<Vec<_>>();
+    // Directory grants first, then file literals: one rule either way, but a
+    // stable order keeps the rendered profile reviewable.
+    let mut readable_filters = subpaths(&readable_dirs)?;
+    readable_filters.extend(literals(&readable_files)?);
     if !readable_filters.is_empty() {
         push(Action::Allow, vec![Op::FileReadAll], readable_filters);
+    }
+    let masks_inside_readable = masks
+        .iter()
+        .filter(|mask| {
+            readable_dirs
+                .iter()
+                .any(|root| mask.starts_with(root) && *mask != root)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let masked_files_inside_readable = plan
+        .masked_files
+        .iter()
+        .filter(|file| {
+            readable_dirs
+                .iter()
+                .any(|root| file.starts_with(root) && *file != root)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut nested_denials = subpaths(&masks_inside_readable)?;
+    nested_denials.extend(literals(&masked_files_inside_readable)?);
+    if !nested_denials.is_empty() {
+        push(
+            Action::Deny,
+            vec![Op::FileReadAll, Op::FileWriteAll],
+            nested_denials,
+        );
     }
     let writable_filters = subpaths(&plan.writable)?;
     if !writable_filters.is_empty() {
@@ -406,7 +453,7 @@ pub const HARNESS_HOME_DIR: &str = "lead-harness";
 /// thegn's own home (`thegn_dir`: provider ssh keys, other workers' sandbox
 /// homes), the separate dev instance state/home (`~/.thegn-devel/state/thegn`
 /// and `~/.thegn-devel/home`), and the legacy pre-rename locations
-/// ([`crate::migrate_brand::LEGACY_DIR_NAME`]). The host masks
+/// (`crate::migrate_brand::LEGACY_DIR_NAME`). The host masks
 /// `$XDG_CONFIG_HOME/thegn` separately and re-exposes only `config.toml`.
 pub fn state_masks(
     state: &Path,

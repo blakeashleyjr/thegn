@@ -364,8 +364,7 @@ pub enum DaemonChipState {
     Client,
     /// The daemon this instance expects is registered but its heartbeat has gone
     /// stale (crashed or wedged) — an error, not an unremarkable stale value.
-    /// Activating the chip runs the on-demand probe, which distinguishes an
-    /// unreachable socket from an alive-but-stale daemon.
+    /// The sessions view distinguishes an unreachable daemon from a live one.
     Error,
 }
 
@@ -377,8 +376,8 @@ pub enum DaemonChipState {
 /// This is the **registry row**, and nothing more. Session counts deliberately
 /// do NOT live here: they were once derived from the lease table, which only
 /// records *detached* sessions, so an actively-served daemon reported zero. The
-/// daemon's in-memory registry is the source of truth and is fetched over the
-/// control socket on demand — see `detail::status_modal::DaemonSessions`.
+/// daemon's in-memory registry is the source of truth and arrives over the
+/// shared sessions view stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonStatus {
     /// True once a daemon row has been resolved (else the modal shows a hint).
@@ -593,10 +592,10 @@ pub struct FrameModel {
     /// in the same pass as `workspace_envs`. Read by the sidebar workspace chip
     /// (via `sidebar_status.zones`) and the zone palette flows.
     pub zone_catalog: ZoneCatalog,
-    /// Worktrees registered for workspaces NOT loaded in the session (their
-    /// sidebar rows switch workspace on activate).
+    /// Worktrees from the daemon's complete sidebar view. Rows in workspaces
+    /// not loaded in the session switch workspace on activate.
     pub sidebar_db_worktrees: Vec<crate::sidebar::DbWorktree>,
-    /// All folders for loaded workspaces, straight from DB, used by row builder.
+    /// All folders from the daemon's sidebar view, used by the row builder.
     pub sidebar_db_folders: Vec<thegn_core::models::FolderRow>,
     /// All terminals, straight from DB, used by row builder.
     pub sidebar_db_terminals: Vec<thegn_core::models::TerminalRow>,
@@ -2633,7 +2632,9 @@ pub(crate) fn fleet_widget(
     let partial = cost.sprites.is_some_and(|s| s.partial);
     // Sprites billed today from the usage API keeps the meter on the bar even
     // when nothing burns right now (it is real spend, not an estimate).
-    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0);
+    // Cloud workers billed today count the same way (THE-2879).
+    let workers_billed = snap.workers.today_usd > 0.0 || snap.workers.stale;
+    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0) || workers_billed;
     if view.rows.is_empty() && burn <= 0.0 && !warn && !billed && !partial {
         return None;
     }
@@ -2659,6 +2660,15 @@ pub(crate) fn fleet_widget(
     }
     if cost.unpriced > 0 {
         write!(text, " +{}", cost.unpriced).expect("writing to String cannot fail");
+    }
+    // Worker spend today, a lower bound (`≥`) while a cost report is stale.
+    if workers_billed {
+        write!(
+            text,
+            " wk {}",
+            thegn_core::worker_budget::spend_label(snap.workers.today_usd, snap.workers.stale)
+        )
+        .expect("writing to String cannot fail");
     }
     if warn {
         write!(text, " {}", crate::caps::active_glyphs().warn)
@@ -3095,7 +3105,15 @@ pub fn statusbar_items_fitted(
     model: &FrameModel,
     cols: usize,
 ) -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
-    let avail = cols.saturating_sub(statusbar_left_reserve(model));
+    // The compact LOCKED chip plus the daemon chip, their separators, and the
+    // cluster's trailing pad need nine cells. On a narrower locked bar, let
+    // that keeper pair take precedence over the help chip's usual reserve.
+    let reserve = if model.key_locked {
+        statusbar_left_reserve(model).min(cols.saturating_sub(9))
+    } else {
+        statusbar_left_reserve(model)
+    };
+    let avail = cols.saturating_sub(reserve);
     crate::statusbar_fit::fit(statusbar_items(model), avail)
 }
 
@@ -3112,9 +3130,12 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
     let (r, spans) = statusbar_right_layout(&items, None);
     let rl = seg_width(&r);
     // `Line::Split` right-aligns the right cluster: it begins at `cols - rl`.
-    let base = (rect.x + rect.cols).saturating_sub(rl);
+    let base = rect.x + rect.cols.saturating_sub(rl);
     spans
         .into_iter()
+        .filter(|(_, off, w)| {
+            *w > 0 && base + *off >= rect.x && base + *off + *w <= rect.x + rect.cols
+        })
         .map(|(id, off, w)| {
             (
                 id,

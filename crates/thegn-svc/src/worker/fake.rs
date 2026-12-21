@@ -53,6 +53,10 @@ struct FakeWorker {
     pending: VecDeque<EventKind>,
     archived: bool,
     cancels: u32,
+    interrupts: u32,
+    /// Server-side cap (spawn `budget_usd`, then `set_budget`).
+    budget: Option<f64>,
+    max_turns: Option<u32>,
 }
 
 struct Inner {
@@ -69,6 +73,8 @@ struct Inner {
     replay_all: bool,
     spawn_calls: u32,
     health: FakeHealth,
+    preflight_calls: u32,
+    stale_status_once: Option<WorkerState>,
 }
 
 #[derive(Clone)]
@@ -107,6 +113,8 @@ impl FakeWorkerProvider {
                 replay_all: false,
                 spawn_calls: 0,
                 health: FakeHealth::Good,
+                preflight_calls: 0,
+                stale_status_once: None,
             })),
         }
     }
@@ -161,6 +169,14 @@ impl FakeWorkerProvider {
         self.lock().spawn_calls
     }
 
+    pub fn preflight_calls(&self) -> u32 {
+        self.lock().preflight_calls
+    }
+
+    pub fn report_stale_status_once(&self, state: WorkerState) {
+        self.lock().stale_status_once = Some(state);
+    }
+
     pub fn state_of(&self, worker: &str) -> Option<WorkerState> {
         self.lock().workers.get(worker).map(|w| w.state)
     }
@@ -187,9 +203,12 @@ impl FakeWorkerProvider {
     }
 
     fn push_event(inner: &mut Inner, worker: &str, kind: EventKind) {
+        Self::push_event_at(inner, worker, kind, thegn_core::util::now_ms());
+    }
+
+    fn push_event_at(inner: &mut Inner, worker: &str, kind: EventKind, at_ms: i64) {
         let id = format!("ev-{:06}", inner.next_event);
         inner.next_event += 1;
-        let at_ms = thegn_core::util::now_ms();
         if let Some(w) = inner.workers.get_mut(worker) {
             w.log.push(ProviderEvent { id, at_ms, kind });
         }
@@ -200,6 +219,9 @@ impl FakeWorkerProvider {
             match kind {
                 EventKind::State(state) => w.state = *state,
                 EventKind::Cost(usd) => w.cost = *usd,
+                EventKind::BudgetReached if !w.state.is_terminal() => {
+                    w.state = WorkerState::PausedBudget;
+                }
                 _ => {}
             }
         }
@@ -207,9 +229,31 @@ impl FakeWorkerProvider {
 
     /// Append an event to a remote worker's log without a driver tick.
     pub fn emit(&self, worker: &str, kind: EventKind) {
+        self.emit_at(worker, kind, thegn_core::util::now_ms());
+    }
+
+    pub fn emit_at(&self, worker: &str, kind: EventKind, at_ms: i64) {
         let mut inner = self.lock();
         Self::apply_kind(&mut inner, worker, &kind);
-        Self::push_event(&mut inner, worker, kind);
+        Self::push_event_at(&mut inner, worker, kind, at_ms);
+    }
+
+    pub fn interrupt_calls(&self, worker: &str) -> u32 {
+        self.lock().workers.get(worker).map_or(0, |w| w.interrupts)
+    }
+
+    /// The server-side cap the fake holds for `worker`.
+    pub fn hard_budget_of(&self, worker: &str) -> Option<f64> {
+        self.lock().workers.get(worker).and_then(|w| w.budget)
+    }
+
+    pub fn max_turns_of(&self, worker: &str) -> Option<u32> {
+        self.lock().workers.get(worker).and_then(|w| w.max_turns)
+    }
+
+    /// Every remote worker's reference, in creation order.
+    pub fn refs(&self) -> Vec<String> {
+        self.lock().workers.keys().cloned().collect()
     }
 
     fn create(inner: &mut Inner, token: Option<String>, budget_usd: Option<f64>) -> String {
@@ -227,6 +271,9 @@ impl FakeWorkerProvider {
                 pending,
                 archived: false,
                 cancels: 0,
+                interrupts: 0,
+                budget: None,
+                max_turns: None,
             },
         );
         reference
@@ -252,6 +299,7 @@ impl WorkerProvider for FakeWorkerProvider {
 
     fn preflight<'a>(&'a self, spec: &'a WorkerSpec) -> PFuture<'a, ()> {
         let mut inner = self.lock();
+        inner.preflight_calls += 1;
         if let Some(error) = Self::take_failure(&mut inner, "preflight") {
             return ready(Err(error));
         }
@@ -283,6 +331,11 @@ impl WorkerProvider for FakeWorkerProvider {
             Some(request.worker_id.clone()),
             request.spec.budget_usd,
         );
+        let hard_budget = inner.caps.contains(WorkerCaps::HARD_BUDGET);
+        if let Some(w) = inner.workers.get_mut(&reference) {
+            w.budget = request.spec.budget_usd.filter(|_| hard_budget);
+            w.max_turns = request.spec.max_turns;
+        }
         ready(Ok(ProviderRef(reference)))
     }
 
@@ -303,9 +356,10 @@ impl WorkerProvider for FakeWorkerProvider {
             Self::apply_kind(&mut inner, &worker.0, &kind);
             Self::push_event(&mut inner, &worker.0, kind);
         }
+        let observed_state = inner.stale_status_once.take();
         let w = &inner.workers[&worker.0];
         ready(Ok(WorkerStatus {
-            state: w.state,
+            state: observed_state.unwrap_or(w.state),
             cost_usd: Some(w.cost),
             message: None,
         }))
@@ -352,9 +406,10 @@ impl WorkerProvider for FakeWorkerProvider {
         if let Some(error) = Self::take_failure(&mut inner, verb::INTERRUPT) {
             return ready(Err(error));
         }
-        if !inner.workers.contains_key(&worker.0) {
+        let Some(w) = inner.workers.get_mut(&worker.0) else {
             return ready(Err(ProviderError::NotFound));
-        }
+        };
+        w.interrupts += 1;
         Self::push_event(
             &mut inner,
             &worker.0,
@@ -505,6 +560,35 @@ impl WorkerProvider for FakeWorkerProvider {
             ])),
             FakeHealth::Hang => Box::pin(std::future::pending()),
         }
+    }
+
+    fn set_budget<'a>(&'a self, worker: &'a ProviderRef, budget_usd: f64) -> PFuture<'a, ()> {
+        ready(self.set_budget_now(worker, budget_usd))
+    }
+}
+
+impl FakeWorkerProvider {
+    fn set_budget_now(&self, worker: &ProviderRef, budget_usd: f64) -> Result<(), ProviderError> {
+        let mut inner = self.lock();
+        if let Some(error) = Self::take_failure(&mut inner, verb::SET_BUDGET) {
+            return Err(error);
+        }
+        if !inner.caps.contains(WorkerCaps::HARD_BUDGET) {
+            return Err(ProviderError::Unsupported(verb::SET_BUDGET));
+        }
+        let Some(w) = inner.workers.get_mut(&worker.0) else {
+            return Err(ProviderError::NotFound);
+        };
+        w.budget = Some(budget_usd);
+        if w.state == WorkerState::PausedBudget && w.cost < budget_usd {
+            w.state = WorkerState::Running;
+            Self::push_event(
+                &mut inner,
+                &worker.0,
+                EventKind::State(WorkerState::Running),
+            );
+        }
+        Ok(())
     }
 }
 

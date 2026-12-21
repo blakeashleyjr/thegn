@@ -19,14 +19,17 @@ use thegn_core::db::Db;
 use thegn_core::editor::EditorTarget;
 use thegn_core::graveyard::Graveyard;
 use thegn_core::shared_layout::{self, LayoutError, LayoutSeed, LayoutSnapshot, LayoutUpdate};
-use thegn_core::store::{ControlStore, IntentStore, LeaseRow, NotificationStore};
+use thegn_core::store::{
+    ControlStore, IntentStore, LeaseRow, NotificationStore, PlacementStore, WorkspaceStore,
+};
+use thegn_svc::control::open_fields::OpenSpecSecurity as _;
 use thegn_svc::control::{
     AttachKind, AttachReply, ControlApi, ControlError, ControlResult, DispatchPage, ForkSpec,
-    GitFileStatus, IssueListGap, IssueListing, LeadCaller, OpenSpec, PreviewFetchReply,
-    PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent, SessionFacts, SessionInfo,
-    SessionSearchHit, SessionSearchReply, TombstoneMatchLocator, TombstoneReplayTail,
-    TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition, WaitOutcome,
-    check_pty_size,
+    GitFileStatus, IssueListGap, IssueListing, LOCAL_PRINCIPAL, LeadCaller, OpenSpec,
+    PreviewFetchReply, PreviewFetchRequest, RecordSpec, RecordStatus, SessionActivityEvent,
+    SessionFacts, SessionInfo, SessionSearchHit, SessionSearchReply, TombstoneMatchLocator,
+    TombstoneReplayTail, TombstoneSearchHit, TombstoneSearchReply, ToolRunRequest, WaitCondition,
+    WaitOutcome, check_pty_size,
 };
 use thegn_svc::git::{CliGit, GitBackend};
 
@@ -36,6 +39,8 @@ use super::tombstone::Tombstone;
 const SESSION_SEARCH_MAX_RESULTS: usize = 1_000;
 const SESSION_SEARCH_MAX_BYTES: usize = 256 * 1024;
 const SESSION_SEARCH_JSON_RESERVE: usize = SESSION_SEARCH_MAX_RESULTS + 64;
+static NEXT_LAYOUT_ADMISSION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 /// How long `sessions.search` waits for one live actor to hand over its
 /// history. A wedged actor (full mailbox, stuck loop) is skipped and the reply
 /// is marked truncated, rather than holding the whole request open forever.
@@ -90,16 +95,88 @@ fn admit_tombstone_search_hit(
     Ok(true)
 }
 
+fn remote_split_spec(mut sibling: OpenSpec, launch: crate::agent::LaunchSpec) -> OpenSpec {
+    sibling.argv = launch.argv;
+    sibling.env = launch.env;
+    sibling.cwd = launch.cwd.map(|cwd| cwd.to_string_lossy().into_owned());
+    sibling.already_capped = true;
+    sibling
+}
+
+fn local_split_shell(mut spec: OpenSpec) -> OpenSpec {
+    if spec.argv.is_empty() {
+        spec.argv
+            .push(std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()));
+    }
+    spec
+}
+
+fn resolve_split_launch<'a>(
+    command: Option<&'a str>,
+    cwd: Option<&'a str>,
+    env: &'a [(String, String)],
+    identity: &'a str,
+    resolve: impl FnOnce(crate::agent::LaunchExtras<'a>) -> anyhow::Result<crate::agent::LaunchSpec>,
+) -> anyhow::Result<crate::agent::LaunchSpec> {
+    resolve(crate::agent::LaunchExtras {
+        cmd_override: command,
+        interactive_session_identity: Some(identity),
+        working_directory: cwd,
+        env,
+        suppress_agent_record: true,
+        ..Default::default()
+    })
+}
+
+fn split_placement_is_remote(
+    cfg: &thegn_core::config::Config,
+    db: &Db,
+    worktree: &str,
+) -> anyhow::Result<(bool, Option<String>)> {
+    let loc = thegn_core::remote::GitLoc::for_worktree_op_in(
+        db,
+        std::path::Path::new(worktree),
+        "session split",
+    )
+    .map_err(anyhow::Error::msg)?;
+    let repo_root = db
+        .repo_root_for(worktree)?
+        .filter(|root| !root.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| thegn_core::repo::main_worktree(std::path::Path::new(worktree)))
+        .unwrap_or_else(|| std::path::PathBuf::from(worktree));
+    let selection = db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
+    let environment = cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
+    if environment.unresolved_selection {
+        anyhow::bail!("the worktree's selected execution environment is unresolved");
+    }
+    let target_workdir = loc.is_remote().then(|| loc.path());
+    if environment.is_remote() {
+        return Ok((true, target_workdir));
+    }
+    // The placement engine's selected host is recorded as worktree tenancy,
+    // while `resolve_env` intentionally describes only the configured env.
+    // A live session in an engine-placed worktree already has that admission.
+    if cfg.placement.enabled && !cfg.env.contains_key(&environment.name) {
+        let remote = db
+            .tenancy_for(worktree)?
+            .is_some_and(|tenancy| tenancy.state != thegn_core::store::TenancyState::Released);
+        return Ok((remote, target_workdir));
+    }
+    Ok((false, target_workdir))
+}
+
 /// Normal actor teardown needs about 300 ms of PTY TERM grace, 2 s for
 /// recording finish, and 500 ms of output drain; the rest is scheduling slack.
 const SHUTDOWN_DRAIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 const SHUTDOWN_REAP_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 const SHUTDOWN_ABORT_JOIN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
-/// The longest graceful daemon shutdown (drain + reap + abort-join), plus one
-/// second of scheduling slack. `thegn daemon stop` waits at most this long in
-/// total across all verified endpoints.
+/// The longest graceful daemon shutdown: control drain, session drain, reap
+/// and abort-join, plus one second of scheduling slack. `thegn daemon stop`
+/// waits at most this long in total across all verified endpoints.
 pub(crate) const SHUTDOWN_TOTAL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(
-    SHUTDOWN_DRAIN_DEADLINE.as_secs()
+    super::CONTROL_DRAIN_DEADLINE.as_secs()
+        + SHUTDOWN_DRAIN_DEADLINE.as_secs()
         + SHUTDOWN_REAP_DEADLINE.as_secs()
         + SHUTDOWN_ABORT_JOIN_DEADLINE.as_secs()
         + 1,
@@ -108,6 +185,9 @@ pub(crate) const SHUTDOWN_TOTAL_DEADLINE: std::time::Duration = std::time::Durat
 /// One live session in the daemon's table.
 pub(crate) struct SessionEntry {
     pub msg_tx: mpsc::Sender<SessionMsg>,
+    /// The actor's terminal code, retained by waiters independently of the
+    /// bounded tombstone graveyard while they hold this live entry's slot.
+    pub exit_result: Arc<std::sync::Mutex<Option<Option<i32>>>>,
     pub meta: SessionMeta,
     pub live: Arc<Mutex<LiveMeta>>,
     /// The resolved source recipe used to create this live session. It is
@@ -158,6 +238,78 @@ pub(crate) struct CiLogFlights {
     slots: std::sync::Mutex<
         std::collections::BTreeMap<CiLogFlightKey, std::sync::Weak<tokio::sync::Mutex<()>>>,
     >,
+}
+
+/// Serializes sandbox preparation that resolves to the same worktree while
+/// leaving unrelated worktrees free to prepare concurrently.
+pub(crate) struct LaunchPreparationLocks {
+    slots: Mutex<std::collections::BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    preparation_hook: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+}
+
+pub(crate) struct LaunchPreparationGuard {
+    _held: tokio::sync::OwnedMutexGuard<()>,
+    #[cfg(test)]
+    abort_after_hook: bool,
+}
+
+impl LaunchPreparationLocks {
+    pub(crate) const fn new() -> Self {
+        Self {
+            slots: Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            preparation_hook: Mutex::new(None),
+        }
+    }
+
+    pub(crate) async fn enter(&self, target: String) -> LaunchPreparationGuard {
+        let slot = {
+            let mut slots = self
+                .slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slots.retain(|_, slot| slot.strong_count() > 0);
+            match slots.get(&target).and_then(std::sync::Weak::upgrade) {
+                Some(slot) => slot,
+                None => {
+                    let slot = Arc::new(tokio::sync::Mutex::new(()));
+                    slots.insert(target, Arc::downgrade(&slot));
+                    slot
+                }
+            }
+        };
+        let held = slot.lock_owned().await;
+        #[cfg(test)]
+        let abort_after_hook = {
+            let hook = self
+                .preparation_hook
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            hook.is_some_and(|hook| hook())
+        };
+        LaunchPreparationGuard {
+            _held: held,
+            #[cfg(test)]
+            abort_after_hook,
+        }
+    }
+
+    #[cfg(test)]
+    fn set_preparation_hook(&self, hook: Arc<dyn Fn() -> bool + Send + Sync>) {
+        *self
+            .preparation_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+}
+
+#[cfg(test)]
+impl LaunchPreparationGuard {
+    fn abort_after_test_hook(&self) -> bool {
+        self.abort_after_hook
+    }
 }
 
 /// Held while a request owns its key; dropping it (any return path, a panic, the end of the blocking closure) admits the next waiter.
@@ -316,10 +468,17 @@ pub(crate) struct DaemonService {
     /// `(session, client)` -> authenticated pairing id. Client ids alone are
     /// not identities and never authorize a layout read or write.
     pub layout_owners: Arc<Mutex<HashMap<(String, String), String>>>,
+    /// `(session, client)` -> the admission generation currently owning the
+    /// layout row. A stale attach cleanup must not release a reconnect's row.
+    pub layout_admissions: Arc<Mutex<HashMap<(String, String), u64>>>,
     /// Session actor receipts are retained and joined by graceful shutdown.
     pub actor_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     /// Serializes concurrent drain requests so every caller observes the same teardown.
     pub shutdown_serial: tokio::sync::Mutex<()>,
+    /// Orders config refresh through launch admission independently of SQLite.
+    pub launch_admission: tokio::sync::Mutex<()>,
+    /// Prevents duplicate provider creation for the same launch target.
+    pub launch_preparations: LaunchPreparationLocks,
     /// Once false, no new session may be admitted.
     pub accepting: std::sync::atomic::AtomicBool,
     /// Bumped each time a session is admitted to `sessions` (under the
@@ -346,6 +505,9 @@ pub(crate) struct DaemonService {
     /// Stage launch ids are replayable only for this daemon's lifetime (THE-272).
     pub launches: Mutex<super::stage_launch::LaunchRegistry>,
     pub events: broadcast::Sender<Arc<EventFrame>>,
+    /// The view publisher (`views.subscribe`): runs nothing until a
+    /// subscription holds a topic. See [`super::views`].
+    pub views: super::views::ViewHub,
     pub db: SharedDb,
     /// `[daemon] lease_grace_secs`, in ms.
     pub grace_ms: i64,
@@ -366,7 +528,13 @@ pub(crate) struct DaemonService {
     /// The control endpoint's stable string form (the socket path on unix),
     /// exported into every session's environment as `THEGN_CONTROL_SOCKET`
     /// so a program inside a pane can reach the daemon that owns it.
-    pub endpoint: String,
+    ///
+    /// EMPTY means "no bound endpoint": a session is then handed no
+    /// `THEGN_CONTROL_SOCKET` at all rather than a path nothing listens on. A
+    /// daemon sets it at construction (it is bound before sessions exist); an
+    /// in-process host leaves it empty until its private socket is bound and
+    /// clears it again when that socket goes ([`Self::set_endpoint`]).
+    pub endpoint: std::sync::RwLock<String>,
     /// Agent-only cloud worker runtimes and Lead ownership (THE-2878).
     pub workers: super::workers::WorkerRegistry,
 }
@@ -388,7 +556,7 @@ impl DaemonService {
     }
 
     fn layout_admin(ctx: &thegn_svc::control::auth::AuthCtx) -> bool {
-        ctx.pairing_id == "local"
+        ctx.is_local_owner()
             && ctx.label == "local unix-socket peer"
             && ctx.scopes.allows(thegn_core::control::Scope::Admin)
     }
@@ -483,6 +651,10 @@ impl DaemonService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|(session, _), _| keep(session));
+        self.layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(session, _), _| keep(session));
         addressed_had_state
     }
 
@@ -518,7 +690,7 @@ impl DaemonService {
         ctx: &thegn_svc::control::auth::AuthCtx,
         client_id: &str,
         session: &str,
-    ) -> ControlResult<()> {
+    ) -> ControlResult<u64> {
         ctx.require(thegn_core::control::Scope::Write)?;
         if self.sweep_ended_layouts(session).await {
             return Err(Self::layout_error(LayoutError::Expired));
@@ -541,7 +713,13 @@ impl DaemonService {
             ));
         }
         owners.insert(key, ctx.pairing_id.clone());
-        Ok(())
+        let admission_id =
+            NEXT_LAYOUT_ADMISSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((session.to_owned(), client_id.to_owned()), admission_id);
+        Ok(admission_id)
     }
 
     pub(crate) fn release_layout(
@@ -549,16 +727,24 @@ impl DaemonService {
         ctx: &thegn_svc::control::auth::AuthCtx,
         client_id: &str,
         session: &str,
+        admission_id: u64,
     ) {
         let mut owners = self
             .layout_owners
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (session.to_owned(), client_id.to_owned());
+        let mut admissions = self
+            .layout_admissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if owners
-            .get(&(session.to_owned(), client_id.to_owned()))
+            .get(&key)
             .is_some_and(|owner| owner == &ctx.pairing_id)
+            && admissions.get(&key) == Some(&admission_id)
         {
-            owners.remove(&(session.to_owned(), client_id.to_owned()));
+            owners.remove(&key);
+            admissions.remove(&key);
         }
     }
 
@@ -715,6 +901,23 @@ impl DaemonService {
         tx.send(SessionMsg::Stdin(bytes))
             .await
             .map_err(|_| Self::not_found(session))
+    }
+
+    /// The endpoint to export to sessions; empty when none is bound.
+    pub(crate) fn endpoint(&self) -> String {
+        self.endpoint
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Publish (or, with an empty string, withdraw) the endpoint sessions are
+    /// told about.
+    pub(crate) fn set_endpoint(&self, endpoint: String) {
+        *self
+            .endpoint
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = endpoint;
     }
 
     /// Protect a retry reservation from the stale-spawning reaper. Construct
@@ -973,6 +1176,46 @@ impl Drop for SpawningRelaunchGuard {
     }
 }
 
+/// Turn [`OpenSpec::program`] into an ordinary raw launch the daemon chose.
+///
+/// `exe` is the daemon's own executable. Refused, never repaired: a spec that
+/// names both a program and an `argv` or agent is ambiguous, and an
+/// environment key outside [`thegn_svc::control::SESSION_PROGRAM_ENV_ALLOWLIST`]
+/// is not the client's to set on a program it did not choose.
+pub(crate) fn resolve_program(
+    mut spec: OpenSpec,
+    exe: Option<std::path::PathBuf>,
+) -> ControlResult<OpenSpec> {
+    use thegn_svc::control::{SESSION_PROGRAM_ENV_ALLOWLIST, SessionProgram};
+    let Some(program) = spec.program.take() else {
+        return Ok(spec);
+    };
+    if !spec.argv.is_empty() || spec.agent.is_some() {
+        return Err(ControlError::InvalidArgument(
+            "`program` is exclusive of `argv` and `agent`".into(),
+        ));
+    }
+    if let Some((key, _)) = spec
+        .env
+        .iter()
+        .find(|(key, _)| !SESSION_PROGRAM_ENV_ALLOWLIST.contains(&key.as_str()))
+    {
+        return Err(ControlError::InvalidArgument(format!(
+            "environment variable {key} may not be set on a daemon-chosen program (allowed: {})",
+            SESSION_PROGRAM_ENV_ALLOWLIST.join(", ")
+        )));
+    }
+    match program {
+        SessionProgram::Tui => {
+            let exe = exe.ok_or_else(|| {
+                ControlError::Unavailable("the daemon cannot locate its own executable".into())
+            })?;
+            spec.argv = vec![exe.to_string_lossy().into_owned()];
+        }
+    }
+    Ok(spec)
+}
+
 /// The identity a daemon session exports to its child: its own session id
 /// and the control endpoint — enough for an agent in the pane to address
 /// itself (`thegn session snapshot --session $THEGN_SESSION_ID`) or its
@@ -989,12 +1232,18 @@ pub(crate) fn session_identity_env(
             k != "THEGN_SESSION_ID"
                 && k != "THEGN_CONTROL_SOCKET"
                 && k != super::stage_launch::STAGE_LAUNCH_ENV
+                && k != super::stage_launch::STAGE_RUN_GEN_ENV
                 && k != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         })
         .cloned()
         .collect();
     out.push(("THEGN_SESSION_ID".into(), id.to_string()));
-    out.push(("THEGN_CONTROL_SOCKET".into(), endpoint.to_string()));
+    // An unbound endpoint is not exported: a session must never be handed a
+    // path nothing listens on (a `thegn` there would conclude the daemon is
+    // gone and start a second one).
+    if !endpoint.is_empty() {
+        out.push(("THEGN_CONTROL_SOCKET".into(), endpoint.to_string()));
+    }
     out
 }
 
@@ -1128,7 +1377,7 @@ fn satisfied(p: &ProbeReply, want: PaneAgentState) -> bool {
     }
 }
 
-/// [`satisfied`] against a state word off the event feed. A *transition* into
+/// `satisfied` against a state word off the event feed. A *transition* into
 /// `done`/`idle` can only be reached from `active`, so the "has been busy"
 /// requirement is already implied here.
 fn event_satisfies(observed: &str, want: PaneAgentState) -> bool {
@@ -1147,10 +1396,12 @@ async fn probe(tx: &mpsc::Sender<SessionMsg>) -> Option<ProbeReply> {
 
 /// Block on the event feed until `session` reaches `want` (or ends).
 async fn await_state(
+    svc: &DaemonService,
     rx: &mut broadcast::Receiver<Arc<EventFrame>>,
     session: &str,
     want: PaneAgentState,
     label: &'static str,
+    exit_result: Option<Arc<std::sync::Mutex<Option<Option<i32>>>>>,
 ) -> WaitOutcome {
     let exited = |code: Option<i32>| WaitOutcome {
         matched: true,
@@ -1179,9 +1430,31 @@ async fn await_state(
                 }
                 _ => {}
             },
-            // A lagging receiver skipped frames; the state is level-checked
-            // again by the next transition, and the feed is bounded generously.
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            // A lagging receiver skipped frames, possibly including this
+            // session's last transition or its exit. A corpse produces no
+            // further frame, so re-run the level checks now rather than wait
+            // for one (THE-3646).
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                if let Some(out) = exit_result
+                    .as_deref()
+                    .and_then(DaemonService::retained_exit)
+                {
+                    return out;
+                }
+                if let Some(out) = svc.exit_level_check(session).await {
+                    return out;
+                }
+                if let Lookup::Live(tx) = svc.lookup(session).await
+                    && let Some(p) = probe(&tx).await
+                    && satisfied(&p, want)
+                {
+                    return WaitOutcome {
+                        matched: true,
+                        condition: label.into(),
+                        exit_code: None,
+                    };
+                }
+            }
             Err(broadcast::error::RecvError::Closed) => return exited(None),
         }
     }
@@ -1358,10 +1631,11 @@ fn map_with_db_error(error: anyhow::Error) -> ControlError {
 
 /// Resolution errors can contain paths, SQL, or provider details. Keep the
 /// public control error internal and expose a stable recovery hint only.
-fn map_launch_resolution_error(_: anyhow::Error) -> ControlError {
-    ControlError::Internal(anyhow::anyhow!(
-        "agent launch could not be resolved; check daemon logs and retry"
-    ))
+fn map_launch_resolution_error(error: anyhow::Error) -> ControlError {
+    if let Some(name_error) = error.downcast_ref::<super::agent_open::AgentNameError>() {
+        return ControlError::InvalidArgument(name_error.to_string());
+    }
+    ControlError::Internal(error.context("agent launch could not be resolved"))
 }
 
 /// Branch inventory for a creation door. Fails closed: when git cannot list
@@ -1721,6 +1995,61 @@ impl DaemonService {
         }
     }
 
+    /// Level check for "has `session` exited?", for a waiter whose event feed
+    /// lagged and may have dropped the `SessionExit` edge (THE-3646).
+    ///
+    /// `Some` when the session is known to be over. The actor closes its
+    /// mailbox, buries its tombstone, sends `SessionExit` and only then leaves
+    /// the live table, so a dropped exit frame always has a tombstone behind
+    /// it even while the entry still looks live: a closed mailbox plus a
+    /// tombstone is a corpse. `None` means it is still running, or is tearing
+    /// down but has not sent its exit frame yet, which the feed will deliver.
+    async fn exit_level_check(&self, session: &str) -> Option<WaitOutcome> {
+        match self.lookup(session).await {
+            Lookup::Dead(t) => Some(Self::exited_outcome(&t)),
+            Lookup::Live(tx) if tx.is_closed() => self
+                .tombstone(session)
+                .await
+                .map(|t| Self::exited_outcome(&t)),
+            Lookup::Live(_) => None,
+            // Live when the wait began, now in neither map: the corpse already
+            // outlived its TTL. Still over; the code is simply lost.
+            Lookup::Unknown => Some(WaitOutcome {
+                matched: true,
+                condition: "exited".into(),
+                exit_code: None,
+            }),
+        }
+    }
+
+    /// Retain the live entry's terminal result across feed lag and table
+    /// removal. The actor fills this slot before publishing its exit frame.
+    async fn exit_result_slot(
+        &self,
+        session: &str,
+    ) -> Option<Arc<std::sync::Mutex<Option<Option<i32>>>>> {
+        self.sessions
+            .lock()
+            .await
+            .get(session)
+            .map(|entry| Arc::clone(&entry.exit_result))
+    }
+
+    fn retained_exit(slot: &std::sync::Mutex<Option<Option<i32>>>) -> Option<WaitOutcome> {
+        let code = *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        code.map(Self::exited_outcome_from_code)
+    }
+
+    fn exited_outcome_from_code(code: Option<i32>) -> WaitOutcome {
+        WaitOutcome {
+            matched: true,
+            condition: "exited".into(),
+            exit_code: code,
+        }
+    }
+
     pub(crate) fn emit(&self, frame: EventFrame) {
         let _ = self.events.send(Arc::new(frame)); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
     }
@@ -1759,7 +2088,7 @@ impl DaemonService {
     /// row's path is an opaque host-canonical identifier and must never trigger
     /// host filesystem access. NotFound, not a hard error, so an unknown path
     /// reads the same as a gone session.
-    async fn confine_worktree(&self, wt: &str) -> ControlResult<()> {
+    pub(crate) async fn confine_worktree(&self, wt: &str) -> ControlResult<()> {
         let requested = wt.to_string();
         let known = self
             .with_db(move |db| {
@@ -1776,6 +2105,25 @@ impl DaemonService {
             Err(ControlError::NotFound(format!(
                 "worktree not registered with thegn: {wt}"
             )))
+        }
+    }
+
+    /// The tree id of `worktree`'s staged index, for the panel's git section
+    /// (`GitStatusView::index_tree`): what a guarded commit must be handed to
+    /// land on this index. `None` when git cannot say. The caller has already
+    /// confined `worktree` (the panel built its file list from it).
+    pub(crate) async fn git_index_tree(&self, worktree: &str) -> Option<String> {
+        let wt = worktree.to_owned();
+        match tokio::task::spawn_blocking(move || {
+            crate::gitmut::index_tree(std::path::Path::new(&wt))
+        })
+        .await
+        {
+            Ok(tree) => tree,
+            Err(error) => {
+                tracing::debug!(target: "thegn::views", %error, "index tree task failed");
+                None
+            }
         }
     }
 
@@ -2028,12 +2376,107 @@ fn safe_linear_update_diagnostic(message: &str) -> bool {
 }
 
 /// One account's listing: (account label, provider id, result).
+#[cfg(test)]
 type AccountListing<'a> = (
     String,
     &'a str,
     Result<Vec<thegn_core::issue::Issue>, thegn_svc::issue::IssueError>,
 );
 
+const ISSUE_LIST_CURSOR_MAX_BYTES: usize = 16 * 1024;
+const ISSUE_LIST_DEFAULT_LIMIT: usize = 200;
+const ISSUE_LIST_ACCOUNT_PAGE_BUDGET: usize = 1_000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct IssueListCursor {
+    version: u8,
+    workspace: Option<String>,
+    accounts: Vec<(String, String)>,
+    filters: serde_json::Value,
+    config_digest: String,
+    positions: Vec<IssueListAccountPosition>,
+    incomplete: Vec<IssueListGap>,
+    traversal_index: usize,
+    buffered: Vec<thegn_core::issue::Issue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct IssueListAccountPosition {
+    provider_cursor: Option<String>,
+    complete: bool,
+    seen_cursors: Vec<String>,
+    pages_read: usize,
+}
+
+static ISSUE_LIST_CURSOR_STATES: std::sync::OnceLock<Mutex<HashMap<String, IssueListCursor>>> =
+    std::sync::OnceLock::new();
+
+fn issue_list_cursor_encode(cursor: &IssueListCursor) -> ControlResult<String> {
+    let mut random = [0_u8; 24];
+    getrandom::fill(&mut random).map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
+    let token = format!("issues-v1.{}", thegn_core::util::hex_lower(random));
+    let states = ISSUE_LIST_CURSOR_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut states = states
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if states.len() >= 4096
+        && let Some(oldest) = states.keys().next().cloned()
+    {
+        states.remove(&oldest);
+    }
+    states.insert(token.clone(), cursor.clone());
+    Ok(token)
+}
+
+fn issue_list_cursor_decode(token: &str) -> ControlResult<IssueListCursor> {
+    let invalid = || ControlError::InvalidArgument("issues.list cursor is invalid".into());
+    if token.len() > ISSUE_LIST_CURSOR_MAX_BYTES {
+        return Err(ControlError::InvalidArgument(
+            "issues.list cursor exceeds the size limit".into(),
+        ));
+    }
+    let suffix = token.strip_prefix("issues-v1.").ok_or_else(invalid)?;
+    if suffix.len() != 48 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let states = ISSUE_LIST_CURSOR_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    states
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(token)
+        .cloned()
+        .ok_or_else(invalid)
+}
+
+fn normalized_issue_list_filters(
+    filter: &thegn_core::issue::IssueFilter,
+) -> ControlResult<serde_json::Value> {
+    let mut normalized = filter.clone();
+    normalized.cursor = None;
+    normalized.limit = 0;
+    normalized.statuses.sort_by_key(|status| status.as_str());
+    normalized.statuses.dedup();
+    normalized.labels.sort();
+    normalized.labels.dedup();
+    serde_json::to_value(normalized).map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))
+}
+
+fn issue_list_cursor_scope_matches(
+    state: &IssueListCursor,
+    workspace: Option<&str>,
+    accounts: &[(String, String)],
+    filters: &serde_json::Value,
+    config_digest: &str,
+) -> bool {
+    state.version == 1
+        && state.workspace.as_deref() == workspace
+        && state.accounts.as_slice() == accounts
+        && &state.filters == filters
+        && state.config_digest == config_digest
+        && state.positions.len() == accounts.len()
+}
+
+#[cfg(test)]
 fn merge_issue_accounts(
     per_provider: Vec<AccountListing<'_>>,
     limit: usize,
@@ -2291,6 +2734,35 @@ impl DaemonService {
             // Refuse an oversized geometry before any fence or registry work:
             // the emulator allocates rows x cols cells.
             check_pty_size(spec.rows, spec.cols)?;
+            let requested_secret_env_file = match spec.secret_env_file_path.as_deref() {
+                Some(path) => {
+                    if spec.agent.is_some() {
+                        return Err(ControlError::InvalidArgument(
+                            "secret env-file path is only valid for a raw pane argv".into(),
+                        ));
+                    }
+                    if !spec
+                        .argv
+                        .iter()
+                        .any(|arg| arg.strip_prefix("EnvironmentFile=") == Some(path))
+                    {
+                        return Err(ControlError::InvalidArgument(
+                            "secret env-file path does not match the requested argv".into(),
+                        ));
+                    }
+                    Some(
+                        thegn_core::sandbox::SecretEnvFile::adopt_private_path(
+                            std::path::PathBuf::from(path),
+                        )
+                        .ok_or_else(|| {
+                            ControlError::InvalidArgument(
+                                "secret env-file path is not an owned private sandbox file".into(),
+                            )
+                        })?,
+                    )
+                }
+                None => None,
+            };
             if !self.accepting.load(std::sync::atomic::Ordering::Acquire) {
                 return Err(ControlError::Conflict("daemon is shutting down".into()));
             }
@@ -2308,6 +2780,20 @@ impl DaemonService {
                 self.refuse_while_paused().await?;
                 self.lead_open_precheck(&spec, caller).await?;
             }
+            // A daemon-chosen program becomes an ordinary raw launch of the
+            // binary the DAEMON picked; the caller never names it. After the
+            // Lead precheck on purpose: a confined caller is judged on the
+            // request it sent, and the resolved raw launch still fails the
+            // post-resolution backend check (`lead_open_postcheck`).
+            let spec = resolve_program(spec, thegn_core::util::self_exe_path())?;
+            // The opener's session id is a client claim, so it only groups the
+            // new row under a parent that really is a live session.
+            let parent_session = match spec.parent_session.as_deref() {
+                Some(parent) if self.sessions.lock().await.contains_key(parent) => {
+                    Some(parent.to_string())
+                }
+                _ => None,
+            };
             // Hold the same per-worktree gate a migration owns exclusively.
             // Keep it through registry insertion: an open is therefore either
             // visible to migration's first listing or refused until cleanup is
@@ -2509,7 +2995,8 @@ impl DaemonService {
                     let mut launch = launch.clone();
                     let spec2 = spec.clone();
                     let require_roster = confine.is_some();
-                    // Live branch read happens before the DB lock is taken.
+                    // Git can be remote and slow. Refresh only after this read
+                    // so the launch sees the config current at admission time.
                     let branch =
                         super::agent_open::read_branch(super::agent_open::spec_worktree(&spec2))
                             .await;
@@ -2521,6 +3008,17 @@ impl DaemonService {
                             .await
                             .map_err(|e| ControlError::Conflict(e.to_string()))?;
                     }
+                    // One preparation per worktree at a time: two opens of the
+                    // same target must not both create its sandbox/provider.
+                    let target = super::agent_open::spec_worktree(&spec2).unwrap_or_default();
+                    let preparation_guard = self.launch_preparations.enter(target).await;
+                    #[cfg(test)]
+                    if preparation_guard.abort_after_test_hook() {
+                        return Err(ControlError::Conflict(
+                            "test stopped at the agent preparation barrier".into(),
+                        ));
+                    }
+                    let _preparation_guard = preparation_guard;
                     let shared_db = self.db.clone();
                     tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                         // Open a peer while holding the shared handle briefly,
@@ -2598,7 +3096,7 @@ impl DaemonService {
             };
             // The `{prompt_file}` (if any) rides to the session, which holds it
             // for its whole life (THE-3302).
-            let (resolved, prompt_file) = match resolved {
+            let (mut resolved, prompt_file) = match resolved {
                 Some(r) => (Some(r.spec), r.prompt_file),
                 None => (None, None),
             };
@@ -2701,7 +3199,7 @@ impl DaemonService {
             // daemon's alone.
             let mut env = env_pairs;
             env.extend(spec.env.iter().cloned());
-            let env = session_identity_env(&id, &self.endpoint, &env);
+            let env = session_identity_env(&id, &self.endpoint(), &env);
             if resolved.is_none() {
                 let raw_argv = std::mem::take(&mut argv);
                 let launch_env = env.clone();
@@ -2719,8 +3217,24 @@ impl DaemonService {
             }
             let program = match &spec.agent {
                 Some(a) => a.agent.clone(),
+                None if !spec.argv.is_empty() => crate::pane::program_name(&spec.argv),
                 None => crate::pane::program_name(&argv),
             };
+            let resolved_secret_env_file = resolved
+                .as_mut()
+                .and_then(|launch| launch.secret_env_file.take());
+            let secret_env_file = requested_secret_env_file
+                .or(resolved_secret_env_file)
+                .or_else(|| {
+                    argv.iter().find_map(|arg| {
+                        arg.strip_prefix("EnvironmentFile=").and_then(|path| {
+                            thegn_core::sandbox::SecretEnvFile::adopt_private_path(
+                                std::path::PathBuf::from(path),
+                            )
+                        })
+                    })
+                });
+            let agent_launch = spec.agent.is_some();
             if let Some(origin) = &spec.automation_origin {
                 crate::automation_runtime::register_session_origin(
                     &id,
@@ -2749,10 +3263,13 @@ impl DaemonService {
                     cols,
                     worktree: worktree.clone(),
                     program,
+                    agent_launch,
                     recipe,
                     forked_from: None,
+                    parent_session,
                     handoff: None,
                     prompt_file,
+                    secret_env_file,
                 },
             )
             .await
@@ -2809,6 +3326,11 @@ impl DaemonService {
                         .to_string(),
                 );
             }
+            info.honoured = spec
+                .security_fields()
+                .iter()
+                .map(|field| field.as_str().to_owned())
+                .collect();
 
             // THE-733: a tracker dispatch names the row it recorded before the
             // session existed; bind the fresh session id to it NOW, in the
@@ -2863,6 +3385,8 @@ impl DaemonService {
                         Err(error) => (Err(error.to_string()), BoundRowKind::Unknown),
                     };
                     let bind_error = bind_result.as_ref().err().cloned();
+                    // The row's `session_id` is part of the pipeline body.
+                    self.views.poke(&thegn_core::view::TopicId::Pipeline);
                     let action = bind_failure_action(
                         row,
                         effective_stage_launch(stage_launch, row_kind),
@@ -2913,17 +3437,21 @@ impl DaemonService {
             if let Some(caller) = &confine {
                 self.mark_lead_opened(&info.id, &caller.label).await;
             }
+            // The roster changed: a view subscriber re-reads it.
+            self.emit(EventFrame::Sessions);
             if let Some(guard) = launch_guard {
                 guard.commit(&info);
             }
             // The daemon-skew echo (WS00-P1-11, `thegn_svc::control::open_fields`):
-            // `info.honoured` names each security-relevant `OpenSpec` field this
-            // open applied to the spawn. None exists yet, so it stays
-            // `Vec::new()` (from `SessionMeta::info`) and is never serialised.
-            // Each field's owner pushes its name here only after applying it:
-            // `env_scrub` (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell`
-            // (WS09-P5-05).
-            debug_assert!(info.honoured.is_empty());
+            // Each security-relevant field is echoed only after its owner has
+            // validated and applied it to this accepted spawn.
+            debug_assert_eq!(
+                info.honoured,
+                spec.security_fields()
+                    .iter()
+                    .map(|field| field.as_str().to_owned())
+                    .collect::<Vec<_>>()
+            );
             Ok(info)
         })
     }
@@ -3056,12 +3584,120 @@ impl DaemonService {
 }
 
 impl ControlApi for DaemonService {
+    fn split<'a>(
+        &'a self,
+        session: &'a str,
+        _dir: thegn_svc::control::SplitDir,
+        spec: OpenSpec,
+    ) -> BoxFuture<'a, ControlResult<SessionInfo>> {
+        Box::pin(async move {
+            let target = self
+                .list_sessions()
+                .await?
+                .into_iter()
+                .find(|info| info.id == session && info.exited_at_ms.is_none())
+                .ok_or_else(|| ControlError::NotFound(format!("session {session}")))?;
+            let sibling = thegn_svc::control::split_spec(spec.clone(), target.clone());
+            check_pty_size(sibling.rows, sibling.cols)?;
+            if !self.accepting.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(ControlError::Conflict("daemon is shutting down".into()));
+            }
+            // Hold the migration fence before any config or placement resolution,
+            // through `open`'s registration, so the target cannot migrate in the gap.
+            let _migration_guard = thegn_core::profile::acquire_session_open_guard_at(
+                &self.profile_root,
+                sibling.worktree.as_deref().or(sibling.cwd.as_deref()),
+            )
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
+
+            let Some(worktree) = sibling.worktree.as_deref() else {
+                return self.open(local_split_shell(sibling)).await;
+            };
+            let worktree = worktree.to_string();
+            let snapshot = self.config.clone();
+            let shared_db = self.db.clone();
+            let placement_worktree = worktree.clone();
+            let placement = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let db = {
+                    let db = shared_db
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("daemon db lock poisoned"))?;
+                    db.open_peer()?
+                };
+                let cfg = crate::config_source::fresh(&snapshot)
+                    .map_err(anyhow::Error::msg)?
+                    .unwrap_or_else(|| thegn_core::config::Config::clone(&snapshot));
+                let (remote, target_workdir) = split_placement_is_remote(&cfg, &db, &placement_worktree)?;
+                Ok((cfg, remote, target_workdir))
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split placement task failed");
+                map_launch_resolution_error(anyhow::anyhow!("split placement task failed"))
+            })?
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split placement resolution failed");
+                map_launch_resolution_error(error)
+            })?;
+            if !placement.1 {
+                return self.open(local_split_shell(sibling)).await;
+            }
+
+            let command = (!spec.argv.is_empty()).then(|| {
+                format!(
+                    "exec {}",
+                    spec.argv
+                        .iter()
+                        .map(|arg| thegn_core::util::sh_quote(arg))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            });
+            let identity = format!("thegn-split-{}", fresh_id());
+            let launch_worktree = worktree.clone();
+            let requested_cwd = spec.cwd.clone().or(placement.2);
+            let requested_env = spec.env.clone();
+            let launch = tokio::task::spawn_blocking(move || {
+                resolve_split_launch(
+                    command.as_deref(),
+                    requested_cwd.as_deref(),
+                    &requested_env,
+                    &identity,
+                    |extras| {
+                        crate::agent::launch_spec_center_with(
+                            &placement.0,
+                            &launch_worktree,
+                            None,
+                            "shell",
+                            extras,
+                        )
+                    },
+                )
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split launch task failed");
+                map_launch_resolution_error(anyhow::anyhow!("split launch task failed"))
+            })?
+            .map_err(|error| {
+                tracing::warn!(target: "thegn::daemon", error = %error, "split launch resolution failed");
+                map_launch_resolution_error(error)
+            })?;
+            if !launch.remote {
+                return Err(map_launch_resolution_error(anyhow::anyhow!(
+                    "remote split placement resolved to a local launch"
+                )));
+            }
+            self.open(remote_split_spec(sibling, launch)).await
+        })
+    }
+
     fn admit_layout<'a>(
         &'a self,
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
+    ) -> BoxFuture<'a, ControlResult<u64>> {
         Box::pin(self.admit_layout(ctx, client_id, session))
     }
 
@@ -3070,8 +3706,9 @@ impl ControlApi for DaemonService {
         ctx: &'a thegn_svc::control::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
+        admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
-        self.release_layout(ctx, client_id, session);
+        self.release_layout(ctx, client_id, session, admission_id);
         Box::pin(async { Ok(()) })
     }
 
@@ -3407,6 +4044,44 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn search_query(
+        &self,
+        req: thegn_svc::control::SearchQueryReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SearchQueryReply>> {
+        Box::pin(self.native_search_query(req))
+    }
+
+    fn search_replace(
+        &self,
+        req: thegn_svc::control::SearchReplaceReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::SearchReplaceReply>> {
+        Box::pin(self.native_search_replace(req))
+    }
+
+    fn list_actions(&self) -> BoxFuture<'_, ControlResult<thegn_svc::control::ActionsListReply>> {
+        Box::pin(async { super::native_actions::list() })
+    }
+
+    fn invoke_action(
+        &self,
+        req: thegn_svc::control::ActionInvokeReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ActionInvokeReply>> {
+        Box::pin(async move { super::native_actions::invoke(self, req).await })
+    }
+
+    fn launch_catalog(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchCatalogReply>> {
+        Box::pin(async move { self.native_launch_catalog().await })
+    }
+
+    fn launch_open(
+        &self,
+        req: thegn_svc::control::LaunchOpenReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::LaunchOpenReply>> {
+        Box::pin(self.native_launch_open(req))
+    }
+
     fn env_status<'a>(
         &'a self,
         worktree: &'a str,
@@ -3498,12 +4173,35 @@ impl ControlApi for DaemonService {
         cols: u16,
         history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        // The un-principled entry is the local one (in-process host, tests).
+        self.attach_as(
+            LOCAL_PRINCIPAL,
+            client_id,
+            session,
+            kind,
+            rows,
+            cols,
+            history,
+        )
+    }
+
+    fn attach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         Box::pin(async move {
             check_pty_size(rows, cols)?;
             let tx = self.live_tx(session).await?;
             let (reply_tx, reply_rx) = oneshot::channel();
             if tx
                 .send(SessionMsg::Attach {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
                     kind,
                     rows,
@@ -3536,12 +4234,42 @@ impl ControlApi for DaemonService {
         client_id: &'a str,
         session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, None)
+    }
+
+    fn detach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(principal, client_id, session, None)
+    }
+
+    fn detach_subscription<'a>(
+        &'a self,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_subscription_as(LOCAL_PRINCIPAL, client_id, session, subscription)
+    }
+
+    fn detach_subscription_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
             let tx = self.entry_tx(session).await?;
             // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = tx
                 .send(SessionMsg::Detach {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
+                    subscription,
                 })
                 .await;
             Ok(())
@@ -3554,10 +4282,22 @@ impl ControlApi for DaemonService {
         session: &'a str,
         attachment_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
+        self.detach_attachment_as(LOCAL_PRINCIPAL, client_id, session, attachment_id)
+    }
+
+    fn detach_attachment_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
             let tx = self.entry_tx(session).await?;
+            // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
             let _ = tx
                 .send(SessionMsg::DetachAttachment {
+                    principal: principal.to_string(),
                     client_id: client_id.to_string(),
                     attachment_id,
                 })
@@ -3579,6 +4319,44 @@ impl ControlApi for DaemonService {
                 entry.draft.note_keys(&bytes, now);
             }
             self.send_input_unheld(session, bytes).await
+        })
+    }
+
+    fn attach_admission(&self) -> Option<&thegn_svc::control::stream_guard::AttachAdmission> {
+        // Process-global for the same reason as `ws_tickets`: one daemon
+        // process serves exactly one `DaemonService`, and a field would touch
+        // every construction site.
+        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::AttachAdmission> =
+            std::sync::LazyLock::new(Default::default);
+        Some(&ADMISSION)
+    }
+
+    fn feed_admission(&self) -> Option<&thegn_svc::control::stream_guard::FeedAdmission> {
+        static ADMISSION: std::sync::LazyLock<thegn_svc::control::stream_guard::FeedAdmission> =
+            std::sync::LazyLock::new(thegn_svc::control::stream_guard::AttachAdmission::feeds);
+        Some(&ADMISSION)
+    }
+
+    fn paste<'a>(&'a self, session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
+        Box::pin(async move {
+            if text.len() > thegn_svc::control::MAX_PASTE_BYTES {
+                return Err(ControlError::ResourceExhausted(format!(
+                    "paste exceeds {} bytes",
+                    thegn_svc::control::MAX_PASTE_BYTES
+                )));
+            }
+            // Same takeover rule as `send_input`: a paste is never a
+            // Lead-confined input (the Lead cannot attach), so a human pasting
+            // into a Lead-opened worker takes it over.
+            if let Some(entry) = self.sessions.lock().await.get_mut(session)
+                && entry.lead_opener.take().is_some()
+            {
+                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+            }
+            let tx = self.live_tx(session).await?;
+            tx.send(SessionMsg::Paste { text })
+                .await
+                .map_err(|_| Self::not_found(session))
         })
     }
 
@@ -3631,6 +4409,37 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn send_input_sequenced<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, ControlResult<u64>> {
+        Box::pin(async move {
+            // Same takeover rule as `send_input`: a sequenced input is never a
+            // Lead-confined one, so the user typing through an attach stream
+            // takes the session over and the Lead may no longer type into it.
+            if let Some(entry) = self.sessions.lock().await.get_mut(session)
+                && entry.lead_opener.take().is_some()
+            {
+                tracing::info!(target: "thegn::daemon", session, "non-Lead input: Lead input to this session is now refused");
+            }
+            let tx = self.live_tx(session).await?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(SessionMsg::SequencedStdin {
+                principal: principal.to_owned(),
+                client_id: client_id.to_owned(),
+                seq,
+                bytes,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| Self::not_found(session))?;
+            reply_rx.await.map_err(|_| Self::not_found(session))
+        })
+    }
     fn resize<'a>(
         &'a self,
         session: &'a str,
@@ -3650,25 +4459,31 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             // During teardown an id may briefly exist in both maps; the live
             // entry is the fresher answer.
-            let live = self
-                .sessions
-                .lock()
-                .await
-                .get(session)
-                .map(|entry| (entry.meta.worktree.clone(), entry.meta.program.clone()));
-            let (worktree, program, live) = match live {
-                Some((worktree, program)) => (worktree, program, true),
+            let live = self.sessions.lock().await.get(session).map(|entry| {
+                let actor_identified = entry.live.lock().map(|live| live.agent).unwrap_or(false);
+                (
+                    entry.meta.worktree.clone(),
+                    entry.meta.program.clone(),
+                    entry.meta.agent_launch || actor_identified,
+                )
+            });
+            let (worktree, program, agent_launch, live) = match live {
+                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
-                        Some(tomb) => {
-                            (tomb.meta.worktree.clone(), tomb.meta.program.clone(), false)
-                        }
+                        Some(tomb) => (
+                            tomb.meta.worktree.clone(),
+                            tomb.meta.program.clone(),
+                            tomb.meta.agent_launch,
+                            false,
+                        ),
                         None => return Err(Self::not_found(session)),
                     }
                 }
             };
-            let is_agent_pane = super::session::is_agent_program(&program, &self.config);
+            let is_agent_pane =
+                agent_launch || super::session::is_agent_program(&program, &self.config);
             Ok(SessionFacts {
                 worktree,
                 is_agent_pane,
@@ -3717,6 +4532,24 @@ impl ControlApi for DaemonService {
                     // tearing down, which is what Kill asked for.
                     let _ = tx.send(SessionMsg::Kill).await; // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
                     self.on_session_busy(session).await; // drop any lease with it
+                    // Closing a session closes the sessions it opened (a hosted
+                    // TUI's panes), so they are not left running unowned. A
+                    // parent that merely EXITS does not cascade: its children
+                    // follow the ordinary detach / relay-lease rule, exactly as
+                    // when a TUI quits normally.
+                    let children: Vec<String> = self
+                        .sessions
+                        .lock()
+                        .await
+                        .iter()
+                        .filter(|(_, entry)| entry.meta.parent_session.as_deref() == Some(session))
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    for child in children {
+                        if let Err(error) = self.kill(&child).await {
+                            tracing::warn!(target: "thegn::daemon", parent = %session, %child, %error, "could not close a child session");
+                        }
+                    }
                     Ok(())
                 }
                 // Killing something already dead is what the caller wanted.
@@ -3867,6 +4700,7 @@ impl ControlApi for DaemonService {
             // afterwards, so a transition that lands during the check is still
             // waiting on the feed rather than lost in the gap.
             let mut rx = self.events.subscribe();
+            let exit_result = self.exit_result_slot(session).await;
 
             // ONE lookup, and every branch below works off its answer. A second
             // lookup would race the actor's teardown: a session that buries its
@@ -3935,6 +4769,7 @@ impl ControlApi for DaemonService {
                 // the feed predates it, so its exit frame is still ahead of us.
                 WaitCondition::Exited => {
                     drop(tx);
+                    let retained = exit_result.clone();
                     let feed = async {
                         loop {
                             match rx.recv().await {
@@ -3949,10 +4784,20 @@ impl ControlApi for DaemonService {
                                         };
                                     }
                                 }
-                                // A lagging receiver skipped events; keep waiting
-                                // (an exit we missed would 404 on the next check,
-                                // but the feed is bounded generously).
-                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                // A lagging receiver skipped events, maybe this
+                                // session's exit. A corpse sends nothing more, so
+                                // level-check before going back to `recv`
+                                // (THE-3646).
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if let Some(out) =
+                                        retained.as_deref().and_then(Self::retained_exit)
+                                    {
+                                        return out;
+                                    }
+                                    if let Some(out) = self.exit_level_check(session).await {
+                                        return out;
+                                    }
+                                }
                                 Err(broadcast::error::RecvError::Closed) => {
                                     return WaitOutcome {
                                         matched: true,
@@ -4001,7 +4846,7 @@ impl ControlApi for DaemonService {
                     }
 
                     drop(tx);
-                    let feed = await_state(&mut rx, session, want, label);
+                    let feed = await_state(self, &mut rx, session, want, label, exit_result);
                     Ok(with_timeout(feed, timeout_ms, label).await)
                 }
                 // Output matching lives in the actor: it owns the ANSI-stripped
@@ -4071,7 +4916,7 @@ impl ControlApi for DaemonService {
                     db.worktrees()
                 })
                 .await?;
-            tokio::task::spawn_blocking(move || {
+            let worktrees = tokio::task::spawn_blocking(move || {
                 let observations = crate::worktree_snapshot::observe_rows(
                     &*crate::git_handle::get(),
                     &rows,
@@ -4080,6 +4925,7 @@ impl ControlApi for DaemonService {
                 );
                 rows.into_iter()
                     .map(|r| thegn_svc::control::WorktreeInfo {
+                        id: super::views::worktree_id(&r.worktree),
                         path: r.worktree.clone(),
                         branch: observations
                             .get(&r.worktree)
@@ -4095,7 +4941,13 @@ impl ControlApi for DaemonService {
             .await
             .map_err(|e| {
                 ControlError::Internal(anyhow::anyhow!("worktree snapshot task join: {e}"))
-            })
+            })?;
+            let roster = worktrees
+                .iter()
+                .map(|worktree| (worktree.id.clone(), worktree.path.clone()))
+                .collect::<Vec<_>>();
+            self.views.register_paths(&roster);
+            Ok(worktrees)
         })
     }
 
@@ -4106,15 +4958,38 @@ impl ControlApi for DaemonService {
         Box::pin(async move {
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
+            let location = self
+                .with_db({
+                    let wt = wt.clone();
+                    move |db| {
+                        use thegn_core::store::WorkspaceStore;
+                        Ok(db
+                            .worktrees()?
+                            .into_iter()
+                            .find(|row| row.worktree == wt)
+                            .map(|row| row.location)
+                            .unwrap_or_default())
+                    }
+                })
+                .await?;
             tokio::task::spawn_blocking(move || {
-                let loc = thegn_core::remote::GitLoc::for_worktree(std::path::Path::new(&wt));
+                let loc = thegn_core::remote::GitLoc::from_db(&wt, Some(&location));
+                if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
+                    anyhow::bail!("remote worktree is unavailable in bridged-only status mode");
+                }
                 let files = CliGit.status(&loc)?;
+                // The discard blobs of the listed files, in one git call.
+                let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+                let blobs =
+                    super::cr1_rows::worktree_blobs(&loc, std::path::Path::new(&wt), &paths);
                 Ok::<_, anyhow::Error>(
                     files
-                        .into_iter()
-                        .map(|f| GitFileStatus {
-                            path: f.path,
+                        .iter()
+                        .zip(blobs)
+                        .map(|(f, blob)| GitFileStatus {
+                            path: f.path.clone(),
                             code: format!("{}{}", f.staged, f.unstaged),
+                            blob,
                         })
                         .collect(),
                 )
@@ -4131,15 +5006,22 @@ impl ControlApi for DaemonService {
         paths: &'a [String],
     ) -> BoxFuture<'a, ControlResult<()>> {
         Box::pin(async move {
+            // Staging takes the index lock: it must not overlap a commit, a
+            // sync or any other mutation on this worktree.
+            let reservation = super::native_rows::reserve_git_mutation(worktree)?;
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
             let paths = paths.to_vec();
-            tokio::task::spawn_blocking(move || {
-                crate::gitmut::control_stage(std::path::Path::new(&wt), &paths)
+            let done = super::native_rows::spawn_git_mutation(Some(reservation), {
+                let wt = wt.clone();
+                move || crate::gitmut::control_stage(std::path::Path::new(&wt), &paths)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
-            .map_err(ControlError::Internal)
+            .map_err(ControlError::Internal);
+            // The panel's git section changed.
+            self.views.poke(&thegn_core::view::TopicId::Panel(wt));
+            done
         })
     }
 
@@ -4148,16 +5030,42 @@ impl ControlApi for DaemonService {
         worktree: &'a str,
         message: &'a str,
     ) -> BoxFuture<'a, ControlResult<String>> {
+        self.git_commit_guarded(worktree, message, None)
+    }
+
+    fn git_commit_guarded<'a>(
+        &'a self,
+        worktree: &'a str,
+        message: &'a str,
+        expected_index_tree: Option<&'a str>,
+    ) -> BoxFuture<'a, ControlResult<String>> {
         Box::pin(async move {
+            let _reservation = super::native_rows::reserve_git_mutation(worktree)?;
             self.confine_worktree(worktree).await?;
             let wt = worktree.to_string();
             let message = message.to_string();
-            tokio::task::spawn_blocking(move || {
-                crate::gitmut::control_commit(std::path::Path::new(&wt), &message)
+            let expected = expected_index_tree.map(str::to_owned);
+            let done = super::native_rows::spawn_git_mutation(Some(_reservation), {
+                let wt = wt.clone();
+                move || {
+                    crate::gitmut::control_commit(
+                        std::path::Path::new(&wt),
+                        &message,
+                        expected.as_deref(),
+                    )
+                }
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("git task join: {e}")))?
-            .map_err(ControlError::Internal)
+            .map_err(|error| {
+                match error.downcast_ref::<crate::gitmut::IndexChanged>() {
+                    Some(changed) => ControlError::FailedPrecondition(changed.to_string()),
+                    None => ControlError::Internal(error),
+                }
+            });
+            // The panel's git section changed.
+            self.views.poke(&thegn_core::view::TopicId::Panel(wt));
+            done
         })
     }
 
@@ -4308,6 +5216,42 @@ impl ControlApi for DaemonService {
         })
     }
 
+    fn pr_queue_list<'a>(
+        &'a self,
+        repo: &'a str,
+    ) -> BoxFuture<'a, ControlResult<thegn_svc::control::PrQueueListReply>> {
+        Box::pin(async move { self.native_pr_queue_list(repo).await })
+    }
+
+    fn pr_queue_add(
+        &self,
+        req: thegn_svc::control::PrQueueAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrQueueAddReply>> {
+        Box::pin(async move { self.native_pr_queue_add(req).await })
+    }
+
+    fn pr_queue_refresh(
+        &self,
+        req: thegn_svc::control::PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PrQueueRefreshReply>> {
+        Box::pin(async move { self.native_pr_queue_refresh(req).await })
+    }
+
+    fn info_get(
+        &self,
+        query: thegn_svc::control::InfoQuery,
+        full: bool,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::InfoReply>> {
+        Box::pin(async move { self.native_info_get(query, full).await })
+    }
+
+    fn placement_inspect(
+        &self,
+        query: thegn_svc::control::PlacementInspectQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PlacementInspectReply>> {
+        Box::pin(async move { self.native_placement_inspect(query).await })
+    }
+
     /// `ci.runs`: cache-first run history. A provider miss is deliberately
     /// isolated in `spawn_blocking`; control requests must never make the
     /// daemon's async runtime wait on `gh`/`glab`.
@@ -4326,11 +5270,43 @@ impl ControlApi for DaemonService {
             };
             let path_string = path.to_string_lossy().into_owned();
             self.confine_worktree(&path_string).await?;
+            let location = self
+                .with_db({
+                    let path_string = path_string.clone();
+                    move |db| {
+                        use thegn_core::store::WorkspaceStore;
+                        Ok(db
+                            .worktrees()?
+                            .into_iter()
+                            .find(|row| row.worktree == path_string)
+                            .map(|row| row.location)
+                            .unwrap_or_default())
+                    }
+                })
+                .await?;
+            let registered_loc = thegn_core::remote::GitLoc::from_db(&path_string, Some(&location));
+            if registered_loc.is_remote() && thegn_svc::bridge::for_loc(&registered_loc).is_none() {
+                return Err(ControlError::Unavailable(
+                    "remote CI status is unavailable while its sandbox is suspended".into(),
+                ));
+            }
             let worktree_key = thegn_core::remote::GitLoc::worktree_cache_key(&path);
             let branch_path = path.clone();
+            let branch_location = location.clone();
             let branch_cfg = self.config.ci.clone();
-            let (branch, context, repo_root) = tokio::task::spawn_blocking(move || {
-                let loc = thegn_core::remote::GitLoc::for_worktree(&branch_path);
+            let (branch, context, repo_root, caps) = tokio::task::spawn_blocking(move || {
+                let loc = thegn_core::remote::GitLoc::from_db(
+                    &branch_path.to_string_lossy(),
+                    Some(&branch_location),
+                );
+                if loc.is_remote() && thegn_svc::bridge::for_loc(&loc).is_none() {
+                    return (
+                        None,
+                        None,
+                        branch_path.clone(),
+                        thegn_svc::control::CiControlCaps::default(),
+                    );
+                }
                 let branch = loc
                     .git_out(&["rev-parse", "--abbrev-ref", "HEAD"])
                     // A detached HEAD reports the literal "HEAD": that is not a
@@ -4338,9 +5314,19 @@ impl ControlApi for DaemonService {
                     // may use it.
                     .filter(|branch| !branch.is_empty() && branch != "HEAD");
                 let context = thegn_svc::ci::cache_context(&loc, &branch_cfg);
+                let caps = thegn_svc::ci::provider_for(&loc, &branch_cfg)
+                    .map(|provider| provider.caps())
+                    .map(|caps| thegn_svc::control::CiControlCaps {
+                        trigger: caps.trigger,
+                        rerun_all: caps.rerun_all,
+                        rerun_failed: caps.rerun_failed,
+                        rerun_failed_or_canceled: caps.rerun_failed_or_canceled,
+                        cancel: caps.cancel,
+                    })
+                    .unwrap_or_default();
                 let repo_root = thegn_core::repo::main_worktree(&branch_path)
                     .unwrap_or_else(|| branch_path.clone());
-                (branch, context, repo_root)
+                (branch, context, repo_root, caps)
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI runs task join: {e}")))?;
@@ -4392,6 +5378,7 @@ impl ControlApi for DaemonService {
                     source: "cache".into(),
                     fetched_at,
                     stale_reason: None,
+                    caps,
                 });
             }
 
@@ -4411,6 +5398,7 @@ impl ControlApi for DaemonService {
             // configured history depth and truncate only this reply.
             let fetch_limit = crate::ci_refresh::daemon_ci_provider_limit(requested, cfg.max_runs);
             let provider_path = path.clone();
+            let provider_location = location.clone();
             let provider_branch = branch.clone();
             let runs_permit =
                 acquire_fetch_permit(&CI_RUNS_FETCH_PERMITS, CI_RUNS_FETCH_PERMIT_WAIT)
@@ -4420,7 +5408,10 @@ impl ControlApi for DaemonService {
             let _cancel_on_drop = CancelOnDrop(cancel.clone());
             let fetched = tokio::task::spawn_blocking(move || {
                 let _runs_permit = runs_permit;
-                let loc = thegn_core::remote::GitLoc::for_worktree(&provider_path);
+                let loc = thegn_core::remote::GitLoc::from_db(
+                    &provider_path.to_string_lossy(),
+                    Some(&provider_location),
+                );
                 match thegn_svc::ci::provider_and_context_for_cancellable(&loc, &cfg, cancel) {
                     Some((client, context)) => (
                         Some(
@@ -4480,6 +5471,7 @@ impl ControlApi for DaemonService {
                 source: reply.source.into(),
                 fetched_at: reply.fetched_at,
                 stale_reason: reply.stale_reason,
+                caps,
             })
         })
     }
@@ -4526,14 +5518,51 @@ impl ControlApi for DaemonService {
                         "another ci.logs request for run {run_id_owned} job {job_id_owned} is still fetching; retry shortly"
                     ))
                 })?;
-            let cached = if self.config.ci.log_cache_runs > 0 {
+            let _permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
+                .await
+                .map_err(|CiLogFetchBusy| {
+                    ControlError::Unavailable(format!(
+                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
+                    ))
+                })?;
+            let cfg = self.config.ci.clone();
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let _cancel_on_drop = CancelOnDrop(cancel.clone());
+            let identity_path = path.clone();
+            let identity_run = run_id_owned.clone();
+            let identity_job = job_id_owned.clone();
+            let detail_cancel = cancel.clone();
+            let (client, current_context, identity) = tokio::task::spawn_blocking(move || {
+                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
+                let loc = thegn_core::remote::GitLoc::for_worktree(&identity_path);
+                let (client, context) = thegn_svc::ci::provider_and_context_for_deadline(
+                    &loc,
+                    &cfg,
+                    detail_cancel,
+                    Some(deadline),
+                )?;
+                let detail = client
+                    .run_detail(&loc, &identity_run)
+                    .map_err(|error| error.to_string());
+                let identity =
+                    crate::ci_refresh::log_fill_identity(&detail, &identity_run, &identity_job);
+                Some((client, context, identity))
+            })
+            .await
+            .map_err(|e| {
+                ControlError::Internal(anyhow::anyhow!("CI logs identity task join: {e}"))
+            })?
+            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            let identity_resolved = identity.resolved;
+            let cached = if self.config.ci.log_cache_runs > 0 && identity_resolved {
                 self.with_db({
                     let key = key.clone();
                     let run_id = run_id_owned.clone();
                     let job_id = job_id_owned.clone();
+                    let attempt = identity.attempt;
                     move |db| {
                         use thegn_core::store::CacheStore;
-                        db.get_ci_log(&key, &run_id, &job_id)
+                        db.get_ci_log_for_attempt(&key, &run_id, &job_id, attempt)
                     }
                 })
                 .await
@@ -4542,29 +5571,12 @@ impl ControlApi for DaemonService {
             } else {
                 None
             };
-            let context = if cached.is_some() {
-                let context_path = path.clone();
-                let context_config = self.config.ci.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        let loc = thegn_core::remote::GitLoc::for_worktree(&context_path);
-                        thegn_svc::ci::cache_context(&loc, &context_config)
-                    })
-                    .await
-                    .map_err(|e| {
-                        ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}"))
-                    })?,
-                )
-            } else {
-                None
-            }
-            .flatten();
             let cached = cached.filter(|entry| {
                 crate::ci_refresh::served_log_cache_hit(
                     entry,
                     &run_id_owned,
                     &job_id_owned,
-                    context.as_deref(),
+                    current_context.as_deref(),
                 )
             });
             if let Some(mut entry) = cached {
@@ -4595,41 +5607,16 @@ impl ControlApi for DaemonService {
                 });
             }
 
-            let permit = acquire_fetch_permit(&CI_LOG_FETCH_PERMITS, CI_LOG_FETCH_PERMIT_WAIT)
-                .await
-                .map_err(|CiLogFetchBusy| {
-                    ControlError::Unavailable(format!(
-                        "{MAX_CONCURRENT_CI_LOG_FETCHES} CI log fetches are already running; retry ci.logs for run {run_id_owned} job {job_id_owned} shortly"
-                    ))
-                })?;
-            let cfg = self.config.ci.clone();
+            let context = current_context;
             let provider_path = path.clone();
             let run_for_provider = run_id_owned.clone();
             let job_for_provider = job_id_owned.clone();
             let flight_for_provider = flight;
-            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let _cancel_on_drop = CancelOnDrop(cancel.clone());
-            let (mut entry, warnings, _flight, _permit) = tokio::task::spawn_blocking(move || {
+            let log_tail_lines = self.config.ci.log_tail_lines;
+            let log_max_bytes = self.config.ci.log_max_bytes;
+            let (mut entry, warnings, _flight) = tokio::task::spawn_blocking(move || {
                 let flight = flight_for_provider;
-                let deadline = std::time::Instant::now() + CI_LOGS_OPERATION_DEADLINE;
-                let permit = permit;
                 let loc = thegn_core::remote::GitLoc::for_worktree(&provider_path);
-                let Some((client, context)) = thegn_svc::ci::provider_and_context_for_deadline(
-                    &loc,
-                    &cfg,
-                    cancel,
-                    Some(deadline),
-                ) else {
-                    return Ok(None);
-                };
-                let detail = client
-                    .run_detail(&loc, &run_for_provider)
-                    .map_err(|error| error.to_string());
-                let identity = crate::ci_refresh::log_fill_identity(
-                    &detail,
-                    &run_for_provider,
-                    &job_for_provider,
-                );
                 let raw = client
                     .logs(&loc, &run_for_provider, &job_for_provider)
                     .map_err(|error| anyhow::anyhow!("CI provider: {error}"))?;
@@ -4640,28 +5627,28 @@ impl ControlApi for DaemonService {
                     job_for_provider,
                     identity.job_name,
                     &raw.text,
-                    cfg.log_tail_lines
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
-                    cfg.log_max_bytes
-                        .min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
+                    log_tail_lines.min(thegn_core::ci_log::HARD_MAX_LOG_LINES),
+                    log_max_bytes.min(thegn_core::ci_log::HARD_MAX_LOG_BYTES),
                     thegn_core::util::now(),
                 );
                 entry.truncated |= raw_truncated;
                 entry.head_sha = identity.head_sha;
+                entry.attempt = identity.attempt;
                 entry.context = context.unwrap_or_default();
                 let warnings = identity
                     .warnings
                     .iter()
                     .map(|warning| thegn_svc::lsp::sanitize_for_terminal(warning))
                     .collect();
-                Ok::<_, anyhow::Error>(Some((entry, warnings, flight, permit)))
+                Ok::<_, anyhow::Error>((entry, warnings, flight))
             })
             .await
             .map_err(|e| ControlError::Internal(anyhow::anyhow!("CI logs task join: {e}")))?
-            .map_err(ControlError::Internal)?
-            .ok_or_else(crate::ci_refresh::daemon_no_provider_error)?;
+            .map_err(ControlError::Internal)?;
 
-            if self.config.ci.log_cache_runs > 0 && thegn_core::ci_log::cacheable_log_entry(&entry)
+            if self.config.ci.log_cache_runs > 0
+                && identity_resolved
+                && thegn_core::ci_log::cacheable_log_entry(&entry)
             {
                 let entry_for_write = entry.clone();
                 let _ = self
@@ -4697,6 +5684,27 @@ impl ControlApi for DaemonService {
                 warnings,
             })
         })
+    }
+
+    fn ci_rerun(
+        &self,
+        req: thegn_svc::control::CiRerunReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiRerunReply>> {
+        Box::pin(self.native_ci_rerun(req))
+    }
+
+    fn ci_cancel(
+        &self,
+        req: thegn_svc::control::CiCancelReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiCancelReply>> {
+        Box::pin(self.native_ci_cancel(req))
+    }
+
+    fn ci_trigger(
+        &self,
+        req: thegn_svc::control::CiTriggerReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::CiTriggerReply>> {
+        Box::pin(self.native_ci_trigger(req))
     }
 
     /// `calendar.events`: the recurrence-expanded occurrences in `[from, to]`
@@ -4768,6 +5776,8 @@ impl ControlApi for DaemonService {
                 .with_db(move |db| {
                     let kind = if note.automation_origin.is_some() {
                         "automation"
+                    } else if let Some(kind) = note.kind.as_deref() {
+                        kind
                     } else {
                         match note.urgency.as_deref() {
                             Some("alert") | Some("critical") => "agent_attention",
@@ -4775,9 +5785,12 @@ impl ControlApi for DaemonService {
                         }
                     };
                     let source = note.source.as_deref().unwrap_or("api");
-                    // `thegn agent hook` carries its worktree as
-                    // `agent-hook:<agent>@<path>`: the wire note has no field.
-                    let worktree = thegn_svc::control::agent_hook_worktree(source)
+                    // Legacy agent-hook notes encode their worktree in the
+                    // source; explicit worktree fields take precedence.
+                    let worktree = note
+                        .worktree
+                        .as_deref()
+                        .or_else(|| thegn_svc::control::agent_hook_worktree(source))
                         .map(str::to_string)
                         .unwrap_or_default();
                     let message = if note.body.is_empty() {
@@ -4805,6 +5818,7 @@ impl ControlApi for DaemonService {
                 })
                 .await?;
             super::lead_caps::feed::notification(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
             Ok(id)
         })
     }
@@ -4901,17 +5915,26 @@ impl ControlApi for DaemonService {
                 .ok_or_else(|| ControlError::Conflict("tools.run requires worktree".into()))?;
             let snapshot = (*self.config).clone();
             let name = request.name.clone();
+            let admission_name = name.clone();
             let worktree_for_resolve = worktree.clone();
             let branch = super::agent_open::read_branch(Some(worktree.clone())).await;
-            let launch = self
-                .with_db(move |_db| {
-                    let fresh = crate::config_source::fresh(&snapshot)
-                        .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
-                    let cfg = fresh.as_ref().unwrap_or(&snapshot);
-                    super::agent_open::resolve_tool(cfg, &worktree_for_resolve, &name, branch)
-                })
-                .await
-                .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            let _admission_guard = self.launch_admission.lock().await;
+            let cfg = super::agent_open::resolve_off_db_lock(move || {
+                let fresh = crate::config_source::fresh(&snapshot)
+                    .map_err(|error| anyhow::anyhow!("configuration refused: {error}"))?;
+                let cfg = fresh.unwrap_or(snapshot);
+                super::agent_open::ensure_configured_tool(&cfg, &admission_name)?;
+                Ok(cfg)
+            })
+            .await
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
+            drop(_admission_guard);
+            let _preparation_guard = self.launch_preparations.enter(worktree.clone()).await;
+            let launch = super::agent_open::resolve_off_db_lock(move || {
+                super::agent_open::resolve_tool(&cfg, &worktree_for_resolve, &name, branch)
+            })
+            .await
+            .map_err(|error| ControlError::Conflict(error.to_string()))?;
             let source = if request.automation_origin.is_some() {
                 thegn_core::command_authority::Source::Automation
             } else {
@@ -4931,6 +5954,8 @@ impl ControlApi for DaemonService {
                 worktree: Some(worktree),
                 already_capped: true,
                 automation_origin: request.automation_origin,
+                program: None,
+                parent_session: None,
                 ..Default::default()
             })
             .await
@@ -5190,29 +6215,48 @@ impl ControlApi for DaemonService {
                     "issues.list cursor must not be empty".into(),
                 ));
             }
-            if filter.cursor.is_some() {
-                return Err(ControlError::InvalidArgument(
-                    "issues.list cursor continuation is not supported by the multi-account daemon route".into(),
-                ));
-            }
             let issues_cfg = self.issue_config_for_repo(repo).await?;
             let router = crate::plugin_providers::daemon_issue_router(&issues_cfg);
-            if !router.is_configured() {
-                return Err(ControlError::Unimplemented(
-                    "no issue tracker configured (set [issues] providers/accounts)",
-                ));
-            }
-            // Partial accounts keep their rows and every gap is reported.
-            let mut per_provider = router
-                .list_per_provider_for_filter(filter)
-                .await
-                .map_err(|error| issue_router_control_error("list", "filters", error))?;
             let has_linear_filter = filter.team.is_some() || !filter.labels.is_empty();
-            if has_linear_filter {
-                per_provider.retain(|(_, _, result)| {
-                    !matches!(result, Err(thegn_svc::issue::IssueError::Unsupported(_)))
-                });
-                if per_provider.is_empty() {
+            let accounts: Vec<_> = router
+                .list_accounts()
+                .into_iter()
+                .filter(|account| !has_linear_filter || account.provider == "linear")
+                .collect();
+            let account_keys: Vec<_> = accounts
+                .iter()
+                .map(|account| (account.provider.clone(), account.account.clone()))
+                .collect();
+            let filters = normalized_issue_list_filters(filter)?;
+            let config_bytes = serde_json::to_vec(&issues_cfg)
+                .map_err(|error| ControlError::Internal(anyhow::anyhow!(error)))?;
+            use sha2::Digest as _;
+            let config_digest = thegn_core::util::hex_lower(sha2::Sha256::digest(config_bytes));
+            let cursor_state = match filter.cursor.as_deref() {
+                Some(token) => {
+                    let state = issue_list_cursor_decode(token)?;
+                    if !issue_list_cursor_scope_matches(
+                        &state,
+                        repo,
+                        &account_keys,
+                        &filters,
+                        &config_digest,
+                    ) {
+                        return Err(ControlError::InvalidArgument(
+                            "issues.list cursor scope changed".into(),
+                        ));
+                    }
+                    Some(state)
+                }
+                None => None,
+            };
+            if accounts.is_empty() {
+                if cursor_state.is_some() {
+                    return Err(ControlError::InvalidArgument(
+                        "issues.list cursor scope changed".into(),
+                    ));
+                }
+                if has_linear_filter {
                     return Err(issue_router_control_error(
                         "list",
                         "filters",
@@ -5221,8 +6265,185 @@ impl ControlApi for DaemonService {
                         ),
                     ));
                 }
+                return Err(ControlError::Unimplemented("no issue tracker configured"));
             }
-            merge_issue_accounts(per_provider, filter.limit)
+            let mut state = match filter.cursor.as_deref() {
+                Some(_) => cursor_state.ok_or_else(|| {
+                    ControlError::InvalidArgument("issues.list cursor is invalid".into())
+                })?,
+                None => IssueListCursor {
+                    version: 1,
+                    workspace: repo.map(str::to_owned),
+                    accounts: account_keys,
+                    filters,
+                    config_digest,
+                    positions: (0..accounts.len())
+                        .map(|_| IssueListAccountPosition {
+                            provider_cursor: None,
+                            complete: false,
+                            seen_cursors: Vec::new(),
+                            pages_read: 0,
+                        })
+                        .collect(),
+                    incomplete: Vec::new(),
+                    traversal_index: 0,
+                    buffered: Vec::new(),
+                },
+            };
+
+            let limit = if filter.limit == 0 {
+                ISSUE_LIST_DEFAULT_LIMIT
+            } else {
+                filter.limit
+            };
+            let mut issues: Vec<_> = state.buffered.drain(..).take(limit).collect();
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+            let mut provider_reads = 0usize;
+            let mut unsupported_accounts = 0usize;
+            while issues.len() < limit && provider_reads < 4 {
+                while state.traversal_index < accounts.len()
+                    && state.positions[state.traversal_index].complete
+                {
+                    state.traversal_index += 1;
+                }
+                if state.traversal_index >= accounts.len() {
+                    break;
+                }
+                let index = state.traversal_index;
+                let account = &accounts[index];
+                let position = &mut state.positions[index];
+                let continuation = position.provider_cursor.as_deref();
+                provider_reads += 1;
+                let page_result = tokio::time::timeout_at(
+                    deadline,
+                    router.list_account_page(account, filter, limit.clamp(1, 200), continuation),
+                )
+                .await;
+                match page_result {
+                    Ok(Ok(page)) => {
+                        position.pages_read += 1;
+                        state.buffered.extend(page.issues.into_iter().filter_map(|issue| {
+                            match thegn_svc::issue::validate_issue_identity(&issue) {
+                                Ok(()) => Some(issue),
+                                Err(error) => {
+                                    tracing::warn!(account = %account.display_account, error = %error, "issues.list page identity rejected");
+                                    None
+                                }
+                            }
+                        }));
+                        if let Some(next) = page.next_cursor {
+                            let cursor_fingerprint =
+                                thegn_core::util::hex_lower(sha2::Sha256::digest(next.as_bytes()));
+                            if position.seen_cursors.contains(&cursor_fingerprint)
+                                || position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
+                            {
+                                state.incomplete.push(IssueListGap {
+                                    account: account.display_account.clone(),
+                                    provider: account.provider.clone(),
+                                    kind: "partial".into(),
+                                    reason: if position.pages_read >= ISSUE_LIST_ACCOUNT_PAGE_BUDGET
+                                    {
+                                        "provider account page budget exhausted".into()
+                                    } else {
+                                        "provider continuation cycled".into()
+                                    },
+                                });
+                                position.complete = true;
+                                position.provider_cursor = None;
+                                state.traversal_index += 1;
+                            } else {
+                                position.seen_cursors.push(cursor_fingerprint);
+                                position.provider_cursor = Some(next);
+                            }
+                        } else {
+                            position.complete = true;
+                            state.traversal_index += 1;
+                        }
+                    }
+                    Ok(Err(thegn_svc::issue::IssueError::PartialList {
+                        issues: rows,
+                        reason,
+                    })) => {
+                        state.buffered.extend(rows.into_iter().filter_map(|issue| {
+                            thegn_svc::issue::validate_issue_identity(&issue)
+                                .ok()
+                                .map(|_| issue)
+                        }));
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "partial".into(),
+                            reason: reason.to_string(),
+                        });
+                        position.complete = true;
+                        position.provider_cursor = None;
+                        state.traversal_index += 1;
+                    }
+                    Ok(Err(error @ thegn_svc::issue::IssueError::Unsupported(_))) => {
+                        unsupported_accounts += 1;
+                        let reason = error.to_string();
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
+                            reason,
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
+                    }
+                    Ok(Err(error)) => {
+                        let reason = error.to_string();
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
+                            reason,
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
+                    }
+                    Err(_) => {
+                        state.incomplete.push(IssueListGap {
+                            account: account.display_account.clone(),
+                            provider: account.provider.clone(),
+                            kind: "failed".into(),
+                            reason: "issues.list request deadline exceeded".into(),
+                        });
+                        position.complete = true;
+                        state.traversal_index += 1;
+                    }
+                }
+                let remaining = limit.saturating_sub(issues.len());
+                issues.extend(state.buffered.drain(..).take(remaining));
+            }
+            if has_linear_filter && issues.is_empty() && unsupported_accounts == accounts.len() {
+                return Err(issue_router_control_error(
+                    "list",
+                    "filters",
+                    thegn_svc::issue::IssueError::unsupported(
+                        "no configured Linear account permits the requested team or labels",
+                    ),
+                ));
+            }
+            if state.positions.iter().all(|position| position.complete)
+                && issues.is_empty()
+                && state.incomplete.len() == accounts.len()
+                && state.incomplete.iter().all(|gap| gap.kind == "failed")
+            {
+                return Err(ControlError::Internal(anyhow::anyhow!(
+                    "issues.list: every configured account errored"
+                )));
+            }
+            let cursor = (state.positions.iter().any(|position| !position.complete)
+                || !state.buffered.is_empty())
+            .then(|| issue_list_cursor_encode(&state))
+            .transpose()?;
+            Ok(IssueListing {
+                issues,
+                complete: cursor.is_none() && state.incomplete.is_empty(),
+                cursor,
+                incomplete: state.incomplete,
+            })
         })
     }
 
@@ -5443,6 +6664,7 @@ impl ControlApi for DaemonService {
                     other => other,
                 })?;
             super::lead_caps::feed::dispatch_status(&self.events, dispatch.id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             Ok(dispatch)
         })
     }
@@ -5462,6 +6684,7 @@ impl ControlApi for DaemonService {
                 other => other,
             })?;
             super::lead_caps::feed::dispatch_status(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             if status == thegn_core::issue::AgentDispatchStatus::Done {
                 super::stage_executor::kick_row(id);
             }
@@ -5495,6 +6718,7 @@ impl ControlApi for DaemonService {
                     other => other,
                 })?;
             super::lead_caps::feed::dispatch_status(&self.events, id);
+            self.views.poke(&thegn_core::view::TopicId::Pipeline);
             if status == thegn_core::issue::AgentDispatchStatus::Done {
                 super::stage_executor::kick_row(id);
             }
@@ -5679,6 +6903,14 @@ impl ControlApi for DaemonService {
             thegn_core::git_operand::branch_name(&seed)
                 .map_err(|error| ControlError::InvalidArgument(error.to_string()))?;
             let repo_hint = req.repo.clone();
+            // The caller's `base`, else its template's: an unknown template is
+            // refused before anything runs, and the ref is verified against the
+            // repository inside the plan phase below.
+            let explicit_base = super::native_rows::requested_base(
+                &cfg,
+                req.base.as_deref(),
+                req.template.as_deref(),
+            )?;
             let join = |e: tokio::task::JoinError| {
                 ControlError::Internal(anyhow::anyhow!("worktrees.create: task join: {e}"))
             };
@@ -5701,7 +6933,10 @@ impl ControlApi for DaemonService {
                     .ok_or_else(|| {
                         anyhow::anyhow!("worktrees.create: no git repo (pass `repo`)")
                     })?;
-                let base = wt::resolve_base(&root, &cfg1);
+                let base = match &explicit_base {
+                    Some(base) => super::native_rows::verified_base(&root, base)?,
+                    None => wt::resolve_base(&root, &cfg1),
+                };
                 let taken =
                     taken_or_refuse(&root).map_err(|e| anyhow::anyhow!("worktrees.create: {e}"))?;
                 let (branch, reservation) = CreateReservation::claim(&root, &seed1, &taken);
@@ -5712,7 +6947,7 @@ impl ControlApi for DaemonService {
             })
             .await
             .map_err(join)?
-            .map_err(ControlError::Internal)?;
+            .map_err(super::native_rows::map_create_plan_error)?;
             let (root, base, branch, path, _reservation) = plan;
 
             // Phase 2 (short DB lock): the workspace slug and the trust approvals
@@ -5864,7 +7099,11 @@ impl ControlApi for DaemonService {
                 })
                 .await?;
             }
+            // A new worktree changes what `worktrees` lists and which panel
+            // ids exist, whether or not anyone follows `worktrees`.
+            self.views.roster_changed();
             Ok(thegn_svc::control::WorktreeInfo {
+                id: super::views::worktree_id(&wt_str),
                 path: wt_str,
                 branch,
                 repo_root: root_s,
@@ -5956,9 +7195,9 @@ impl ControlApi for DaemonService {
             self.with_db(move |db| {
                 use thegn_core::store::WorkspaceStore;
                 // Fail closed: an unregistered path must not read as "inherits".
-                if !db
+                if db
                     .repo_root_for(&query.worktree)?
-                    .is_some_and(|root| !root.is_empty())
+                    .is_none_or(|root| root.is_empty())
                 {
                     return Ok(Err(ControlError::NotFound(format!(
                         "{} is not a registered worktree",
@@ -5998,9 +7237,9 @@ impl ControlApi for DaemonService {
                 // The store setter upserts, so an unregistered path would
                 // gain a stray worktree row: require registration first,
                 // exactly like `thegn sandbox profile set`.
-                if !db
+                if db
                     .repo_root_for(&req.worktree)?
-                    .is_some_and(|root| !root.is_empty())
+                    .is_none_or(|root| root.is_empty())
                 {
                     return Ok(Err(ControlError::NotFound(format!(
                         "{} is not a registered worktree",
@@ -6131,6 +7370,127 @@ impl ControlApi for DaemonService {
         })
     }
 
+    // The rows behind the TUI's own actions live in `native_rows` (one inherent
+    // method per row); these are the trait's side of each.
+    fn git_sync(
+        &self,
+        req: thegn_svc::control::GitSyncReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitSyncReply>> {
+        Box::pin(self.native_git_sync(req))
+    }
+
+    fn git_diff(
+        &self,
+        query: thegn_svc::control::GitDiffQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitDiffReply>> {
+        Box::pin(self.native_git_diff(query))
+    }
+
+    fn git_unstage(
+        &self,
+        req: thegn_svc::control::GitUnstageReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitUnstageReply>> {
+        Box::pin(self.native_git_unstage(req))
+    }
+
+    fn git_discard(
+        &self,
+        req: thegn_svc::control::GitDiscardReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitDiscardReply>> {
+        Box::pin(self.native_git_discard(req))
+    }
+
+    fn git_stage_lines(
+        &self,
+        req: thegn_svc::control::GitStageLinesReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::GitStageLinesReply>> {
+        Box::pin(self.native_git_stage_lines(req))
+    }
+
+    fn bindings_list(
+        &self,
+        query: thegn_svc::control::BindingsQuery,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_bindings_list(query))
+    }
+
+    fn bindings_set(
+        &self,
+        req: thegn_svc::control::BindingSetReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::BindingsReply>> {
+        Box::pin(self.native_bindings_set(req))
+    }
+
+    fn workspaces_list(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<Vec<thegn_svc::control::WorkspaceInfo>>> {
+        Box::pin(self.native_workspaces_list())
+    }
+
+    fn workspace_add(
+        &self,
+        req: thegn_svc::control::WorkspaceAddReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorkspaceInfo>> {
+        Box::pin(self.native_workspace_add(req))
+    }
+
+    fn workspace_remove(
+        &self,
+        req: thegn_svc::control::WorkspaceRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorkspaceRemoveReply>> {
+        Box::pin(self.native_workspace_remove(req))
+    }
+
+    fn worktree_remove(
+        &self,
+        req: thegn_svc::control::WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeRemoveReply>> {
+        Box::pin(self.native_worktree_remove(req))
+    }
+
+    fn worktree_rename(
+        &self,
+        req: thegn_svc::control::WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::WorktreeInfo>> {
+        Box::pin(self.native_worktree_rename(req))
+    }
+
+    fn sidebar_reorder(
+        &self,
+        req: thegn_svc::control::SidebarReorderReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(self.native_sidebar_reorder(req))
+    }
+
+    fn pool_target_adjust(
+        &self,
+        req: thegn_svc::control::PoolTargetReq,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::PoolTargetReply>> {
+        Box::pin(self.native_pool_target_adjust(req))
+    }
+
+    fn notify_mark_read(
+        &self,
+        req: thegn_svc::control::NotifyMarkReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            self.native_notify_mark_read(req).await?;
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
+            Ok(())
+        })
+    }
+
+    fn notify_mark_all_read(
+        &self,
+        req: thegn_svc::control::NotifyMarkAllReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        Box::pin(async move {
+            self.native_notify_mark_all_read(req).await?;
+            self.views.poke(&thegn_core::view::TopicId::Notifications);
+            Ok(())
+        })
+    }
+
     /// `agent.sessions`: a bounded filesystem scan of each harness's local
     /// session store. Off the runtime's worker threads (`spawn_blocking`) — it
     /// reads potentially many transcript heads. The DB supplies the tracked
@@ -6195,6 +7555,55 @@ impl ControlApi for DaemonService {
         });
     }
 
+    fn ws_tickets(&self) -> Option<&thegn_svc::control::ws_ticket::WsTicketStore> {
+        // One table per daemon process, shared by every listener (a ticket
+        // minted over the unix socket also opens a TCP WebSocket). Memory
+        // only: never persisted, gone on restart. Process-global rather than a
+        // `DaemonService` field so the struct's construction sites stay as
+        // they are; a daemon process serves exactly one `DaemonService`.
+        static WS_TICKETS: std::sync::LazyLock<thegn_svc::control::ws_ticket::WsTicketStore> =
+            std::sync::LazyLock::new(Default::default);
+        Some(&WS_TICKETS)
+    }
+
+    fn subscribe_views(
+        &self,
+    ) -> BoxFuture<'_, ControlResult<thegn_svc::control::ViewSubscription>> {
+        Box::pin(async move { Ok(self.views.connect()) })
+    }
+
+    fn view_get<'a>(
+        &'a self,
+        topic: &'a thegn_core::view::TopicId,
+    ) -> BoxFuture<'a, ControlResult<thegn_core::view::ViewReply>> {
+        Box::pin(async move { self.views.get(topic).await })
+    }
+
+    fn view_topic_user_level(&self, topic: &thegn_core::view::TopicId) -> bool {
+        super::views::spec_for(topic).is_some_and(|spec| spec.user_level)
+    }
+
+    fn features(&self) -> Vec<String> {
+        let mut features = super::views::features();
+        // `paste` message on the attach upstream (bracketed + sanitised by the
+        // daemon per the session's mode), and the typed `pending_approval`
+        // error code for a token awaiting operator approval.
+        features.push("attach-paste".to_owned());
+        // `resize=keep` on the attach query: a reconnect never resizes the
+        // shared PTY, and a re-attach of a held subscription never does either.
+        features.push("attach-keep-size".to_owned());
+        features.push("error-pending-approval".to_owned());
+        // `OpenSpec.program = "tui"` and the `parent_session` marker.
+        features.push("session-program-tui".to_owned());
+        features.push("session-parent".to_owned());
+        features.push("git-index.v1".to_owned());
+        features.push("git-discard.v1".to_owned());
+        features.push("ci-control.v1".to_owned());
+        features.push("search.v1".to_owned());
+        features.push("launch.v1".to_owned());
+        features
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<Arc<EventFrame>> {
         self.events.subscribe()
     }
@@ -6202,6 +7611,11 @@ impl ControlApi for DaemonService {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             self.shutdown_sessions().await;
+            // Blocking file writes: not on the runtime's worker threads.
+            let views = self.views.clone();
+            if let Err(error) = tokio::task::spawn_blocking(move || views.flush_snapshots()).await {
+                tracing::debug!(target: "thegn::views", %error, "snapshot flush task failed");
+            }
             self.shutdown.cancel();
         })
     }
@@ -6238,8 +7652,135 @@ fn redact_session_search_line(line: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn remote_split_spec_keeps_transport_environment_and_remote_metadata() {
+        let sibling = thegn_svc::control::split_spec(
+            OpenSpec::default(),
+            SessionInfo {
+                id: "target".into(),
+                worktree: Some("/remote/worktree".into()),
+                cwd: Some("/home/build/worktree".into()),
+                rows: 40,
+                cols: 120,
+                ..Default::default()
+            },
+        );
+        let launch = crate::agent::LaunchSpec {
+            secret_env_file: None,
+            argv: vec!["ssh".into(), "remote-shell-command".into()],
+            cwd: None,
+            env: vec![("REMOTE_ENV".into(), "yes".into())],
+            backend: "host".into(),
+            warnings: Vec::new(),
+            degraded: false,
+            remote: true,
+            provider_sandbox: false,
+        };
+
+        let split = remote_split_spec(sibling, launch);
+
+        assert_eq!(
+            split.argv,
+            vec!["ssh".to_string(), "remote-shell-command".to_string()]
+        );
+        assert_eq!(split.cwd, None);
+        assert_eq!(split.worktree.as_deref(), Some("/remote/worktree"));
+        assert_eq!((split.rows, split.cols), (40, 120));
+        assert_eq!(split.env, vec![("REMOTE_ENV".into(), "yes".into())]);
+        assert!(split.already_capped);
+    }
+
+    #[test]
+    fn split_launch_seam_preserves_bare_shell_overrides_and_fresh_remote_identity() {
+        let requested = OpenSpec {
+            argv: vec!["bash".into()],
+            cwd: Some("/remote/worktree/subdir".into()),
+            env: vec![("SPLIT_TEST".into(), "1".into())],
+            ..Default::default()
+        };
+        let command = Some(format!("exec {}", thegn_core::util::sh_quote("bash")));
+        let requested_cwd = requested.cwd.clone();
+        let requested_env = requested.env.clone();
+        let launch_for = |identity: &str| {
+            resolve_split_launch(
+                command.as_deref(),
+                requested_cwd.as_deref(),
+                &requested_env,
+                identity,
+                |extras| {
+                    assert_eq!(extras.cmd_override, command.as_deref());
+                    assert_eq!(extras.working_directory, requested_cwd.as_deref());
+                    assert_eq!(extras.env, requested_env.as_slice());
+                    assert_eq!(extras.interactive_session_identity, Some(identity));
+                    Ok(crate::agent::LaunchSpec {
+                        secret_env_file: None,
+                        argv: vec!["ssh".into(), format!("dtach:{identity}")],
+                        cwd: None,
+                        env: vec![("TRANSPORT".into(), "set".into())],
+                        backend: "host".into(),
+                        warnings: Vec::new(),
+                        degraded: false,
+                        remote: true,
+                        provider_sandbox: false,
+                    })
+                },
+            )
+            .expect("fake remote launch resolves")
+        };
+        let target = SessionInfo {
+            id: "parent".into(),
+            worktree: Some("/remote/worktree".into()),
+            cwd: Some("/remote/worktree".into()),
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        };
+        let first = remote_split_spec(
+            thegn_svc::control::split_spec(requested.clone(), target.clone()),
+            launch_for("fresh-one"),
+        );
+        let second = remote_split_spec(
+            thegn_svc::control::split_spec(requested, target),
+            launch_for("fresh-two"),
+        );
+
+        assert_eq!(
+            first.argv,
+            vec!["ssh".to_string(), "dtach:fresh-one".to_string()]
+        );
+        assert_eq!(
+            second.argv,
+            vec!["ssh".to_string(), "dtach:fresh-two".to_string()]
+        );
+        assert_eq!(first.cwd, None, "remote cwd stays in target-side command");
+        assert_eq!(first.env, vec![("TRANSPORT".into(), "set".into())]);
+
+        let bare = resolve_split_launch(None, None, &[], "bare-one", |extras| {
+            assert_eq!(extras.cmd_override, None);
+            assert_eq!(extras.working_directory, None);
+            assert!(extras.env.is_empty());
+            assert_eq!(extras.interactive_session_identity, Some("bare-one"));
+            Ok(crate::agent::LaunchSpec {
+                secret_env_file: None,
+                argv: vec!["ssh".into(), "resolved-target-shell".into()],
+                cwd: None,
+                env: Vec::new(),
+                backend: "host".into(),
+                warnings: Vec::new(),
+                degraded: false,
+                remote: true,
+                provider_sandbox: false,
+            })
+        })
+        .expect("bare split leaves shell selection to placement resolver");
+        assert_eq!(
+            bare.argv,
+            vec!["ssh".to_string(), "resolved-target-shell".to_string()]
+        );
+    }
 
     const FORK_WRITER_MARKER: &str = "the-3410-controlled-handoff";
 
@@ -6316,7 +7857,24 @@ mod tests {
         assert!(matches!(error, ControlError::Internal(_)));
         assert!(!error.to_string().contains("/private/state/thegn.db"));
         assert!(!error.to_string().contains("SQL detail"));
-        assert!(error.to_string().contains("check daemon health"));
+        assert!(
+            error
+                .to_string()
+                .contains("check daemon health with `thegn doctor` and retry")
+        );
+    }
+
+    #[test]
+    fn configured_tool_name_is_a_typed_agent_launch_refusal() {
+        let error = map_launch_resolution_error(anyhow::Error::new(
+            crate::daemon::agent_open::AgentNameError::ConfiguredTool("lazygit".into()),
+        ));
+        assert_eq!(
+            error.code(),
+            thegn_svc::control::ControlErrorCode::BadRequest
+        );
+        assert!(matches!(error, ControlError::InvalidArgument(_)));
+        assert!(error.to_string().contains("configured as a tool"));
     }
 
     #[cfg(unix)]
@@ -6389,6 +7947,115 @@ mod tests {
                 panic!("service-store parity marker must refuse autonomous launch");
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_open_agent_preparation_does_not_hold_shared_db_lock() {
+        struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(()); // best-effort: test release: the preparation hook may already have returned
+                }
+            }
+        }
+
+        let (svc, _) = service(0);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        svc.launch_preparations
+            .set_preparation_hook(Arc::new(move || {
+                entered_tx
+                    .send(())
+                    .expect("signal actual agent preparation");
+                release_rx
+                    .lock()
+                    .expect("preparation release mutex")
+                    .recv()
+                    .expect("release actual agent preparation");
+                true
+            }));
+        let release = ReleaseOnDrop(Some(release_tx));
+        let svc = Arc::new(svc);
+        let opening_service = Arc::clone(&svc);
+        let opening = tokio::spawn(async move {
+            opening_service
+                .open_with(
+                    OpenSpec {
+                        worktree: Some("/tmp/thegn-agent-open-preparation-test".into()),
+                        agent: Some(thegn_svc::control::AgentLaunch {
+                            agent: "codex".into(),
+                            backend: None,
+                            prompt: String::new(),
+                            headless: Some(false),
+                            bind_worktree: false,
+                            resume: None,
+                            continue_last: false,
+                            stage: None,
+                            permissions: Vec::new(),
+                            widen_permissions: false,
+                            fork: false,
+                            native_session_id: None,
+                        }),
+                        ..OpenSpec::default()
+                    },
+                    None,
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx.recv_timeout(std::time::Duration::from_secs(5))
+        })
+        .await
+        .expect("preparation barrier waiter")
+        .expect("sessions.open reached actual agent preparation");
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            svc.with_db(|_| Ok(())),
+        )
+        .await
+        .expect("shared DB call finishes while real agent preparation is held")
+        .expect("shared DB call succeeds");
+        drop(release);
+        assert!(
+            opening
+                .await
+                .expect("sessions.open joins")
+                .expect_err("test hook stops before launching a child")
+                .to_string()
+                .contains("preparation barrier")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_preparation_locks_serialize_same_target_and_allow_distinct_targets() {
+        let locks = LaunchPreparationLocks::new();
+        let first = locks.enter("same-worktree".into()).await;
+        let distinct = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            locks.enter("other-worktree".into()),
+        )
+        .await
+        .expect("a separate target can prepare concurrently");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                locks.enter("same-worktree".into()),
+            )
+            .await
+            .is_err()
+        );
+        drop((first, distinct));
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                locks.enter("same-worktree".into()),
+            )
+            .await
+            .is_ok()
+        );
     }
 
     #[test]
@@ -6802,14 +8469,17 @@ mod tests {
     fn shutdown_test_entry(msg_tx: mpsc::Sender<SessionMsg>) -> SessionEntry {
         SessionEntry {
             msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
             meta: SessionMeta {
                 id: "s1".into(),
                 worktree: None,
                 program: "test".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
                 forked_from: None,
+                parent_session: None,
             },
             live: Arc::new(Mutex::new(LiveMeta {
                 rows: 24,
@@ -7122,10 +8792,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -7181,10 +8854,13 @@ mod tests {
                         cols: 80,
                         worktree: None,
                         program: "sh".into(),
+                        agent_launch: false,
                         recipe: None,
                         forked_from: None,
+                        parent_session: None,
                         handoff: None,
                         prompt_file: None,
+                        secret_env_file: None,
                     },
                 )
                 .await
@@ -7225,10 +8901,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await;
@@ -7274,7 +8953,11 @@ mod tests {
             .expect("runtime");
         let worker_stayed_free = runtime.block_on(async {
             let (_idle_tx, idle_rx) = mpsc::unbounded_channel();
-            let lease = tokio::spawn(super::super::lease_loop(Arc::clone(&svc), idle_rx));
+            let lease = tokio::spawn(super::super::lease_loop(
+                Arc::clone(&svc),
+                idle_rx,
+                true,
+            ));
             let (progress_tx, progress_rx) = tokio::sync::oneshot::channel();
             let progress = tokio::spawn(async move {
                 tokio::task::yield_now().await;
@@ -7303,7 +8986,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_teardown_runs_when_post_bind_startup_fails() {
-        use std::os::unix::fs::MetadataExt as _;
         use thegn_core::store::ControlStore as _;
 
         let _state = crate::testenv::IsolatedState::new();
@@ -7311,8 +8993,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
         let listener = std::os::unix::net::UnixListener::bind(&sock).expect("bound socket");
-        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let bound = super::super::BoundSocketFile::capture(&sock);
         {
             let db = svc.db.lock().expect("db lock");
             db.put_daemon(&thegn_core::store::DaemonRow {
@@ -7335,8 +9016,7 @@ mod tests {
         let result = super::super::with_daemon_teardown(
             async { Err(anyhow::anyhow!("bind 127.0.0.1:7777: address in use")) },
             &svc,
-            &sock,
-            Some(identity),
+            bound,
         )
         .await;
 
@@ -7360,20 +9040,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn daemon_teardown_preserves_replacement_socket() {
-        use std::os::unix::fs::MetadataExt as _;
-
         let _state = crate::testenv::IsolatedState::new();
         let (svc, _rx) = service(0);
         let dir = tempfile::tempdir().expect("tempdir");
         let sock = dir.path().join("control.sock");
         let original = std::os::unix::net::UnixListener::bind(&sock).expect("original socket");
-        let metadata = std::fs::symlink_metadata(&sock).expect("socket metadata");
-        let identity = (metadata.dev(), metadata.ino());
+        let bound = super::super::BoundSocketFile::capture(&sock);
         std::fs::remove_file(&sock).expect("unlink old path");
         let replacement =
             std::os::unix::net::UnixListener::bind(&sock).expect("replacement socket");
 
-        super::super::with_daemon_teardown(async { Ok(()) }, &svc, &sock, Some(identity))
+        super::super::with_daemon_teardown(async { Ok(()) }, &svc, bound)
             .await
             .expect("teardown succeeds");
 
@@ -7453,10 +9130,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -8098,7 +9778,11 @@ mod tests {
     #[test]
     fn lead_manual_open_is_budgeted_after_the_postcheck_and_before_the_launch() {
         let source = include_str!("service.rs");
-        let production = source.split_once("\n#[cfg(test)]").unwrap().0;
+        // Split at the test module: test-only impls sit above it.
+        let production = source
+            .split_once("\n#[cfg(test)]\npub(crate) mod tests {")
+            .unwrap()
+            .0;
         let start = production.find("    fn open_with(").unwrap();
         let body = &production[start..];
         let body = &body[..body.find("\n    }\n").unwrap()];
@@ -9244,20 +10928,164 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn issues_list_rejects_nonempty_cursor_explicitly() {
-        let (svc, _rx) = service(0);
-        let filter = thegn_core::issue::IssueFilter {
-            cursor: Some("next-page".into()),
+    #[test]
+    fn issues_list_cursor_is_opaque_bounded_and_scope_data_round_trips() {
+        let state = IssueListCursor {
+            version: 1,
+            workspace: Some("/work/build-host-1/project".into()),
+            accounts: vec![("linear".into(), "work".into())],
+            filters: serde_json::json!({"statuses":["todo"],"query":"sandbox"}),
+            config_digest: "digest".into(),
+            positions: vec![IssueListAccountPosition {
+                provider_cursor: Some("provider-next".into()),
+                complete: false,
+                seen_cursors: vec!["cursor-fingerprint".into()],
+                pages_read: 1,
+            }],
+            incomplete: vec![],
+            traversal_index: 0,
+            buffered: Vec::new(),
+        };
+        let encoded = issue_list_cursor_encode(&state).unwrap();
+        assert!(!encoded.contains("provider-next"));
+        assert!(encoded.len() <= ISSUE_LIST_CURSOR_MAX_BYTES);
+        let decoded = issue_list_cursor_decode(&encoded).unwrap();
+        assert_eq!(decoded.accounts, state.accounts);
+        assert_eq!(decoded.positions, state.positions);
+        let mut tampered = encoded.clone();
+        tampered.pop();
+        tampered.push(if encoded.ends_with('0') { '1' } else { '0' });
+        assert!(matches!(
+            issue_list_cursor_decode(&tampered),
+            Err(ControlError::InvalidArgument(_))
+        ));
+        assert!(issue_list_cursor_decode("issues-v1.!").is_err());
+        assert!(issue_list_cursor_decode(&"x".repeat(ISSUE_LIST_CURSOR_MAX_BYTES + 1)).is_err());
+    }
+
+    #[test]
+    fn issues_list_cursor_filters_ignore_order_and_limit_but_keep_filter_values() {
+        let first = thegn_core::issue::IssueFilter {
+            statuses: vec![
+                thegn_core::issue::IssueStatus::Todo,
+                thegn_core::issue::IssueStatus::Backlog,
+            ],
+            labels: vec!["zebra".into(), "alpha".into()],
+            limit: 5,
             ..Default::default()
         };
+        let second = thegn_core::issue::IssueFilter {
+            statuses: vec![
+                thegn_core::issue::IssueStatus::Backlog,
+                thegn_core::issue::IssueStatus::Todo,
+            ],
+            labels: vec!["alpha".into(), "zebra".into()],
+            limit: 100,
+            ..Default::default()
+        };
+        assert_eq!(
+            normalized_issue_list_filters(&first).unwrap(),
+            normalized_issue_list_filters(&second).unwrap()
+        );
+        let changed = thegn_core::issue::IssueFilter {
+            query: Some("different".into()),
+            ..second
+        };
+        assert_ne!(
+            normalized_issue_list_filters(&first).unwrap(),
+            normalized_issue_list_filters(&changed).unwrap()
+        );
+    }
 
-        match svc.issues_list(&filter, None).await {
-            Err(ControlError::InvalidArgument(message)) => {
-                assert!(message.contains("cursor continuation is not supported"));
-            }
-            other => panic!("expected explicit cursor rejection, got {other:?}"),
-        }
+    #[test]
+    fn issues_list_cursor_rejects_changed_workspace_accounts_and_filters() {
+        let state = IssueListCursor {
+            version: 1,
+            workspace: Some("/work/project".into()),
+            accounts: vec![
+                ("linear".into(), "work".into()),
+                ("jira".into(), "home".into()),
+            ],
+            filters: serde_json::json!({"query":"sandbox"}),
+            config_digest: "digest".into(),
+            positions: vec![
+                IssueListAccountPosition {
+                    provider_cursor: None,
+                    complete: false,
+                    seen_cursors: Vec::new(),
+                    pages_read: 0,
+                },
+                IssueListAccountPosition {
+                    provider_cursor: None,
+                    complete: false,
+                    seen_cursors: Vec::new(),
+                    pages_read: 0,
+                },
+            ],
+            incomplete: Vec::new(),
+            traversal_index: 0,
+            buffered: Vec::new(),
+        };
+        let accounts = vec![
+            ("linear".into(), "work".into()),
+            ("jira".into(), "home".into()),
+        ];
+        let filters = serde_json::json!({"query":"sandbox"});
+        assert!(issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &accounts,
+            &filters,
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/other"),
+            &accounts,
+            &filters,
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &[
+                ("linear".into(), "other".into()),
+                ("jira".into(), "home".into()),
+            ],
+            &filters,
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &[
+                ("jira".into(), "home".into()),
+                ("linear".into(), "work".into()),
+            ],
+            &filters,
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &accounts,
+            &serde_json::json!({"query":"different"}),
+            "digest"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &accounts,
+            &filters,
+            "changed-defaults"
+        ));
+        assert!(!issue_list_cursor_scope_matches(
+            &state,
+            Some("/work/project"),
+            &[],
+            &filters,
+            "digest"
+        ));
     }
 
     #[test]
@@ -9301,6 +11129,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let (service, _) = service(0);
         let repo_path = worktree.path().display().to_string();
         let worktree_path = repo_path.clone();
@@ -9406,6 +11235,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -9460,6 +11290,132 @@ mod tests {
         assert!(
             served.lines().count() <= 3,
             "a cache hit must honor log_tail_lines even when tail_lines requests more"
+        );
+    }
+
+    #[tokio::test]
+    async fn ci_logs_miss_writes_and_reads_each_observed_attempt() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let attempt_file = gh_bin.path().join("attempt");
+        std::fs::write(&attempt_file, "1").unwrap();
+        write_attempt_ci_log_fixture(gh_bin.path(), &attempt_file);
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let key = thegn_core::remote::GitLoc::worktree_cache_key(worktree.path());
+        for (attempt, expected) in [(1_u64, "attempt-1-log\n"), (2, "attempt-2-log\n")] {
+            std::fs::write(&attempt_file, attempt.to_string()).unwrap();
+            let reply = service
+                .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+                .await
+                .unwrap();
+            assert_eq!(reply.source, "provider");
+            let cached = service
+                .with_db({
+                    let key = key.clone();
+                    move |db| {
+                        use thegn_core::store::CacheStore;
+                        db.get_ci_log_for_attempt(&key, "1", "2", Some(attempt))
+                    }
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cached.attempt, Some(attempt));
+            assert_eq!(cached.text, expected);
+        }
+
+        let entries = service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.list_ci_logs(&key)
+            })
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ci_logs_detail_failure_does_not_read_unknown_attempt_row() {
+        let worktree = github_origin_worktree();
+        let gh_bin = tempfile::tempdir().unwrap();
+        let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        let marker = gh_bin.path().join("logs-called");
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(
+            &gh,
+            format!(
+                "#!/bin/sh\ncase \" $* \" in\n  *\" api user \"*) printf '41\\n' ;;\n  *\"run view --json\"*) printf '[]\\n' ;;\n  *\"run view --job\"*) touch '{}'; printf 'fresh provider log\\n' ;;\n  *) printf '[]\\n' ;;\nesac\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let (service, _) = service(0);
+        let repo_path = worktree.path().display().to_string();
+        let worktree_path = repo_path.clone();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::WorkspaceStore;
+                db.put_workspace(&repo_path, "repo", "repo")?;
+                db.put_worktree(
+                    "repo/feature",
+                    &repo_path,
+                    &worktree_path,
+                    "feature",
+                    None,
+                    None,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut unknown = thegn_core::ci_log::CiLogEntry::new(
+            thegn_core::remote::GitLoc::worktree_cache_key(worktree.path()),
+            "1",
+            "2",
+            "job",
+            "old unknown log\n",
+            8,
+            4096,
+            1,
+        );
+        unknown.head_sha = "known-head".into();
+        unknown.context = TEST_CI_CONTEXT.into();
+        service
+            .with_db(move |db| {
+                use thegn_core::store::CacheStore;
+                db.put_ci_log(&unknown)
+            })
+            .await
+            .unwrap();
+
+        let reply = service
+            .ci_logs(worktree.path().to_str().unwrap(), "1", "2", None)
+            .await
+            .unwrap();
+        assert_eq!(reply.source, "provider");
+        assert!(
+            marker.exists(),
+            "a failed identity lookup must miss the cache"
         );
     }
 
@@ -9639,6 +11595,7 @@ mod tests {
         let worktree = github_origin_worktree();
         let gh_bin = tempfile::tempdir().unwrap();
         let _gh = thegn_core::testenv::EnvGuard::fake_gh_account(gh_bin.path(), "41");
+        write_ci_log_detail_fixture(gh_bin.path());
         let config = thegn_core::config::Config {
             ci: thegn_core::config_ci::CiConfig {
                 log_tail_lines: 3,
@@ -9930,6 +11887,39 @@ mod tests {
         );
     }
 
+    fn write_ci_log_detail_fixture(bin_dir: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*|*" api "*"/user "*) printf '41\n' ;;
+  *"run view --json"*) printf '%s\n' '{"databaseId":1,"name":"build","status":"completed","conclusion":"failure","headSha":"known-head","jobs":[{"databaseId":2,"name":"job","status":"completed","conclusion":"failure","steps":[]},{"databaseId":3,"name":"job","status":"completed","conclusion":"failure","steps":[]}]}' ;;
+  *"run view --job"*) printf 'provider log\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+        )
+        .unwrap();
+    }
+
+    fn write_attempt_ci_log_fixture(bin_dir: &std::path::Path, attempt_file: &std::path::Path) {
+        let gh = bin_dir.join("gh");
+        let script = format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" api user "*|*" api "*"/user "*) printf '41\n' ;;
+  *"run view --json"*) attempt=$(cat '{}'); printf '%s\n' "{{\"databaseId\":1,\"name\":\"build\",\"status\":\"completed\",\"conclusion\":\"failure\",\"headSha\":\"known-head\",\"attempt\":$attempt,\"jobs\":[{{\"databaseId\":2,\"name\":\"job\",\"status\":\"completed\",\"conclusion\":\"failure\",\"steps\":[]}}]}}" ;;
+  *"run view --job"*) attempt=$(cat '{}'); printf 'attempt-%s-log\n' "$attempt" ;;
+  *) printf '[]\n' ;;
+esac
+"#,
+            attempt_file.display(),
+            attempt_file.display(),
+        );
+        std::fs::write(gh, script).unwrap();
+    }
+
     /// A real git worktree whose `origin` is a GitHub URL, so the daemon can
     /// resolve a provider context for it.
     #[expect(clippy::disallowed_methods)] // deterministic real-Git fixture, test only
@@ -9956,23 +11946,122 @@ mod tests {
         service_with_config(grace_ms, thegn_core::config::Config::default())
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn daemon_pty_owns_secret_through_child_exit_and_pre_exec_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = crate::testenv::IsolatedState::new();
+        let secret_dir = state.state_home().join("thegn/sandbox-env");
+        std::fs::create_dir_all(&secret_dir).expect("create secret directory");
+        std::fs::set_permissions(&secret_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("restrict secret directory");
+        let secret_file = |name: &str, value: &str| {
+            let path = secret_dir.join(name);
+            std::fs::write(&path, format!("API_KEY={value}\n")).expect("write sentinel");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("restrict sentinel");
+            path
+        };
+        let path = secret_file("daemon-success.env", "daemon-child-sentinel");
+        let observed = state.root().join("observed-secret.txt");
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!("cat '{}' > '{}'", path.display(), observed.display()),
+            format!("EnvironmentFile={}", path.display()),
+        ];
+        assert!(
+            argv.iter()
+                .all(|arg| !arg.contains("daemon-child-sentinel"))
+        );
+        let (svc, _events) = service(0);
+        let opened = svc
+            .open(OpenSpec {
+                argv,
+                rows: 24,
+                cols: 80,
+                secret_env_file_path: Some(path.to_string_lossy().into_owned()),
+                already_capped: true,
+                ..Default::default()
+            })
+            .await
+            .expect("spawn daemon-backed child");
+        assert_eq!(opened.honoured, vec!["secret_env_file_path"]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        // The shell creates the file for `>` before `cat` writes into it, so
+        // wait for the whole line rather than for the file to exist.
+        while !std::fs::read_to_string(&observed).is_ok_and(|text| text.ends_with('\n'))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&observed).expect("child read secret input"),
+            "API_KEY=daemon-child-sentinel\n"
+        );
+        while path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!path.exists(), "daemon child exit releases secret input");
+
+        let failed_path = secret_file("daemon-failed.env", "daemon-failed-sentinel");
+        let error = svc
+            .open(OpenSpec {
+                argv: vec![
+                    "/no/such/thegn-test-program".into(),
+                    format!("EnvironmentFile={}", failed_path.display()),
+                ],
+                rows: 24,
+                cols: 80,
+                secret_env_file_path: Some(failed_path.to_string_lossy().into_owned()),
+                already_capped: true,
+                ..Default::default()
+            })
+            .await
+            .expect_err("missing executable fails before exec");
+        assert!(!error.to_string().contains("daemon-failed-sentinel"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while failed_path.exists() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !failed_path.exists(),
+            "failed daemon spawn releases secret input"
+        );
+        svc.shutdown_sessions().await;
+    }
+
     /// [`service`] with a caller-supplied config — the transport-retry tests
     /// shrink the backoff so a park→re-check cycle runs in milliseconds.
-    fn service_with_config(
+    pub(crate) fn service_with_config(
         grace_ms: i64,
         config: thegn_core::config::Config,
     ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
+        service_with_feed_capacity(grace_ms, config, 64)
+    }
+
+    /// [`service_with_config`] with a chosen event-feed capacity, so a test can
+    /// make a waiter's receiver lag with a handful of frames.
+    fn service_with_feed_capacity(
+        grace_ms: i64,
+        config: thegn_core::config::Config,
+        capacity: usize,
+    ) -> (DaemonService, broadcast::Receiver<Arc<EventFrame>>) {
         static NEXT_ROOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let (events, rx) = broadcast::channel(64);
+        let (events, rx) = broadcast::channel(capacity);
         let (idle_tx, _idle_rx) = mpsc::unbounded_channel();
         let svc = DaemonService {
             daemon_id: "d0".into(),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
+            layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
             session_opens: std::sync::atomic::AtomicU64::new(0),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: LaunchPreparationLocks::new(),
             accepting: std::sync::atomic::AtomicBool::new(true),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 super::super::tombstone::MAX_TOMBSTONES,
@@ -9981,6 +12070,7 @@ mod tests {
             native_ids: Mutex::new(HashMap::new()),
             spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: super::super::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("in-memory db"))),
             grace_ms,
@@ -9993,7 +12083,7 @@ mod tests {
                 std::process::id(),
                 NEXT_ROOT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             )),
-            endpoint: "/run/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/run/test.sock".into()),
             workers: Default::default(),
         };
         (svc, rx)
@@ -10988,6 +13078,7 @@ mod tests {
             let state = thegn_svc::control::http::ControlState {
                 api: svc.clone(),
                 store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+                shutdown: svc.shutdown.clone(),
                 local_admin: false,
                 daemon_euid: None,
                 require_approval: false,
@@ -10997,6 +13088,8 @@ mod tests {
                 input_idempotency: Default::default(),
                 lead_listener: false,
                 lead_token_ttl_secs: 0,
+                device_token_idle_secs: 0,
+                device_token_max_secs: 0,
             };
             let app = thegn_svc::control::http::router(state);
             let server = tokio::spawn(async move { axum::serve(listener, app).await });
@@ -11173,10 +13266,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "claude".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -11216,7 +13312,25 @@ mod tests {
     #[tokio::test]
     #[cfg(unix)]
     async fn list_sessions_omits_agent_fields_for_ordinary_command() {
-        let (svc, _events) = service(0);
+        let mut config = thegn_core::config::Config::default();
+        config.agents.push(thegn_core::config::NamedCommand {
+            name: "cat".into(),
+            command: "claude --model opus".into(),
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+        });
+        let (svc, _events) = service_with_config(0, config);
         crate::daemon::fork::spawn_session(
             &svc,
             crate::daemon::fork::SpawnRequest {
@@ -11227,11 +13341,14 @@ mod tests {
                 rows: 24,
                 cols: 80,
                 worktree: None,
-                program: "/bin/cat".into(),
+                program: "cat".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         )
         .await
@@ -11244,6 +13361,8 @@ mod tests {
         let json = serde_json::to_value(row).expect("serialize row");
         assert!(json.get("agent").is_none());
         assert!(json.get("state").is_none());
+        let facts = svc.session_facts("cat1").await.expect("raw session facts");
+        assert!(!facts.is_agent_pane);
         svc.shutdown_sessions().await;
     }
 
@@ -11446,6 +13565,54 @@ mod tests {
         );
     }
 
+    /// A human paste into a Lead-opened worker takes the session over, the same
+    /// as typing does: the Lead's right to type into it is revoked.
+    #[tokio::test]
+    async fn a_paste_takes_a_lead_opened_session_over() {
+        let (svc, _rx) = service(0);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions.lock().await.insert(
+            "s1".into(),
+            SessionEntry {
+                msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
+                meta: SessionMeta {
+                    id: "s1".into(),
+                    worktree: None,
+                    program: "claude".into(),
+                    agent_launch: false,
+                    cwd: None,
+                    created_at_ms: 0,
+                    pid: None,
+                    forked_from: None,
+                    parent_session: None,
+                },
+                live: Arc::new(Mutex::new(LiveMeta {
+                    rows: 24,
+                    cols: 80,
+                    attached: 0,
+                    ..Default::default()
+                })),
+                recipe: None,
+                process: None,
+                lead_opener: Some("lead:g/0".into()),
+                draft: Default::default(),
+            },
+        );
+        svc.paste("s1", "echo hi".into())
+            .await
+            .expect("paste is delivered");
+        assert!(
+            matches!(msg_rx.recv().await, Some(SessionMsg::Paste { .. })),
+            "the paste reaches the session"
+        );
+        assert_eq!(
+            svc.sessions.lock().await.get("s1").unwrap().lead_opener,
+            None,
+            "the Lead no longer owns the session's input"
+        );
+    }
+
     /// A supervisor waiting for a line the agent never printed still has to
     /// learn how the run ended. The actor buries the tombstone before dropping
     /// its matchers, so by the time the waiter sees a closed channel the exit
@@ -11459,14 +13626,17 @@ mod tests {
             "s1".into(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta: SessionMeta {
                     id: "s1".into(),
                     worktree: None,
                     program: "claude".into(),
+                    agent_launch: false,
                     cwd: None,
                     created_at_ms: 0,
                     pid: None,
                     forked_from: None,
+                    parent_session: None,
                 },
                 live: Arc::new(Mutex::new(LiveMeta {
                     rows: 24,
@@ -11508,6 +13678,230 @@ mod tests {
             .expect("wait resolves");
         assert_eq!(out.condition, "exited", "it ended rather than matching");
         assert_eq!(out.exit_code, Some(9), "and the outcome survives");
+    }
+
+    /// A fake live entry for `id` whose mailbox the test drives by hand.
+    fn fake_live_entry(msg_tx: mpsc::Sender<SessionMsg>, id: &str) -> SessionEntry {
+        SessionEntry {
+            msg_tx,
+            exit_result: Arc::new(std::sync::Mutex::new(None)),
+            meta: SessionMeta {
+                id: id.into(),
+                worktree: None,
+                program: "claude".into(),
+                agent_launch: false,
+                cwd: None,
+                created_at_ms: 0,
+                pid: None,
+                forked_from: None,
+                parent_session: None,
+            },
+            live: Arc::new(Mutex::new(LiveMeta {
+                rows: 24,
+                cols: 80,
+                attached: 0,
+                ..Default::default()
+            })),
+            recipe: None,
+            process: None,
+            lead_opener: None,
+            draft: Default::default(),
+        }
+    }
+
+    /// Stand in for the actor's teardown in its real order (close mailbox,
+    /// bury, send `SessionExit`, leave the table), then flood the feed past
+    /// its capacity so a parked waiter's receiver lags over the exit frame.
+    async fn die_under_a_flood(
+        svc: &DaemonService,
+        msg_rx: &mut mpsc::Receiver<SessionMsg>,
+        id: &str,
+        code: Option<i32>,
+        flood: usize,
+    ) {
+        msg_rx.close();
+        let exit_result = svc
+            .sessions
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| Arc::clone(&entry.exit_result));
+        if let Some(exit_result) = exit_result {
+            *exit_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(code);
+        }
+        svc.tombs.lock().await.insert(
+            id.into(),
+            super::super::tombstone::tests::tomb(id, code),
+            now_ms(),
+        );
+        svc.emit(EventFrame::SessionExit {
+            session: id.into(),
+            code,
+        });
+        for _ in 0..flood {
+            svc.emit(EventFrame::Sessions);
+        }
+        for index in 0..=super::super::tombstone::MAX_TOMBSTONES {
+            let filler = format!("filler-{index}");
+            svc.tombs.lock().await.insert(
+                filler.clone(),
+                super::super::tombstone::tests::tomb(&filler, Some(0)),
+                now_ms(),
+            );
+        }
+    }
+
+    /// Park a wait on the feed: spawn it, then let it subscribe and pass its
+    /// level checks before the test mutates anything.
+    async fn park_wait(
+        svc: &Arc<DaemonService>,
+        id: &'static str,
+        cond: WaitCondition,
+    ) -> tokio::task::JoinHandle<ControlResult<WaitOutcome>> {
+        let waiter = {
+            let svc = Arc::clone(svc);
+            tokio::spawn(async move { svc.wait(id, cond, Some(2_000)).await })
+        };
+        while svc.events.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        waiter
+    }
+
+    /// THE-3646: a `wait --until exited` whose receiver lags past the session's
+    /// `SessionExit` frame must still resolve, from the tombstone, instead of
+    /// blocking until its timeout (forever without one).
+    #[tokio::test]
+    async fn an_exited_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+
+        let waiter = park_wait(&svc, "s1", WaitCondition::Exited).await;
+        assert!(!waiter.is_finished(), "the session is still live");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(7), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(
+            out.exit_code,
+            Some(7),
+            "the retained terminal code is reported"
+        );
+        assert!(
+            svc.tombstone("s1").await.is_none(),
+            "the graveyard evicted the target"
+        );
+        assert!(
+            svc.sessions.lock().await.contains_key("s1"),
+            "the live entry remains"
+        );
+    }
+
+    /// THE-3646: the agent-state waits (`idle`/`blocked`/`done`) resolve as
+    /// `exited` too when the dropped frames include the session's exit.
+    #[tokio::test]
+    async fn a_state_wait_resolves_when_the_feed_lags_past_the_exit_frame() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // Answer the wait's up-front probe: busy, not idle yet.
+        let actor = tokio::spawn(async move {
+            let Some(SessionMsg::Probe { reply }) = msg_rx.recv().await else {
+                panic!("the wait must probe first");
+            };
+            let _ = reply.send(ProbeReply {
+                state: PaneAgentState::Working,
+                ever_busy: true,
+            });
+            msg_rx
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        let mut msg_rx = actor.await.expect("probe answered");
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        die_under_a_flood(&svc, &mut msg_rx, "s1", Some(3), capacity * 4).await;
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "exited");
+        assert_eq!(out.exit_code, Some(3));
+    }
+
+    /// THE-3646: a lag that dropped the session's transition into the wanted
+    /// state is caught by re-probing the still-live actor.
+    #[tokio::test]
+    async fn a_state_wait_reprobes_a_live_session_after_a_lag() {
+        let capacity = 4;
+        let (svc, rx) =
+            service_with_feed_capacity(0, thegn_core::config::Config::default(), capacity);
+        drop(rx);
+        let svc = Arc::new(svc);
+        let (msg_tx, mut msg_rx) = mpsc::channel(4);
+        svc.sessions
+            .lock()
+            .await
+            .insert("s1".into(), fake_live_entry(msg_tx, "s1"));
+        // First probe: still working. Every later probe: finished its turn.
+        tokio::spawn(async move {
+            let mut first = true;
+            while let Some(msg) = msg_rx.recv().await {
+                if let SessionMsg::Probe { reply } = msg {
+                    let state = if first {
+                        PaneAgentState::Working
+                    } else {
+                        PaneAgentState::Idle
+                    };
+                    first = false;
+                    let _ = reply.send(ProbeReply {
+                        state,
+                        ever_busy: true,
+                    });
+                }
+            }
+        });
+        let waiter = park_wait(&svc, "s1", WaitCondition::Idle).await;
+        assert!(!waiter.is_finished(), "the agent is still busy");
+        // The fake actor transitions to idle and publishes that matching
+        // activity frame before the rest of the burst overwrites it.
+        svc.emit(EventFrame::Activity {
+            json: serde_json::json!({
+                "session": "s1",
+                "worktree": null,
+                "state": "idle",
+                "activity": "active",
+                "since_ms": 1,
+                "seq": 1,
+                "message": null,
+                "error_active": false
+            })
+            .to_string(),
+        });
+        for _ in 0..capacity * 4 {
+            svc.emit(EventFrame::Sessions);
+        }
+
+        let out = waiter.await.expect("join").expect("wait resolves");
+        assert!(out.matched, "the lagged waiter must not time out");
+        assert_eq!(out.condition, "idle");
+        assert_eq!(out.exit_code, None);
     }
 
     /// An expired corpse is gone from the roster too — the graveyard's TTL is
@@ -11641,12 +14035,11 @@ mod tests {
     #[tokio::test]
     async fn layout_authority_is_pruned_once_its_session_ends() {
         let (svc, _rx) = service(0);
-        let ctx = thegn_svc::control::auth::AuthCtx {
-            pairing_id: "pair-1".into(),
-            label: "remote client".into(),
-            scopes: thegn_core::control::ScopeSet::parse("write"),
-            lead_confined: false,
-        };
+        let ctx = thegn_svc::control::auth::AuthCtx::scoped_token(
+            "pair-1",
+            "remote client",
+            thegn_core::control::ScopeSet::parse("write"),
+        );
         for id in ["ended", "alive"] {
             let (msg_tx, _msg_rx) = mpsc::channel(1);
             svc.sessions
@@ -11706,6 +14099,38 @@ mod tests {
             !svc.shared_layouts.lock().unwrap().contains_key("ended"),
             "an ended session's snapshot is dropped"
         );
+    }
+
+    /// Releasing an older attach attempt cannot remove a same-pairing
+    /// reconnect's layout admission.
+    #[tokio::test]
+    async fn stale_layout_admission_release_preserves_replacement() {
+        let (svc, _rx) = service(0);
+        let ctx = thegn_svc::control::auth::AuthCtx::scoped_token(
+            "pair-1",
+            "remote client",
+            thegn_core::control::ScopeSet::parse("write"),
+        );
+        let (msg_tx, _msg_rx) = mpsc::channel(1);
+        svc.sessions
+            .lock()
+            .await
+            .insert("alive".into(), shutdown_test_entry(msg_tx));
+
+        let old = svc.admit_layout(&ctx, "client", "alive").await.unwrap();
+        let replacement = svc.admit_layout(&ctx, "client", "alive").await.unwrap();
+        svc.release_layout(&ctx, "client", "alive", old);
+        assert!(svc.layout_admitted(&ctx, "alive"));
+        assert_eq!(
+            svc.layout_admissions
+                .lock()
+                .unwrap()
+                .get(&("alive".into(), "client".into())),
+            Some(&replacement)
+        );
+
+        svc.release_layout(&ctx, "client", "alive", replacement);
+        assert!(!svc.layout_admitted(&ctx, "alive"));
     }
 
     /// Hold the first layout map after the sweep has started. A registration
@@ -12393,6 +14818,49 @@ mod tests {
         assert_eq!(updated.status, St::Running);
     }
 
+    /// An envelope executed by the push inbox is an ADMITTED caller (one
+    /// capability at its scope), never the local owner; the owner's own
+    /// in-process handle (`dispatch_owner`) still is.
+    #[tokio::test]
+    async fn an_envelope_executed_by_the_inbox_is_admitted_not_the_owner() {
+        use thegn_core::control::Scope;
+        let (svc, _rx) = service(0);
+        let state = dispatch_put_http_state(Arc::new(svc));
+        let acc = thegn_core::push_inbox::Accepted {
+            id: "1".into(),
+            cap: "me".into(),
+            params: serde_json::json!({}),
+            scope: Scope::Read,
+        };
+        let (status, body) = crate::daemon::inbox::execute_admitted(&state, &acc)
+            .await
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["scopes"], "read", "{body}");
+        assert!(
+            body["label"].as_str().unwrap().starts_with("push inbox"),
+            "{body}"
+        );
+        let (status, owner) =
+            thegn_svc::control::http::dispatch_owner(state.clone(), "me", "GET", "/v1/me", None)
+                .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{owner}");
+        assert!(
+            owner["scopes"].as_str().unwrap().contains("admin"),
+            "the owner's handle is local admin: {owner}"
+        );
+        // An unknown capability is a build error, never a dispatch.
+        let unknown = thegn_core::push_inbox::Accepted {
+            cap: "no.such.capability".into(),
+            ..acc
+        };
+        assert!(
+            crate::daemon::inbox::execute_admitted(&state, &unknown)
+                .await
+                .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn dispatch_control_lead_http_status_body_accepts_the_lead_object() {
         let (svc, _rx) = service(0);
@@ -13058,6 +15526,7 @@ mod tests {
         thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
@@ -13067,6 +15536,8 @@ mod tests {
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         }
     }
 
@@ -13612,9 +16083,9 @@ mod tests {
         assert!(r.fetched_at > 0, "cache stamp survives the projection");
     }
 
-    /// `notify.push` appends a tray row like any other producer: alert
-    /// urgency lands on the red-flag kind, the default on the notice kind,
-    /// the source falls back to "api", and the returned id is the row's.
+    /// `notify.push` appends a tray row like any other producer: explicit
+    /// kinds and worktrees survive, while legacy urgency and source defaults
+    /// remain compatible.
     #[tokio::test]
     async fn notify_push_stores_a_tray_row_with_urgency_mapped_to_kind() {
         use thegn_core::store::NotificationStore;
@@ -13625,6 +16096,8 @@ mod tests {
                 body: "all green".into(),
                 urgency: None,
                 source: None,
+                kind: None,
+                worktree: None,
                 automation_origin: None,
             })
             .await
@@ -13635,15 +16108,30 @@ mod tests {
                 body: String::new(),
                 urgency: Some("alert".into()),
                 source: Some("ci".into()),
+                kind: None,
+                worktree: None,
+                automation_origin: None,
+            })
+            .await
+            .unwrap();
+        let id3 = svc
+            .notify_push(thegn_svc::control::PushedNote {
+                title: "pipeline finished".into(),
+                body: String::new(),
+                urgency: None,
+                source: Some("pipeline:THE-1".into()),
+                kind: Some("queue_landed".into()),
+                worktree: Some("/worktrees/issue-1".into()),
                 automation_origin: None,
             })
             .await
             .unwrap();
         assert_ne!(id, id2);
+        assert_ne!(id2, id3);
 
         let db = svc.db.lock().unwrap();
         let all = db.get_all_notifications(10).unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 3);
         let normal = all.iter().find(|n| n.id == id).unwrap();
         assert_eq!(normal.kind.as_str(), "agent_done");
         assert_eq!(normal.source_ref, "api");
@@ -13652,6 +16140,11 @@ mod tests {
         assert_eq!(alert.kind.as_str(), "agent_attention");
         assert_eq!(alert.source_ref, "ci");
         assert_eq!(alert.message, "build broke", "empty body ⇒ title only");
+        let custom = all.iter().find(|n| n.id == id3).unwrap();
+        assert_eq!(custom.kind.as_str(), "queue_landed");
+        assert_eq!(custom.source_ref, "pipeline:THE-1");
+        assert_eq!(custom.message, "pipeline finished");
+        assert_eq!(custom.worktree_path, "/worktrees/issue-1");
     }
 
     /// `calendar.events` reads the cache through the service and rejects a
@@ -13903,10 +16396,12 @@ mod tests {
             id: id.into(),
             worktree: None,
             program: "sh".into(),
+            agent_launch: false,
             cwd: None,
             created_at_ms: 0,
             pid: None,
             forked_from: None,
+            parent_session: None,
         };
         let live = Arc::new(Mutex::new(LiveMeta {
             rows: 24,
@@ -13918,6 +16413,7 @@ mod tests {
             id.to_string(),
             SessionEntry {
                 msg_tx,
+                exit_result: Arc::new(std::sync::Mutex::new(None)),
                 meta,
                 live,
                 recipe: None,
@@ -13941,6 +16437,7 @@ mod tests {
                             bytes: vec![],
                         },
                         frames: rx,
+                        subscription: None,
                     }));
                 }
             }
@@ -13972,6 +16469,136 @@ mod tests {
         assert!(
             leases(&svc).is_empty(),
             "an interactive attach cancels the relay grace"
+        );
+    }
+
+    fn tui_spec() -> OpenSpec {
+        OpenSpec {
+            program: Some(thegn_svc::control::SessionProgram::Tui),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+            rows: 24,
+            cols: 80,
+            ..Default::default()
+        }
+    }
+
+    /// The daemon picks the binary: a `Tui` program becomes a raw launch of the
+    /// daemon's own executable, with the caller's terminal-identity env intact.
+    #[test]
+    fn a_tui_program_resolves_to_the_daemons_own_executable() {
+        let exe = std::path::PathBuf::from("/opt/thegn/bin/thegn");
+        let resolved = resolve_program(tui_spec(), Some(exe.clone())).unwrap();
+        assert_eq!(resolved.argv, vec!["/opt/thegn/bin/thegn".to_string()]);
+        assert_eq!(resolved.program, None, "downstream sees an ordinary launch");
+        assert_eq!(resolved.env, tui_spec().env);
+        // No program: the spec is untouched, whatever the executable.
+        let raw = OpenSpec {
+            argv: vec!["sh".into()],
+            ..Default::default()
+        };
+        assert_eq!(resolve_program(raw.clone(), None).unwrap(), raw);
+    }
+
+    /// The refusals: ambiguity with `argv`/`agent`, any environment key beyond
+    /// the terminal-identity allowlist (refused, not silently dropped), and a
+    /// daemon that cannot find itself.
+    #[test]
+    fn a_daemon_chosen_program_refuses_what_is_not_the_clients_to_set() {
+        let exe = Some(std::path::PathBuf::from("/opt/thegn/bin/thegn"));
+        let with_argv = OpenSpec {
+            argv: vec!["thegn".into()],
+            ..tui_spec()
+        };
+        let with_agent = OpenSpec {
+            agent: Some(thegn_svc::control::AgentLaunch {
+                agent: "claude".into(),
+                backend: None,
+                prompt: String::new(),
+                headless: None,
+                bind_worktree: false,
+                resume: None,
+                continue_last: false,
+                stage: None,
+                permissions: Vec::new(),
+                widen_permissions: false,
+                fork: false,
+                native_session_id: None,
+            }),
+            ..tui_spec()
+        };
+        for spec in [with_argv, with_agent] {
+            assert!(
+                matches!(
+                    resolve_program(spec, exe.clone()),
+                    Err(ControlError::InvalidArgument(_))
+                ),
+                "program is exclusive of argv and agent"
+            );
+        }
+        for key in [
+            "PATH",
+            "LD_PRELOAD",
+            "THEGN_CONTROL_SOCKET",
+            "HOME",
+            "XDG_RUNTIME_DIR",
+        ] {
+            let spec = OpenSpec {
+                env: vec![("TERM".into(), "xterm".into()), (key.into(), "x".into())],
+                ..tui_spec()
+            };
+            match resolve_program(spec, exe.clone()) {
+                Err(ControlError::InvalidArgument(message)) => {
+                    assert!(message.contains(key), "{message}");
+                }
+                other => panic!("{key} must be refused, got {other:?}"),
+            }
+        }
+        for key in thegn_svc::control::SESSION_PROGRAM_ENV_ALLOWLIST {
+            let spec = OpenSpec {
+                env: vec![((*key).into(), "x".into())],
+                ..tui_spec()
+            };
+            assert!(resolve_program(spec, exe.clone()).is_ok(), "{key}");
+        }
+        assert!(matches!(
+            resolve_program(tui_spec(), None),
+            Err(ControlError::Unavailable(_))
+        ));
+    }
+
+    /// Closing a session closes the sessions it opened (a hosted TUI's panes)
+    /// and only those; a sibling that merely shares no parent is untouched.
+    #[tokio::test]
+    async fn killing_a_session_kills_the_sessions_it_opened() {
+        let (svc, _rx) = service(0);
+        let mut receivers = HashMap::new();
+        for (id, parent) in [
+            ("tui", None),
+            ("pane1", Some("tui")),
+            ("pane2", Some("tui")),
+            ("grandchild", Some("pane1")),
+            ("other", None),
+        ] {
+            let (msg_tx, msg_rx) = mpsc::channel(4);
+            let mut entry = shutdown_test_entry(msg_tx);
+            entry.meta.id = id.into();
+            entry.meta.parent_session = parent.map(str::to_string);
+            svc.sessions.lock().await.insert(id.into(), entry);
+            receivers.insert(id, msg_rx);
+        }
+        svc.kill("tui").await.unwrap();
+        for id in ["tui", "pane1", "pane2", "grandchild"] {
+            assert!(
+                matches!(
+                    receivers.get_mut(id).unwrap().try_recv(),
+                    Ok(SessionMsg::Kill)
+                ),
+                "{id} must be killed with its ancestor"
+            );
+        }
+        assert!(
+            receivers.get_mut("other").unwrap().try_recv().is_err(),
+            "an unrelated session is untouched"
         );
     }
 
@@ -14140,6 +16767,7 @@ mod tests {
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
@@ -14149,6 +16777,8 @@ mod tests {
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         };
         let app = thegn_svc::control::http::router(state);
         let server = tokio::spawn(async move {
@@ -14278,6 +16908,7 @@ mod tests {
         let state = thegn_svc::control::http::ControlState {
             api: svc.clone(),
             store: svc.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+            shutdown: svc.shutdown.clone(),
             local_admin: true,
             daemon_euid: thegn_svc::ipc::effective_uid(),
             require_approval: false,
@@ -14287,6 +16918,8 @@ mod tests {
             input_idempotency: Default::default(),
             lead_listener: false,
             lead_token_ttl_secs: 0,
+            device_token_idle_secs: 0,
+            device_token_max_secs: 0,
         };
         let app = thegn_svc::control::http::router(state);
         let server = tokio::spawn(
@@ -14418,6 +17051,52 @@ mod tests {
             "aborted server task reports cancellation"
         );
         drop(root); // owns and removes the private socket directory
+    }
+
+    /// A session opened by a session is marked with it (only when the claimed
+    /// parent really is a live session), the marker reaches the roster, and an
+    /// explicit kill of the parent closes the child.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_opened_by_a_session_carry_and_follow_their_parent() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (svc, _events) = service(0);
+        let sh = thegn_core::util::which_path("sh").unwrap_or_else(|| "/bin/sh".into());
+        let spec = |parent: Option<&str>| OpenSpec {
+            argv: vec![sh.clone(), "-c".into(), "while :; do sleep 1; done".into()],
+            rows: 24,
+            cols: 80,
+            parent_session: parent.map(str::to_string),
+            ..Default::default()
+        };
+        let tui = svc.open(spec(None)).await.expect("open the parent");
+        assert_eq!(tui.parent_session, None);
+        let pane = svc.open(spec(Some(&tui.id))).await.expect("open a child");
+        assert_eq!(pane.parent_session.as_deref(), Some(tui.id.as_str()));
+        let forged = svc
+            .open(spec(Some("not-a-session")))
+            .await
+            .expect("an unknown parent is ignored, not an error");
+        assert_eq!(
+            forged.parent_session, None,
+            "only a live session can be a parent"
+        );
+
+        let rows = svc.list_sessions().await.unwrap();
+        let listed = rows.iter().find(|r| r.id == pane.id).expect("child listed");
+        assert_eq!(listed.parent_session.as_deref(), Some(tui.id.as_str()));
+
+        svc.kill(&tui.id).await.unwrap();
+        let outcome = svc
+            .wait(
+                &pane.id,
+                thegn_svc::control::WaitCondition::Exited,
+                Some(10_000),
+            )
+            .await
+            .expect("the child is closed with its parent");
+        assert!(outcome.matched, "the child exited");
+        svc.kill(&forged.id).await.unwrap();
     }
 
     /// Exercise the actual control-plane fork through `ControlApi`. This keeps
@@ -14893,6 +17572,61 @@ mod tests {
             other => panic!("fresh configured agent must retain a harness plan: {other:?}"),
         }
         svc.kill(&source_id).await.expect("kill source");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sessions_open_preserves_identity_from_fresh_named_agent_config() {
+        let state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let config_dir = state.config_home().join("thegn");
+        std::fs::create_dir_all(&config_dir).expect("config directory");
+        std::fs::write(
+            config_dir.join("config.toml"),
+            "[sandbox]\nenabled = false\n\n[[agents]]\nname = \"claude-opus\"\ncommand = \"sh -c 'sleep 30'\"\n",
+        )
+        .expect("fresh config");
+        crate::config_source::install(Vec::new(), None);
+
+        let mut boot = thegn_core::config::Config::default();
+        boot.sandbox.enabled = false;
+        let (svc, _events) = service_with_config(0, boot);
+        let opened = svc
+            .open(OpenSpec {
+                cwd: Some(worktree.path().to_string_lossy().into_owned()),
+                worktree: Some(worktree.path().to_string_lossy().into_owned()),
+                rows: 24,
+                cols: 80,
+                agent: Some(thegn_svc::control::AgentLaunch {
+                    agent: "claude-opus".into(),
+                    backend: None,
+                    prompt: String::new(),
+                    headless: Some(true),
+                    bind_worktree: false,
+                    resume: None,
+                    continue_last: false,
+                    stage: None,
+                    permissions: Vec::new(),
+                    widen_permissions: false,
+                    fork: false,
+                    native_session_id: None,
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("open agent from fresh config");
+
+        let rows = svc.list_sessions().await.expect("list sessions");
+        let row = rows
+            .iter()
+            .find(|row| row.id == opened.id)
+            .expect("live row");
+        assert!(row.agent);
+        assert_eq!(row.state.as_deref(), Some("idle"));
+
+        svc.kill(&opened.id).await.expect("kill agent session");
+        svc.shutdown_sessions().await;
+        drop(state);
     }
 
     #[cfg(unix)]
@@ -15503,6 +18237,7 @@ mod tests {
             pane_tx,
             None,
             None,
+            None,
         )
         .expect("open silent PTY child");
         let child_pid_file = temp.path().join("c.pid");
@@ -15569,10 +18304,13 @@ mod tests {
                     cols: 80,
                     worktree: None,
                     program: "true".into(),
+                    agent_launch: false,
                     recipe: None,
                     forked_from: None,
+                    parent_session: None,
                     handoff: None,
                     prompt_file: None,
+                    secret_env_file: None,
                 },
             )
         };
@@ -15616,10 +18354,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: None,
+                parent_session: None,
                 handoff: None,
                 prompt_file: None,
+                secret_env_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
@@ -15678,10 +18419,13 @@ mod tests {
                 cols: 80,
                 worktree: None,
                 program: "sh".into(),
+                agent_launch: false,
                 recipe: None,
                 forked_from: Some("source".into()),
+                parent_session: None,
                 handoff: Some(crate::daemon::fork::HandoffOwner::owning(handoff.clone())),
                 prompt_file: None,
+                secret_env_file: None,
             },
         );
         let child_pid_file = temp.path().join("c.pid");
@@ -15739,6 +18483,22 @@ mod identity_env_tests {
     }
 
     #[test]
+    fn an_unbound_endpoint_is_not_exported() {
+        // Even a caller-supplied THEGN_CONTROL_SOCKET is dropped (the daemon's
+        // alone to set), so nothing names a path that is not bound.
+        let env = vec![(
+            "THEGN_CONTROL_SOCKET".to_string(),
+            "/elsewhere.sock".to_string(),
+        )];
+        let out = session_identity_env("abc123", "", &env);
+        assert!(out.contains(&("THEGN_SESSION_ID".into(), "abc123".into())));
+        assert!(
+            out.iter().all(|(key, _)| key != "THEGN_CONTROL_SOCKET"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
     fn session_env_strips_the_stage_launch_id() {
         let env = vec![(
             super::super::stage_launch::STAGE_LAUNCH_ENV.into(),
@@ -15761,6 +18521,19 @@ mod identity_env_tests {
         assert!(out.iter().all(|(key, _)| {
             key != thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV
         }));
+    }
+
+    #[test]
+    fn session_identity_env_strips_the_stage_run_generation() {
+        let env = vec![(
+            super::super::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            "17".into(),
+        )];
+        let out = session_identity_env("session", "/run/x/daemon.sock", &env);
+        assert!(
+            out.iter()
+                .all(|(key, _)| key != super::super::stage_launch::STAGE_RUN_GEN_ENV)
+        );
     }
 }
 

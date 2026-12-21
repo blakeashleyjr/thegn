@@ -21,7 +21,7 @@ use thegn_core::store::WorkspaceStore;
 use thegn_core::util::sh_quote;
 use thegn_core::{msg, repo};
 
-use crate::provider_git::{SeedTransport, seed_from_bundle_with};
+use crate::provider_git::{SeedTransport, seed_with_options};
 
 /// What `SshSeed::remove_worktree` did with a recorded remote path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,10 @@ impl SshSeed {
             self.host(),
             crate::provision_recover::stderr_gist(&output)
         );
-        if output.lines().any(|line| line.trim() == "TG-SSH-WORKTREE-ELIGIBLE") {
+        if output
+            .lines()
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-ELIGIBLE")
+        {
             Ok(true)
         } else if output
             .lines()
@@ -177,7 +180,10 @@ impl SshSeed {
         {
             Ok(false)
         } else {
-            anyhow::bail!("checking SSH worktree {path} on {} returned no status marker", self.host())
+            anyhow::bail!(
+                "checking SSH worktree {path} on {} returned no status marker",
+                self.host()
+            )
         }
     }
 
@@ -470,7 +476,10 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
         target.host
     );
     let transport = SshSeed::new(target.clone());
-    seed_from_bundle_with(&transport, worktree, &workdir, &branch)
+    // A new remote checkout fetches from the git remote and takes only the
+    // local commits over ssh (THE-3099: assume a slow link); an existing one
+    // keeps the fast-forward-only bundle path.
+    seed_with_options(&transport, worktree, &workdir, &branch, true)
         .with_context(|| format!("seed {worktree} onto {}:{workdir}", target.host))?;
     anyhow::ensure!(
         seed_ok(&transport.last_output.borrow()),

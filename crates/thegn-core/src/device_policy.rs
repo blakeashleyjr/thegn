@@ -38,6 +38,9 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::Snapshot
         | Verb::LayoutRead
         | Verb::LayoutWrite
+        | Verb::SessionModel
+        | Verb::ApplyLayout
+        | Verb::SubscribeLayout
         | Verb::KillSession
         | Verb::OpenWorktree
         | Verb::OpenEditor
@@ -147,7 +150,40 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::WorkersInterrupt
         | Verb::WorkersCollect
         | Verb::WorkersCancel
-        | Verb::WorkersApprove => DeviceRule::CapabilityOnly,
+        | Verb::WorkersApprove
+        // The native-client verbs: held to the device capability allowlist.
+        | Verb::LaunchCatalog
+        | Verb::LaunchOpen
+        | Verb::ViewsSubscribe
+        | Verb::ViewsGet
+        | Verb::Hello
+        | Verb::ActionsList
+        | Verb::ActionsInvoke
+        | Verb::WsTicket
+        | Verb::PrQueueList
+        | Verb::CiRerun
+        | Verb::CiCancel
+        | Verb::CiTrigger
+        | Verb::PlacementInspect
+        | Verb::GitSync
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines
+        | Verb::BindingsList
+        | Verb::BindingsSet
+        | Verb::WorkspacesList
+        | Verb::WorkspacesAdd
+        | Verb::WorkspacesRemove
+        | Verb::WorktreeRemove
+        | Verb::WorktreeRename
+        | Verb::SidebarReorder
+        | Verb::PoolTargetAdjust
+        | Verb::NotifyMarkRead
+        | Verb::NotifyMarkAllRead
+        | Verb::InfoGet
+        | Verb::PrQueueAdd
+        | Verb::PrQueueRefresh => DeviceRule::CapabilityOnly,
     }
 }
 
@@ -156,6 +192,9 @@ pub const REFUSAL_PREFIX: &str = "device-policy: ";
 
 /// Maximum PTY input size for the default phone policy.
 pub const PHONE_MAX_INPUT_BYTES: usize = 4096;
+
+/// Maximum timeout for a device's `sessions.wait` request, in milliseconds.
+pub const DEVICE_MAX_WAIT_MS: i64 = 30_000;
 
 /// Capability ids allowed by the default phone policy (decision D8).
 pub const PHONE_CAPABILITIES: &[&str] = &[
@@ -243,6 +282,8 @@ pub enum DeviceRefusal {
     NotAgentPane { verb: Verb },
     /// The wait request attempted to send a regex to the daemon.
     WaitRegex { verb: Verb },
+    /// A device wait request did not specify a timeout.
+    WaitNeedsTimeout { verb: Verb },
 }
 
 impl DeviceRefusal {
@@ -254,7 +295,8 @@ impl DeviceRefusal {
             | Self::NoWorktree { verb }
             | Self::WorktreeNotAllowed { verb }
             | Self::NotAgentPane { verb }
-            | Self::WaitRegex { verb } => *verb,
+            | Self::WaitRegex { verb }
+            | Self::WaitNeedsTimeout { verb } => *verb,
         }
     }
 }
@@ -299,6 +341,11 @@ impl fmt::Display for DeviceRefusal {
                 "{REFUSAL_PREFIX}{}: output_matches is refused; a device may not send a regex to the daemon",
                 verb_label(*verb)
             ),
+            Self::WaitNeedsTimeout { verb } => write!(
+                f,
+                "{REFUSAL_PREFIX}{}: a device must give timeout_ms (at most 30000)",
+                verb_label(*verb)
+            ),
         }
     }
 }
@@ -335,30 +382,65 @@ pub fn check(
 
 /// Check resolved facts for a session-targeted request.
 ///
-/// Call this only for session-targeted verbs; the daemon handles worktree
-/// filtering for list requests and does not call this for identity or overview.
+/// Call this only for session-targeted verbs; the HTTP adapter filters list
+/// replies (THE-3147) and does not call this for identity or overview.
 pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<(), DeviceRefusal> {
     let verb = facts.verb;
     let device_rule = rule(verb);
     if !policy.allows(verb) {
         return Err(DeviceRefusal::Capability { verb });
     }
-    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
-        return Err(DeviceRefusal::WaitRegex { verb });
-    }
     let Some(worktree) = facts
         .worktree
         .filter(|worktree| !worktree.trim().is_empty())
     else {
-        return Err(DeviceRefusal::NoWorktree { verb });
+        return Err(DeviceRefusal::WorktreeNotAllowed { verb });
     };
     if !allows_worktree(policy, worktree) {
         return Err(DeviceRefusal::WorktreeNotAllowed { verb });
+    }
+    if device_rule == DeviceRule::Wait && facts.wait_uses_regex {
+        return Err(DeviceRefusal::WaitRegex { verb });
     }
     if device_rule == DeviceRule::Input && policy.input_agent_panes_only && !facts.is_agent_pane {
         return Err(DeviceRefusal::NotAgentPane { verb });
     }
     Ok(())
+}
+
+/// The worktree fence for verbs that are not session-targeted.
+///
+/// `git.*` verbs name their worktree directly: a device may use them only on
+/// a worktree registered in its policy (`target` is that path). The view and
+/// event feeds carry rows for every worktree and cannot be filtered per
+/// worktree, so a device is refused them outright even if its capability list
+/// names them. Every other verb passes (its capability was already checked by
+/// [`check`], and session verbs are fenced by [`check_target`]).
+pub fn check_worktree_fence(
+    policy: &DevicePolicy,
+    verb: Verb,
+    target: &str,
+) -> Result<(), DeviceRefusal> {
+    match verb {
+        Verb::GitStatus
+        | Verb::GitStage
+        | Verb::GitCommit
+        | Verb::GitSync
+        | Verb::GitDiff
+        | Verb::GitUnstage
+        | Verb::GitDiscard
+        | Verb::GitStageLines => {
+            if allows_worktree(policy, target) {
+                Ok(())
+            } else {
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            }
+        }
+        Verb::ViewsSubscribe | Verb::ViewsGet | Verb::Events => {
+            Err(DeviceRefusal::Capability { verb })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Return whether `path` exactly matches a registered worktree after removing
@@ -508,15 +590,25 @@ mod tests {
     }
 
     #[test]
-    fn session_without_worktree_is_refused() {
+    fn session_without_worktree_uses_the_forbidden_target_refusal() {
         for worktree in [None, Some("  ")] {
             assert_eq!(
                 check_target(&phone(), &target(Verb::Snapshot, worktree)),
-                Err(DeviceRefusal::NoWorktree {
+                Err(DeviceRefusal::WorktreeNotAllowed {
                     verb: Verb::Snapshot,
                 })
             );
         }
+    }
+
+    #[test]
+    fn worktree_authorization_precedes_regex_wait_refusal() {
+        let mut facts = target(Verb::Wait, None);
+        facts.wait_uses_regex = true;
+        assert_eq!(
+            check_target(&phone(), &facts),
+            Err(DeviceRefusal::WorktreeNotAllowed { verb: Verb::Wait })
+        );
     }
 
     #[test]
@@ -587,6 +679,7 @@ mod tests {
                 verb: Verb::SendInput,
             },
             DeviceRefusal::WaitRegex { verb: Verb::Wait },
+            DeviceRefusal::WaitNeedsTimeout { verb: Verb::Wait },
         ];
         for refusal in refusals {
             let message = refusal.to_string();
@@ -601,5 +694,40 @@ mod tests {
         }
         .to_string();
         assert!(open.contains("sessions.open"), "{open}");
+    }
+
+    /// fint-16 review (C): git verbs are fenced to the device's worktrees, and
+    /// the cross-worktree view/event feeds are refused to devices outright.
+    #[test]
+    fn worktree_fence_covers_git_verbs_and_refuses_feeds() {
+        let policy = phone();
+        for verb in [
+            Verb::GitStatus,
+            Verb::GitStage,
+            Verb::GitCommit,
+            Verb::GitSync,
+            Verb::GitDiff,
+            Verb::GitUnstage,
+            Verb::GitDiscard,
+            Verb::GitStageLines,
+        ] {
+            assert_eq!(check_worktree_fence(&policy, verb, "/home/u/wt-a/"), Ok(()));
+            assert_eq!(
+                check_worktree_fence(&policy, verb, "/home/u/other"),
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            );
+            assert_eq!(
+                check_worktree_fence(&policy, verb, ""),
+                Err(DeviceRefusal::WorktreeNotAllowed { verb })
+            );
+        }
+        for verb in [Verb::ViewsSubscribe, Verb::ViewsGet, Verb::Events] {
+            assert_eq!(
+                check_worktree_fence(&policy, verb, "/home/u/wt-a"),
+                Err(DeviceRefusal::Capability { verb })
+            );
+        }
+        assert_eq!(check_worktree_fence(&policy, Verb::Me, ""), Ok(()));
+        assert_eq!(check_worktree_fence(&policy, Verb::Snapshot, ""), Ok(()));
     }
 }

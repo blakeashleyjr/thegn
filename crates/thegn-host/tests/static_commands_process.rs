@@ -248,6 +248,197 @@ fn session_fork_rejects_relative_cwd_before_contacting_a_daemon() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test initializes a Git fixture and probes bwrap"
+)]
+fn issue_handoff_readonly_mount_and_storage_failure_keep_distinct_diagnostics() {
+    let mut fixture = Fixture::new();
+    let init = thegn_core::util::git_cmd(&fixture.path("cwd"))
+        .args(["init", "--quiet"])
+        .status()
+        .expect("initialize handoff worktree");
+    assert!(init.success(), "git init failed: {init}");
+
+    let state_home = fixture.path("handoff-state");
+    let mut provision = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    provision.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    provision.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let provisioned = fixture.run_command(provision);
+    assert!(
+        provisioned.status.success(),
+        "handoff provision failed: {}",
+        provisioned.stderr
+    );
+
+    let Some(bwrap) = std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join("bwrap"))
+            .find(|path| path.is_file())
+    }) else {
+        return;
+    };
+    let probe = std::process::Command::new(&bwrap)
+        .args(["--unshare-user", "--ro-bind", "/", "/", "true"])
+        .status()
+        .expect("probe private read-only bwrap fixture");
+    if !thegn_core::testenv::require_or_skip("working user-namespace bwrap", probe.success()) {
+        return;
+    }
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["issue", "handoff", "THE-3117"],
+        None,
+        false,
+    );
+    command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    command.env("THEGN_SANDBOX", "1");
+    command.env("THEGN_HANDOFF_STATE_HOME", &state_home);
+    let args = command
+        .get_args()
+        .map(std::ffi::OsStr::to_owned)
+        .collect::<Vec<_>>();
+    let envs = command
+        .get_envs()
+        .map(|(key, value)| (key.to_owned(), value.map(std::ffi::OsStr::to_owned)))
+        .collect::<Vec<_>>();
+    let cwd = command
+        .get_current_dir()
+        .expect("fixture command cwd")
+        .to_owned();
+    let mut sandbox = std::process::Command::new(bwrap);
+    sandbox
+        .env_clear()
+        .args([
+            "--unshare-user",
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            // A fresh /dev: the read-only bind of the host /dev is nodev inside
+            // the user namespace, so /dev/null (stdio of every child, Git
+            // included) would refuse to open.
+            "--dev",
+            "/dev",
+            "--chdir",
+        ])
+        .arg(cwd)
+        // Keep every fixture directory the CLI may write (app, runtime, cache,
+        // TMPDIR, state) writable, and make only the handoff mount read-only,
+        // so the failure under test is the handoff path and nothing earlier.
+        .arg("--bind")
+        .arg(fixture.path(""))
+        .arg(fixture.path(""))
+        .arg("--ro-bind")
+        .arg(&state_home)
+        .arg(&state_home)
+        .arg("--")
+        .arg(fixture.binary())
+        .args(args);
+    for (key, value) in envs {
+        if let Some(value) = value {
+            sandbox.env(key, value);
+        } else {
+            sandbox.env_remove(key);
+        }
+    }
+    let handoff = fixture.run_command(sandbox);
+    assert!(
+        !handoff.status.success(),
+        "read-only handoff mount succeeded"
+    );
+    assert!(
+        handoff.stderr.contains("issue handoff path is unavailable")
+            && handoff.stderr.contains("writable handoff mount"),
+        "missing sandbox recovery guidance: {}",
+        handoff.stderr
+    );
+
+    let private_state = fixture.path("private-path-sentinel");
+    let db_path = private_state.join("thegn/thegn.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    fs::write(&db_path, b"not a SQLite database").unwrap();
+    let mut storage_command = fixture.command(&fixture.binary(), &["env", "show"], None, false);
+    storage_command.env("PATH", std::env::var_os("PATH").expect("test PATH is set"));
+    storage_command.env("XDG_STATE_HOME", &private_state);
+    let storage = fixture.run_command(storage_command);
+    assert!(
+        !storage.status.success(),
+        "corrupt state database succeeded"
+    );
+    assert!(
+        !storage.stderr.contains("sandbox restriction")
+            && !storage.stderr.contains("writable handoff mount")
+            && storage
+                .stderr
+                .contains("Check the command options and current daemon state"),
+        "unrelated storage failure was mislabeled: {}",
+        storage.stderr
+    );
+    assert!(
+        !storage.stderr.contains("private-path-sentinel")
+            && !storage
+                .stderr
+                .contains(&private_state.to_string_lossy().to_string()),
+        "startup warning exposed private storage details: {}",
+        storage.stderr
+    );
+}
+
+#[test]
+fn mcp_notify_push_reports_an_unreachable_daemon_as_jsonrpc_unavailable() {
+    let mut fixture = Fixture::new();
+    let config = fixture.path("config").join("mcp-write.toml");
+    fs::write(&config, "[mcp.serve]\nscopes = [\"read\", \"write\"]\n").unwrap();
+    let mut command = fixture.command(
+        &fixture.binary(),
+        &["mcp", "serve", "--scopes", "write"],
+        Some(&config),
+        false,
+    );
+    let private_endpoint = "127.0.0.1:1";
+    command.env("THEGN_CONTROL_ADDR", private_endpoint);
+    command.env("THEGN_CONTROL_TOKEN", "fixture-private-token");
+    command.env("THEGN_SANDBOX", "1");
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"notify_push\",\"arguments\":{\"title\":\"fixture\"}}}\n"
+    );
+    let output = fixture.run_command_with_stdin(command, input.as_bytes());
+    assert!(
+        output.status.success(),
+        "MCP process failed: {}",
+        output.stderr
+    );
+    let responses = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let response = responses.iter().find(|value| value["id"] == 2).unwrap();
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_eq!(response["error"]["code"], -32003);
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.contains("sandbox cannot reach the daemon notification endpoint")
+                    && message.contains("allowed host")
+                    && message.contains("thegn daemon")
+                    && !message.contains(private_endpoint)
+                    && !message.contains("fixture-private-token")
+            }),
+        "missing MCP recovery guidance: {response}"
+    );
+}
+
 #[test]
 fn static_output_ignores_missing_malformed_config_and_invalid_overrides() {
     for malformed in [false, true] {
@@ -668,6 +859,7 @@ fn doctor_json_schema() {
             "builders",
             "calendar_diagnostics",
             "channel",
+            "codex_cloud_exec",
             "compiler_cache",
             "completions",
             "config",
@@ -757,6 +949,7 @@ fn doctor_json_schema() {
         "batteries",
         "calendar_diagnostics",
         "channel",
+        "codex_cloud_exec",
         "compiler_cache",
         "config",
         "config_health",
@@ -813,6 +1006,15 @@ fn doctor_json_schema() {
         "ssh_persistence must be an array"
     );
     assert!(report["update"].is_null() || report["update"].is_object());
+    assert!(report["codex_cloud_exec"]["supported"].is_boolean());
+    assert!(
+        report["codex_cloud_exec"]["reason"].is_null()
+            || report["codex_cloud_exec"]["reason"].is_string()
+    );
+    assert!(
+        report["codex_cloud_exec"]["version"].is_null()
+            || report["codex_cloud_exec"]["version"].is_string()
+    );
     assert!(report["probe"].is_null() || report["probe"].is_object());
     assert!(report["replay"]["enabled"].is_boolean());
     assert!(report["replay"]["max_bytes_per_pane"].is_number());
@@ -839,6 +1041,75 @@ fn doctor_json_schema() {
                     && row["env_keys"].is_array()
                     && row["permissions"].is_array()))
     }));
+    fixture.close();
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_text_and_json_share_codex_cloud_exec_decision() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut fixture = Fixture::new();
+    let config = fixture.path("doctor-cloud.toml");
+    fs::write(&config, "[update]\ncheck = false\n").unwrap();
+
+    for (case, help, expected_supported) in [
+        ("supported", "--cloud\n--json\n", true),
+        ("missing-cloud", "--json\n", false),
+        ("missing-json", "--cloud\n", false),
+    ] {
+        let path = fixture.path(case);
+        fs::create_dir(&path).unwrap();
+        let codex = path.join("codex");
+        let script = format!(
+            "#!/bin/sh\ncase \"$*\" in\n  --version) printf '%s\\n' 'codex-cli 0.176.1' ;;\n  'exec resume --help') printf '%s\\n' '{}' ;;\n  *) exit 2 ;;\nesac\n",
+            help
+        );
+        fs::write(&codex, script).unwrap();
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut text_command =
+            fixture.command(&fixture.binary(), &["doctor"], Some(&config), false);
+        text_command.env("PATH", &path);
+        let text = fixture.run_command(text_command);
+        success(&text);
+        let cloud_section = text
+            .stdout
+            .split("Codex Cloud exec resume\n")
+            .nth(1)
+            .and_then(|section| section.lines().next())
+            .expect("doctor text Codex Cloud section");
+        let text_status = cloud_section
+            .strip_prefix("  support       ")
+            .expect("doctor text Codex Cloud support row");
+        assert_eq!(
+            text_status.starts_with("available"),
+            expected_supported,
+            "text support decision for {case}"
+        );
+
+        let mut json_command = fixture.command(
+            &fixture.binary(),
+            &["doctor", "--json"],
+            Some(&config),
+            false,
+        );
+        json_command.env("PATH", &path);
+        let json = fixture.run_command(json_command);
+        success(&json);
+        let report: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        let probe = &report["codex_cloud_exec"];
+        assert_eq!(probe["supported"], expected_supported);
+        if expected_supported {
+            assert!(text_status.starts_with("available (Codex 0.176.1)"));
+            assert!(probe["reason"].is_null());
+        } else {
+            let text_reason = text_status
+                .strip_prefix("unavailable — ")
+                .expect("unavailable text reason");
+            assert_eq!(probe["reason"].as_str(), Some(text_reason));
+        }
+    }
     fixture.close();
 }
 

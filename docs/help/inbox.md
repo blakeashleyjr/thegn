@@ -14,6 +14,11 @@ rows of kind `inbox_item`, shown as `[<account>] <title>`. Rules can fire on
 them (see [[automations]]) and the Lead reads them (see [[lead]]). It is
 read-only: thegn never marks mail read, completes a task or replies.
 
+Inbox rows show the account name so items with the same provider id in separate
+accounts stay distinct. A failed refresh keeps that account's last good rows
+and read state in the Notifications section, with the account error shown
+alongside other accounts' items.
+
 It is off by default. Nothing runs unless `[daemon] enabled`,
 `[daemon] headless_producers` and `[inbox] enabled` are all `true` and at least
 one enabled account has an implemented kind. The UI never polls the inbox. No

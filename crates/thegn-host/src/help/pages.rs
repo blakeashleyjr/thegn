@@ -23,6 +23,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/ai-usage.md"),
     include_str!("../../../../docs/help/calendar.md"),
     include_str!("../../../../docs/help/command-palette.md"),
+    include_str!("../../../../docs/help/cli-ui-inventory.md"),
     include_str!("../../../../docs/help/quick-reference.md"),
     include_str!("../../../../docs/help/search.md"),
     include_str!("../../../../docs/help/search-replace.md"),
@@ -33,6 +34,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/daemon-and-sessions.md"),
     include_str!("../../../../docs/help/privacy.md"),
     include_str!("../../../../docs/help/mobile-access.md"),
+    include_str!("../../../../docs/help/native-client.md"),
     include_str!("../../../../docs/help/release-channels.md"),
     include_str!("../../../../docs/help/two-instances.md"),
     include_str!("../../../../docs/help/debugging.md"),
@@ -52,6 +54,7 @@ pub const SOURCES: &[&str] = &[
     include_str!("../../../../docs/help/projects.md"),
     include_str!("../../../../docs/help/comparison.md"),
     include_str!("../../../../docs/help/sandboxing.md"),
+    include_str!("../../../../docs/help/atuin.md"),
     include_str!("../../../../docs/help/sandbox-backends.md"),
     include_str!("../../../../docs/help/sandbox-devcontainers.md"),
     include_str!("../../../../docs/help/sandbox-resources.md"),
@@ -309,6 +312,24 @@ mod tests {
             );
         }
         assert!(with_tables >= 3, "several pages use tables");
+    }
+
+    #[test]
+    fn lead_login_help_explains_conditional_claude_json_seeding() {
+        let lead = SOURCES
+            .iter()
+            .find(|page| page.starts_with("---\nid: lead\n"))
+            .expect("embedded Lead help page");
+        let section = lead
+            .split_once("## Log in\n")
+            .map(|(_, section)| section.split("\n## ").next().unwrap_or(section))
+            .expect("Log in section");
+        let normalized = section.split_whitespace().collect::<Vec<_>>().join(" ");
+
+        assert!(
+            normalized.contains("seeds `.claude.json` only when that file is absent there"),
+            "{normalized}"
+        );
     }
 
     /// The config-reference page is *generated* from `config.toml.example`, so a

@@ -194,12 +194,26 @@ pub fn parse_submodule_status_line(line: &str) -> Result<SubmoduleState, String>
     if !matches!(marker, ' ' | '-' | '+' | 'U') {
         return Err(format!("unknown submodule status marker {marker:?}"));
     }
-    let mut fields = line[1..].split_whitespace();
-    let sha = fields.next().ok_or("submodule status has no object id")?;
+    let rest = line[1..].trim_start_matches(char::is_whitespace);
+    let (oid_end, delimiter_len) = rest
+        .char_indices()
+        .find(|(_, character)| character.is_whitespace())
+        .map(|(index, character)| (index, character.len_utf8()))
+        .ok_or("submodule status has no path")?;
+    let sha = &rest[..oid_end];
     if !is_object_id(sha) {
         return Err(format!("invalid submodule object id {sha:?}"));
     }
-    let path = fields.next().ok_or("submodule status has no path")?;
+    let path_and_decoration = &rest[oid_end + delimiter_len..];
+    let path = path_and_decoration
+        .rfind(" (")
+        .filter(|_| matches!(marker, ' ' | '+'))
+        .filter(|_| path_and_decoration.ends_with(')'))
+        .map(|open| &path_and_decoration[..open])
+        .unwrap_or(path_and_decoration);
+    if path.is_empty() {
+        return Err("submodule status has no path".into());
+    }
     validate_submodule_path(path)?;
     // The optional `(heads/main)` decoration is intentionally ignored. It is
     // display metadata, not a source of truth for pointer relationships.
@@ -629,6 +643,34 @@ mod tests {
         assert_eq!(states[1].pointer, SubmodulePointer::Unknown);
         assert_eq!(states[2].pointer, SubmodulePointer::Moved);
         assert_eq!(states[3].pointer, SubmodulePointer::Conflict);
+    }
+
+    #[test]
+    fn parses_status_paths_with_spaces_and_optional_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "my lib");
+
+        let state = parse_submodule_status_line(" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa my lib")
+            .unwrap();
+        assert_eq!(state.path, "my lib");
+
+        let state = parse_submodule_status_line(
+            "- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  my lib (legacy) ",
+        )
+        .unwrap();
+        assert_eq!(state.path, " my lib (legacy) ");
+    }
+
+    #[test]
+    fn parses_status_path_with_parentheses_before_description() {
+        let state = parse_submodule_status_line(
+            " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa vendor/my lib (legacy) (heads/main)",
+        )
+        .unwrap();
+        assert_eq!(state.path, "vendor/my lib (legacy)");
     }
 
     #[test]

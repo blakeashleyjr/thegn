@@ -180,14 +180,52 @@ fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// The canonical spelling of a workspace-relative path: `.` components, empty
+/// segments and trailing `/` are dropped, so `.` is the root (`""`). A path
+/// that is not workspace-relative is kept verbatim so it cannot alias an
+/// admitted one.
+fn normalized_path(p: &str) -> std::borrow::Cow<'_, str> {
+    if !relative_ok(p) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let parts: Vec<String> = Path::new(p)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let normalized = parts.join("/");
+    if !relative_ok(&normalized) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// Output paths retain trailing `/`, which requires a directory and changes
+/// their meaning compared with an output path that may name a regular file.
+fn normalized_output_path(p: &str) -> std::borrow::Cow<'_, str> {
+    let normalized = normalized_path(p);
+    if !relative_ok(p) || !p.ends_with('/') || normalized.is_empty() {
+        return normalized;
+    }
+    let mut output = normalized.into_owned();
+    output.push('/');
+    if relative_ok(&output) {
+        std::borrow::Cow::Owned(output)
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    }
+}
+
 /// Hash one length-prefixed field, so adjacent fields can never run together.
 fn field(h: &mut Sha256, s: &str) {
     h.update((s.len() as u64).to_le_bytes());
     h.update(s.as_bytes());
 }
 
-/// Stable idempotency key over the normalised spec, admitted lifetime and
-/// service ports. The route hint is a preference, so it is deliberately not
+/// Stable idempotency key over the normalised spec (workspace-relative paths
+/// in canonical form), admitted lifetime and service ports. The route hint is a preference, so it is deliberately not
 /// part of the key.
 #[must_use]
 pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> String {
@@ -219,10 +257,10 @@ pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> Str
             field(&mut h, s);
         }
     }
-    field(&mut h, &spec.cwd);
+    field(&mut h, &normalized_path(&spec.cwd));
     h.update((spec.outputs.len() as u64).to_le_bytes());
     for o in &spec.outputs {
-        field(&mut h, o);
+        field(&mut h, &normalized_output_path(o));
     }
     let mut normalized_ports = ports.to_vec();
     normalized_ports.sort_unstable();
@@ -424,6 +462,65 @@ mod tests {
         assert_ne!(
             receipt_key(&a, lifetime, &[]),
             receipt_key(&b, lifetime, &[])
+        );
+    }
+
+    /// Equivalent spellings of one workspace-relative path are one spec: a
+    /// retry that spells the cwd or an output differently must keep the
+    /// idempotency key, or the same external effect could run twice.
+    #[test]
+    fn key_normalises_equivalent_workspace_paths() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with = |cwd: &str, outputs: &[&str]| CommandSpec {
+            cwd: cwd.into(),
+            outputs: outputs.iter().map(|o| (*o).to_string()).collect(),
+            ..shell("ls")
+        };
+        let base = receipt_key(&with("app", &["out/bin"]), lifetime, &[]);
+        for (cwd, out) in [
+            ("app/", "out/bin"),
+            ("./app", "./out/bin"),
+            ("app/.", "out//bin"),
+        ] {
+            assert_eq!(
+                receipt_key(&with(cwd, &[out]), lifetime, &[]),
+                base,
+                "{cwd:?} {out:?}"
+            );
+        }
+        assert_eq!(
+            receipt_key(&with(".", &[]), lifetime, &[]),
+            receipt_key(&with("", &[]), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with("app/x", &["out/bin"]), lifetime, &[]),
+            base
+        );
+        assert_ne!(
+            receipt_key(&with("app", &["artifact"]), lifetime, &[]),
+            receipt_key(&with("app", &["artifact/"]), lifetime, &[])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_normalization_keeps_original_output_key_distinct() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with_output = |output: &str| CommandSpec {
+            outputs: vec![output.into()],
+            ..shell("build")
+        };
+        assert!(relative_ok("./C:artifact"));
+        assert!(!relative_ok("C:artifact"));
+        assert!(relative_ok("artifact"));
+        assert_eq!(normalized_path("./C:artifact"), "./C:artifact");
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("C:artifact"), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("artifact"), lifetime, &[])
         );
     }
 

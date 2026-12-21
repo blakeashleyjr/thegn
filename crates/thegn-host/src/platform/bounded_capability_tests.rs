@@ -281,6 +281,29 @@ mod unix {
     }
 
     #[test]
+    fn ssh_probe_record_survives_long_profile_output_before_and_after_it() {
+        const MARKER: &str = "THEGN_SSH_PROBE DTACH=1 MOSH=0";
+        let banner = "x".repeat(5000);
+        let trailing = "y".repeat(5000);
+        for script in [
+            format!("printf '%s\\n' '{banner}'; printf '%s\\n' '{MARKER}'"),
+            format!("printf '%s\\n' '{MARKER}'; printf '%s' '{trailing}'"),
+        ] {
+            let (result, stdout) = crate::ssh_probe::run_probe(
+                &[
+                    fixture_tool("sh").to_string_lossy().into_owned(),
+                    "-c".into(),
+                    script,
+                ],
+                Duration::from_secs(10),
+            )
+            .expect("shell argv");
+            assert_eq!(result, crate::ssh_probe::SshProbeResult::Reachable);
+            assert!(stdout.contains(MARKER), "{stdout:?}");
+        }
+    }
+
+    #[test]
     fn grandchild_holding_the_pipe_does_not_hang_past_the_bound() {
         static CAPABILITY: AtomicUsize = AtomicUsize::new(0);
         static GIT: AtomicUsize = AtomicUsize::new(0);

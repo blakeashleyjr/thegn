@@ -18,6 +18,10 @@ pub const MAX_SELECTED_LOG_BYTES: usize = 16 * 1024;
 /// Outcome returned by a runner after it has executed the requested recipe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedJobResult {
+    /// Stable identity of a runner-side attempt, when the runner persists one.
+    /// This remains present on an unproven receipt so recovery can inspect the
+    /// original remote execution instead of submitting it again.
+    pub attempt_id: Option<String>,
     pub runner: String,
     pub recipe: Recipe,
     pub source: Digest,
@@ -148,9 +152,9 @@ impl SelectedCancel {
                     // A panic payload can itself panic when dropped. Contain
                     // that cleanup panic so it cannot skip later hooks or
                     // replace the first hook's panic.
-                    if let Err(cleanup_panic) = std::panic::catch_unwind(
-                        std::panic::AssertUnwindSafe(|| drop(payload)),
-                    ) {
+                    if let Err(cleanup_panic) =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload)))
+                    {
                         std::mem::forget(cleanup_panic);
                     }
                 } else {
@@ -187,8 +191,15 @@ impl SelectedCancel {
 /// may already have started work when it returns `Err`, so every error it
 /// returns is read back as unproven, except [`RunnerRefusal::NotStarted`],
 /// which asserts nothing was dispatched. A cancel before or
-/// during dispatch must come back as `Ok` with [`SelectedCompletion::Cancelled`].
+/// during dispatch must come back as `Ok` with a cancelled completion, or with
+/// an indeterminate receipt when remote cancellation cannot be proven.
 pub trait SelectedRunner: Send + Sync {
+    /// Commit id the runner is configured to materialize for exact-commit jobs.
+    /// General worktree runners return `None`.
+    fn exact_commit_identity(&self) -> Option<&str> {
+        None
+    }
+
     fn submit(
         &self,
         runner_alias: &str,
@@ -240,6 +251,7 @@ pub fn submit_selected(
     if cancel.is_cancelled() {
         // Nothing was sent: a cancel before dispatch is a cancelled receipt.
         return Ok(SelectedJobResult {
+            attempt_id: None,
             runner: runner_alias.to_string(),
             recipe,
             source: expected.clone(),
@@ -269,7 +281,17 @@ pub fn submit_selected(
     if result.recipe != recipe {
         return Err(SelectedFailure::Unproven(RunnerRefusal::WrongRecipe));
     }
-    if result.completion == SelectedCompletion::Indeterminate {
+    let invalid_attempt_id = result
+        .attempt_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty() || id.chars().any(char::is_control));
+    let has_attempt_id = result
+        .attempt_id
+        .as_deref()
+        .is_some_and(|attempt_id| !attempt_id.trim().is_empty());
+    if invalid_attempt_id
+        || (result.completion == SelectedCompletion::Indeterminate && !has_attempt_id)
+    {
         return Err(SelectedFailure::Unproven(RunnerRefusal::Indeterminate));
     }
     Ok(bound_log_tail(result))
@@ -404,7 +426,7 @@ fn bound_log_tail(mut result: SelectedJobResult) -> SelectedJobResult {
         while !result.log_tail.is_char_boundary(start) {
             start += 1;
         }
-        result.log_tail.drain(..start);
+        result.log_tail = result.log_tail.split_off(start);
         result.truncated = true;
     }
     result

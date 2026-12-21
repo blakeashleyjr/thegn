@@ -75,8 +75,9 @@ pub trait PoolStore {
         expected_version: i64,
     ) -> Result<()>;
 
-    /// Mark a spare `ready` with its checkpoint id + the `flake.lock` hash it was
-    /// built against (for staleness checks). Refuses when no ledger row exists.
+    /// Mark a `provisioning` spare `ready` with its checkpoint id + the
+    /// `flake.lock` hash it was built against (for staleness checks). Refuses
+    /// rows in any other state or when no ledger row exists.
     fn set_pool_spare_ready(
         &self,
         name: &str,
@@ -114,13 +115,15 @@ pub trait PoolStore {
         worktree: &str,
     ) -> Result<Option<(String, Option<String>)>>;
 
-    /// Move the oldest ready spare for `(repo, env)` to `claiming` without
-    /// binding it to a worktree. Returns the selected `(sandbox_name,
-    /// checkpoint_id)`, or `None` when no ready spare exists.
+    /// Move the named ready spare for `(repo, env)` to `claiming` without
+    /// binding it to a worktree. Callers hold its per-spare lease first.
+    /// Returns the selected `(sandbox_name, checkpoint_id)`, or `None` when
+    /// the exact row is no longer ready.
     fn begin_pool_spare_claim(
         &self,
         repo: &str,
         env: &str,
+        name: &str,
     ) -> Result<Option<(String, Option<String>)>>;
 
     /// Publish a previously begun claim by moving exactly one `claiming` row

@@ -386,7 +386,8 @@ pub use crate::editor::EditorProvider;
 pub use crate::account::Account;
 pub use crate::config_activity::ActivityConfig;
 pub use crate::config_daemon::{
-    DaemonConfig, ServeConfig, ServeExposure, ServeTopology, ServeTransportPolicy,
+    DaemonConfig, ServeConfig, ServeExposure, ServeIrohConfig, ServeIrohDiagnostics,
+    ServeRelayMode, ServeTopology, ServeTransportPolicy,
 };
 pub use crate::config_drawer::{DrawerOccupant, DrawerPolicy, DrawerScope};
 pub use crate::config_notifications::{
@@ -502,7 +503,7 @@ impl Network {
 }
 config_enum! {
     /// `[sandbox] compiler_cache` is the sole authority for carrying a compiler
-    /// cache wrapper into a sandbox. `off` strips inherited sccache state;
+    /// cache wrapper into a sandbox. `off` strips inherited sccache and kache state;
     /// `auto` retains it only when the resolved containment can use it safely.
     pub enum SandboxCompilerCache: "sandbox compiler cache" {
         Off = "off" | "none" | "disabled",
@@ -2436,10 +2437,6 @@ pub struct CustomAction {
     /// Short statusbar hint (defaults to `name`).
     #[serde(default)]
     pub hint: Option<String>,
-    #[serde(default = "default_true")]
-    pub floating: bool,
-    #[serde(default = "default_true")]
-    pub close_on_exit: bool,
 }
 
 config_enum! {
@@ -2501,11 +2498,11 @@ pub struct GitCommand {
     pub prompts: Vec<GitPrompt>,
 }
 
-// UI/presentation (`[ui]`) settings live in the `config_ui` sibling module;
-// re-exported so `config::UiConfig` keeps working.
+// UI and sidebar presentation settings live in the `config_ui` sibling module;
+// re-exported so the canonical `config::UiConfig` path keeps working.
 pub use crate::config_ui::{
-    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, SidebarConfig,
-    TerminalsSection, UiConfig, WorkspaceSort,
+    DetailEntry, DetailField, DetailWhen, FocusDetail, HarnessWorktrees, InactiveWorkspaces,
+    SidebarConfig, SidebarEmphasis, TerminalsSection, UiConfig, WorkspaceSort,
 };
 /// Git behavior knobs for the panel's write operations (`[git]`).
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -3098,12 +3095,17 @@ pub struct SecretsConfig {
     /// scheme → command template (`pass = "pass show {ref}"`).
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub resolvers: std::collections::BTreeMap<String, String>,
+    /// Optional managed-store key source (`env:NAME` or `file:PATH`).
+    /// Environment sources are removed from the host process after startup
+    /// reads them; file sources must be owner-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
 }
 
 impl SecretsConfig {
-    /// True when no resolvers are configured (so serialization skips the table).
+    /// True when no resolvers or managed-store key source are configured.
     pub fn is_empty(&self) -> bool {
-        self.resolvers.is_empty()
+        self.resolvers.is_empty() && self.key_source.is_none()
     }
 }
 
@@ -3871,7 +3873,7 @@ pub use crate::config_forge::{ForgeConfig, ForgeKind};
 // keep working.
 pub use crate::config_issues::{
     GitHubIssuesConfig, IssueAccount, IssueProviderKind, IssueStartConfig, IssuesConfig,
-    JiraConfig, LinearConfig,
+    JiraApiVersion, JiraConfig, LinearConfig,
 };
 pub use crate::config_loc::LocConfig;
 // The `[pipeline]` / `[[pipeline.stages]]` family lives in `config_pipeline`
@@ -4237,9 +4239,9 @@ impl Config {
 pub use crate::config_env_tables::{
     EnvBuilderConfig, EnvK8sConfig, EnvProviderConfig, EnvProviderKind, EnvSshConfig,
     MetricsConfig, MetricsTarget, MetricsTargetKind, ModelCredentials,
-    NativePaneCredentialCategory, NativePaneCredentialGrant, NixInstaller, ProviderConnect,
-    ProviderExecMode, SandboxEgress, provider_scale_to_zero, provider_self_suspends,
-    ssh_reached_provider_kind, vps_provider_kind,
+    NativePaneCredentialCategory, NativePaneCredentialGrant, NixInstaller, OpenAiNetwork,
+    ProviderConnect, ProviderExecMode, SandboxEgress, provider_scale_to_zero,
+    provider_self_suspends, ssh_reached_provider_kind, vps_provider_kind,
 };
 
 /// `[sandbox]` — containerize/sandbox a worktree's interactive process. On by
@@ -4887,15 +4889,20 @@ impl SandboxConfig {
 
     /// Like [`passthrough_env`](Self::passthrough_env) but for a **remote**
     /// placement (provider sprite / ssh exec into a different host): drops
-    /// host-local socket/path vars that would dangle remotely (an SSH_AUTH_SOCK
-    /// or GPG socket path only valid on the host). Those need forwarding (a
-    /// reverse bridge), not raw passthrough.
+    /// host-local socket/path vars and provider credential-home paths that
+    /// would dangle remotely. Those need a remote-side account/home setup, not
+    /// raw passthrough.
     pub fn passthrough_env_remote(&self) -> Vec<(String, String)> {
         const HOST_LOCAL: &[&str] = &["SSH_AUTH_SOCK", "GPG_AGENT_INFO", "GNUPGHOME", "GPG_TTY"];
         let mut env: Vec<(String, String)> = self
             .passthrough_env()
             .into_iter()
-            .filter(|(k, _)| !HOST_LOCAL.contains(&k.as_str()))
+            .filter(|(k, _)| {
+                !HOST_LOCAL.contains(&k.as_str())
+                    && !crate::account::providers()
+                        .iter()
+                        .any(|provider| provider.home_env == k.as_str())
+            })
             // Normalize an exotic host TERM (xterm-ghostty/kitty/alacritty) to a
             // type the remote's terminfo DB actually has — otherwise `clear`/`tput`/
             // curses fail "unknown terminal type" in a fresh sandbox.
@@ -5487,6 +5494,8 @@ pub struct PaletteConfig {
     /// Include dotfiles in content search (`/` mode). Gitignored paths and
     /// `.git` are skipped either way.
     pub content_search_hidden: bool,
+    /// Enable the opt-in Atuin history source in Search Everywhere.
+    pub atuin_history: bool,
 }
 
 impl Default for PaletteConfig {
@@ -5496,6 +5505,7 @@ impl Default for PaletteConfig {
             file_max_results: 200,
             symbol_max_results: 100,
             content_search_hidden: false,
+            atuin_history: false,
         }
     }
 }
@@ -6236,6 +6246,8 @@ pub struct ConfigOverlay {
     pub worktree_auto_suspend_secs: Option<u64>,
     pub repo_scan_depth: Option<usize>,
     pub profile: Option<String>,
+    pub sidebar_inactive_workspaces: Option<InactiveWorkspaces>,
+    pub palette_atuin_history: Option<bool>,
     pub accent: Option<String>,
     pub focus_border: Option<String>,
     pub frame_border: Option<String>,
@@ -6338,6 +6350,11 @@ impl ConfigOverlay {
         );
         set!(base.repo_scan_depth, self.repo_scan_depth);
         set!(base.profile, self.profile);
+        set!(
+            base.sidebar.inactive_workspaces,
+            self.sidebar_inactive_workspaces
+        );
+        set!(base.palette.atuin_history, self.palette_atuin_history);
         set!(base.theme.accent, self.accent);
         set!(base.theme.focus_border, self.focus_border);
         set!(base.theme.color, self.theme_color);
@@ -6591,6 +6608,16 @@ pub fn env_overlay(env: &dyn EnvSource) -> ConfigOverlay {
         o.repo_scan_depth = parse_num(v, "THEGN_REPO_SCAN_DEPTH").map(|n| n as usize);
     }
     o.profile = env.get("THEGN_PROFILE");
+    if let Some(v) = env.get("THEGN_SIDEBAR_INACTIVE_WORKSPACES") {
+        o.sidebar_inactive_workspaces = parse_enum_env(
+            &v,
+            "THEGN_SIDEBAR_INACTIVE_WORKSPACES",
+            InactiveWorkspaces::from_str_validated,
+        );
+    }
+    if let Some(v) = env.get("THEGN_PALETTE_ATUIN_HISTORY") {
+        o.palette_atuin_history = parse_bool(&v, "THEGN_PALETTE_ATUIN_HISTORY");
+    }
     o.accent = env.get("THEGN_THEME_ACCENT");
     o.focus_border = env.get("THEGN_THEME_FOCUS_BORDER");
     o.frame_border = env.get("THEGN_THEME_BORDER");
@@ -7499,6 +7526,7 @@ impl Config {
                 },
             ];
         }
+        crate::config_workflow::install_pipeline_workflow(self);
 
         if emit_runtime_effects {
             for diagnostic in crate::custom_cmd::validate_commands(&self.git_commands) {
@@ -7694,7 +7722,23 @@ impl Config {
         repo_root: Option<&std::path::Path>,
         slug: Option<&str>,
     ) -> Vec<KeybindConfig> {
+        let (layers, warnings) = self.effective_keybinds_with_warnings(repo_root, slug);
+        for warning in warnings {
+            crate::msg::warn(&warning);
+        }
+        layers
+    }
+
+    /// The ordered keybind layers and warnings for rejected repo-overlay entries.
+    /// The host uses the warnings to show an interactive status message while
+    /// the ordinary `effective_keybinds` accessor keeps its diagnostic behavior.
+    pub fn effective_keybinds_with_warnings(
+        &self,
+        repo_root: Option<&std::path::Path>,
+        slug: Option<&str>,
+    ) -> (Vec<KeybindConfig>, Vec<String>) {
         let mut layers = Vec::new();
+        let mut warnings = Vec::new();
         if let Some(p) = self.active_profile() {
             layers.push(p.keybinds.clone());
         }
@@ -7706,9 +7750,98 @@ impl Config {
             && let Some(overlay) = load_repo_overlay(root)
             && !overlay.keybinds.is_empty()
         {
-            layers.push(overlay.keybinds);
+            let (keybinds, rejected) = Self::sanitize_untrusted_repo_keybinds(overlay.keybinds);
+            layers.push(keybinds);
+            warnings = rejected;
         }
-        layers
+        (layers, warnings)
+    }
+
+    /// Repo keybinds are untrusted input. They may bind ordinary actions only
+    /// to chords with a modified first stroke or a leader prefix followed by
+    /// another stroke; sensitive actions are never accepted from a repo overlay.
+    fn sanitize_untrusted_repo_keybinds(
+        mut keybinds: KeybindConfig,
+    ) -> (KeybindConfig, Vec<String>) {
+        let mut warnings = Vec::new();
+        let mut retain_safe = |entries: &mut BTreeMap<String, String>| {
+            entries.retain(|id, chord| {
+                let id = id.to_ascii_lowercase();
+                let sensitive = id.starts_with("quit")
+                    || id.starts_with("delete-")
+                    || matches!(
+                        id.as_str(),
+                        "git-push"
+                            | "push"
+                            | "git-pull"
+                            | "pull"
+                            | "git-fetch"
+                            | "fetch"
+                            | "merge-drain"
+                            | "integrate"
+                            | "sweep-merged"
+                            | "detach"
+                            | "toggle-key-lock"
+                            | "key-lock"
+                            | "lock"
+                            | "sync-panes"
+                            | "toggle-sync-panes"
+                            | "broadcast"
+                            | "rollback"
+                            | "discard-window"
+                            | "share-worktree-port"
+                            | "close-pane"
+                    );
+                let tokens: Vec<_> = chord
+                    .split(|c: char| c.is_whitespace() || c == '-')
+                    .filter(|token| !token.is_empty())
+                    .collect();
+                let is_modifier = |token: &str| {
+                    matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "ctrl"
+                            | "control"
+                            | "alt"
+                            | "opt"
+                            | "option"
+                            | "super"
+                            | "cmd"
+                            | "mod"
+                            | "win"
+                            | "shift"
+                    )
+                };
+                let first_stroke_safe = {
+                    let mut index = 0;
+                    let mut modified = false;
+                    while tokens.get(index).is_some_and(|token| is_modifier(token)) {
+                        modified = true;
+                        index += 1;
+                    }
+                    match tokens.get(index).map(|token| token.to_ascii_lowercase()) {
+                        Some(token) if token == "leader" || token == "space" => {
+                            // A leader is a prefix only when another key follows.
+                            modified || tokens.get(index + 1).is_some()
+                        }
+                        Some(_) => modified,
+                        None => false,
+                    }
+                };
+                let safe = !sensitive && first_stroke_safe;
+                if !safe {
+                    warnings.push(format!(
+                        "ignoring unsafe keybind from repo overlay: {id} = {chord:?}"
+                    ));
+                }
+                safe
+            });
+        };
+
+        retain_safe(&mut keybinds.normal);
+        retain_safe(&mut keybinds.vim_normal);
+        retain_safe(&mut keybinds.vim_insert);
+        retain_safe(&mut keybinds.emacs);
+        (keybinds, warnings)
     }
 
     /// The effective notification config: the global `[notifications]` with the
@@ -8577,13 +8710,10 @@ pub use crate::config_repo::{
 };
 pub use crate::config_validate::validate_str;
 
-/// Return the first repo overlay that contains a top-level `automations` key.
-/// Parsing into a generic value is detection-only; the content is never
-/// deserialized as [`AutomationsConfig`] or merged into [`Config`].
-///
-/// Uses the same discovery as every other repo-overlay reader, so the
-/// untrusted repo cannot point a `.thegn.*` symlink outside the checkout or
-/// make it a FIFO/device that blocks the caller in `read_to_string`.
+/// Return the unambiguous repo overlay if it contains a top-level
+/// `automations` key. Parsing into a generic value is detection-only; the
+/// content is never deserialized as [`AutomationsConfig`] or merged into
+/// [`Config`].
 fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf> {
     let discovery = discover_repo_overlay(repo_root);
     let candidate = discovery.selected()?;
@@ -8594,9 +8724,9 @@ fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf>
         .then(|| candidate.path.clone())
 }
 
-/// Load and parse a repo-root `.thegn.*` overlay, if present. Tries TOML,
-/// YAML, then JSON (first existing file wins); parse errors warn and are ignored
-/// so a malformed repo file never blocks opening a worktree.
+/// Load and parse the sole repo-root `.thegn.*` overlay, if present. Ambiguous
+/// candidates are refused; parse errors warn and are ignored so a malformed
+/// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
     crate::config_repo::load_repo_overlay(repo_root)
 }
@@ -8624,6 +8754,11 @@ pub use crate::config_repo::RepoOverlayParseError;
 /// changes placement is never silent.
 pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseError> {
     crate::config_repo::repo_overlay_parse_error(repo_root)
+}
+
+/// Return the conflict diagnostic when multiple repo overlay formats exist.
+pub fn repo_overlay_conflict(repo_root: &Path) -> Option<String> {
+    crate::config_repo::discover_repo_overlay(repo_root).conflict_message()
 }
 
 // Compatibility shim for the config unit tests and existing private callers;

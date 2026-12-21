@@ -42,6 +42,10 @@ pub struct ResolvedEnv {
     pub block: Vec<String>,
     /// Path-preserving credential/home mounts for the sandbox.
     pub mounts: Vec<Mount>,
+    /// Roots whose mounts were carved for provider credential homes. Kept
+    /// separately from `overrides`: a later config-dir value can replace the
+    /// home override while the earlier account's mounts still remain.
+    pub provider_home_mounts: Vec<String>,
     /// Credential-home dirs the caller must `create_dir_all` before launch (the
     /// agent CLI writes tokens/history there). Distinct from `config_dirs`, which
     /// are user-owned and only mounted when they already exist.
@@ -68,8 +72,31 @@ impl ResolvedEnv {
 
     /// Fold this resolution into an existing sandbox spec: override env wins over
     /// passthrough, blocked keys are unset, mounts appended (dedup by dest).
+    ///
+    /// A non-local placement (a sprite, a provider VM, an ssh host) never gets
+    /// a provider credential home (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) from
+    /// here: every value this resolution holds for one is a host path (an
+    /// account dir, a bundle `config_dirs` entry, or the inherited `~/.codex`
+    /// fallback), and that path does not exist on the target. Exporting it made
+    /// codex on Sprites exit at once with "CODEX_HOME points to
+    /// /home/<user>/.codex, but that path does not exist" (THE-3123). The agent
+    /// then uses the target's own default home, which is where an uploaded
+    /// login lands. The path-preserving mounts carved for those homes are
+    /// dropped with them.
     pub fn merge_into_spec(&self, spec: &mut crate::sandbox::SandboxSpec) {
+        let remote = !spec.placement.is_local();
+        let mut host_homes: Vec<&std::path::Path> = self
+            .provider_home_mounts
+            .iter()
+            .map(std::path::Path::new)
+            .collect();
         for (k, v) in &self.overrides {
+            if remote && is_provider_home_key(k) {
+                if !v.is_empty() {
+                    host_homes.push(std::path::Path::new(v));
+                }
+                continue;
+            }
             spec.env_overrides.insert(k.clone(), v.clone());
         }
         for k in &self.block {
@@ -78,11 +105,23 @@ impl ResolvedEnv {
             }
         }
         for m in &self.mounts {
+            if remote
+                && host_homes
+                    .iter()
+                    .any(|home| std::path::Path::new(&m.dest).starts_with(home))
+            {
+                continue;
+            }
             if !spec.mounts.iter().any(|e| e.dest == m.dest) {
                 spec.mounts.push(m.clone());
             }
         }
     }
+}
+
+/// Whether `key` is a provider's credential-home env var (`CODEX_HOME`, …).
+fn is_provider_home_key(key: &str) -> bool {
+    account::providers().iter().any(|p| p.home_env == key)
 }
 
 // --- scope pointers (over the ui_state KV store) ---------------------------
@@ -427,12 +466,16 @@ fn fold_cred_dir(
     overrides: &mut BTreeMap<String, String>,
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     push_mount(mounts, dir);
     if let Some(provider) = account::providers()
         .iter()
         .find(|provider| provider.home_env == home_env)
     {
+        if !dir.is_empty() && !provider_home_mounts.iter().any(|root| root == dir) {
+            provider_home_mounts.push(dir.to_string());
+        }
         // Managed provider homes are mounted writable for login/runtime
         // updates. Re-bind their host-executed configuration read-only after
         // that parent mount, just like inherited config dirs in the XDG plan.
@@ -637,12 +680,13 @@ fn compose_inner(
         };
     }
     for name in &order {
-        if cfg
-            .bundle
-            .get(name)
-            .is_some_and(|bundle| bundle.home == "managed")
-            && managed_home_checked(cfg, name).is_none()
-        {
+        let Some(bundle) = cfg.bundle.get(name) else {
+            continue;
+        };
+        if !crate::zone::bundle_visible(&bundle.zone, &worktree_zone) {
+            continue;
+        }
+        if bundle.home == "managed" && managed_home_checked(cfg, name).is_none() {
             return ResolvedEnv {
                 unreadable: vec![format!(
                     "bundle admission failed: managed HOME for {name:?} has an ambiguous legacy owner or invalid identity"
@@ -654,6 +698,7 @@ fn compose_inner(
 
     let mut overrides: BTreeMap<String, String> = BTreeMap::new();
     let mut mounts: Vec<Mount> = Vec::new();
+    let mut provider_home_mounts: Vec<String> = Vec::new();
     let mut ensure_dirs: Vec<String> = Vec::new();
     let mut denied: Vec<(String, String)> = Vec::new();
     let mut authorized: Vec<String> = Vec::new();
@@ -681,6 +726,7 @@ fn compose_inner(
             &mut mounts,
             &mut ensure_dirs,
             &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -707,6 +753,7 @@ fn compose_inner(
             &mut mounts,
             &mut ensure_dirs,
             &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -726,6 +773,7 @@ fn compose_inner(
             &mut mounts,
             &mut ensure_dirs,
             &mut unreadable,
+            &mut provider_home_mounts,
         );
     }
 
@@ -745,6 +793,7 @@ fn compose_inner(
                 &mut overrides,
                 &mut mounts,
                 &mut ensure_dirs,
+                &mut provider_home_mounts,
             ),
             Ok(None) => {
                 if let Some(dir) = account::effective_config_dir(p) {
@@ -755,6 +804,9 @@ fn compose_inner(
                     // runtime state; the user's settings, hooks and plugins in the
                     // inherited dir stay read-only.
                     overrides.insert(p.home_env.to_string(), dir.clone());
+                    if !provider_home_mounts.iter().any(|root| root == &dir) {
+                        provider_home_mounts.push(dir.clone());
+                    }
                     for path in crate::sandbox_mounts::agent_runtime_state_paths(
                         p.id,
                         p.auth_marker,
@@ -789,6 +841,7 @@ fn compose_inner(
         overrides: overrides.into_iter().collect(),
         block: Vec::new(),
         mounts,
+        provider_home_mounts,
         ensure_dirs,
         denied,
         authorized,
@@ -810,6 +863,7 @@ fn fold_bundle(
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
     unreadable: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     // A bundle-referenced identity folds first, so the bundle's own explicit
     // `env`/`config_dirs`/`accounts` below override the named identity per key.
@@ -822,6 +876,7 @@ fn fold_bundle(
             mounts,
             ensure_dirs,
             unreadable,
+            provider_home_mounts,
         );
     }
     for (k, v) in &b.env {
@@ -838,6 +893,7 @@ fn fold_bundle(
                     overrides,
                     mounts,
                     ensure_dirs,
+                    provider_home_mounts,
                 ),
                 None => unreadable.push(format!(
                     "resolve the selected {provider} account {acct:?} for bundle {name:?}"
@@ -848,6 +904,12 @@ fn fold_bundle(
     for (k, v) in &b.config_dirs {
         let path = util::expand_tilde(v);
         push_mount_if_exists(mounts, &path);
+        if is_provider_home_key(k)
+            && !path.is_empty()
+            && !provider_home_mounts.iter().any(|root| root == &path)
+        {
+            provider_home_mounts.push(path.clone());
+        }
         overrides.insert(k.clone(), path);
     }
     // Tier-3 synthetic HOME: `"managed"` roots panes at the bundle's managed
@@ -867,7 +929,14 @@ fn fold_bundle(
             util::expand_tilde(&b.home)
         };
         if !home.is_empty() {
-            fold_cred_dir("HOME", &home, overrides, mounts, ensure_dirs);
+            fold_cred_dir(
+                "HOME",
+                &home,
+                overrides,
+                mounts,
+                ensure_dirs,
+                provider_home_mounts,
+            );
         }
     }
 }
@@ -878,6 +947,7 @@ fn fold_bundle(
 /// unset are untouched, so a less specific layer (or the profile-root fallback
 /// the pane inherits) fills them — the per-tool mix-and-match. Agent `accounts`
 /// fold exactly like a bundle's. An unknown identity name warns and is skipped.
+#[allow(clippy::too_many_arguments)]
 fn fold_identity(
     cfg: &Config,
     db: &Db,
@@ -886,6 +956,7 @@ fn fold_identity(
     mounts: &mut Vec<Mount>,
     ensure_dirs: &mut Vec<String>,
     unreadable: &mut Vec<String>,
+    provider_home_mounts: &mut Vec<String>,
 ) {
     let Some(id) = crate::identity::resolve(cfg, name) else {
         crate::msg::warn(&format!("identity: unknown identity {name:?} (ignored)"));
@@ -922,6 +993,7 @@ fn fold_identity(
                     overrides,
                     mounts,
                     ensure_dirs,
+                    provider_home_mounts,
                 ),
                 None => unreadable.push(format!(
                     "resolve the selected {provider} account {acct:?} for identity {name:?}"
@@ -1725,6 +1797,263 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(r.env_pairs(), r.overrides);
+    }
+
+    /// THE-3123: a sprite (any non-local placement) must not receive the host
+    /// path of a provider credential home, or the mounts carved for it. Other
+    /// overrides still reach it, and a local spec keeps the home.
+    #[test]
+    fn merge_into_spec_keeps_host_provider_homes_off_remote_placements() {
+        let host_home = "/home/someone/.codex";
+        let resolved = ResolvedEnv {
+            overrides: vec![
+                ("CODEX_HOME".into(), host_home.into()),
+                ("CLAUDE_CONFIG_DIR".into(), "/home/someone/.claude".into()),
+                ("API_BASE".into(), "https://proxy.internal".into()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: host_home.into(),
+                    dest: host_home.into(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: format!("{host_home}/config.toml"),
+                    dest: format!("{host_home}/config.toml"),
+                    ro: true,
+                    cache: false,
+                },
+                Mount {
+                    host: "/srv/shared".into(),
+                    dest: "/srv/shared".into(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let mut sprite = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: vec!["sprite".into(), "exec".into()],
+                control_prefix: vec!["sprite".into(), "exec".into()],
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut sprite);
+        assert!(!sprite.env_overrides.contains_key("CODEX_HOME"));
+        assert!(!sprite.env_overrides.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            sprite.env_overrides.get("API_BASE").map(String::as_str),
+            Some("https://proxy.internal")
+        );
+        let dests: Vec<&str> = sprite.mounts.iter().map(|m| m.dest.as_str()).collect();
+        assert_eq!(dests, ["/srv/shared"]);
+
+        let mut local = crate::sandbox::SandboxSpec::default();
+        resolved.merge_into_spec(&mut local);
+        assert_eq!(
+            local.env_overrides.get("CODEX_HOME").map(String::as_str),
+            Some(host_home)
+        );
+        assert_eq!(local.mounts.len(), 3);
+    }
+
+    #[test]
+    fn remote_merge_drops_superseded_provider_home_mounts_but_keeps_local_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let old_home = root.path().join("account-codex");
+        let replacement = root.path().join("bundle-codex");
+        let shared = root.path().join("shared");
+        for dir in [&old_home, &replacement, &shared] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let old_home = old_home.to_string_lossy().into_owned();
+        let replacement = replacement.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let resolved = ResolvedEnv {
+            overrides: vec![
+                ("CODEX_HOME".into(), replacement.clone()),
+                ("API_BASE".into(), "https://proxy.internal".into()),
+            ],
+            mounts: vec![
+                Mount {
+                    host: old_home.clone(),
+                    dest: old_home.clone(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: format!("{old_home}/config.toml"),
+                    dest: format!("{old_home}/config.toml"),
+                    ro: true,
+                    cache: false,
+                },
+                Mount {
+                    host: shared.clone(),
+                    dest: shared.clone(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            provider_home_mounts: vec![old_home.clone()],
+            ..Default::default()
+        };
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(!remote.env_overrides.contains_key("CODEX_HOME"));
+        assert_eq!(
+            remote.env_overrides.get("API_BASE").map(String::as_str),
+            Some("https://proxy.internal")
+        );
+        assert_eq!(
+            remote
+                .mounts
+                .iter()
+                .map(|mount| mount.dest.as_str())
+                .collect::<Vec<_>>(),
+            [shared.as_str()]
+        );
+
+        let mut local = crate::sandbox::SandboxSpec::default();
+        resolved.merge_into_spec(&mut local);
+        assert_eq!(local.env_overrides.get("CODEX_HOME"), Some(&replacement));
+        assert_eq!(local.mounts.len(), 3);
+    }
+
+    #[test]
+    fn empty_provider_home_override_does_not_drop_unrelated_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let account_home = root.path().join("account-codex");
+        let shared = root.path().join("shared");
+        std::fs::create_dir(&account_home).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let account_home = account_home.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let resolved = ResolvedEnv {
+            overrides: vec![("CODEX_HOME".into(), String::new())],
+            mounts: vec![
+                Mount {
+                    host: account_home.clone(),
+                    dest: account_home.clone(),
+                    ro: false,
+                    cache: false,
+                },
+                Mount {
+                    host: shared.clone(),
+                    dest: shared.clone(),
+                    ro: true,
+                    cache: false,
+                },
+            ],
+            provider_home_mounts: vec![account_home],
+            ..Default::default()
+        };
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
+    }
+
+    #[test]
+    fn composition_tracks_superseded_provider_homes_and_empty_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let old_home = root.path().join("account-codex");
+        let replacement = root.path().join("bundle-codex");
+        let shared = root.path().join("shared");
+        for dir in [&old_home, &replacement, &shared] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let old_home = old_home.to_string_lossy().into_owned();
+        let replacement = replacement.to_string_lossy().into_owned();
+        let shared = shared.to_string_lossy().into_owned();
+        let db = Db::open_memory().unwrap();
+        let mut base = Bundle::default();
+        base.config_dirs
+            .insert("CODEX_HOME".into(), old_home.clone());
+        base.config_dirs
+            .insert("GH_CONFIG_DIR".into(), shared.clone());
+        let mut later = Bundle::default();
+        later.extends.push("base".into());
+        later
+            .config_dirs
+            .insert("CODEX_HOME".into(), replacement.clone());
+        let mut cfg = Config::default();
+        cfg.bundle.insert("base".into(), base);
+        cfg.bundle.insert("later".into(), later);
+        set_active(&db, Bind::Worktree, "/wt", None, "later").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        assert_eq!(
+            get(&resolved.overrides, "CODEX_HOME"),
+            Some(replacement.as_str())
+        );
+        assert!(resolved.provider_home_mounts.contains(&old_home));
+        assert!(resolved.provider_home_mounts.contains(&replacement));
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
+
+        let mut empty_override = Bundle::default();
+        empty_override.extends.push("base".into());
+        empty_override
+            .config_dirs
+            .insert("CODEX_HOME".into(), String::new());
+        cfg.bundle.insert("empty".into(), empty_override);
+        set_active(&db, Bind::Worktree, "/wt", None, "empty").unwrap();
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some(""));
+        assert!(resolved.provider_home_mounts.contains(&old_home));
+        let mut remote = crate::sandbox::SandboxSpec {
+            placement: crate::placement::Placement::Provider(crate::placement::ProviderPlacement {
+                provider: "sprites".into(),
+                id: "dev".into(),
+                interactive_prefix: Vec::new(),
+                control_prefix: Vec::new(),
+                up_command: Vec::new(),
+                down_command: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        resolved.merge_into_spec(&mut remote);
+        assert!(remote.mounts.iter().all(|mount| mount.dest == shared));
+        assert_eq!(remote.mounts.len(), 1);
     }
 
     #[test]
@@ -3334,6 +3663,68 @@ mod tests {
         assert!(dotfile_targets(&cfg, &r).is_empty());
     }
 
+    #[test]
+    fn zone_denied_managed_home_bundle_does_not_block_launch() {
+        let state = tempfile::tempdir().unwrap();
+        let state_path = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvGuard::set(&[("XDG_STATE_HOME", &state_path)]);
+
+        let mut foreign = zoned_bundle("clientA", "A_KEY", "secret");
+        foreign.home = "managed".into();
+        let (db, cfg) = zoned_setup(
+            &[
+                ("a-secrets", foreign),
+                ("shared", bundle_with_env(&[("EDITOR", "vim")])),
+            ],
+            "/repo",
+            "/repo/wt",
+            Some("clientB"),
+        );
+        let legacy = util::xdg_state_home()
+            .join("thegn")
+            .join("bundles")
+            .join(util::slugify("a-secrets"))
+            .join("home");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("keep"), b"legacy owner data").unwrap();
+
+        set_active(&db, Bind::Global, "/repo/wt", Some("repo"), "a-secrets").unwrap();
+        set_active(&db, Bind::Worktree, "/repo/wt", Some("repo"), "shared").unwrap();
+
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable.is_empty(),
+            "foreign denial must not fail admission: {:?}",
+            r.unreadable
+        );
+        assert_eq!(
+            r.denied,
+            vec![("a-secrets".to_string(), "clientA".to_string())]
+        );
+        assert_eq!(get(&r.overrides, "A_KEY"), None);
+        assert_eq!(get(&r.overrides, "EDITOR"), Some("vim"));
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+
+        // The owning zone still refuses the ambiguous legacy HOME and keeps
+        // the legacy data untouched.
+        let a = db.create_zone("clientA", 1).unwrap();
+        db.assign_workspace_zone("/repo", Some(a)).unwrap();
+        let r = compose(&cfg, &db, "/repo/wt", Some("repo"), None);
+        assert!(
+            r.unreadable
+                .iter()
+                .any(|error| error.contains("managed HOME for \"a-secrets\""))
+        );
+        assert!(get(&r.overrides, "A_KEY").is_none());
+        assert_eq!(
+            std::fs::read(legacy.join("keep")).unwrap(),
+            b"legacy owner data"
+        );
+    }
+
     // --- decoupled identities: per-tool credential resolution ----------------
 
     fn ident(
@@ -3513,6 +3904,89 @@ mod tests {
         assert_eq!(
             get(&r.overrides, "CLAUDE_CONFIG_DIR"),
             Some("/creds/claude-school")
+        );
+    }
+
+    #[test]
+    fn bundle_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some(String::new()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut selected = Bundle {
+            accounts: [("codex".into(), "work".into())].into(),
+            ..Default::default()
+        };
+        selected.env.insert("CODEX_HOME".into(), "/fallback".into());
+        cfg.bundle.insert("selected".into(), selected);
+        set_active(&db, Bind::Global, "/wt", None, "selected").unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("account \"work\""))
+        );
+        assert_eq!(get(&resolved.overrides, "CODEX_HOME"), Some("/fallback"));
+    }
+
+    #[test]
+    fn identity_refused_empty_account_is_reported_with_fallback_present() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            crate::config::Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: Some("  ".into()),
+            },
+            crate::config::Account {
+                name: "fallback".into(),
+                provider: "codex".into(),
+                dir: Some("/creds/fallback".into()),
+            },
+        ]);
+        let mut identity = crate::config::IdentityConfig::default();
+        identity.accounts.insert("codex".into(), "work".into());
+        cfg.identities.insert("selected".into(), identity);
+        let mut fallback = crate::config::IdentityConfig::default();
+        fallback.accounts.insert("codex".into(), "fallback".into());
+        cfg.identities.insert("fallback".into(), fallback);
+        cfg.profiles.insert(
+            crate::profile::name(),
+            crate::config::ProfileConfig {
+                identity: "fallback".into(),
+                ..Default::default()
+            },
+        );
+        crate::identity::set_active(&db, crate::bundle::Bind::Worktree, "/wt", None, "selected")
+            .unwrap();
+
+        let resolved = compose(&cfg, &db, "/wt", None, None);
+
+        assert!(!resolved.unreadable.is_empty());
+        assert!(
+            resolved
+                .unreadable
+                .iter()
+                .any(|line| line.contains("identity \"selected\""))
+        );
+        assert_eq!(
+            get(&resolved.overrides, "CODEX_HOME"),
+            Some("/creds/fallback")
         );
     }
 

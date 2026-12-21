@@ -274,16 +274,6 @@ fn lookup_workspace_slug_read_only(root: &Path) -> Option<String> {
     }
 }
 
-/// The loop's "last worktree closed → quit" test. An empty session with no
-/// project (`id` cleared by removing the active project) stays up on the
-/// splash, as does one whose landing switch is still loading.
-fn session_closed_last_worktree(
-    session: &crate::session::Session,
-    pending_switch: &crate::workspace_switch_prep::PendingSwitch,
-) -> bool {
-    session.worktrees.is_empty() && !session.id.is_empty() && !pending_switch.in_flight()
-}
-
 fn delete_workspace_slug(
     session: &crate::session::Session,
     repo_path: &str,
@@ -302,14 +292,6 @@ fn delete_workspace_slug(
             format!("Cannot delete project: its identity is unavailable ({error:#})")
         }
     })
-}
-
-fn focused_sidebar_project_removal(
-    sb: &crate::handlers::sidebar_persist::SidebarState,
-    model: &FrameModel,
-) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
-    sb.focused
-        .then(|| sb.selected_project_removal(model).ok_or(()))
 }
 
 /// Rebuild the host keymap for the session's focused workspace (profile +
@@ -434,7 +416,7 @@ fn apply_mode_status(
 
 /// Yank `text` into register `name` (in memory) and, when `persist` is set
 /// (`[clipboard] persist_registers`, default off), persist the affected
-/// registers to the DB so they survive a restart. `name` defaults to `"`; the
+/// registers to the client preferences so they survive a restart. `name` defaults to `"`; the
 /// yank also updates the default register (vim semantics), so an unnamed
 /// `PasteRegister` retrieves the most recent copy. The volatile `"+` clipboard
 /// register is never persisted (the caller writes the OS clipboard separately).
@@ -454,13 +436,13 @@ fn store_yank(
         return;
     }
     // The in-memory register is already updated (same-session paste works now);
-    // persist off the event loop so the Db::open + write never blocks the loop.
-    crate::db_task::persist(move |db| {
+    // the client-preferences store coalesces the file write off the loop.
+    crate::client_prefs::update(|prefs| {
         if is_persistent(name) {
-            let _ = db.put_register(name, &text); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            prefs.registers.set(name, &text);
         }
         if name != DEFAULT {
-            let _ = db.put_register(DEFAULT, &text); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+            prefs.registers.set(DEFAULT, &text);
         }
     });
 }
@@ -560,6 +542,30 @@ fn toggle_recorder(
             }
         }
     }
+}
+
+/// Record a composed frame from either terminal renderer. A writer that fell
+/// behind ends the recording with a warning; dropping the recorder lets the
+/// writer finalize and report. Returns whether the warning toast needs a redraw.
+fn record_composed_frame(
+    recorder: &mut Option<Recorder>,
+    bytes: &[u8],
+    toasts: &mut crate::toast::Toasts,
+) -> bool {
+    let Some(active) = recorder.as_mut() else {
+        return false;
+    };
+    let Ok(frame) = std::str::from_utf8(bytes) else {
+        // A non-UTF-8 frame cannot be stored as asciicast text; stop recording.
+        recorder.take();
+        return false;
+    };
+    let Err(error) = active.write_frame(frame) else {
+        return false;
+    };
+    recorder.take();
+    error == crate::recorder::FrameError::FellBehind
+        && push_recorder_overflow_warning(toasts, std::time::Instant::now())
 }
 
 pub(crate) fn push_recorder_overflow_warning(
@@ -785,7 +791,10 @@ pub async fn main(
     // overlay, so rotation and redirection use the same configured log path
     // and cap as doctor and the support bundle.
     let log_dir = prepare_stderr_capture(&admitted.config().log);
-    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(&log_dir);
+    let _stderr_guard = crate::platform::redirect_stderr_to_logfile(
+        &log_dir,
+        !admitted.config().log.dir.trim().is_empty(),
+    );
     // Hand the panic hook a dup of the ORIGINAL (pre-redirect) stderr so its
     // one-line crash notice reaches the user's terminal even though fd 2 now
     // points at the log file.
@@ -1163,6 +1172,9 @@ pub async fn main(
     {
         model.status = note;
     }
+    if let Some(summary) = keymap.repo_keybind_warning_summary() {
+        model.status = summary;
+    }
     model.bars = cfg.bars.clone();
     model.stats_icons = cfg.stats.clone();
     model.usage_cfg = cfg.usage.clone();
@@ -1173,7 +1185,7 @@ pub async fn main(
         model_tx.clone(),
         0,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         // The panel is shown by default at launch, so warm the git-family
         // summaries on the first hydration — they populate on first paint
         // instead of reading `—` until the user opens each section.
@@ -1310,15 +1322,16 @@ pub async fn main(
             let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
         }
     });
-    // Latest-value metrics state: each scrape replaces the last; dropping the
-    // inbox (the loop ending) stops the supervisor.
-    let (metrics_outbox, metrics_inbox) = crate::metrics::metrics_slot({
-        let waker = waker.clone();
-        move || {
-            let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
-        }
-    });
-    crate::metrics::spawn_metrics_supervisor(cfg.metrics.clone(), metrics_outbox);
+    // The service's view stream: masthead/statusbar widgets draw from it. It
+    // connects (on the runtime, off this thread) only when the config wants a
+    // topic, and wakes the loop through the same terminal waker as every other
+    // producer.
+    let view_feed = crate::view_feed::ViewFeed::new(
+        &cfg,
+        std::sync::Arc::new(crate::ui_waker::TermWaker(waker.clone())),
+        tokio::runtime::Handle::current(),
+        cli.connect.clone(),
+    );
     // The stats cadence is user-cyclable at runtime (click the top-right
     // stats block); the ticker thread reads it per tick.
     let stats_interval_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
@@ -1456,7 +1469,7 @@ pub async fn main(
     let result = event_loop(
         resident_supervisor.clone(),
         &mut buf,
-        session,
+        crate::session_handle::LocalSession::new(session),
         seeded,
         model,
         model_tx,
@@ -1480,7 +1493,7 @@ pub async fn main(
         stats_rx,
         container_slot,
         daemon_status_slot,
-        metrics_inbox,
+        view_feed,
         sandbox_event_counter,
         stats_interval_ms,
         stats_live,
@@ -1673,8 +1686,12 @@ fn summon_pin(
     let active_dir = active_cwd(session);
     let pin = (*pin).clone();
     match crate::pins::spawn_pin(&pin, panes, supervisor, active_dir, center) {
-        Some(_) => Some(format!("Launched pin '{}'", pin.display_label())),
-        None => Some(format!("Pin '{}' failed to launch", pin.display_label())),
+        Ok(_) => Some(format!("Launched pin '{}'", pin.display_label())),
+        Err(error) => Some(format!(
+            "Pin '{}' failed to launch: {}",
+            pin.display_label(),
+            crate::panes::spawn_failure_line(&error),
+        )),
     }
 }
 
@@ -1792,7 +1809,7 @@ pub(crate) use crate::handlers::switch::refresh_tab_model;
 // (`rebuild`/`sync`/`effective_cols`) stay in the impl block below.
 pub(crate) use crate::handlers::sidebar_keys::NewWorktreeTarget;
 pub(crate) use crate::handlers::sidebar_keys::SidebarOutcome;
-pub(crate) use crate::handlers::sidebar_persist::{SIDEBAR_SCOPE, SidebarState};
+pub(crate) use crate::handlers::sidebar_persist::SidebarState;
 
 impl SidebarState {
     /// Effective sidebar width in columns: the slim rail's fixed width when in
@@ -1873,6 +1890,14 @@ impl SidebarState {
             &model.sidebar_db_folders,
             &model.sidebar_db_terminals,
         );
+        let active = session
+            .active_group()
+            .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+            .and_then(|group| crate::sidebar::split_tab(&group.name).map(|(slug, _)| slug))
+            .unwrap_or_default();
+        self.view
+            .inactive_workspace_open
+            .retain(|(anchor, _)| anchor == &active);
         drop(rows_span);
         crate::handlers::worktree_delete::hide_pending_deletes(
             &mut model.sidebar_rows,
@@ -2009,8 +2034,13 @@ fn sync_plugin_fields(model: &mut FrameModel, plugins: &crate::handlers::plugins
         }
     }
 
-    model.sidebar_status.plugin_fields =
-        crate::plugin_row_sync::project_plugin_fields(&mut model.sidebar_rows, &snapshot, &slots);
+    let projected = crate::plugin_row_sync::project_plugin_fields(
+        &mut model.sidebar_rows,
+        &snapshot,
+        &slots,
+        &model.sidebar_status.observed_branches,
+    );
+    model.sidebar_status.plugin_fields = projected;
 }
 
 // Sidebar row activation lives in `handlers/sidebar_activate.rs` (extracted
@@ -2425,7 +2455,7 @@ pub(crate) fn forget_worktree_group(
     // Segment-anchored (audit run.rs:1457): delete the exact `pin:{name}` key +
     // everything under `pin:{name}/`, NOT the bare `pin:{name}` prefix — a raw
     // `LIKE 'pin:myrepo/fix%'` also wipes an unrelated sibling `myrepo/fixup`.
-    crate::handlers::workspace_remove::del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", &group.name);
+    crate::handlers::workspace_remove::clear_sidebar_segment("pin", &group.name);
     // A lifecycle destroy transaction already performed runtime teardown before
     // it called this cache-prune helper. Only the non-destructive close path
     // needs the legacy background cleanup here; never run it twice after a
@@ -2483,6 +2513,9 @@ fn connect_worktree_bridge(
     cfg: &thegn_core::config::Config,
     host_cache_port: std::sync::Arc<std::sync::atomic::AtomicU16>,
 ) {
+    // Reserve the close-race ticket before dispatching work that may block on
+    // Git location or environment/provider preparation.
+    let ticket = sup.begin_connect(&worktree.to_string_lossy());
     let sup = sup.clone();
     let rsup = rsup.clone();
     let cfg = cfg.clone();
@@ -2571,7 +2604,9 @@ fn connect_worktree_bridge(
             let Some(bin) = crate::bridge_sup::bridge_binary_path() else {
                 return;
             };
-            let Some(bridge) = crate::agent::ensure_remote_bridge(&cfg, &env.name, &bin) else {
+            let Some(bridge) =
+                crate::agent::ensure_remote_bridge(&cfg, &wt.to_string_lossy(), &env.name, &bin)
+            else {
                 return;
             };
             Some(bridge)
@@ -2628,19 +2663,22 @@ fn connect_worktree_bridge(
             && let Some(provider) = crate::agent::native_bridge_provider(&cfg, &env)
             && let Some(bridge) = bridge.as_ref()
         {
-            sup.connect_native(crate::bridge_sup::NativeBridgeArgs {
-                loc: &loc,
-                workdir: &loc.path(),
-                host_path: &wt.to_string_lossy(),
-                provider,
-                sandbox_id: p.id.clone(),
-                bridge,
-                rt: tokio::runtime::Handle::current(),
-            });
+            sup.connect_native(
+                crate::bridge_sup::NativeBridgeArgs {
+                    loc: &loc,
+                    workdir: &loc.path(),
+                    host_path: &wt.to_string_lossy(),
+                    provider,
+                    sandbox_id: p.id.clone(),
+                    bridge,
+                    rt: tokio::runtime::Handle::current(),
+                },
+                ticket,
+            );
             return;
         }
         if let Some(cmd) = crate::bridge_sup::bridge_command(&env.placement, bridge.as_ref()) {
-            sup.connect(&loc, &loc.path(), &wt.to_string_lossy(), cmd);
+            sup.connect_with_ticket(&loc, &loc.path(), &wt.to_string_lossy(), cmd, ticket);
         }
     });
 }
@@ -3290,7 +3328,7 @@ fn open_panel_section(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -3359,7 +3397,7 @@ fn cycle_panel_width(
         model_tx.clone(),
         *hydration_gen,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         crate::hydrate::HydrateHints {
             open: panel_ui.open,
             expanded: panel_ui.width.is_expanded(),
@@ -3390,23 +3428,21 @@ pub(crate) fn spawn_hunk_fetch(
         return;
     }
     let wt = active_tab_path(session);
-    let Some(token) = hunk_inflight.begin(&crate::handlers::panel_changes::preview_job_key(
-        &wt, generation, "hunk", path,
-    )) else {
+    let key = crate::handlers::panel_changes::preview_job_key(&wt, generation, "hunk", path);
+    let Some(token) = hunk_inflight.begin(&key) else {
+        return;
+    };
+    let Some(cancel) = hunk_inflight.cancel_flag(&key, token) else {
         return;
     };
     let tx = hunk_tx.clone();
     let waker = waker.clone();
     let path = path.to_string();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
-        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
-        let hunks = match thegn_svc::git::CliGit.diff_hunks(&loc, "HEAD", &path, 16) {
-            Ok(hunks) => Ok(hunks),
-            Err(error) => {
-                tracing::debug!(target: "thegn::panel", path = %path, %error, "hunk preview diff failed");
-                Err(())
-            }
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let hunks = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => thegn_svc::git::panel_hunks(&loc, "HEAD", &path, 16, &policy, &cancel),
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
         };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
@@ -3423,7 +3459,7 @@ pub(crate) type HunkMsg = (
     u64,
     PathBuf,
     String,
-    Result<Vec<thegn_svc::git::Hunk>, ()>,
+    thegn_svc::git::PanelGitRead<Vec<thegn_svc::git::Hunk>>,
 );
 
 type SubmoduleScanMsg = (
@@ -3431,20 +3467,23 @@ type SubmoduleScanMsg = (
     u64,
     PathBuf,
     Option<crate::diff_watch::WatchPrint>,
-    Option<Vec<thegn_core::submodule::SubmoduleDiff>>,
-    Option<Vec<thegn_core::submodule::SubmoduleState>>,
+    thegn_svc::git::PanelGitRead<thegn_svc::git::PanelSubmoduleScan>,
 );
 
 #[derive(Debug, Default)]
 struct ScanCoalescer {
     inflight: Option<u64>,
     pending: bool,
+    unconfirmed_cleanup: bool,
     next: u64,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ScanCoalescer {
     fn request(&mut self) -> Option<u64> {
+        if self.unconfirmed_cleanup {
+            return None;
+        }
         if self.inflight.is_some() {
             self.pending = true;
             return None;
@@ -3462,6 +3501,10 @@ impl ScanCoalescer {
         }
         self.inflight = None;
         std::mem::take(&mut self.pending)
+    }
+
+    fn hold_for_unconfirmed_cleanup(&mut self) {
+        self.unconfirmed_cleanup = true;
     }
 
     fn reset(&mut self) {
@@ -3495,33 +3538,9 @@ fn submodule_scan_due(
     has_gitlink_rows || !(merged_for == Some(active) && seen.matches(active, print))
 }
 
-/// Run the two gitlink reads of one scan. `cancel` is checked before each read
-/// and once more before returning, so a scan superseded by a worktree switch
-/// skips its remaining read and its result. `None` means cancelled: the caller
-/// sends nothing.
-fn read_submodule_scan<D, S>(
-    cancel: &std::sync::atomic::AtomicBool,
-    diffs: impl FnOnce() -> Option<D>,
-    states: impl FnOnce() -> Option<S>,
-) -> Option<(Option<D>, Option<S>)> {
-    use std::sync::atomic::Ordering;
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let diffs = diffs();
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    let states = states();
-    if cancel.load(Ordering::Acquire) {
-        return None;
-    }
-    Some((diffs, states))
-}
-
 /// Enrich hydrated change rows with gitlink data without putting git reads on
-/// either hydration's ordinary-file path or the event loop. Each read remains
-/// independently degradable (`None` retains the last-known field).
+/// either hydration's ordinary-file path or the event loop. Unavailable scans
+/// retain the last-known fields.
 fn spawn_submodule_scan(
     generation: u64,
     token: u64,
@@ -3535,20 +3554,14 @@ fn spawn_submodule_scan(
     let tx = tx.clone();
     let waker = waker.clone();
     tokio::task::spawn_blocking(move || {
-        use thegn_svc::git::GitBackend;
-        let loc = thegn_core::remote::GitLoc::for_worktree(&wt);
-        let git = thegn_svc::git::CliGit;
-        let Some((diffs, states)) = read_submodule_scan(
-            &cancel,
-            || git.submodule_diffs(&loc, "HEAD").ok(),
-            || git.submodule_states(&loc).ok(),
-        ) else {
-            tracing::debug!(target: "thegn::git", "submodule scan cancelled by a worktree switch");
-            return;
+        let policy = thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(10));
+        let result = match thegn_core::remote::GitLoc::for_worktree_checked(&wt) {
+            Ok(loc) => thegn_svc::git::panel_submodule_scan(&loc, "HEAD", &policy, &cancel),
+            Err(error) => thegn_svc::git::PanelGitRead::Io(error),
         };
         // best-effort: a closed receiver means the terminal event loop is exiting.
         if tx
-            .blocking_send((generation, token, wt, print, diffs, states))
+            .blocking_send((generation, token, wt, print, result))
             .is_ok()
         {
             let _ = waker.wake(); // best-effort: a closed terminal is already exiting
@@ -3800,29 +3813,51 @@ fn spawn_env_remove_with(
     });
 }
 
+/// THE ONE-TIME MIGRATION READ of the client-preferences store (slice 2 of
+/// add-native-client): the legacy `ui_state` rows the frontend used to keep its
+/// presentation state in, handed to [`crate::client_prefs::migrate_legacy`] on
+/// a first run. Nothing else reads those rows afterwards. Slice 20 deletes
+/// this with the import.
+struct LegacyUiStateRows<'a>(&'a thegn_core::db::Db);
+
+impl crate::client_prefs::LegacyUiState for LegacyUiStateRows<'_> {
+    fn scope_rows(&self, scope: &str) -> Vec<(String, String)> {
+        use thegn_core::store::WorkspaceStore;
+        self.0.ui_state_in_scope(scope).unwrap_or_default()
+    }
+
+    fn value(&self, scope: &str, key: &str) -> Option<String> {
+        use thegn_core::store::WorkspaceStore;
+        self.0.get_ui_state(scope, key).ok().flatten()
+    }
+
+    fn palette_usage(&self) -> Vec<(String, i64, i64)> {
+        self.0.palette_usage().unwrap_or_default()
+    }
+
+    fn registers(&self) -> Vec<(char, String)> {
+        self.0.all_registers().unwrap_or_default()
+    }
+}
+
 fn load_loop_startup_prefs(
-    db: Option<&thegn_core::db::Db>,
     cfg: &thegn_core::config::Config,
 ) -> (
     thegn_core::registers::Registers,
     crate::monitor::MonitorPrefs,
 ) {
     // Yank retention is opt-in: when off, rows an earlier build left behind are
-    // deleted and nothing is loaded.
+    // dropped from the client preferences and nothing is loaded.
     let registers = if cfg.clipboard.persist_registers {
-        db.and_then(|db| db.all_registers().ok())
-            .map(thegn_core::registers::Registers::from_pairs)
-            .unwrap_or_default()
+        thegn_core::registers::Registers::from_pairs(crate::client_prefs::read(|prefs| {
+            prefs.registers.pairs()
+        }))
     } else {
-        if let Some(db) = db {
-            let _ = db.clear_registers(); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        }
+        // A no-op (no write) when nothing was stored.
+        crate::client_prefs::update(|prefs| prefs.registers.values.clear());
         thegn_core::registers::Registers::default()
     };
-    let monitor = match db {
-        Some(db) => crate::monitor::state::load(db, &cfg.monitor),
-        None => crate::monitor::MonitorPrefs::from_config(&cfg.monitor),
-    };
+    let monitor = crate::monitor::state::load(&cfg.monitor);
     (registers, monitor)
 }
 
@@ -4303,6 +4338,8 @@ enum GitInputKind {
 pub(crate) enum HostInputKind {
     /// Create/comment/label/move a Kaneo task from the selected Issues row.
     KaneoTaskAction(crate::handlers::tracker::KaneoPanelAction),
+    /// Explain one setting key in the captured repository context.
+    ExplainConfig { repo: String },
     /// Add a `[host.*]` machine from typed input (the wizard's "+ add host…"
     /// row); re-opens the worktree wizard for `repo_root` on success.
     NewHost { repo_root: std::path::PathBuf },
@@ -6559,9 +6596,6 @@ fn drain_drag_events(
     }
 }
 
-/// How often the open status modal re-probes the daemon's session list.
-const SESSION_REPROBE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// Run the detected test command off-thread; results (parsed indicator
 /// lines + summary) ride the channel back to the loop with a waker pulse.
 /// Run a test task off the loop, capped + single-flight (see `crate::task`),
@@ -6916,8 +6950,12 @@ enum TestNarrow {
     None,
     /// `(filter_id, display_label)`
     Id(String, String),
+    /// A single Go test id, matched by escaped exact-name path components.
+    GoTestId(String, String),
     /// `(filter_ids, display_label)`
     Ids(Vec<String>, String),
+    /// Multiple Go test ids, matched by escaped exact-name path components.
+    GoTestIds(Vec<String>, String),
     /// `(file_path, display_label)`
     Path(String, String),
 }
@@ -6939,25 +6977,107 @@ fn test_task_for_run(
     let selected = tests
         .selected_node()
         .filter(|n| n.kind == TestNodeKind::Test);
+    if matches!(base.matcher.as_str(), "dart" | "flutter") && kind != TestRun::All {
+        let mut task = base;
+        let suite_for = |id: &str| {
+            let suite = id.rsplit_once("::").map_or(id, |(suite, _)| suite);
+            (!suite.starts_with("package:"))
+                .then(|| crate::testkit::json::dart_path(suite))
+                .flatten()
+        };
+        let selector = match kind {
+            TestRun::Selected => selected.and_then(|node| {
+                suite_for(&node.id).map(|suite| (vec![suite.to_string()], Some(node.label.clone())))
+            }),
+            TestRun::Failed => {
+                let ids = tests.failing_ids();
+                if ids.is_empty() {
+                    selected.and_then(|node| {
+                        suite_for(&node.id)
+                            .map(|suite| (vec![suite.to_string()], Some(node.label.clone())))
+                    })
+                } else if ids.len() > 64 {
+                    task.name = format!("{} ({} failed: whole suite)", task.name, ids.len());
+                    return task;
+                } else {
+                    let mut suites = ids
+                        .iter()
+                        .filter_map(|id| suite_for(id.as_str()))
+                        .collect::<Vec<_>>();
+                    suites.sort();
+                    suites.dedup();
+                    let name = (ids.len() == 1)
+                        .then(|| {
+                            tests
+                                .nodes
+                                .iter()
+                                .find(|node| node.id == ids[0])
+                                .map(|node| node.label.clone())
+                        })
+                        .flatten();
+                    (!suites.is_empty()).then_some((suites, name))
+                }
+            }
+            // Explorer groups carry a `group:` id prefix over the suite path.
+            TestRun::Package | TestRun::File => tests
+                .selected_group()
+                .and_then(|group| suite_for(group.id.strip_prefix("group:").unwrap_or(&group.id)))
+                .map(|suite| (vec![suite], None)),
+            TestRun::All => None,
+        };
+        if let Some((suites, name)) = selector {
+            let paths = suites
+                .iter()
+                .map(|suite| test_shell_quote(suite))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let name_arg = name
+                .as_ref()
+                .map(|name| format!(" --plain-name {}", test_shell_quote(name)))
+                .unwrap_or_default();
+            task.command = format!("{}{name_arg} {paths}", task.command);
+            task.name = format!("{} ({})", task.name, name.unwrap_or_else(|| paths.clone()));
+        }
+        return task;
+    }
     // Path-native runners take a file path directly; everything else filters by
     // a test/group id substring, so File on those falls back to the module.
     let path_native = matches!(
         base.matcher.as_str(),
         "pytest" | "vitest" | "jest" | "javascript"
     );
+    let go_test = base.matcher == "go-test";
     let narrow = match kind {
         TestRun::All => TestNarrow::None,
-        TestRun::Selected => id_of(selected),
+        TestRun::Selected => match selected {
+            Some(node) if go_test => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+            _ => id_of(selected),
+        },
         TestRun::Failed => {
             let ids = tests.failing_ids();
             match ids.len() {
+                0 if go_test => match selected {
+                    Some(node) => TestNarrow::GoTestId(node.id.clone(), node.label.clone()),
+                    None => TestNarrow::None,
+                },
                 0 => id_of(selected),
+                1 if go_test => {
+                    let id = ids[0].clone();
+                    let label = tests
+                        .nodes
+                        .iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.label.clone())
+                        .unwrap_or_else(|| id.clone());
+                    TestNarrow::GoTestId(id, label)
+                }
                 1 => id_of(tests.nodes.iter().find(|node| node.id == ids[0])),
                 count if count > 64 => {
                     let mut task = base;
                     task.name = format!("{} ({} failed: whole suite)", task.name, count);
                     return task;
                 }
+                count if go_test => TestNarrow::GoTestIds(ids, format!("{count} failed")),
                 count => TestNarrow::Ids(ids, format!("{count} failed")),
             }
         }
@@ -6993,12 +7113,13 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestId(id, label) => {
+            let pattern = go_test_id_pattern(&id);
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
+            label
+        }
         TestNarrow::Ids(ids, label) => {
             match task.matcher.as_str() {
-                "go-test" => {
-                    let pattern = ids.join("|");
-                    task.command = format!("{} -run {}", task.command, test_shell_quote(&pattern));
-                }
                 "nix-flake" => {
                     let attrs = ids
                         .iter()
@@ -7031,6 +7152,15 @@ fn test_task_for_run(
             }
             label
         }
+        TestNarrow::GoTestIds(ids, label) => {
+            let alternatives = ids
+                .iter()
+                .map(|id| go_test_id_pattern(id))
+                .collect::<Vec<_>>()
+                .join("|");
+            task.command = format!("{} -run {}", task.command, test_shell_quote(&alternatives));
+            label
+        }
         TestNarrow::Path(path, label) => {
             task.command = format!("{} {}", task.command, test_shell_quote(&path));
             label
@@ -7038,6 +7168,127 @@ fn test_task_for_run(
     };
     task.name = format!("{} ({})", task.name, label);
     task
+}
+
+/// Go splits `-run` expressions on ungrouped slashes before matching the
+/// corresponding test-name components, so anchor and escape every component
+/// separately and keep path alternatives at the top level.
+fn go_test_id_pattern(id: &str) -> String {
+    id.split('/')
+        .map(|component| format!("^{}$", regex::escape(component)))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[cfg(test)]
+mod dart_test_selector_tests {
+    use super::{TestRun, test_task_for_run};
+    use crate::panel::{Ingestion, TestNodeKind, TestPanelState, TestTask};
+
+    fn task() -> TestTask {
+        TestTask::new("dart test", "dart test --reporter json", "dart")
+            .with_ingestion(Ingestion::Json)
+    }
+
+    #[test]
+    fn selected_dart_test_uses_suite_path_and_name_selector() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+        tests.cursor = tests
+            .nodes
+            .iter()
+            .position(|node| node.id == "test/a_test.dart::works")
+            .unwrap();
+
+        let selected = test_task_for_run(&tests, TestRun::Selected, task());
+        assert_eq!(
+            selected.command,
+            "dart test --reporter json --plain-name 'works' 'test/a_test.dart'"
+        );
+        assert!(!selected.command.contains("test/a_test.dart::works"));
+    }
+
+    #[test]
+    fn failed_dart_tests_use_suite_paths_without_qualified_ids() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"suite","suite":{"id":20,"path":"test/b_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"error","testID":1,"error":"failed"}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"failure","hidden":false}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":2,"name":"works","suiteID":20}}"#,
+                "\n",
+                r#"{"type":"error","testID":2,"error":"failed"}"#,
+                "\n",
+                r#"{"type":"testDone","testID":2,"result":"failure","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+
+        let mut one_failed = TestPanelState::default();
+        one_failed.merge_results(&[parsed
+            .iter()
+            .find(|node| node.id == "test/a_test.dart::works")
+            .unwrap()
+            .clone()]);
+        let single = test_task_for_run(&one_failed, TestRun::Failed, task());
+        assert!(
+            single
+                .command
+                .contains("--plain-name 'works' 'test/a_test.dart'")
+        );
+        assert!(!single.command.contains("::works"));
+
+        let failed = test_task_for_run(&tests, TestRun::Failed, task());
+        assert!(failed.command.contains("test/a_test.dart"));
+        assert!(failed.command.contains("test/b_test.dart"));
+        assert!(!failed.command.contains("::works"));
+    }
+
+    #[test]
+    fn package_and_file_dart_runs_use_the_selected_suite_path() {
+        let mut tests = TestPanelState::default();
+        let parsed = crate::testkit::json::parse(
+            "dart",
+            concat!(
+                r#"{"type":"suite","suite":{"id":10,"path":"test/a_test.dart"}}"#,
+                "\n",
+                r#"{"type":"testStart","test":{"id":1,"name":"works","suiteID":10}}"#,
+                "\n",
+                r#"{"type":"testDone","testID":1,"result":"success","hidden":false}"#,
+            ),
+        );
+        tests.merge_results(&parsed);
+        tests.cursor = tests
+            .nodes
+            .iter()
+            .position(|node| node.kind == TestNodeKind::Group)
+            .unwrap();
+
+        for kind in [TestRun::Package, TestRun::File] {
+            let command = test_task_for_run(&tests, kind, task()).command;
+            assert!(command.ends_with(" 'test/a_test.dart'"));
+            assert!(!command.contains("::"));
+        }
+    }
 }
 
 /// Entering the Tests tab: ensure cached state is loaded and kick a lazy,
@@ -7105,7 +7356,10 @@ pub(crate) fn terminal_launch_for(name: &str) -> (String, String) {
 
 /// Resolve the repo slug for a worktree path (for scoping account/bundle
 /// bindings): DB repo-root → slug, or `None` when the path isn't in a known repo.
-fn bundle_scope_slug(db: &thegn_core::db::Db, worktree: &str) -> anyhow::Result<Option<String>> {
+pub(crate) fn bundle_scope_slug(
+    db: &thegn_core::db::Db,
+    worktree: &str,
+) -> anyhow::Result<Option<String>> {
     let Some(root) = db.repo_root_for(worktree)?.filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -7173,11 +7427,12 @@ pub(crate) fn spawn_worktree_shell_pane(
                     ..Default::default()
                 },
             )?;
-            panes.spawn_argv_env_in(
+            panes.spawn_argv_env_in_with_secret(
                 &spec.argv,
                 spec.cwd.as_deref().or(Some(dir)),
                 Some(dir),
                 &spec.env,
+                spec.secret_env_file.clone(),
                 center,
             )
         })();
@@ -7222,11 +7477,12 @@ pub(crate) fn spawn_clean_shell_pane(
         // Daemon-routed like the shell it replaces — same `--die-with-parent`
         // gate (see `launch_spec_center`).
         let spec = crate::agent::launch_spec_center(cfg, &wt, None, "clean-shell")?;
-        return panes.spawn_argv_env_in(
+        return panes.spawn_argv_env_in_with_secret(
             &spec.argv,
             spec.cwd.as_deref().or(Some(dir)),
             Some(dir),
             &spec.env,
+            spec.secret_env_file.clone(),
             center,
         );
     }
@@ -7565,6 +7821,265 @@ fn injected_command_status(queued: bool, ok: String) -> String {
     }
 }
 
+/// Queue a captured command only if its originating pane and run are still
+/// live and eligible. The run identity prevents a replaced or stale result
+/// from injecting text into an unrelated shell.
+fn rerun_search_command(
+    panes: &mut Panes,
+    selected: &thegn_core::search::SearchMatch,
+) -> Option<bool> {
+    let run_id = selected.command_run?;
+    let pane = panes.table.get_mut(&selected.pane_id)?;
+    let current_run = pane
+        .command_history()
+        .iter()
+        .find(|record| record.run_id == run_id);
+    let input = search_command_input(
+        selected,
+        pane.instance_id(),
+        pane.command_capture_available(),
+        pane.command_prompt_ready(),
+        pane.emulator().bracketed_paste(),
+        current_run,
+    )?;
+    Some(pane.write_input_owned(input).is_ok())
+}
+
+fn search_command_input(
+    selected: &thegn_core::search::SearchMatch,
+    current_pane_instance: u64,
+    capture_available: bool,
+    prompt_ready: bool,
+    bracketed_paste: bool,
+    current_run: Option<&crate::pane::CommandRecord>,
+) -> Option<Vec<u8>> {
+    let run_id = selected.command_run?;
+    let record = current_run?;
+    if current_pane_instance != selected.pane_instance
+        || !capture_available
+        || !prompt_ready
+        || record.run_id != run_id
+        || record.command != selected.line
+        || record.truncated
+    {
+        return None;
+    }
+    if !bracketed_paste
+        && selected
+            .line
+            .chars()
+            .any(|ch| matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return None;
+    }
+    let mut input = crate::pane_writer::build_paste_bytes(&selected.line, bracketed_paste);
+    input.push(b'\r');
+    Some(input)
+}
+
+fn copy_search_command(
+    selected: &thegn_core::search::SearchMatch,
+    copy: impl FnOnce(&str) -> Result<(), crate::clipboard::CopyError>,
+) -> Result<(), crate::clipboard::CopyError> {
+    copy(&selected.line)
+}
+
+#[cfg(test)]
+mod search_command_input_tests {
+    use super::{copy_search_command, rerun_search_command, search_command_input};
+    use crate::pane::{CommandRecord, PtyPane};
+    use crate::panes::Panes;
+    use thegn_core::search::SearchMatch;
+
+    fn selected() -> SearchMatch {
+        SearchMatch {
+            pane_id: 41,
+            pane_instance: 3,
+            line_idx: 3,
+            line: "cargo test --lib".into(),
+            score: 1,
+            pane_label: "tab 1 · zsh".into(),
+            span: None,
+            from_tail: 2,
+            captured_at: std::time::UNIX_EPOCH,
+            repeat: 1,
+            command_run: Some(7),
+        }
+    }
+
+    #[test]
+    fn confirmed_command_input_uses_exact_command_and_enter() {
+        let record = CommandRecord {
+            command: "cargo test --lib".into(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&record)),
+            Some(b"cargo test --lib\r".to_vec())
+        );
+        assert_eq!(
+            search_command_input(&selected(), 3, true, false, true, Some(&record)),
+            None,
+            "a command cannot be injected while the shell is busy or has a draft"
+        );
+    }
+
+    #[test]
+    fn multiline_command_uses_one_literal_paste_and_is_copy_only_without_brackets() {
+        let mut command = selected();
+        command.line = "cargo test\n--lib".into();
+        let record = CommandRecord {
+            command: command.line.clone(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+
+        assert_eq!(
+            search_command_input(&command, 3, true, true, true, Some(&record)),
+            Some(b"\x1b[200~cargo test\n--lib\x1b[201~\r".to_vec())
+        );
+        assert_eq!(
+            search_command_input(&command, 3, true, true, false, Some(&record)),
+            None
+        );
+    }
+
+    #[test]
+    fn clipboard_action_receives_the_exact_selected_command() {
+        let mut copied = None;
+        let result = copy_search_command(&selected(), |text| {
+            copied = Some(text.to_string());
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(copied.as_deref(), Some("cargo test --lib"));
+    }
+
+    #[test]
+    fn missing_replaced_or_ineligible_command_is_rejected() {
+        let replaced = CommandRecord {
+            command: "other command".into(),
+            run_id: 8,
+            history_position: 3,
+            truncated: false,
+        };
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, None),
+            None
+        );
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&replaced)),
+            None
+        );
+
+        let matching = CommandRecord {
+            command: "cargo test --lib".into(),
+            run_id: 7,
+            history_position: 3,
+            truncated: false,
+        };
+        assert_eq!(
+            search_command_input(&selected(), 3, false, true, false, Some(&matching)),
+            None
+        );
+        assert_eq!(
+            search_command_input(&selected(), 4, true, true, false, Some(&matching)),
+            None
+        );
+        let truncated = CommandRecord {
+            truncated: true,
+            ..matching
+        };
+        assert_eq!(
+            search_command_input(&selected(), 3, true, true, false, Some(&truncated)),
+            None
+        );
+    }
+
+    #[test]
+    fn removed_or_replaced_origin_never_receives_input() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = Panes::new(tx);
+        assert_eq!(rerun_search_command(&mut panes, &selected()), None);
+
+        panes.insert_test_pane(41);
+        assert_eq!(
+            panes
+                .table
+                .get(&41)
+                .expect("inserted test pane")
+                .user_input_stamp(),
+            None
+        );
+        assert_eq!(rerun_search_command(&mut panes, &selected()), None);
+        assert_eq!(
+            panes
+                .table
+                .get(&41)
+                .and_then(|pane| pane.user_input_stamp()),
+            None
+        );
+    }
+
+    #[test]
+    fn rerun_writes_once_to_the_selected_origin_and_never_the_focused_pane() {
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(8);
+        let (focused_tx, mut focused_rx) = tokio::sync::mpsc::channel(8);
+        let (origin_tx, mut origin_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = Panes::new(events_tx);
+        panes
+            .table
+            .insert(12, PtyPane::test_stream(focused_tx, 24, 80));
+        let mut origin = PtyPane::test_stream(origin_tx, 24, 80);
+        origin.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        let instance = origin.instance_id();
+        panes.table.insert(41, origin);
+        let mut command = selected();
+        command.pane_instance = instance;
+        command.command_run = Some(1);
+
+        assert!(focused_rx.try_recv().is_err());
+        assert!(origin_rx.try_recv().is_err());
+        assert_eq!(rerun_search_command(&mut panes, &command), Some(true));
+        assert!(focused_rx.try_recv().is_err());
+        assert_eq!(
+            origin_rx.try_recv(),
+            Ok(thegn_svc::provider::ExecControl::Stdin(
+                b"cargo test --lib\r".to_vec()
+            ))
+        );
+        assert!(origin_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn same_id_replacement_with_matching_run_and_text_rejects_old_selection() {
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(8);
+        let (origin_tx, mut old_rx) = tokio::sync::mpsc::channel(8);
+        let (replacement_tx, mut replacement_rx) = tokio::sync::mpsc::channel(8);
+        let mut panes = Panes::new(events_tx);
+        let mut origin = PtyPane::test_stream(origin_tx, 24, 80);
+        origin.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        let mut command = selected();
+        command.pane_instance = origin.instance_id();
+        command.command_run = Some(1);
+        panes.table.insert(41, origin);
+
+        panes.table.remove(&41);
+        let mut replacement = PtyPane::test_stream(replacement_tx, 24, 80);
+        replacement.feed(b"\x1b]133;B\x07cargo test --lib\x1b]133;C\x07\x1b]133;D\x07\x1b]133;A\x07\x1b]133;B\x07");
+        panes.table.insert(41, replacement);
+
+        assert_eq!(rerun_search_command(&mut panes, &command), None);
+        assert!(old_rx.try_recv().is_err());
+        assert!(replacement_rx.try_recv().is_err());
+    }
+}
+
 /// Persist a pure focus change (worktree/tab switch) without blocking the loop.
 ///
 /// A switch is structurally a no-op — only the active pointer moved — so it
@@ -7617,7 +8132,14 @@ fn attach_agent_pane(
     let env = spec.env.clone();
     let argv = spec.argv.clone();
     let root = std::path::PathBuf::from(&session.worktrees[gi].path);
-    match panes.spawn_argv_env_in(&argv, cwd.as_deref(), Some(&root), &env, center) {
+    match panes.spawn_argv_env_in_with_secret(
+        &argv,
+        cwd.as_deref(),
+        Some(&root),
+        &env,
+        spec.secret_env_file.clone(),
+        center,
+    ) {
         Ok(id) => {
             // Reap any panes the group's active tab already had, then back it
             // with the agent pane.
@@ -7772,7 +8294,7 @@ fn classify_poll_wake_source(
 async fn event_loop<T: Terminal>(
     resident_supervisor: thegn_svc::plugin::ResidentSupervisor,
     buf: &mut BufferedTerminal<T>,
-    mut session: crate::session::Session,
+    mut session: crate::session_handle::LocalSession,
     seeded: bool,
     mut model: FrameModel,
     model_tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
@@ -7796,7 +8318,7 @@ async fn event_loop<T: Terminal>(
     mut stats_rx: tokio_mpsc::UnboundedReceiver<crate::hydrate::StatsTick>,
     container_slot: crate::snapshot_slot::SnapshotSlot<crate::hydrate::ContainerRefresh>,
     daemon_status_slot: crate::snapshot_slot::SnapshotSlot<crate::chrome::DaemonStatus>,
-    mut metrics_inbox: crate::metrics::MetricsInbox,
+    mut view_feed: crate::view_feed::ViewFeed,
     sandbox_event_counter: std::sync::Arc<crate::sandbox_events::SandboxEventCounter>,
     stats_interval_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
     stats_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -7828,6 +8350,8 @@ async fn event_loop<T: Terminal>(
         tokio::task::JoinHandle<thegn_core::help::HelpRegistry>,
     ),
 ) -> Result<()> {
+    use crate::session_handle::SessionHandle;
+
     crate::worktree_lifecycle::install_refresh(refresh_tx.clone());
     // The worker may have failed before the loop started (including a startup
     // spawn failure, where there is no Control to query). Keep that terminal
@@ -7855,7 +8379,7 @@ async fn event_loop<T: Terminal>(
     tracing::debug!(target: "thegn::frame", seeded, center_dormant, "dormant init");
     // One-shot startup milestone: logged after the first diff-flush below.
     let mut first_frame_logged = false;
-    let mut want_sidebar = true;
+    let mut want_sidebar;
     let mut want_panel = true;
     // Plain-terminal visibility is context-local for this UI lifetime. An
     // explicit toggle wins over the config default when returning to a cwd.
@@ -8262,87 +8786,33 @@ async fn event_loop<T: Terminal>(
     sb.view.lead_setup_row = !sb.view.lead_enabled;
     sb.view.lead_disabled_reason = crate::lead::disabled_reason(keymap.config());
     sb.freeze_sort = keymap.config().ui.sidebar_freeze_sort;
-    sb.view.display = crate::sidebar_view::SidebarDisplay::from_ui(&keymap.config().ui);
+    sb.view.display = crate::sidebar_view::SidebarDisplay::from_config(keymap.config());
     let mut panel_ui = crate::panel::PanelUi::default();
-    // The drag-set Normal width, restored below; takes precedence over the
-    // `[panel] width` config value.
-    let mut panel_cols_pref: Option<usize> = None;
-    let mut help_persisted: Option<(String, usize)> = None;
+    // Client preferences: one small file read before the first frame. The
+    // startup handle only feeds the one-time import of the rows this client
+    // used to keep in the workspace state (`LegacyUiStateRows`).
+    let legacy_rows = startup_db.as_ref().map(LegacyUiStateRows);
+    let client_prefs = crate::client_prefs::init(
+        legacy_rows
+            .as_ref()
+            .map(|rows| rows as &dyn crate::client_prefs::LegacyUiState),
+    );
+    sb.load(&client_prefs.sidebar);
+    // The persisted sidebar mode (full/rail/hidden) survives restart.
+    want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
+    let restored_panel = crate::panel_util::restore_panel_state(&client_prefs.panel, &mut panel_ui);
+    // The drag-set Normal width; takes precedence over the `[panel] width`
+    // config value.
+    let mut panel_cols_pref: Option<usize> = restored_panel.cols_pref;
+    let mut help_persisted: Option<(String, usize)> = restored_panel.help_persisted;
+    // Per-context panel visibility for plain terminals, still kept in the
+    // workspace state by `panel_util::persist_plain_panel_visibility`.
     if let Some(db) = startup_db.as_ref() {
-        sb.load(db, SIDEBAR_SCOPE);
-        // The persisted sidebar mode (full/rail/hidden) survives restart.
-        want_sidebar = sb.mode != crate::layout::SidebarMode::Hidden;
-        for (key, value) in db.ui_state_in_scope("panel").unwrap_or_default() {
-            match key.as_str() {
-                "open" => {
-                    if let Some(s) = crate::panel::Section::from_key(&value) {
-                        panel_ui.open = s;
-                    }
-                }
-                // The separator-drag width preference.
-                "cols" => panel_cols_pref = value.parse().ok(),
-                // Back-compat: older builds stored a boolean "expanded".
-                "expanded" if value == "1" => {
-                    panel_ui.width = layout::PanelWidth::Half;
-                }
-                "width" => {
-                    panel_ui.width = layout::PanelWidth::from_key(&value);
-                }
-                "tab" => {
-                    if let Some(t) = crate::panel::PanelTab::from_key(&value) {
-                        panel_ui.tab = t;
-                    }
-                }
-                _ => {}
-            }
-        }
         for (path, value) in db.ui_state_in_scope("panel.plain").unwrap_or_default() {
             if value == "0" || value == "1" {
                 plain_panel_visibility.insert(std::path::PathBuf::from(path), value == "1");
             }
         }
-        // Restore collapsed directories in the Files tree.
-        for (key, _) in db.ui_state_in_scope("panel.files.col").unwrap_or_default() {
-            panel_ui.files_collapsed.insert(key);
-        }
-        let mut help_page = None;
-        let mut help_scroll = None;
-        for (key, value) in db.ui_state_in_scope("panel.help").unwrap_or_default() {
-            match key.as_str() {
-                "page" => help_page = Some(value),
-                "scroll" => help_scroll = value.parse::<usize>().ok(),
-                _ => {}
-            }
-        }
-        if let Some(page) = help_page {
-            panel_ui.help.page = page;
-        }
-        if panel_ui.open == crate::panel::Section::Help
-            && let Some(scroll) = help_scroll
-        {
-            panel_ui.scroll = scroll;
-            help_persisted = Some((
-                if panel_ui.help.page.is_empty() {
-                    "index".to_string()
-                } else {
-                    panel_ui.help.page.clone()
-                },
-                scroll,
-            ));
-        }
-        // Restore the per-section width memory; the restored global width is
-        // authoritative for the restored OPEN section (it was written by the
-        // same persist), so seed it last for coherence.
-        for (key, value) in db.ui_state_in_scope("panel.width").unwrap_or_default() {
-            if let Some(s) = crate::panel::Section::from_key(&key) {
-                panel_ui
-                    .section_widths
-                    .insert(s, layout::PanelWidth::from_key(&value));
-            }
-        }
-        panel_ui
-            .section_widths
-            .insert(panel_ui.open, panel_ui.width);
     }
     // `[panel] sections` reorders/hides accordions; a persisted open section
     // the config hid snaps to the first visible one. The keys section renders
@@ -8623,11 +9093,13 @@ async fn event_loop<T: Terminal>(
     // A bar-item detail popup/modal (CPU history graph, notifications list, …),
     // opened by Enter or a click on a focused masthead/statusbar item.
     let mut bar_detail: Option<crate::detail::DetailOverlay> = None;
+    let mut config_explain_request_id = 0_u64;
+    let mut config_explain_repo: Option<String> = None;
     // The tabbed system monitor. Its own slot (not `bar_detail`) so its scroll
     // clamp, tab bar and global toggles stay out of the detail popups' shared
     // key/geometry paths.
     let mut monitor: Option<crate::monitor::MonitorOverlay> = None;
-    let mut monitor_sampler = crate::monitor_sampler::MonitorSampler::new(waker.clone());
+    let mut client_caps = crate::client_caps::ClientCaps::new(waker.clone());
     let mut monitor_history = crate::monitor::history::MonitorHistory::new();
     // The agent-pipeline board. Its own slot beside the monitor rather than a
     // tab of it: a stage pipeline is not a hardware metric, it wants the whole
@@ -8847,6 +9319,7 @@ async fn event_loop<T: Terminal>(
     // Alt+[ is ambiguous with a split CSI introducer. Give a following marker
     // a brief chance to arrive, then replay the standalone chord to dispatch.
     let mut residue_deadline: Option<std::time::Instant> = None;
+    let mut residue_deadline_duration: Option<std::time::Duration> = None;
     // THE-2753b: when the last mouse report arrived (guards bracket-family
     // chords against torn SGR reports, including motion and button reports).
     let mut last_mouse_at: Option<std::time::Instant> = None;
@@ -8988,8 +9461,7 @@ async fn event_loop<T: Terminal>(
     // Persisted vim-style registers (`"a`–`"z`/`"0`–`"9`, `"` default, `"+`
     // clipboard). Loaded from the DB; a yank persists back. `PasteRegister` arms
     // `pending_paste_register` so the next key names the register to paste.
-    let (mut registers, mut monitor_prefs) =
-        load_loop_startup_prefs(startup_db.as_ref(), keymap.config());
+    let (mut registers, mut monitor_prefs) = load_loop_startup_prefs(keymap.config());
     let mut pending_paste_register = false;
     let (tx, mut rx) = tokio_mpsc::channel::<PaneEvent>(PANE_EVENT_CHANNEL_CAPACITY);
     let mut panes = Panes::with_waker(tx, waker.clone());
@@ -9341,7 +9813,7 @@ async fn event_loop<T: Terminal>(
                     .get(session.active)
                     .map(|g| g.name.clone());
                 if let Some(gi) = worktree_landing(&session, region_last_w.as_deref()) {
-                    session.switch_to(gi);
+                    SessionHandle::switch_to_group(&mut session, gi);
                 }
             }
         };
@@ -9768,7 +10240,7 @@ async fn event_loop<T: Terminal>(
                             path.clone(),
                             prefetch_generation,
                             hints,
-                            Some(waker.clone()),
+                            Some(crate::ui_waker::shared(waker.clone())),
                         );
                         prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
                     }
@@ -10369,13 +10841,19 @@ async fn event_loop<T: Terminal>(
                 }
                 continue;
             }
-            crate::pins::spawn_pin(
+            if let Err(error) = crate::pins::spawn_pin(
                 pin,
                 &mut panes,
                 &mut supervisor,
                 active_dir.clone(),
                 chrome.center,
-            );
+            ) {
+                tracing::warn!(
+                    pin = %pin.name,
+                    error = %crate::panes::spawn_failure_line(&error),
+                    "pin launch failed"
+                );
+            }
         }
         if supervisor.has_strip_panes() {
             chrome = recompute_chrome!();
@@ -10411,7 +10889,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -10438,7 +10916,7 @@ async fn event_loop<T: Terminal>(
                 path.clone(),
                 prefetch_generation,
                 hints.clone(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
             );
             prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
         }
@@ -10614,7 +11092,10 @@ async fn event_loop<T: Terminal>(
         // that empty session is the splash (loading / no projects) while a
         // landing switch loads — or indefinitely when no project remains —
         // never a quit.
-        if session_closed_last_worktree(&session, &pending_switch) {
+        if crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ) {
             shutdown_shares(&mut share_supervisor);
             return Ok(()); // last worktree closed
         }
@@ -10976,6 +11457,9 @@ async fn event_loop<T: Terminal>(
             keymap = rebuild_keymap(&current_config, &session);
             keymap.reset();
             keymap_workspace = session.id.clone();
+            if let Some(summary) = keymap.repo_keybind_warning_summary() {
+                model.status = summary;
+            }
         }
         // Leaving the panel drops back to section mode (row walk + change
         // selection cleared — open section and cursor kept). Central, so
@@ -11269,7 +11753,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -11297,7 +11781,7 @@ async fn event_loop<T: Terminal>(
                     path.clone(),
                     prefetch_generation,
                     hints.clone(),
-                    Some(waker.clone()),
+                    Some(crate::ui_waker::shared(waker.clone())),
                 );
                 prefetch_inflight.finish_if_refused(&path, prefetch_generation, admission);
             }
@@ -11698,8 +12182,9 @@ async fn event_loop<T: Terminal>(
         // keypress/center click clears `center_dormant` and the next loop turn
         // materializes the shell.
         if !center_dormant && first_frame_logged && !session.worktrees.is_empty() {
+            let active = session.active;
             let (name, path, ti, is_terminal) = {
-                let g = &mut session.worktrees[session.active];
+                let g = &mut session.worktrees[active];
                 let ti = g.active_tab.min(g.tabs.len().saturating_sub(1));
                 g.active_tab = ti;
                 (
@@ -11899,7 +12384,7 @@ async fn event_loop<T: Terminal>(
                 dirty = true;
             }
         }
-        let focused = session.active_tab().map(|t| t.focused_pane).unwrap_or(0);
+        let focused = session.focused_pane().unwrap_or(0);
         // The drain below only needs the visible pane ids; the tree itself is
         // cloned inside the render block — only on dirty frames (most wakes
         // aren't), and after the drain, so an exit-mutated tree renders fresh
@@ -12054,7 +12539,10 @@ async fn event_loop<T: Terminal>(
             crate::handlers::daemon_lifecycle::mark_parked_panes_detached(&workspace_pool, &panes);
             return Ok(());
         }
-        if session_closed_last_worktree(&session, &pending_switch) {
+        if crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ) {
             return Ok(());
         }
 
@@ -12318,7 +12806,7 @@ async fn event_loop<T: Terminal>(
                                 .iter()
                                 .position(|g| g.kind != crate::session::GroupKind::Terminal)
                         {
-                            session.switch_to(index);
+                            SessionHandle::switch_to_group(&mut session, index);
                         }
                         let after = crate::workspace_switch_prep::after_switch_effects(
                             &request.after,
@@ -12547,7 +13035,10 @@ async fn event_loop<T: Terminal>(
                                         {
                                             model.status = reason;
                                         } else {
-                                            session.switch_to(current_index);
+                                            SessionHandle::switch_to_group(
+                                                &mut session,
+                                                current_index,
+                                            );
                                             refresh_tab_model(&mut model, &session, &mut sb);
                                             need_relayout = true;
                                             reconcile_drawer_runtime(
@@ -12874,7 +13365,7 @@ async fn event_loop<T: Terminal>(
                             spec,
                             &fallback_commands,
                         );
-                        session.switch_to(plan.target);
+                        SessionHandle::switch_to_group(&mut session, plan.target);
                         if let Some(spec) = plan.spec {
                             apply_layout_to_active_tab(
                                 &spec,
@@ -12895,7 +13386,7 @@ async fn event_loop<T: Terminal>(
                         if let Some(restore) = plan.restore
                             && restore < session.worktrees.len()
                         {
-                            session.switch_to(restore);
+                            SessionHandle::switch_to_group(&mut session, restore);
                         }
                         refresh_tab_model(&mut model, &session, &mut sb);
                         persist_session_layout(&mut session, &panes);
@@ -13430,8 +13921,7 @@ async fn event_loop<T: Terminal>(
                 .worktrees
                 .get(session.active)
                 .map(|g| g.name.clone());
-            session.worktrees.push(group);
-            session.active = session.worktrees.len() - 1;
+            crate::session_handle::SessionHandle::restore_group(&mut session, group);
             if !was_terminal {
                 region_last_w = here;
             }
@@ -13567,14 +14057,20 @@ async fn event_loop<T: Terminal>(
         // from before a refresh or worktree switch are dropped.
         let mut preview_slot_freed = false;
         while let Ok((generation, token, worktree, path, hunks)) = hunk_rx.try_recv() {
-            preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let owns_path = hunk_inflight.finish(
-                &crate::handlers::panel_changes::preview_job_key(
-                    &worktree, generation, "hunk", &path,
-                ),
-                token,
-            );
+            let unconfirmed_cleanup =
+                matches!(&hunks, thegn_svc::git::PanelGitRead::SupervisionFailure(_));
+            let owns_path = if unconfirmed_cleanup {
+                false
+            } else {
+                preview_slot_freed = true;
+                hunk_inflight.finish(
+                    &crate::handlers::panel_changes::preview_job_key(
+                        &worktree, generation, "hunk", &path,
+                    ),
+                    token,
+                )
+            };
             if crate::handlers::panel_changes::preview_completion_is_current(
                 owns_path,
                 generation,
@@ -13582,27 +14078,56 @@ async fn event_loop<T: Terminal>(
                 &worktree,
                 &active_tab_path(&session),
             ) {
-                panel_ui.bank_hunks(path, hunks);
-                dirty = true;
+                match hunks {
+                    thegn_svc::git::PanelGitRead::Ready(hunks) => {
+                        panel_ui.bank_hunks(path, Ok(hunks));
+                        dirty = true;
+                    }
+                    outcome => {
+                        tracing::debug!(target: "thegn::panel", path = %path, ?outcome, "hunk preview unavailable");
+                        panel_ui.bank_hunks(path, Err(()));
+                        dirty = true;
+                    }
+                }
             }
         }
 
         // Gitlink state/diffs and bounded drill summaries are separate reads:
         // either can fail without erasing the other or fabricating a clean row.
-        while let Ok((generation, token, wt, print, diffs, states)) = submodule_scan_rx.try_recv() {
+        while let Ok((generation, token, wt, print, result)) = submodule_scan_rx.try_recv() {
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let refresh = submodule_scans.complete(token);
+            let unconfirmed_cleanup =
+                matches!(&result, thegn_svc::git::PanelGitRead::SupervisionFailure(_));
+            let refresh = if unconfirmed_cleanup {
+                submodule_scans.hold_for_unconfirmed_cleanup();
+                false
+            } else {
+                submodule_scans.complete(token)
+            };
             if generation == hydration_gen {
-                let before = model.panel.changes.clone();
-                crate::panel::merge_submodule_rows(
-                    &mut model.panel.changes,
-                    diffs.as_deref(),
-                    states.as_deref(),
-                );
-                dirty |= before != model.panel.changes;
-                if diffs.is_some() && states.is_some() {
-                    SUBMODULE_SEEN.mark(&wt, print);
-                    submodule_merged_for = Some(wt.clone());
+                match result {
+                    thegn_svc::git::PanelGitRead::Ready(scan) => {
+                        let before = model.panel.changes.clone();
+                        crate::panel::merge_submodule_rows(
+                            &mut model.panel.changes,
+                            scan.diffs.as_ref().ok().map(Vec::as_slice),
+                            scan.states.as_ref().ok().map(Vec::as_slice),
+                        );
+                        dirty |= before != model.panel.changes;
+                        if scan.diffs.is_ok() && scan.states.is_ok() {
+                            SUBMODULE_SEEN.mark(&wt, print);
+                            submodule_merged_for = Some(wt.clone());
+                        }
+                        if let Err(outcome) = scan.diffs {
+                            tracing::debug!(target: "thegn::git", ?outcome, "submodule pointer scan unavailable");
+                        }
+                        if let Err(outcome) = scan.states {
+                            tracing::debug!(target: "thegn::git", ?outcome, "submodule state scan unavailable");
+                        }
+                    }
+                    outcome => {
+                        tracing::debug!(target: "thegn::git", ?outcome, "submodule scan unavailable")
+                    }
                 }
             }
             if refresh {
@@ -13641,17 +14166,25 @@ async fn event_loop<T: Terminal>(
         }
         while let Ok((generation, token, worktree, path, summary)) = submodule_preview_rx.try_recv()
         {
-            preview_slot_freed = true;
             loop_perf.tick(crate::perf::WakeSource::Hunk);
-            let owns_path = submodule_preview_inflight.finish(
-                &crate::handlers::panel_changes::preview_job_key(
-                    &worktree,
-                    generation,
-                    "submodule",
-                    &path,
-                ),
-                token,
+            let unconfirmed_cleanup = matches!(
+                &summary,
+                thegn_svc::git::PanelGitRead::SupervisionFailure(_)
             );
+            let owns_path = if unconfirmed_cleanup {
+                false
+            } else {
+                preview_slot_freed = true;
+                submodule_preview_inflight.finish(
+                    &crate::handlers::panel_changes::preview_job_key(
+                        &worktree,
+                        generation,
+                        "submodule",
+                        &path,
+                    ),
+                    token,
+                )
+            };
             if crate::handlers::panel_changes::preview_completion_is_current(
                 owns_path,
                 generation,
@@ -13665,7 +14198,15 @@ async fn event_loop<T: Terminal>(
                 .find(|row| row.path == path)
                 .and_then(|row| row.submodule.as_mut())
             {
-                submodule.summary = Some(summary);
+                submodule.summary = Some(match summary {
+                    thegn_svc::git::PanelGitRead::Ready(summary) => summary,
+                    _ => thegn_core::submodule::SubmoduleSummary::bounded(
+                        thegn_core::submodule::SubmoduleDirection::Unknown,
+                        Vec::new(),
+                        8,
+                        true,
+                    ),
+                });
                 dirty = true;
             }
         }
@@ -14192,6 +14733,9 @@ async fn event_loop<T: Terminal>(
                     runtime: &mut drawer_runtime,
                     cfg: keymap.config(),
                     active_dir: &dir,
+                    active_identity: session
+                        .active_group()
+                        .and_then(|group| group.git_identity.as_ref()),
                     panes: &mut panes,
                     rect: chrome.center,
                 },
@@ -14328,32 +14872,36 @@ async fn event_loop<T: Terminal>(
         // An Enter pressed before the first batch landed resolves here, once the
         // best hit (or an empty answer) is in.
         if let Some(outcome) = search.as_mut().and_then(|o| o.take_ready()) {
-            let walk = match &outcome {
-                crate::search::SearchOutcome::Jump(_) => search
-                    .take()
-                    .and_then(crate::search::SearchWalk::from_overlay),
-                _ => None,
-            };
-            search = None;
-            search_walk = walk;
-            if let crate::search::SearchOutcome::Jump(m) = outcome {
-                let jump = crate::search_sources::apply_search_jump(
-                    m,
-                    &mut session,
-                    &mut panes,
-                    &mut focus,
-                    &mut model,
-                    &mut sb,
-                    &mut need_relayout,
-                );
-                if jump.switched_group {
-                    search_sel_after_switch = jump.highlight;
-                } else {
-                    mouse_sel = jump.highlight;
+            if matches!(&outcome, crate::search::SearchOutcome::ChooseCommand) {
+                dirty = true;
+            } else {
+                let walk = match &outcome {
+                    crate::search::SearchOutcome::Jump(_) => search
+                        .take()
+                        .and_then(crate::search::SearchWalk::from_overlay),
+                    _ => None,
+                };
+                search = None;
+                search_walk = walk;
+                if let crate::search::SearchOutcome::Jump(m) = outcome {
+                    let jump = crate::search_sources::apply_search_jump(
+                        m,
+                        &mut session,
+                        &mut panes,
+                        &mut focus,
+                        &mut model,
+                        &mut sb,
+                        &mut need_relayout,
+                    );
+                    if jump.switched_group {
+                        search_sel_after_switch = jump.highlight;
+                    } else {
+                        mouse_sel = jump.highlight;
+                    }
+                    mouse_selection_text = None;
                 }
-                mouse_selection_text = None;
+                dirty = true;
             }
-            dirty = true;
         }
 
         let mut pending_focus: Option<thegn_core::store::IntentRow> = None;
@@ -14439,9 +14987,9 @@ async fn event_loop<T: Terminal>(
             next_model.panel.media = model.panel.media.take();
             // Loop-owned watcher health follows its now-playing snapshot.
             next_model.media_stale = model.media_stale;
-            // Same contract for AI-account usage: loop-owned (the usage poller
-            // pushes it), so hydration must carry it or the badge blanks on
-            // every 2s tick and reappears only on the next poll.
+            // Same contract for AI-account usage: loop-owned (the `usage` view
+            // topic pushes it), so hydration must carry it or the badge blanks
+            // on every 2s tick and reappears only on the next poll.
             next_model.usage = std::mem::take(&mut model.usage);
             // Recomputed (not carried) on every hydration: the store's health
             // also changes outside the config channel — an in-process daemon
@@ -14452,7 +15000,7 @@ async fn event_loop<T: Terminal>(
             next_model.usage_history = std::mem::take(&mut model.usage_history);
             next_model.usage_tokens = model.usage_tokens.take();
             // And the weather reading, for the same reason with a much longer
-            // recovery: it is pushed by the weather task, never by hydration,
+            // recovery: it is pushed by the `weather` view topic, never by hydration,
             // and the next push is up to `[weather] refresh_interval_secs`
             // (default 30 min) away. Without this line the widget and the popup
             // block blank on the very next hydration tick and effectively never
@@ -15314,13 +15862,15 @@ async fn event_loop<T: Terminal>(
             dirty |= crate::detail::cpu_attrib::refresh_open(&mut bar_detail, &model, &sctx);
         }
         // F7 ingests frames here; F6b reads the history later. Recycle to keep the pool bounded.
-        if let Some(frame) = monitor_sampler.take_latest() {
+        if let Some(frame) = client_caps.perf().and_then(|perf| perf.take_latest()) {
             loop_perf.tick(crate::perf::WakeSource::Stats);
             monitor_history.ingest_frame(&frame, crate::monitor::history::wall_now_ms());
             dirty |= monitor
                 .as_mut()
                 .is_some_and(|overlay| overlay.ingest_frame(&frame));
-            monitor_sampler.recycle(frame);
+            if let Some(perf) = client_caps.perf() {
+                perf.recycle(frame);
+            }
         }
         // Hydration can clear process state while a Processes overlay remains
         // open (for example when config disables then re-enables sampling).
@@ -15354,28 +15904,6 @@ async fn event_loop<T: Terminal>(
         if status_data_moved
             && (crate::detail::status_modal::is_open(bar_detail.as_ref()) || monitor.is_some())
         {
-            // Re-run the session probe on the stats cadence while the modal is
-            // open, so the table tracks sessions opening/closing instead of
-            // freezing at the one-shot taken on open. Monitor-only opens keep
-            // whatever the cache holds — this probe is the modal's contract.
-            if crate::detail::status_modal::is_open(bar_detail.as_ref())
-                && panel_ui
-                    .docs
-                    .daemon_sessions_at
-                    .is_none_or(|t| t.elapsed() >= SESSION_REPROBE_EVERY)
-                && !matches!(
-                    panel_ui.docs.daemon_sessions,
-                    crate::detail::DaemonSessions::Probing
-                )
-            {
-                crate::handlers::status::probe_sessions(
-                    &BarItemId::Badge(BarBadge::Persist),
-                    &current_config.daemon,
-                    &mut panel_ui.docs.daemon_sessions,
-                    &refresh_tx,
-                    &waker,
-                );
-            }
             // Built once and shared: both refreshers want the same context, and
             // constructing it twice would re-read the clock mid-frame.
             let sctx = crate::detail::StatusCtx::new(
@@ -15403,6 +15931,8 @@ async fn event_loop<T: Terminal>(
         // both cases, so neither adds a wake source.
         {
             let board_live = board.as_ref().is_some_and(|b| b.wants_dispatches());
+            let panel_pipeline_live =
+                want_panel && panel_ui.open == crate::panel::Section::Pipeline;
             let roster_stale = crate::monitor_pipeline::take_roster_dirty();
             // Consecutive failures stretch the cadence (bounded backoff).
             let every = crate::monitor_pipeline::RosterFence::backoff(
@@ -15414,7 +15944,13 @@ async fn event_loop<T: Terminal>(
             // until a roster row exists, which nothing would ever discover
             // otherwise), then on every roster change, then on cadence while
             // the board is being watched.
-            if roster_stale || dispatch_sampled_at.is_none() || (board_live && due) {
+            if crate::monitor_pipeline::sample_demand(
+                dispatch_sampled_at.is_some(),
+                roster_stale,
+                board_live,
+                panel_pipeline_live,
+                due,
+            ) {
                 // At most one read in flight; a dirty signal during one is
                 // remembered and re-issued when it lands.
                 if let Some(generation) = roster_fence.request(roster_stale) {
@@ -15473,12 +16009,73 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
 
-        // Fresh metrics readings from the scrape supervisor (sidebar section).
-        while let Some((_, state)) = metrics_inbox.take() {
-            loop_perf.tick(crate::perf::WakeSource::Metrics);
-            if model.metrics != state {
-                model.metrics = state;
-                dirty = true;
+        // Topics from the service's view stream (weather, metrics). A frame
+        // wakes the loop through the stream's own pump; nothing here polls.
+        // `apply_pending` folds each updated topic into the model and says
+        // which narrowest damage channel its widget needs, so a weather change
+        // is a bars frame and a metrics value a sidebar frame, never a chrome
+        // recompose.
+        {
+            let applied = view_feed.apply_pending(&mut model);
+            if applied != crate::view_feed::Applied::default() {
+                loop_perf.tick(crate::perf::WakeSource::Refresh);
+                bars_dirty |= applied.bars;
+                sidebar_dirty |= applied.sidebar;
+                dirty |= applied.chrome || applied.statusbar;
+                if applied.tree {
+                    sb.rebuild(&mut model, &session);
+                    sidebar_dirty = true;
+                    dirty |= view_feed.apply_cached_sidebar_metadata(&mut model);
+                }
+                if applied.weather {
+                    // An open calendar popup carries the same reading — handed
+                    // the model's field, so the block and the bar can never
+                    // disagree.
+                    dirty |= crate::detail::retick_open(&mut bar_detail, model.weather.as_ref());
+                }
+                if applied.usage_polled {
+                    // Every poll, not only ones whose numbers moved: a standing
+                    // alert's periodic reminder is driven by elapsed time. The
+                    // alert (toast, inbox row) is this client's act, fed from
+                    // the topic's data; the service only publishes the numbers.
+                    dirty |= crate::handlers::usage_alert::observe_and_route(
+                        &mut usage_alert_state,
+                        &model.usage,
+                        &current_config.usage.effective_alerts(),
+                        &mut toasts,
+                        &notify_state,
+                    );
+                    // An overlay showing its loading shell is waiting on
+                    // exactly this, so it re-renders even for an unchanged
+                    // payload — that turns "gathering…" into numbers on a cold
+                    // open. It reads the model, so a rollup that already
+                    // landed is not dropped.
+                    dirty |= crate::detail::apply_usage(
+                        &mut bar_detail,
+                        &model.usage,
+                        &model.usage_history,
+                        model.usage_tokens.as_ref(),
+                        model.model_proxy_spend.as_ref(),
+                        &model.usage_cfg,
+                        show_hidden_usage,
+                        cols,
+                        rows,
+                    );
+                }
+                if let Some(sessions) = applied.sessions {
+                    panel_ui.docs.daemon_sessions = sessions;
+                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
+                    dirty |= crate::detail::status_modal::refresh_open(
+                        &mut bar_detail,
+                        &model,
+                        &crate::detail::StatusCtx::new(
+                            &panel_ui.docs,
+                            start.elapsed().as_secs(),
+                            Rect::full(cols, rows),
+                            &current_config.daemon,
+                        ),
+                    );
+                }
             }
         }
 
@@ -15568,6 +16165,9 @@ async fn event_loop<T: Terminal>(
                         generation,
                         &suggested,
                     ) {
+                        // Accepted damage decision: roster changes recompose
+                        // chrome through the existing dirty path. Samples are
+                        // throttled and only applied when row/stale state moves.
                         dirty = true;
                     }
                 }
@@ -15911,7 +16511,7 @@ async fn event_loop<T: Terminal>(
                             .iter()
                             .position(|group| group.name == payload.tab)
                         {
-                            session.switch_to(target);
+                            SessionHandle::switch_to_group(&mut session, target);
                         }
                         // A template `preset` ref (item 165) supplies the initial
                         // shape in place of the template's own layout/commands
@@ -16033,19 +16633,25 @@ async fn event_loop<T: Terminal>(
                                     }
                                     continue;
                                 }
-                                crate::pins::spawn_pin(
+                                if let Err(error) = crate::pins::spawn_pin(
                                     &pin,
                                     &mut panes,
                                     &mut supervisor,
                                     active_dir.clone(),
                                     chrome.center,
-                                );
+                                ) {
+                                    tracing::warn!(
+                                        pin = %pin.name,
+                                        error = %crate::panes::spawn_failure_line(&error),
+                                        "pin launch failed"
+                                    );
+                                }
                             }
                         }
                         // Restore the user's tab unless the new worktree is still the one
                         // they're looking at.
                         if !is_active_new && previous_active < session.worktrees.len() {
-                            session.switch_to(previous_active);
+                            SessionHandle::switch_to_group(&mut session, previous_active);
                         }
                         if !has_named_layout {
                             refresh_tab_model(&mut model, &session, &mut sb);
@@ -16059,7 +16665,7 @@ async fn event_loop<T: Terminal>(
                         model_tx.clone(),
                         hydration_gen,
                         session.clone_for_hydrate(),
-                        Some(waker.clone()),
+                        Some(crate::ui_waker::shared(waker.clone())),
                         crate::hydrate::HydrateHints {
                             open: panel_ui.open,
                             expanded: panel_ui.width.is_expanded(),
@@ -16192,17 +16798,19 @@ async fn event_loop<T: Terminal>(
         // Media picker results: open a secondary palette of playlists / players.
         if let Some(pick) = media_pick_slot.take() {
             loop_perf.tick(crate::perf::WakeSource::Refresh);
-            let note = crate::media_ctl::pick_note(&pick);
-            match crate::media_ctl::pick_palette(pick) {
-                Ok(items) => {
-                    palette = Some(crate::search_everywhere::PaletteSession::new(items));
-                    if let Some(note) = note {
-                        model.status = note;
+            if crate::media_ctl::media_pick_is_current(&pick, media_generation.current()) {
+                let note = crate::media_ctl::pick_note(&pick);
+                match crate::media_ctl::pick_palette(pick) {
+                    Ok(items) => {
+                        palette = Some(crate::search_everywhere::PaletteSession::new(items));
+                        if let Some(note) = note {
+                            model.status = note;
+                        }
                     }
+                    Err(text) => model.status = text,
                 }
-                Err(text) => model.status = text,
+                dirty = true;
             }
-            dirty = true;
         }
         // Docked Media section feeds: up-next queue + decoded cover art.
         if let Some(delivery) = media_queue_slot.take() {
@@ -16395,16 +17003,10 @@ async fn event_loop<T: Terminal>(
                     bars_dirty |= reload_outcome.bars_dirty;
                     // `reload_outcome.dirty` is implied: every reload ends in
                     // an unconditional `dirty = true` below.
-                    if let Some(poll) = reload_outcome.weather_poll {
-                        // One-shot spawn_blocking, off the loop.
-                        crate::hydrate_weather::spawn_poll_with_generation(
-                            poll.cfg,
-                            poll.locale,
-                            refresh_tx.clone(),
-                            waker.clone(),
-                            None,
-                        );
-                    }
+                    // Which service topics the new config draws widgets for:
+                    // subscribe or unsubscribe on the live stream (or connect,
+                    // or release it). The service's own config is unchanged.
+                    view_feed.set_wanted(crate::view_feed::wanted_topics(&new_cfg));
                     // Live fullscreen-bar reload: recompute the chrome now if the
                     // user is currently in full-window zoom so the kept/dropped
                     // bars apply immediately (the reload relayouts below anyway).
@@ -16415,9 +17017,11 @@ async fn event_loop<T: Terminal>(
                             chrome = recompute_chrome!();
                         }
                     }
-                    // What applied live and what waits for a restart; a keymap
-                    // conflict still wins the status line.
-                    model.status = keybind_conflict_summary(&keymap.effective_registry())
+                    // What applied live and what waits for a restart; rejected
+                    // repo keybinds and keymap conflicts take status-line priority.
+                    model.status = keymap
+                        .repo_keybind_warning_summary()
+                        .or_else(|| keybind_conflict_summary(&keymap.effective_registry()))
                         .or_else(|| reload_class::summary(&plan))
                         .unwrap_or_else(|| "Config reloaded".into());
                     // Live theme reload: colors apply on the next repaint.
@@ -16507,23 +17111,16 @@ async fn event_loop<T: Terminal>(
                     if reload_outcome.monitor {
                         monitor_prefs.reapply_config(&current_config.monitor, &new_cfg.monitor);
                     }
-                    // Metrics hook: re-arm the supervisor on a fresh slot. The
-                    // old inbox drops here, so the old slot is detached from
-                    // the loop. Its supervisor wakes from an interval wait or
-                    // exits after an in-flight collection returns; an
-                    // already-started publish can still finish on that slot.
-                    if let Some(metrics_cfg) = reload_outcome.metrics {
-                        let (outbox, inbox) = crate::metrics::metrics_slot({
-                            let waker = waker.clone();
-                            move || {
-                                let _ = waker.wake(); // best-effort: a snapshot wake must not fail the producer
-                            }
-                        });
-                        metrics_inbox = inbox;
-                        if metrics_cfg.targets.is_empty() {
-                            model.metrics = Default::default();
-                        }
-                        crate::metrics::spawn_metrics_supervisor(metrics_cfg, outbox);
+                    // Metrics hook: the scrape is the SERVICE's (`daemon::
+                    // view_metrics`); its own config watcher (`daemon::
+                    // view_config`) re-arms the `metrics` topic when `[metrics]`
+                    // moves, so this client starts no supervisor. All that is
+                    // left here is dropping a stale readout at once when the
+                    // last target was removed.
+                    if let Some(metrics_cfg) = reload_outcome.metrics
+                        && metrics_cfg.targets.is_empty()
+                    {
+                        model.metrics = Default::default();
                     }
                     // Schedule hook: re-arm only the effective hydration
                     // schedule (a no-op when the cadences did not move). This
@@ -16537,6 +17134,21 @@ async fn event_loop<T: Terminal>(
                         reload_outcome.reschedule,
                     );
                     current_config = new_cfg;
+                    // The reload arm ends with an unconditional `dirty = true`.
+                    if !current_config.model_proxy.enabled {
+                        model.model_proxy_spend = None;
+                        crate::detail::apply_usage(
+                            &mut bar_detail,
+                            &model.usage,
+                            &model.usage_history,
+                            model.usage_tokens.as_ref(),
+                            None,
+                            &model.usage_cfg,
+                            show_hidden_usage,
+                            cols,
+                            rows,
+                        );
+                    }
                     if reload_outcome.automations {
                         crate::automation_runtime::install(&current_config);
                     }
@@ -16641,8 +17253,6 @@ async fn event_loop<T: Terminal>(
         let mut scheduled_reminder_generation = RefreshGeneration::default();
         let mut scheduled_ci_generation = RefreshGeneration::default();
         let mut scheduled_loc_generation = RefreshGeneration::default();
-        let mut scheduled_usage_generation = RefreshGeneration::default();
-        let mut scheduled_weather_generation = RefreshGeneration::default();
         let mut scheduled_fleet_generation = RefreshGeneration::default();
         // Fold-actor results (batch fold + agent-driven drain): toast outcomes,
         // patch queue rows in place, route settled transitions to the inbox, and
@@ -16730,39 +17340,6 @@ async fn event_loop<T: Terminal>(
         }
         let plugin_backlog = !plugin_rx.is_empty();
         crate::handlers::plugins::flush_alerts(&mut plugins_state);
-        let modals = crate::handlers::plugin_apps::HostModals {
-            active_menu: active_menu.is_some(),
-            palette: palette.is_some(),
-            host_input: host_input.is_some(),
-            git_input: git_input.is_some(),
-            rollback: rollback.is_some(),
-            wizard_ui: wizard_ui.is_some(),
-            env_wizard_ui: env_wizard_ui.is_some(),
-            terminal_wizard_ui: terminal_wizard_ui.is_some(),
-            workspace_picker: workspace_picker.is_some(),
-            help_overlay: help_overlay.is_some(),
-            theme_builder: theme_builder.is_some(),
-            monitor: monitor.is_some(),
-            diff_view: diff_view.is_some(),
-            board: board.is_some(),
-            pr_view: pr_view.is_some(),
-            bar_detail: bar_detail.is_some(),
-            replay: replay.is_some(),
-            search: search.is_some(),
-            search_replace: search_replace.is_some(),
-            onboarding: onboarding.active(),
-            which_key: !which_key.is_empty(),
-            which_key_filter: which_key_filter.is_some(),
-            hover_popup: hover_popup.is_some(),
-        };
-        dirty |= crate::handlers::plugin_apps::sync(
-            &mut app_host,
-            &mut plugins_state,
-            &mut keymap,
-            mode,
-            modals.any(),
-            &current_config,
-        );
         let applied = crate::worktree_lifecycle::apply_completions(
             &mut session,
             &mut panes,
@@ -16834,10 +17411,6 @@ async fn event_loop<T: Terminal>(
                         }
                         RefreshKind::Ci { .. } => scheduled_ci_generation.scheduled(generation),
                         RefreshKind::Loc { .. } => scheduled_loc_generation.scheduled(generation),
-                        RefreshKind::UsagePoll => scheduled_usage_generation.scheduled(generation),
-                        RefreshKind::WeatherPoll => {
-                            scheduled_weather_generation.scheduled(generation)
-                        }
                         RefreshKind::FleetPoll => scheduled_fleet_generation.scheduled(generation),
                         _ => {}
                     }
@@ -16850,8 +17423,6 @@ async fn event_loop<T: Terminal>(
                         RefreshKind::CalendarReminders => scheduled_reminder_generation.untagged(),
                         RefreshKind::Ci { .. } => scheduled_ci_generation.untagged(),
                         RefreshKind::Loc { .. } => scheduled_loc_generation.untagged(),
-                        RefreshKind::UsagePoll => scheduled_usage_generation.untagged(),
-                        RefreshKind::WeatherPoll => scheduled_weather_generation.untagged(),
                         RefreshKind::FleetPoll => scheduled_fleet_generation.untagged(),
                         _ => {}
                     }
@@ -16960,6 +17531,7 @@ async fn event_loop<T: Terminal>(
                     }
                     if accepted.changed {
                         dirty = true;
+                        crate::panel::scope::reconcile_pipeline_lane(&model.dispatches);
                         // The board caches its folded rows (and its row-identity
                         // cursor) at rebuild, so a moved roster has to be pushed
                         // into it — the model swap alone would repaint the old
@@ -17034,145 +17606,33 @@ async fn event_loop<T: Terminal>(
                         crate::compositor::Rect::full(cols, rows),
                     )
                 }
+                RefreshKind::ConfigExplain(p) => {
+                    let selected = focus
+                        .sidebar()
+                        .then(|| sb.selected_row(&model))
+                        .flatten()
+                        .and_then(|row| row.worktree_path.clone());
+                    let active = session
+                        .active_group()
+                        .map(|group| group.path.clone())
+                        .filter(|path| !path.is_empty());
+                    let current_repo = selected.or(active);
+                    if crate::detail::info::config_explain_is_current(
+                        &p,
+                        config_explain_request_id,
+                        config_explain_repo.as_deref(),
+                        current_repo.as_deref(),
+                    ) {
+                        dirty |= crate::detail::info::apply_config_explain(
+                            &mut bar_detail,
+                            *p,
+                            crate::compositor::Rect::full(cols, rows),
+                        );
+                    }
+                }
                 RefreshKind::Onboarding(r) => {
                     dirty |=
                         crate::handlers::onboarding::apply_probe(&mut onboarding, *r, &mut model)
-                }
-                RefreshKind::UsagePoll => {
-                    if current_config.usage.enabled {
-                        crate::actions::spawn_usage_with_generation(
-                            &refresh_tx,
-                            &waker,
-                            current_config.usage.clone(),
-                            false,
-                            current_config.model_proxy.enabled,
-                            current_config.model_proxy.budget.clone(),
-                            scheduled_usage_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    } else if current_config.model_proxy.enabled
-                        && current_config.model_proxy.budget.enabled
-                    {
-                        crate::actions::spawn_proxy_budget_notifications(
-                            current_config.model_proxy.budget.clone(),
-                            scheduled_usage_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    }
-                }
-                RefreshKind::Usage(p) => {
-                    let p = *p;
-                    let accounts = thegn_core::usage::merge_last_good(
-                        &model.usage,
-                        p.accounts,
-                        thegn_core::util::now(),
-                    );
-                    // A poll that returns identical numbers must leave the frame
-                    // alone, or a five-minute cadence becomes a five-minute
-                    // repaint source on an idle machine. `tokens: None` means
-                    // this poll skipped the (hourly) transcript scan — keep the
-                    // last rollup rather than blanking the block.
-                    let accounts_moved = model.usage.len() != accounts.len()
-                        || model.usage.iter().zip(&accounts).any(|(old, new)| {
-                            old.provider != new.provider
-                                || old.account_label != new.account_label
-                                || old.plan != new.plan
-                                || old.windows != new.windows
-                                || old.state != new.state
-                                || old.stale != new.stale
-                                || old.note != new.note
-                                || old.key != new.key
-                                || old.email != new.email
-                                || old.org != new.org
-                                || old.seat_tier != new.seat_tier
-                                || old.rate_limit_tier != new.rate_limit_tier
-                                || old.home != new.home
-                                || old.tokens != new.tokens
-                        });
-                    let history_moved = model.usage_history != p.history;
-                    // Every poll, not only ones whose numbers moved: a standing
-                    // alert's periodic reminder is driven by elapsed time.
-                    let alerted = crate::handlers::usage_alert::observe_and_route(
-                        &mut usage_alert_state,
-                        &accounts,
-                        &current_config.usage.effective_alerts(),
-                        &mut toasts,
-                        &notify_state,
-                    );
-                    model.usage = accounts;
-                    model.usage_history = p.history;
-                    if accounts_moved || history_moved {
-                        dirty = true;
-                    }
-                    // Proxy spend moves independently of account quota; apply it
-                    // whenever it changed so the spend block repaints on its own.
-                    if model.model_proxy_spend != p.proxy_spend {
-                        model.model_proxy_spend = p.proxy_spend;
-                        dirty = true;
-                    }
-                    tracing::debug!(
-                        target: "thegn::usage",
-                        rows = model.usage.len(),
-                        moved = accounts_moved,
-                        "usage payload applied"
-                    );
-                    // The overlay is showing a loading shell and is waiting on
-                    // exactly this, so it re-renders even for an unchanged
-                    // payload — that is what turns "gathering…" into numbers on
-                    // a cold open. It reads the model, so a rollup that already
-                    // landed is not dropped.
-                    dirty |= crate::detail::apply_usage(
-                        &mut bar_detail,
-                        &model.usage,
-                        &model.usage_history,
-                        model.usage_tokens.as_ref(),
-                        &model.usage_cfg,
-                        show_hidden_usage,
-                        cols,
-                        rows,
-                    );
-                    if alerted {
-                        dirty = true;
-                    }
-                }
-                // Consider a weather refresh. The task delivers the cached
-                // reading first and only then decides whether to fetch, so this
-                // is cheap and idempotent.
-                //
-                // `should_skip_refresh` deliberately does NOT list
-                // `WeatherPoll`, so this guard never fires — and it must not be
-                // made to. Gating the poll on connectivity would also suppress
-                // the *cache* delivery that precedes the fetch, blanking the
-                // widget on an offline machine that has a perfectly good
-                // reading on disk. Offline is decided one layer down, by
-                // `hydrate_weather::should_fetch`, which suppresses the round
-                // trip and nothing else.
-                RefreshKind::WeatherPoll => {
-                    if !skip_net {
-                        crate::hydrate_weather::spawn_poll_with_generation(
-                            current_config.weather.clone(),
-                            crate::calendar_docs::CalendarDocs::env_locale(),
-                            refresh_tx.clone(),
-                            waker.clone(),
-                            scheduled_weather_generation
-                                .generation()
-                                .map(|generation| (schedule.fence(), generation)),
-                        );
-                    }
-                }
-                RefreshKind::Weather(snap, key) => {
-                    let (changed, popup_changed) = apply_weather_result(
-                        &mut model,
-                        &mut bar_detail,
-                        &current_config.weather,
-                        crate::calendar_docs::CalendarDocs::env_locale().as_deref(),
-                        &key,
-                        *snap,
-                    );
-                    bars_dirty |= changed;
-                    dirty |= popup_changed;
                 }
                 // Consider a fleet read for the `fleet` burn badge. The slot
                 // exists only while the widget is placed and a provider env is
@@ -17207,6 +17667,7 @@ async fn event_loop<T: Terminal>(
                         old.view != snap.view
                             || old.cost.total_hourly.to_bits() != snap.cost.total_hourly.to_bits()
                             || old.cost.unpriced != snap.cost.unpriced
+                            || old.workers != snap.workers
                     });
                     model.fleet = Some(std::sync::Arc::new(*snap));
                     if changed {
@@ -17223,22 +17684,6 @@ async fn event_loop<T: Terminal>(
                                 Rect::full(cols, rows),
                                 &current_config.daemon,
                             ),
-                        );
-                    }
-                }
-                RefreshKind::UsageTokens(t) => {
-                    if model.usage_tokens.as_ref() != Some(&*t) {
-                        model.usage_tokens = Some(*t);
-                        dirty = true;
-                        crate::detail::apply_usage(
-                            &mut bar_detail,
-                            &model.usage,
-                            &model.usage_history,
-                            model.usage_tokens.as_ref(),
-                            &model.usage_cfg,
-                            show_hidden_usage,
-                            cols,
-                            rows,
                         );
                     }
                 }
@@ -17277,31 +17722,6 @@ async fn event_loop<T: Terminal>(
                         }
                     }
                     dirty = true;
-                }
-                // The daemon's answer to the status modal's session probe.
-                RefreshKind::DaemonSessions(p) => {
-                    // The live probe is the truth: a registry row whose
-                    // daemon no longer answers is dropped here rather than
-                    // showing "healthy · heartbeat 45s ago" beside "no
-                    // daemon" for the rest of the heartbeat TTL.
-                    if matches!(*p, crate::detail::DaemonSessions::NoDaemon)
-                        && panel_ui.docs.daemon.present
-                    {
-                        panel_ui.docs.daemon = crate::chrome::DaemonStatus::default();
-                        bars_dirty = true;
-                    }
-                    panel_ui.docs.daemon_sessions = *p;
-                    panel_ui.docs.daemon_sessions_at = Some(std::time::Instant::now());
-                    dirty |= crate::detail::status_modal::refresh_open(
-                        &mut bar_detail,
-                        &model,
-                        &crate::detail::StatusCtx::new(
-                            &panel_ui.docs,
-                            start.elapsed().as_secs(),
-                            Rect::full(cols, rows),
-                            &current_config.daemon,
-                        ),
-                    );
                 }
                 // Branch ref moved: heal the checkout off-loop + drop the cache.
                 RefreshKind::MainRefMoved => crate::branch_cache::ref_moved_unless_unchanged(
@@ -17401,6 +17821,42 @@ async fn event_loop<T: Terminal>(
                 RefreshKind::Scheduled { .. } => {}
             }
         }
+        // Refresh results can open overlays (for example, the Lead setup
+        // menu). Decide plugin focus and input ownership only after applying
+        // those results, so a newly visible modal owns this turn's input.
+        let modals = crate::handlers::plugin_apps::HostModals {
+            active_menu: active_menu.is_some(),
+            palette: palette.is_some(),
+            host_input: host_input.is_some(),
+            git_input: git_input.is_some(),
+            rollback: rollback.is_some(),
+            wizard_ui: wizard_ui.is_some(),
+            env_wizard_ui: env_wizard_ui.is_some(),
+            terminal_wizard_ui: terminal_wizard_ui.is_some(),
+            workspace_picker: workspace_picker.is_some(),
+            help_overlay: help_overlay.is_some(),
+            theme_builder: theme_builder.is_some(),
+            monitor: monitor.is_some(),
+            diff_view: diff_view.is_some(),
+            board: board.is_some(),
+            pr_view: pr_view.is_some(),
+            bar_detail: bar_detail.is_some(),
+            replay: replay.is_some(),
+            search: search.is_some(),
+            search_replace: search_replace.is_some(),
+            onboarding: onboarding.active(),
+            which_key: !which_key.is_empty(),
+            which_key_filter: which_key_filter.is_some(),
+            hover_popup: hover_popup.is_some(),
+        };
+        dirty |= crate::handlers::plugin_apps::sync(
+            &mut app_host,
+            &mut plugins_state,
+            &mut keymap,
+            mode,
+            modals.any(),
+            &current_config,
+        );
         // Fast-forward the canonical main checkout if its ref advanced (throttled ~2s,
         // off-loop). What the heal saw is recorded only if it really spawns (a
         // request the throttle drops must stay due); see `maybe_spawn_heal`.
@@ -17488,10 +17944,13 @@ async fn event_loop<T: Terminal>(
                 model_tx.clone(),
                 hydration_gen,
                 session.clone_for_hydrate(),
-                Some(waker.clone()),
+                Some(crate::ui_waker::shared(waker.clone())),
                 crate::hydrate::HydrateHints {
                     open: panel_ui.open,
                     expanded: panel_ui.width.is_expanded(),
+                    // Snapshot the TUI toggles on the loop; `spawn_model_hydration`
+                    // fills the empty active-worktree tag from the active tab.
+                    scope: crate::panel::scope::PanelScope::current(String::new()),
                     profile: current_config.profile.clone(),
                     // One-shot: a worktree switch pre-warms the commit cache; the
                     // periodic ticker (which shares this spawn) leaves it false.
@@ -17613,7 +18072,9 @@ async fn event_loop<T: Terminal>(
         // Both measurement scans carry their own inflight guard and background
         // permit (`measure::begin` / `measure::permit`), so the loop just fires
         // and forgets — no `*_inflight` bookkeeping here.
-        if want_disk_refresh {
+        let daemon_owns_measurements = current_config.daemon.enabled
+            && crate::daemon::daemon_socket_usable(&current_config.daemon);
+        if want_disk_refresh && !daemon_owns_measurements {
             crate::measure::disk::spawn_scan(
                 current_config.disk.clone(),
                 thegn_core::disk_reclaim::Policy {
@@ -17626,7 +18087,7 @@ async fn event_loop<T: Terminal>(
                 Some(waker.clone()),
             );
         }
-        if want_loc_refresh {
+        if want_loc_refresh && !daemon_owns_measurements {
             crate::measure::loc::spawn_scan_with_generation(
                 current_config.loc.clone(),
                 Some(active_tab_path(&session)),
@@ -17819,18 +18280,31 @@ async fn event_loop<T: Terminal>(
         // other pre-render mirrors — `settle_scroll` runs a heights pass with a
         // `compose_detail_line` probe per worktree row, which would then land
         // on every streaming-output frame.
+        //
+        // Re-stamp the drag layout freeze FIRST, for the same reason as the
+        // focus mirror: a hydration swaps the whole FrameModel mid-gesture,
+        // which drops the lock, and settling against unlocked heights would
+        // place the window for rows that are not the ones painted.
+        model.sidebar_drag_lock = sidebar_mouse_ui.layout_lock();
         if let Some(r) = chrome.sidebar
             && (sidebar_focus_gained
                 || sidebar_dirty
                 || need_relayout
                 || sb.cursor != sb.revealed_cursor)
         {
-            sb.settle_scroll(&mut model, r);
+            // A live drag owns the viewport (edge autoscroll); following the
+            // cursor parked on the dragged row would undo every step.
+            sb.settle_scroll(&mut model, r, !sidebar_mouse_ui.drag_active());
         }
-        // Re-stamp the drag layout freeze for the same reason: a hydration
-        // swaps the whole FrameModel mid-gesture, which would otherwise drop
-        // the lock and let the rows reflow under a held pointer.
-        model.sidebar_drag_lock = sidebar_mouse_ui.layout_lock();
+        // The same swap drops the drag feedback, and may have moved rows
+        // under a held pointer: re-resolve the drop spot against the rows and
+        // window this frame paints, so the rule never blinks out and a
+        // release lands where the rule says.
+        if let Some(r) = chrome.sidebar
+            && crate::handlers::sidebar_mouse::restamp_drag(&mut sidebar_mouse_ui, &mut model, r)
+        {
+            sidebar_dirty = true;
+        }
         model.panel_focused = focus.panel();
         if panel_ui
             .git
@@ -17971,7 +18445,12 @@ async fn event_loop<T: Terminal>(
             || crate::monitor_sampler::Demand::all(crate::monitor_sampler::base_ms_for(window)),
             |overlay| overlay.demand(crate::monitor_sampler::base_ms_for(window)),
         );
-        monitor_sampler.sync(sampler_mode, demand);
+        client_caps.sync_perf(
+            &current_config,
+            thegn_core::client_scope::HostRelation::Same,
+            sampler_mode,
+            demand,
+        );
         // The expensive `stats --no-stream` + `system df` container enrichment
         // runs ONLY while a per-container-stats surface is visible: the monitor's
         // Containers tab, or the Sandbox panel section (its expanded stats). One
@@ -18687,8 +19166,7 @@ async fn event_loop<T: Terminal>(
                 &panel_ui.docs.daemon,
                 model.persistent_pane,
             );
-            let tree = session
-                .active_tab()
+            let tree = crate::session_handle::SessionHandle::active_tab_view(&session)
                 .map(|t| crate::handlers::pane_zoom::grown_tree(t.grow, focused, &t.center))
                 .unwrap_or(crate::center::CenterTree::Leaf(0));
             // Layout changes (panel toggles/expansion, zoom) need NO physical
@@ -19634,7 +20112,9 @@ async fn event_loop<T: Terminal>(
                             let row = (cur_row as usize).min(rect.rows.saturating_sub(1));
                             (
                                 Some((rect.x + col, rect.y + row)),
-                                p.emulator().snapshot_cursor_shape(),
+                                crate::wire::termwiz_cursor_shape(
+                                    p.emulator().snapshot_cursor_shape(),
+                                ),
                             )
                         }
                         _ => (None, termwiz::surface::CursorShape::Default),
@@ -19681,6 +20161,7 @@ async fn event_loop<T: Terminal>(
             if let Some(frames) = termwiz_frames.as_mut() {
                 let bytes =
                     crate::wire::hide_cursor_during_frame(frames.render(&wire, cols, rows)?);
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -19696,18 +20177,7 @@ async fn event_loop<T: Terminal>(
                 let mut cells = String::new();
                 wire_renderer.render(&wire, &mut cells);
                 let bytes = crate::wire::hide_cursor_during_frame(cells.into_bytes());
-                let recorded = std::str::from_utf8(&bytes).expect("wire frame is UTF-8");
-                if let Some(error) = recorder
-                    .as_mut()
-                    .and_then(|rec| rec.write_frame(recorded).err())
-                {
-                    // Dropping the recorder lets the writer finalize and report.
-                    recorder.take();
-                    if error == crate::recorder::FrameError::FellBehind {
-                        recorder_warning_damage =
-                            push_recorder_overflow_warning(&mut toasts, std::time::Instant::now());
-                    }
-                }
+                recorder_warning_damage |= record_composed_frame(&mut recorder, &bytes, &mut toasts);
                 if !writer.submit_frame(
                     bytes,
                     crate::perf_timing::FrameStamp::capture(frame_input_at),
@@ -19909,13 +20379,29 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
         if residue_expired {
+            let expired_deadline = residue_deadline;
             residue_deadline = None;
+            residue_deadline_duration = None;
             if residue.has_pending_deadline()
                 && let Ok(event) = &mut polled
             {
                 let ready = event.take();
-                if residue.flush_before_ready_event(ready, &mut pending_input) {
+                if crate::mousefilter::expire_before_ready_event(
+                    &mut residue,
+                    expired_deadline,
+                    std::time::Instant::now(),
+                    ready,
+                    &mut pending_input,
+                ) {
                     polled = Ok(None);
+                    let (duration, deadline) = crate::mousefilter::reschedule_deadline(
+                        &residue,
+                        None,
+                        None,
+                        std::time::Instant::now(),
+                    );
+                    residue_deadline_duration = duration;
+                    residue_deadline = deadline;
                 }
             }
         }
@@ -19928,6 +20414,9 @@ async fn event_loop<T: Terminal>(
         };
         match polled {
             Ok(Some(InputEvent::Mouse(m))) => {
+                residue.break_on_non_key_event();
+                residue_deadline = None;
+                residue_deadline_duration = None;
                 let wheel_event = m.mouse_buttons.contains(MouseButtons::VERT_WHEEL);
                 plugins_state.user_input();
                 let dispatch = crate::apps::dispatch_app_tab_input(
@@ -20106,6 +20595,7 @@ async fn event_loop<T: Terminal>(
                 }
                 if let Some(action) = detail_act {
                     bar_detail = CiActionCtx {
+                        pipeline_lane: crate::panel::scope::pipeline_lane(),
                         session: &mut session,
                         panes: &mut panes,
                         model: &mut model,
@@ -20201,14 +20691,22 @@ async fn event_loop<T: Terminal>(
                             model.status.clear();
                         } else {
                             let committed = match target {
-                                crate::pane_drag::DropTarget::Swap(t) => session
-                                    .active_tab_mut()
-                                    .map(|tab| tab.center.swap(dragged, t))
-                                    .unwrap_or(false),
-                                crate::pane_drag::DropTarget::Anchor(t, side) => session
-                                    .active_tab_mut()
-                                    .map(|tab| tab.center.anchor(dragged, t, side))
-                                    .unwrap_or(false),
+                                crate::pane_drag::DropTarget::Swap(t) => {
+                                    crate::session_handle::SessionHandle::rearrange_panes(
+                                        &mut session,
+                                        dragged,
+                                        t,
+                                        None,
+                                    )
+                                }
+                                crate::pane_drag::DropTarget::Anchor(t, side) => {
+                                    crate::session_handle::SessionHandle::rearrange_panes(
+                                        &mut session,
+                                        dragged,
+                                        t,
+                                        Some(side),
+                                    )
+                                }
                                 crate::pane_drag::DropTarget::None => false,
                             };
                             if committed {
@@ -20463,9 +20961,8 @@ async fn event_loop<T: Terminal>(
                     mouse_left_down = false;
                     if moved {
                         if let Some(w) = panel_cols_pref {
-                            let w = w.to_string();
-                            crate::db_task::persist(move |db| {
-                                let _ = db.set_ui_state("panel", "cols", &w); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                            crate::client_prefs::update(|prefs| {
+                                prefs.panel.cols = u32::try_from(w).ok();
                             });
                         }
                         model.status = format!("panel width: {} cols", layout::panel_normal_cols());
@@ -20532,10 +21029,7 @@ async fn event_loop<T: Terminal>(
                     mouse_left_down = false;
                     if moved {
                         if let Some(w) = sb.width {
-                            let value = w.to_string();
-                            crate::db_task::persist(move |db| {
-                                let _ = db.set_ui_state(SIDEBAR_SCOPE, "sidebar_cols", &value); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-                            });
+                            sb.persist("sidebar_cols", &w.to_string());
                         }
                         model.status = format!("sidebar width: {sidebar_cols} cols");
                     } else {
@@ -20738,7 +21232,7 @@ async fn event_loop<T: Terminal>(
                             ticks.max(1),
                         ) {
                             let active_group = session.active;
-                            session.switch_to_tab(active_group, target);
+                            SessionHandle::switch_to_tab(&mut session, active_group, target);
                             refresh_tab_model(&mut model, &session, &mut sb);
                             reconcile_drawer_runtime(
                                 &session,
@@ -21137,13 +21631,6 @@ async fn event_loop<T: Terminal>(
                                     ),
                                 ));
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -21251,13 +21738,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -21276,7 +21756,7 @@ async fn event_loop<T: Terminal>(
                             crate::chrome::center_tab_action(&model, chrome.center_tabs, mx, my)
                         {
                             let active_group = session.active;
-                            session.switch_to_tab(active_group, target);
+                            SessionHandle::switch_to_tab(&mut session, active_group, target);
                             refresh_tab_model(&mut model, &session, &mut sb);
                             need_relayout = true;
                             reconcile_drawer_runtime(
@@ -22138,13 +22618,15 @@ async fn event_loop<T: Terminal>(
                 // keymap can turn their suffix into pane text; mouse residue
                 // continues to be discarded here as before.
                 let verdict = residue.feed(&k.key, k.modifiers);
-                if residue.has_pending_deadline() {
-                    residue_deadline.get_or_insert_with(|| {
-                        std::time::Instant::now() + std::time::Duration::from_millis(40)
-                    });
-                } else {
-                    residue_deadline = None;
-                }
+                let (next_deadline_duration, next_deadline) =
+                    crate::mousefilter::reschedule_deadline(
+                        &residue,
+                        residue_deadline_duration,
+                        residue_deadline,
+                        std::time::Instant::now(),
+                    );
+                residue_deadline_duration = next_deadline_duration;
+                residue_deadline = next_deadline;
                 let k = match verdict {
                     crate::mousefilter::Verdict::Swallow => continue,
                     crate::mousefilter::Verdict::Pass => k,
@@ -22541,6 +23023,7 @@ async fn event_loop<T: Terminal>(
                                 &model.usage,
                                 &model.usage_history,
                                 model.usage_tokens.as_ref(),
+                                model.model_proxy_spend.as_ref(),
                                 &model.usage_cfg,
                                 show_hidden_usage,
                                 cols,
@@ -22703,6 +23186,15 @@ async fn event_loop<T: Terminal>(
                             }
                         }
                         crate::detail::DetailOutcome::Act(
+                            crate::detail::DetailAction::ExplainConfig { repo },
+                        ) => {
+                            bar_detail = None;
+                            host_input = Some((
+                                menu::InputOverlay::new("configuration key", ""),
+                                HostInputKind::ExplainConfig { repo },
+                            ));
+                        }
+                        crate::detail::DetailOutcome::Act(
                             crate::detail::DetailAction::CiCancel { run_id },
                         ) => {
                             match crate::actions::ci_cancel_gate(
@@ -22712,6 +23204,7 @@ async fn event_loop<T: Terminal>(
                             ) {
                                 Ok(()) => {
                                     bar_detail = CiActionCtx {
+                                        pipeline_lane: crate::panel::scope::pipeline_lane(),
                                         session: &mut session,
                                         panes: &mut panes,
                                         model: &mut model,
@@ -22735,6 +23228,7 @@ async fn event_loop<T: Terminal>(
                         // keeps it open (returns the overlay) to fill in place.
                         crate::detail::DetailOutcome::Act(action) => {
                             bar_detail = CiActionCtx {
+                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                 session: &mut session,
                                 panes: &mut panes,
                                 model: &mut model,
@@ -23327,6 +23821,27 @@ async fn event_loop<T: Terminal>(
                                         );
                                         model.status = "Kaneo task action running…".into();
                                     }
+                                    HostInputKind::ExplainConfig { repo } => {
+                                        config_explain_request_id =
+                                            config_explain_request_id.wrapping_add(1);
+                                        config_explain_repo = Some(repo.clone());
+                                        let title =
+                                            crate::detail::info::config_explain_title(&text);
+                                        // A fresh ticket: no Info report can match this popup.
+                                        bar_detail = Some(crate::detail::info::loading(
+                                            &title,
+                                            crate::detail::info::next_ticket(),
+                                            Rect::full(cols, rows),
+                                        ));
+                                        crate::detail::info::spawn_config_explain(
+                                            refresh_tx.clone(),
+                                            waker.clone(),
+                                            current_config.clone(),
+                                            text,
+                                            repo,
+                                            config_explain_request_id,
+                                        );
+                                    }
                                     HostInputKind::NewHost { repo_root } => {
                                         match crate::handlers::wizard::add_host_from_input(
                                             &text,
@@ -23879,13 +24394,7 @@ async fn event_loop<T: Terminal>(
                             // 621) counts as choosing the defaults — persist so
                             // it never reappears.
                             if m.tag == menu::MenuKindTag::KeymapPicker {
-                                crate::db_task::persist(|db| {
-                                    if let Err(error) =
-                                        db.set_ui_state("", "keymap_preset", "default")
-                                    {
-                                        tracing::debug!(target: "thegn::db", error = %error, "keymap state persist failed");
-                                    }
-                                });
+                                crate::handlers::remember_keymap_preset("default");
                             }
                             // Esc on the sandbox-halt modal is a dismissal:
                             // suppress it for this key (the row's error dot
@@ -23964,28 +24473,17 @@ async fn event_loop<T: Terminal>(
                             } = &choice
                             {
                                 let path = thegn_core::config::Config::path();
-                                let tx = refresh_tx.clone();
-                                let wake = waker.clone();
-                                let mut cfg = current_config.usage.clone();
-                                cfg.allow_network = true;
-                                let proxy_enabled = current_config.model_proxy.enabled;
-                                let proxy_budget = current_config.model_proxy.budget.clone();
                                 model.status = "Saving live usage consent and refreshing…".into();
                                 tokio::spawn(async move {
                                     let result = tokio::task::spawn_blocking(move || {
+                                        // The usage gather is the service's: its
+                                        // config watcher (`daemon::view_config`)
+                                        // re-arms the `usage` topic when the
+                                        // written `[usage]` moves.
                                         crate::detail::usage_dash::enable_live_fetch_then(
                                             &path,
                                             true,
-                                            || {
-                                                crate::actions::spawn_usage(
-                                                    &tx,
-                                                    &wake,
-                                                    cfg,
-                                                    true,
-                                                    proxy_enabled,
-                                                    proxy_budget,
-                                                );
-                                            },
+                                            || {},
                                         )
                                     })
                                     .await;
@@ -24351,7 +24849,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -24380,7 +24878,7 @@ async fn event_loop<T: Terminal>(
                                     model_tx.clone(),
                                     hydration_gen,
                                     session.clone_for_hydrate(),
-                                    Some(waker.clone()),
+                                    Some(crate::ui_waker::shared(waker.clone())),
                                     crate::hydrate::HydrateHints {
                                         open: panel_ui.open,
                                         expanded: panel_ui.width.is_expanded(),
@@ -25176,6 +25674,21 @@ async fn event_loop<T: Terminal>(
                     let agents =
                         crate::search_sources::agent_pane_ids(&srcs, &panes, &current_config);
                     ov.set_agent_panes(&agents);
+                    let need_commands = ov.needs_command_snapshot_for_key(&k.key, k.modifiers);
+                    let commands_available = crate::search_sources::command_capture_available(
+                        ov.scope(),
+                        &session,
+                        &panes,
+                    );
+                    ov.set_command_availability(commands_available);
+                    if need_commands && commands_available {
+                        let commands = crate::search_sources::build_command_sources(
+                            ov.scope(),
+                            &session,
+                            &panes,
+                        );
+                        ov.set_command_snapshot(commands);
+                    }
                     match ov.handle_key_async(&k.key, k.modifiers, &srcs_ref) {
                         crate::search::SearchOutcome::Pending => {
                             ov.start_pending_search(&srcs_ref, waker.clone());
@@ -25197,12 +25710,63 @@ async fn event_loop<T: Terminal>(
                                 &current_config,
                             );
                             ov.set_agent_panes(&agents);
+                            let commands_available =
+                                crate::search_sources::command_capture_available(
+                                    scope, &session, &panes,
+                                );
+                            ov.set_command_availability(commands_available);
+                            if ov.engine().filter() == thegn_core::search::SearchFilter::Commands
+                                && commands_available
+                            {
+                                let commands = crate::search_sources::build_command_sources(
+                                    scope, &session, &panes,
+                                );
+                                ov.set_command_snapshot(commands);
+                            }
                             ov.apply_scope_async(scope);
                             ov.start_pending_search(&srcs_ref, waker.clone());
                             dirty = true;
                             continue;
                         }
                         crate::search::SearchOutcome::Dismiss => {
+                            search = None;
+                            search_walk = None;
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::ChooseCommand => {
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::CopyCommand(command) => {
+                            pending_clipboard_oob
+                                .offer(crate::copymode::osc52(&command.line), |bytes| {
+                                    writer.try_submit_host_clipboard(bytes)
+                                });
+                            let copy_result = copy_search_command(&command, crate::clipboard::copy);
+                            store_yank(
+                                &mut registers,
+                                thegn_core::registers::DEFAULT,
+                                command.line.clone(),
+                                keymap.config().clipboard.persist_registers,
+                            );
+                            model.status = match copy_result {
+                                Ok(()) => "Copying command to clipboard…".into(),
+                                Err(error) => format!("Command clipboard copy failed: {error}"),
+                            };
+                            search = None;
+                            search_walk = None;
+                            dirty = true;
+                            continue;
+                        }
+                        crate::search::SearchOutcome::RerunCommand(command) => {
+                            model.status = match rerun_search_command(&mut panes, &command) {
+                                Some(true) => "Reran captured command".into(),
+                                Some(false) => {
+                                    injected_command_status(false, "Reran captured command".into())
+                                }
+                                None => "Command result is stale or pane is ineligible".into(),
+                            };
                             search = None;
                             search_walk = None;
                             dirty = true;
@@ -25371,6 +25935,16 @@ async fn event_loop<T: Terminal>(
                             file_index.as_ref(),
                             active_tab_path(&session),
                             &current_config,
+                            panes
+                                .table
+                                .get(&focused)
+                                .is_some_and(|pane| pane.is_stream()),
+                            focused,
+                            panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                            current_config.sandbox.profile.hides_home()
+                                || model
+                                    .active_sandbox_profile
+                                    .is_some_and(thegn_core::config::SandboxProfile::hides_home),
                             lsp_supervisor.handle(),
                             &model.panel,
                             &panel_ui.tests,
@@ -25396,6 +25970,16 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(
+                                        thegn_core::config::SandboxProfile::hides_home,
+                                    ),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -25405,14 +25989,57 @@ async fn event_loop<T: Terminal>(
                         KeyCode::Enter => {
                             if let Some(key) = p.selected_key() {
                                 // Record frecency so the choice floats up next time.
-                                let saved_key = key.clone();
-                                crate::db_task::persist(move |db| {
-                                    if let Err(error) = db.bump_palette_usage(&saved_key) {
-                                        tracing::debug!(target: "thegn::db", error = %error, "palette usage persist failed");
-                                    }
-                                });
+                                let now = thegn_core::util::now();
+                                crate::client_prefs::update(|prefs| prefs.palette.bump(&key, now));
                                 // --- new: file/git/symbol dispatch prefixes ---
-                                if let Some(line_str) = key.strip_prefix("open-file-selected:") {
+                                if let Some(index) = key
+                                    .strip_prefix("atuin-history:")
+                                    .and_then(|value| value.parse::<usize>().ok())
+                                {
+                                    let command = p.async_results.history.get(index).cloned();
+                                    let pane = panes.table.get_mut(&focused);
+                                    match (command, pane) {
+                                        (Some(command), Some(pane))
+                                            if (crate::atuin_history::InsertionEligibility {
+                                                enabled: current_config.palette.atuin_history,
+                                                sealed: current_config.sandbox.profile.hides_home()
+                                                    || model.active_sandbox_profile.is_some_and(
+                                                        thegn_core::config::SandboxProfile::hides_home,
+                                                    ),
+                                                same_target: p.history_target.as_ref().is_some_and(
+                                                    |(pane_id, path)| {
+                                                        *pane_id == focused
+                                                            && path == &active_tab_path(&session)
+                                                    },
+                                                ),
+                                                local: !pane.is_stream(),
+                                                shell_prompt: crate::pane::is_interactive_shell(
+                                                    pane.program(),
+                                                ),
+                                                known_busy: p.async_results.history_known_busy,
+                                            })
+                                            .allows() =>
+                                        {
+                                            match paste_text_into_pane(pane, &command) {
+                                                Ok(()) => {
+                                                    model.status = "History command inserted".into()
+                                                }
+                                                Err(error) => {
+                                                    model.status = format!(
+                                                        "Could not insert history command: {error}"
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        _ => {
+                                            model.status =
+                                                "History insertion requires a local shell prompt"
+                                                    .into()
+                                        }
+                                    }
+                                } else if let Some(line_str) =
+                                    key.strip_prefix("open-file-selected:")
+                                {
                                     let worktree_root = active_tab_path(&session);
                                     if let (Some(rel_path), Ok(line_no)) = (
                                         p.selected_file().map(|(path, _)| path.to_path_buf()),
@@ -25594,6 +26221,7 @@ async fn event_loop<T: Terminal>(
                                     run_pending_db::queue_account_add(
                                         focused,
                                         provider.to_string(),
+                                        current_config.clone(),
                                         &pending_db_tx,
                                         &waker,
                                     );
@@ -25951,7 +26579,7 @@ async fn event_loop<T: Terminal>(
                                         model_tx.clone(),
                                         hydration_gen,
                                         session.clone_for_hydrate(),
-                                        Some(waker.clone()),
+                                        Some(crate::ui_waker::shared(waker.clone())),
                                         crate::hydrate::HydrateHints {
                                             open: panel_ui.open,
                                             expanded: panel_ui.width.is_expanded(),
@@ -26134,6 +26762,16 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(
+                                        thegn_core::config::SandboxProfile::hides_home,
+                                    ),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -26148,6 +26786,16 @@ async fn event_loop<T: Terminal>(
                                 file_index.as_ref(),
                                 active_tab_path(&session),
                                 &current_config,
+                                panes
+                                    .table
+                                    .get(&focused)
+                                    .is_some_and(|pane| pane.is_stream()),
+                                focused,
+                                panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                current_config.sandbox.profile.hides_home()
+                                    || model.active_sandbox_profile.is_some_and(
+                                        thegn_core::config::SandboxProfile::hides_home,
+                                    ),
                                 lsp_supervisor.handle(),
                                 &model.panel,
                                 &panel_ui.tests,
@@ -26268,13 +26916,6 @@ async fn event_loop<T: Terminal>(
                             {
                                 open_media_panel!();
                             } else if id.has_detail() {
-                                crate::handlers::status::probe_sessions(
-                                    &id,
-                                    &current_config.daemon,
-                                    &mut panel_ui.docs.daemon_sessions,
-                                    &refresh_tx,
-                                    &waker,
-                                );
                                 bar_detail = crate::detail::open_detail_for(
                                     &id,
                                     rect,
@@ -26919,6 +27560,36 @@ async fn event_loop<T: Terminal>(
                                 panel_ui.row_mode = true;
                                 {
                                     match panel_ui.open {
+                                        Section::Pipeline => {
+                                            if panel_ui.width == crate::layout::PanelWidth::Normal {
+                                                model.status =
+                                                    "Expand pipeline to select a lane".into();
+                                                dirty = true;
+                                                continue;
+                                            }
+                                            let lanes = &model.dispatches.lanes;
+                                            let selected = if panel_ui.cursor == lanes.len() {
+                                                None
+                                            } else {
+                                                lanes
+                                                    .get(panel_ui.cursor)
+                                                    .map(|lane| lane.key.as_str())
+                                            };
+                                            let next = if crate::panel::scope::pipeline_lane()
+                                                == selected.map(str::to_string)
+                                            {
+                                                None
+                                            } else {
+                                                selected
+                                            };
+                                            let available: Vec<String> =
+                                                lanes.iter().map(|lane| lane.key.clone()).collect();
+                                            crate::panel::scope::set_pipeline_lane(
+                                                next, &available,
+                                            );
+                                            panel_ui.cursor = 0;
+                                            panel_ui.sync_section_cursors();
+                                        }
                                         Section::Changes => {
                                             // Conflict files open the editor, entity
                                             // rows drill into their def, the footer
@@ -27233,7 +27904,11 @@ async fn event_loop<T: Terminal>(
                                             );
                                         }
                                         Section::Notifications => {
-                                            let selected = crate::panel::sections::notifications::visible_indices(&model.panel, &panel_ui).get(panel_ui.notifications_cursor).and_then(|&i| model.panel.notifications.get(i)).cloned();
+                                            let selected = crate::panel::sections::notifications::selected_notification(
+                                                &model.panel,
+                                                &panel_ui,
+                                            )
+                                            .cloned();
                                             if let Some(notification) = selected {
                                                 let groups: Vec<(String, usize)> = session
                                                     .worktrees
@@ -27261,7 +27936,9 @@ async fn event_loop<T: Terminal>(
                                                         model_tx.clone(),
                                                         hydration_gen,
                                                         session.clone_for_hydrate(),
-                                                        Some(waker.clone()),
+                                                        Some(crate::ui_waker::shared(
+                                                            waker.clone(),
+                                                        )),
                                                         crate::hydrate::HydrateHints {
                                                             open: panel_ui.open,
                                                             expanded: panel_ui.width.is_expanded(),
@@ -27574,6 +28251,7 @@ async fn event_loop<T: Terminal>(
                                             // Enter drills into the selected run in-place;
                                             // detail/log work stays off the compositor.
                                             CiActionCtx {
+                                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                                 session: &mut session,
                                                 panes: &mut panes,
                                                 model: &mut model,
@@ -27632,19 +28310,24 @@ async fn event_loop<T: Terminal>(
                                             // overlay the statusbar chip and
                                             // `open-usage` open, rather than a
                                             // third rendering of the same data.
-                                            bar_detail = Some(if model.usage.is_empty() {
-                                                crate::detail::usage_loading(cols, rows)
-                                            } else {
-                                                crate::detail::usage_overlay(
-                                                    &model.usage,
-                                                    &model.usage_history,
-                                                    model.usage_tokens.as_ref(),
-                                                    &model.usage_cfg,
-                                                    show_hidden_usage,
-                                                    cols,
-                                                    rows,
-                                                )
-                                            });
+                                            bar_detail = Some(
+                                                if model.usage.is_empty()
+                                                    && model.model_proxy_spend.is_none()
+                                                {
+                                                    crate::detail::usage_loading(cols, rows)
+                                                } else {
+                                                    crate::detail::usage_overlay(
+                                                        &model.usage,
+                                                        &model.usage_history,
+                                                        model.usage_tokens.as_ref(),
+                                                        model.model_proxy_spend.as_ref(),
+                                                        &model.usage_cfg,
+                                                        show_hidden_usage,
+                                                        cols,
+                                                        rows,
+                                                    )
+                                                },
+                                            );
                                         }
                                         Section::Environments => {
                                             // Enter = bind this env to the
@@ -28900,13 +29583,12 @@ async fn event_loop<T: Terminal>(
                             // predicate the renderer uses — a hand-rolled copy
                             // here (missing the worktree_path filter term)
                             // acted on a different row than the highlight.
-                            let notif_id = crate::panel::sections::notifications::visible_indices(
-                                &model.panel,
-                                &panel_ui,
-                            )
-                            .get(panel_ui.notifications_cursor)
-                            .and_then(|&i| model.panel.notifications.get(i))
-                            .map(|n| n.id);
+                            let notif_id =
+                                crate::panel::sections::notifications::selected_notification(
+                                    &model.panel,
+                                    &panel_ui,
+                                )
+                                .map(|n| n.id);
                             if notif_id.is_none() {
                                 model.status = "No notification selected".into();
                             }
@@ -29414,6 +30096,7 @@ async fn event_loop<T: Terminal>(
                             ) =>
                         {
                             CiActionCtx {
+                                pipeline_lane: crate::panel::scope::pipeline_lane(),
                                 session: &mut session,
                                 panes: &mut panes,
                                 model: &mut model,
@@ -29593,14 +30276,7 @@ async fn event_loop<T: Terminal>(
                         // out the rest of `[usage] poll_interval_secs`.
                         (Section::Usage, KeyCode::Char('r')) => {
                             if current_config.usage.enabled {
-                                crate::actions::spawn_usage(
-                                    &refresh_tx,
-                                    &waker,
-                                    current_config.usage.clone(),
-                                    true,
-                                    current_config.model_proxy.enabled,
-                                    current_config.model_proxy.budget.clone(),
-                                );
+                                view_feed.refresh(&thegn_core::view::TopicId::Usage);
                                 model.status = "Refreshing AI account usage\u{2026}".into();
                             } else {
                                 model.status = "Usage is off ([usage] enabled = false)".into();
@@ -30012,14 +30688,12 @@ async fn event_loop<T: Terminal>(
                                             };
                                             match spawned {
                                                 Ok(new) => {
-                                                    if let Some(tab) = session.active_tab_mut() {
-                                                        if tab.split_focused(split_dir, new) {
-                                                            need_relayout = true;
-                                                        } else {
-                                                            panes.table.remove(&new);
-                                                        }
+                                                    if session.split(split_dir, new) {
+                                                        need_relayout = true;
                                                     } else {
-                                                        panes.table.remove(&new);
+                                                        // Preserve the reserved pane when the
+                                                        // session has no active tab, matching the
+                                                        // pre-handle path.
                                                     }
                                                 }
                                                 Err(e) => {
@@ -30218,6 +30892,16 @@ async fn event_loop<T: Terminal>(
                                         file_index.as_ref(),
                                         active_tab_path(&session),
                                         &current_config,
+                                        panes
+                                            .table
+                                            .get(&focused)
+                                            .is_some_and(|pane| pane.is_stream()),
+                                        focused,
+                                        panes.table.get(&focused).and_then(|pane| pane.live_pid()),
+                                        current_config.sandbox.profile.hides_home()
+                                            || model.active_sandbox_profile.is_some_and(
+                                                thegn_core::config::SandboxProfile::hides_home,
+                                            ),
                                         lsp_supervisor.handle(),
                                         &model.panel,
                                         &panel_ui.tests,
@@ -30706,13 +31390,6 @@ async fn event_loop<T: Terminal>(
                                         cols: 0,
                                         rows: 0,
                                     });
-                                    crate::handlers::status::probe_sessions(
-                                        &id,
-                                        &current_config.daemon,
-                                        &mut panel_ui.docs.daemon_sessions,
-                                        &refresh_tx,
-                                        &waker,
-                                    );
                                     bar_detail = crate::detail::open_detail_for(
                                         &id,
                                         rect,
@@ -31038,6 +31715,7 @@ async fn event_loop<T: Terminal>(
                                     &model.usage,
                                     &model.usage_history,
                                     model.usage_tokens.as_ref(),
+                                    model.model_proxy_spend.as_ref(),
                                     &current_config.usage,
                                     show_hidden_usage,
                                     cols,
@@ -31045,14 +31723,10 @@ async fn event_loop<T: Terminal>(
                                 );
                                 bar_detail = Some(overlay);
                                 if should_poll {
-                                    crate::actions::spawn_usage(
-                                        &refresh_tx,
-                                        &waker,
-                                        current_config.usage.clone(),
-                                        true,
-                                        current_config.model_proxy.enabled,
-                                        current_config.model_proxy.budget.clone(),
-                                    );
+                                    // Refresh underneath: the service rebuilds
+                                    // the topic (paced) and the overlay
+                                    // re-renders when the new body lands.
+                                    view_feed.refresh(&thegn_core::view::TopicId::Usage);
                                 }
                             }
                             Action::OpenInfo => {
@@ -31134,6 +31808,31 @@ async fn event_loop<T: Terminal>(
                                     session.active_group().map(|g| g.name.clone())
                                 {
                                     let _ = sb.mark_unread_tabs(vec![name], &mut model, &session);
+                                }
+                            }
+                            Action::ExplainConfig => {
+                                let row =
+                                    focus.sidebar().then(|| sb.selected_row(&model)).flatten();
+                                let repo = row
+                                    .and_then(|row| {
+                                        (row.kind.is_worktree()
+                                            || row.kind == crate::sidebar::RowKind::Workspace)
+                                            .then(|| row.worktree_path.clone())
+                                            .flatten()
+                                    })
+                                    .or_else(|| {
+                                        session
+                                            .active_group()
+                                            .map(|group| group.path.clone())
+                                            .filter(|path| !path.is_empty())
+                                    });
+                                if let Some(repo) = repo {
+                                    host_input = Some((
+                                        menu::InputOverlay::new("configuration key", ""),
+                                        HostInputKind::ExplainConfig { repo },
+                                    ));
+                                } else {
+                                    model.status = "select a project or worktree first".into();
                                 }
                             }
                             Action::OpenShares => {
@@ -31416,7 +32115,10 @@ async fn event_loop<T: Terminal>(
                                                     &session,
                                                     region_last_w.as_deref(),
                                                 ) {
-                                                    session.switch_to(gi);
+                                                    SessionHandle::switch_to_group(
+                                                        &mut session,
+                                                        gi,
+                                                    );
                                                 }
                                                 focus.zone = crate::focus::Zone::Center;
                                                 region_last_w = session
@@ -31650,7 +32352,7 @@ async fn event_loop<T: Terminal>(
                                         std::time::Instant::now(),
                                         crate::perf::SwitchKind::Worktree,
                                     ));
-                                    session.switch_to(g);
+                                    SessionHandle::switch_to_group(&mut session, g);
                                     focus.zone = crate::focus::Zone::Center;
                                     refresh_tab_model(&mut model, &session, &mut sb);
                                     need_relayout = true;
@@ -31751,13 +32453,8 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) = session.active_tab_mut() {
-                                    if tab.split_focused(dir, new) {
-                                        need_relayout = true;
-                                    } else {
-                                        panes.table.remove(&new);
-                                        panes.leaf_request_ids.remove(&new);
-                                    }
+                                if session.split(dir, new) {
+                                    need_relayout = true;
                                 } else {
                                     panes.table.remove(&new);
                                     panes.leaf_request_ids.remove(&new);
@@ -32022,15 +32719,10 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) = session.active_tab_mut() {
-                                    if tab.split_focused(dir, new) {
-                                        need_relayout = true;
-                                    } else {
-                                        // Target missing or pane id already owned: reap it.
-                                        panes.table.remove(&new);
-                                        panes.leaf_request_ids.remove(&new);
-                                    }
+                                if session.split(dir, new) {
+                                    need_relayout = true;
                                 } else {
+                                    // Target missing or pane id already owned: reap it.
                                     panes.table.remove(&new);
                                     panes.leaf_request_ids.remove(&new);
                                 }
@@ -32078,27 +32770,29 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::RotateSplitCw | Action::RotateSplitCcw => {
-                                // Keep the focused split-rotation guard as well
-                                // as the pre-keymap bracket-family guard above.
-                                if action == Action::RotateSplitCcw
-                                    && crate::apps::mouse_chord_is_residue(
+                                if let Some(tab) = session.active_tab_mut() {
+                                    let Some(rotated) = dispatch_split_rotation(
+                                        &mut tab.center,
+                                        focused,
+                                        &action,
                                         last_mouse_at,
                                         std::time::Instant::now(),
-                                    )
-                                {
-                                    continue;
-                                }
-                                if session.active_tab_mut().is_some_and(|tab| {
-                                    tab.center.rotate(focused, action == Action::RotateSplitCw)
-                                }) {
-                                    persist_session_layout(&mut session, &panes);
-                                    need_relayout = true;
+                                    ) else {
+                                        continue;
+                                    };
+                                    if rotated {
+                                        persist_session_layout(&mut session, &panes);
+                                        need_relayout = true;
+                                    }
                                 }
                             }
                             // Tab/pane rearranging: pure `Session` ops. Panes keep
                             // their ids, so no PTY is touched — only the layout.
                             Action::MoveTabLeft | Action::MoveTabRight => {
-                                if session.move_active_tab(action == Action::MoveTabRight) {
+                                if crate::session_handle::SessionHandle::move_active_tab(
+                                    &mut session,
+                                    action == Action::MoveTabRight,
+                                ) {
                                     tab_lift = None;
                                     crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     refresh_tab_model(&mut model, &session, &mut sb);
@@ -32107,7 +32801,10 @@ async fn event_loop<T: Terminal>(
                                 }
                             }
                             Action::BreakPaneToTab => {
-                                if session.break_pane_to_tab(focused) {
+                                if crate::session_handle::SessionHandle::break_pane_to_tab(
+                                    &mut session,
+                                    focused,
+                                ) {
                                     tab_lift = None;
                                     crate::chrome::clear_tab_drag_hint(&mut model.status);
                                     focus.zone = crate::focus::Zone::Center;
@@ -32475,7 +33172,11 @@ async fn event_loop<T: Terminal>(
                                 // the sidebar's own remove path; the palette keeps
                                 // sidebar focus, so this is what "Remove project"
                                 // from Ctrl+Space means there.
-                                if let Some(target) = focused_sidebar_project_removal(&sb, &model) {
+                                if let Some(target) =
+                                    crate::handlers::workspace_remove::focused_sidebar_project_removal(
+                                        &sb, &model,
+                                    )
+                                {
                                     match target {
                                         Ok(out) => {
                                             let mut synth: Option<crate::keymap::Action> = None;
@@ -32730,9 +33431,7 @@ async fn event_loop<T: Terminal>(
                                 // shared with the new tab if we don't override it.
                                 tab_lift = None;
                                 crate::chrome::clear_tab_drag_hint(&mut model.status);
-                                if let Some(g) = session.active_group_mut() {
-                                    g.add_tab();
-                                }
+                                let _ = session.add_tab();
                                 // D4: a fresh reserved leaf (never pane-0) overrides
                                 // the Tab::new Leaf(0) placeholder; the active-tab
                                 // materialize opens the shell off-thread (no on-loop
@@ -32745,12 +33444,7 @@ async fn event_loop<T: Terminal>(
                                     None,
                                 );
                                 panes.leaf_request_ids.insert(new, request_id);
-                                if let Some(tab) =
-                                    session.active_group_mut().and_then(|g| g.active_tab_mut())
-                                {
-                                    tab.center = crate::center::CenterTree::Leaf(new);
-                                    tab.focus_pane(new);
-                                }
+                                session.open_pane(new);
                                 refresh_tab_model(&mut model, &session, &mut sb);
                                 need_relayout = true;
                             }
@@ -32981,6 +33675,13 @@ async fn event_loop<T: Terminal>(
                                     &current_config,
                                 );
                                 overlay.set_agent_panes(&agents);
+                                let commands_available =
+                                    crate::search_sources::command_capture_available(
+                                        overlay.scope(),
+                                        &session,
+                                        &panes,
+                                    );
+                                overlay.set_command_availability(commands_available);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
@@ -33014,6 +33715,13 @@ async fn event_loop<T: Terminal>(
                                     &current_config,
                                 );
                                 overlay.set_agent_panes(&agents);
+                                let commands_available =
+                                    crate::search_sources::command_capture_available(
+                                        overlay.scope(),
+                                        &session,
+                                        &panes,
+                                    );
+                                overlay.set_command_availability(commands_available);
                                 overlay.queue_prime();
                                 overlay.start_pending_search(&srcs_ref, waker.clone());
                                 search = Some(overlay);
@@ -33740,6 +34448,9 @@ async fn event_loop<T: Terminal>(
                 }
             }
             Ok(Some(InputEvent::Paste(s))) => {
+                residue.break_on_non_key_event();
+                residue_deadline = None;
+                residue_deadline_duration = None;
                 plugins_state.user_input();
                 crate::perf_timing::observe_input(&mut input_at, std::time::Instant::now());
                 loop_perf.input_event();
@@ -33859,30 +34570,6 @@ async fn event_loop<T: Terminal>(
     }
 }
 
-pub(crate) fn apply_weather_result(
-    model: &mut crate::chrome::FrameModel,
-    bar_detail: &mut Option<crate::detail::DetailOverlay>,
-    cfg: &thegn_core::config_weather::WeatherConfig,
-    locale: Option<&str>,
-    key: &str,
-    snap: thegn_core::weather::WeatherSnapshot,
-) -> (bool, bool) {
-    // Only a CHANGED reading repaints. A cached redelivery (every restart, and
-    // every poll inside the interval) is byte-identical, and a half-hourly datum
-    // must not become a half-hourly repaint source.
-    // Compare against the live config: a one-shot location poll can outlive a
-    // reload that disables weather without changing its cache key.
-    if !cfg.is_active()
-        || key != crate::hydrate_weather::live_key(cfg, locale)
-        || model.weather.as_ref() == Some(&snap)
-    {
-        return (false, false);
-    }
-    model.weather = Some(snap);
-    let popup_changed = crate::detail::retick_open(bar_detail, model.weather.as_ref());
-    (true, popup_changed)
-}
-
 /// Compose the only content allowed on a terminal below the supported frame size.
 /// Returns true so callers can suppress every incremental painter and cursor.
 fn render_minimum_size_frame(surface: &mut Surface, cols: usize, rows: usize) -> bool {
@@ -33993,6 +34680,26 @@ fn retain_model_for_hydration_failure(
             true
         }
     }
+}
+
+fn dispatch_split_rotation(
+    center: &mut crate::center::CenterTree,
+    focused: crate::center::PaneId,
+    action: &crate::keymap::Action,
+    last_mouse_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<bool> {
+    let clockwise = match action {
+        crate::keymap::Action::RotateSplitCw => true,
+        crate::keymap::Action::RotateSplitCcw => false,
+        _ => return Some(false),
+    };
+    if matches!(action, crate::keymap::Action::RotateSplitCcw)
+        && crate::apps::mouse_chord_is_residue(last_mouse_at, now)
+    {
+        return None;
+    }
+    Some(center.rotate(focused, clockwise))
 }
 
 /// Conservative read-only action surface while this build cannot interpret the

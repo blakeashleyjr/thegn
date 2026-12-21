@@ -67,6 +67,12 @@ id = "my-sprite"
 api_key_env = "env:SPRITES_TOKEN"
 ```
 
+The default is Sprites 1. Select Sprites 2 for an environment with
+`api_version = 2` under `[env.<name>.provider]`; `api_version = 1` selects
+Sprites 1 explicitly. Sprites 2 requires a token for the organization that owns
+the Sprites 2 environment. Use that organization's token reference in
+`api_key_env`; Sprites 1 sprites and tokens are not migrated automatically.
+
 Literal provider IDs up to 50 bytes keep their configured name. Longer
 token-free IDs resolve to one shared, DNS-safe name derived from the literal.
 
@@ -170,6 +176,51 @@ account, every environment must opt in with a valid positive ceiling, and the
 largest configured ceiling applies. Without the opt-in, age does not trigger
 automatic destruction. If an environment's provider or ownership scope cannot
 be resolved for a pass, that pass skips lifetime destruction across all accounts.
+
+## Hand over Sprites to another controller
+
+N17 sets the cutover: the server creates new sprites from M1 onward, and ws-3
+hands its existing sprites over only after M1 acceptance. Use this procedure for
+the existing sprites, one mapped sprite at a time.
+
+1. Stop new agent starts on ws-3. Disable its background lifetime reaper and
+   quiesce destructive lifecycle activity, including `env reap --apply`,
+   `env down`, teardown and any operation already in flight. Keep these
+   operations quiesced through old-token revocation.
+2. Push every branch from ws-3. Run `thegn env pull` for each sprite and resolve
+   any divergence before transfer; do not disown a sprite with unpulled work.
+3. Save the complete mapping with `thegn fleet list --all --json`. Check
+   `view.partial[]` is empty, account for every configured provider in the
+   listing, and record each `view.rows[]` sprite's `id` and `worktree`.
+   `thegn env list --json` contains environment configuration only, not this
+   mapping.
+4. Give the receiving server its own Sprites token. Clone the repository and
+   create the corresponding worktrees. For each saved mapping, bind the
+   receiving worktree with `thegn env set <sprites-env> --worktree <path>`,
+   then reattach it through `thegn env up --worktree <path>`. A foreign
+   creation-marker lease can take up to 30 minutes to expire; wait for it or
+   explicitly adopt with `thegn env adopt <sprite> --env <sprites-env> --yes`.
+   Adoption records ownership but does not bind the worktree, so do both steps.
+   Explicitly adopt each mapped sprite on the receiver after binding; a
+   successful adoption confirms its ownership record even when reattachment
+   already adopted it.
+5. On ws-3, run `thegn env disown <sprite>` for each mapped sprite only after
+   the receiver has attached it. Disown changes only the old controller's local
+   ownership record; it does not stop or delete the sprite.
+6. While both tokens still work and old lifecycle operations remain quiesced,
+   check every saved mapping against complete inventories from both controllers
+   using `thegn fleet list --all --json`. On the receiver, each `id` must map
+   to the expected `worktree`; the successful per-sprite adoption in step 4
+   confirms receiver ownership. On ws-3, each id must still be present in the
+   complete provider inventory, and its successful `env disown` plus omission
+   from the ordinary reap report confirms the old controller no longer owns it.
+   Confirm the inventories have no partial rows and that no mapped sprite is
+   missing or attached to a different worktree. Do not infer ownership from
+   ordinary reap entries: healthy recorded sprites below their lifetime limit
+   do not appear there. The old controller's `env reap` omits explicitly
+   disowned sprites while continuing to report unrelated unrecorded inventory.
+7. Revoke ws-3's Sprites token only after every mapped sprite passes those
+   checks. Keep ws-3 lifecycle operations quiesced through revocation.
 
 ## Capacity and spend visibility
 

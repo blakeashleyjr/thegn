@@ -15,6 +15,11 @@ use tokio::time::Instant;
 
 use super::Terminated;
 
+pub(crate) fn platform_exit_was_sigint(status: &ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(libc::SIGINT)
+}
+
 const MAX_TRACKED_DESCENDANTS: usize = 4096;
 #[cfg(target_os = "linux")]
 pub(crate) const ESCAPEE_REFRESH_INTERVAL: std::time::Duration =

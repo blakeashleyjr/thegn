@@ -499,6 +499,30 @@ impl PipelineStage {
             .map(str::trim)
             .filter(|n| !n.is_empty())
     }
+
+    /// The stage environment name, falling back to the pipeline environment.
+    pub fn effective_exec_env(&self, pipeline: &Pipeline) -> Option<String> {
+        self.exec_env
+            .as_deref()
+            .or(pipeline.exec_env.as_deref())
+            .map(|name| name.to_string())
+    }
+}
+
+/// Resolve the stage's launch values with the same precedence and diagnostics
+/// used by legacy pipeline launches.
+pub(crate) fn effective_stage_launch(
+    config: &Config,
+    stage: &PipelineStage,
+) -> Result<crate::agent_task::EffectiveAgent, String> {
+    let effective = crate::agent_task::effective_agent_with(
+        config,
+        &stage.agent,
+        stage.stage_name(),
+        &[],
+        false,
+    )?;
+    effective.permission_args().map(|_| effective)
 }
 
 impl Pipeline {

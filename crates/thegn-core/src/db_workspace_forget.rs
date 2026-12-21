@@ -20,8 +20,7 @@ use crate::autopilot::AutopilotState;
 use crate::db::Db;
 use crate::issue::AgentDispatchStatus;
 use crate::store::{
-    AutopilotStore, HibernationStore, NotificationStore, PoolStore, WorkspaceStore,
-    WorktreeAuxStore,
+    AutopilotStore, NotificationStore, PoolStore, WorkspaceStore, WorktreeAuxStore,
 };
 
 /// Actor recorded on the merge-queue history events this prune writes.
@@ -287,11 +286,12 @@ impl Db {
                 "SELECT COUNT(*) FROM pool_targets WHERE repo_path=?1",
                 params![repo],
             )?,
-            hibernations: self
-                .hibernations()?
-                .iter()
-                .filter(|row| row.repo_path == repo || paths.contains(&row.worktree_path))
-                .count(),
+            hibernations: self.forget_count(
+                "SELECT COUNT(*) FROM worktree_hibernations
+                 WHERE repo_path=?1 OR worktree_path IN
+                   (SELECT worktree FROM worktrees WHERE repo_path=?1)",
+                params![repo],
+            )?,
             forwards: self
                 .list_forwards()?
                 .iter()
@@ -397,11 +397,12 @@ impl Db {
         }
         self.conn()
             .execute("DELETE FROM pool_targets WHERE repo_path=?1", params![repo])?;
-        for row in self.hibernations()? {
-            if row.repo_path == repo || paths.contains(&row.worktree_path) {
-                self.delete_hibernation(&row.worktree_path)?;
-            }
-        }
+        self.conn().execute(
+            "DELETE FROM worktree_hibernations
+             WHERE repo_path=?1 OR worktree_path IN
+               (SELECT worktree FROM worktrees WHERE repo_path=?1)",
+            params![repo],
+        )?;
         for row in self.list_forwards()? {
             if paths.contains(&row.worktree) {
                 self.delete_forward(&row.worktree, row.container_port)?;

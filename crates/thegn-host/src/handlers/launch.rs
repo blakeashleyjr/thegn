@@ -127,7 +127,7 @@ fn resolve_off_loop(
 }
 
 /// The pure-ish off-loop body: compose the launch specs for `req`.
-fn resolve(
+pub(crate) fn resolve(
     cfg: &Config,
     group: String,
     worktree: &str,
@@ -202,6 +202,7 @@ fn resolve(
                         ),
                         cwd: Some(std::path::PathBuf::from(worktree)),
                         env: Vec::new(),
+                        secret_env_file: None,
                         backend: "host".into(),
                         warnings: Vec::new(),
                         degraded: false,
@@ -287,6 +288,10 @@ fn compose_preset_command(
             stage: None,
             permissions: &[],
             widen_permissions: false,
+            interactive_session_identity: None,
+            working_directory: None,
+            env: &[],
+            handoff_issue: None,
         },
     )?;
     // Preset `cwd` is worktree-relative; overlay only a local (Some) cwd — a
@@ -331,7 +336,7 @@ pub(crate) fn first_agent_of_preset(cfg: &Config, preset: &Preset) -> Option<Str
 /// an even split of every spec; else one new tab per successfully spawned spec.
 pub(crate) fn apply_launch(
     apply: LaunchApply,
-    session: &mut Session,
+    session: &mut crate::session_handle::LocalSession,
     panes: &mut Panes,
     center: Rect,
 ) -> Option<u32> {
@@ -366,7 +371,14 @@ pub(crate) fn apply_launch(
                 crate::launch_notice::post(&apply.worktree, &format!("pane launch failed: {error}"))
             })
             .ok()?;
-        if session.worktrees[gi].tabs[target.tab].split_focused(target.dir, id) {
+        if crate::session_handle::SessionHandle::split_tab_if_focused(
+            session,
+            &target.group,
+            target.tab,
+            target.focused_pane,
+            target.dir,
+            id,
+        ) {
             return Some(id);
         }
         panes.table.remove(&id);
@@ -377,7 +389,16 @@ pub(crate) fn apply_launch(
     let (focus, replaced) = apply_launch_with(
         apply,
         session,
-        &mut |spec| panes.spawn_argv_env(&spec.argv, spec.cwd.as_deref(), &spec.env, center),
+        &mut |spec| {
+            panes.spawn_argv_env_in_with_secret(
+                &spec.argv,
+                spec.cwd.as_deref(),
+                spec.cwd.as_deref(),
+                &spec.env,
+                spec.secret_env_file.clone(),
+                center,
+            )
+        },
         crate::launch_notice::post,
     );
     for old in replaced {
@@ -645,6 +666,7 @@ mod tests {
             argv: vec![argv0.to_string()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
@@ -877,5 +899,24 @@ mod tests {
             ]
         );
         assert_eq!(model.active_tab, 3);
+
+        let chrome = crate::layout::compute(120, 20, true, true);
+        let mut surface = termwiz::surface::Surface::new(120, 20);
+        crate::chrome::render_tab(
+            &mut surface,
+            &chrome,
+            &crate::center::CenterTree::Leaf(0),
+            0,
+            &model,
+            &crate::panel::PanelUi::default(),
+            |_| None,
+            &|_| String::new(),
+            &|_| None,
+        );
+        let frame = surface.screen_chars_to_string();
+        assert!(
+            frame.contains(" 1   2   3   4 "),
+            "agent tabs missing from frame: {frame:?}"
+        );
     }
 }

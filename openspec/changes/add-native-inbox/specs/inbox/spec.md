@@ -109,6 +109,24 @@ the requested item limit or its pagination cap leaves another page unfetched.
 - **THEN** the returned snapshot is marked truncated, even below the requested
   item limit
 
+#### Scenario: Todoist repeats a task across pages
+
+- **WHEN** Todoist returns the same task id on multiple pages
+- **THEN** the snapshot contains that task once and a duplicate does not count
+  toward the item limit
+
+#### Scenario: Repeated Todoist refresh
+
+- **WHEN** the daemon first sees a Todoist task after its account baseline,
+  notification routing records its row, and the daemon refreshes it again
+- **THEN** one durable inbox row and one new-item event exist for that task
+
+#### Scenario: Todoist rate limit recovers
+
+- **WHEN** Todoist returns HTTP 429 and a later account refresh succeeds
+- **THEN** the failed refresh is transient and the successful refresh returns
+  its tasks
+
 ### Requirement: Panel reports failed account refreshes
 
 The native Notifications panel SHALL display the stored refresh error beside
@@ -136,12 +154,15 @@ daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
 credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
 SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
 display SHALL use only the first mailbox and ignore comments when identifying
-its address or display name.
+its address or display name. A command stream that exceeds the subprocess
+output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
+terminate the command's process group, reap the direct child, and publish no
+partial page.
 
 #### Scenario: Endless pagination
 
 - **WHEN** a Todoist server keeps returning a next cursor and `thegn inbox
-  test` runs against it
+test` runs against it
 - **THEN** timed backend I/O fails with a timeout no later than the account's
   `timeout_secs`, including all pagination
 
@@ -155,3 +176,14 @@ its address or display name.
 
 - **WHEN** a `command` account sets `cwd` to a path that does not exist
 - **THEN** its fetch fails with `cwd not found` and its probe is unavailable
+
+#### Scenario: Oversized command output
+
+- **WHEN** a command writes a line beyond the subprocess output limit
+- **THEN** the fetch fails as incomplete instead of returning a partial page
+
+#### Scenario: Cancelled command fetch
+
+- **WHEN** the daemon cancels a command fetch by dropping its future
+- **THEN** the command's process group is terminated, its direct child is
+  reaped, and no partial page is published

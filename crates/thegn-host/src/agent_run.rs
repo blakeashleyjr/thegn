@@ -1067,6 +1067,11 @@ fn effective_agent_sandbox_at_with_db(
     worktree: &std::path::Path,
     db: &thegn_core::db::Db,
 ) -> Result<thegn_core::config::SandboxConfig, String> {
+    if let Some(conflict) = thegn_core::config::repo_overlay_conflict(repo_root) {
+        return Err(format!(
+            "refusing to run the queued agent without the repo's sandbox policy: {conflict}"
+        ));
+    }
     if let Some(parse_error) = thegn_core::config::repo_overlay_parse_error(repo_root) {
         return Err(format!(
             "{} failed to parse; refusing to run the queued agent without the repo's sandbox policy",
@@ -1239,7 +1244,7 @@ fn agent_floor_gate_with_effective_check_and_db(
     if let Some(miss) = thegn_core::sandbox_floor::home_gate(&spec) {
         return AgentDispatch::InfraHold(miss);
     }
-    let best = spec.capabilities().isolation;
+    let best = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
     let resolved = Some(best);
     let global_gate = queue_agent_gate(&global, floor, on_miss, resolved, best);
     let effective_gate = queue_agent_gate(&effective, floor, on_miss, resolved, best);
@@ -2661,6 +2666,29 @@ mod tests {
     }
 
     #[test]
+    fn queue_agent_holds_for_conflicting_repo_overlay_formats() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = tempfile::tempdir().unwrap();
+        let toml_path = repo.path().join(".thegn.toml");
+        let yaml_path = repo.path().join(".thegn.yaml");
+        std::fs::write(&toml_path, "[sandbox]\nnetwork = \"none\"\n").unwrap();
+        std::fs::write(&yaml_path, "sandbox:\n  network: none\n").unwrap();
+        let full = thegn_core::config::Config::default();
+
+        let effective = effective_agent_sandbox_at(&full, repo.path(), repo.path());
+        let dispatch = agent_floor_gate_with_effective(
+            &full,
+            repo.path().to_str().unwrap(),
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+            effective,
+        );
+        assert!(matches!(dispatch, AgentDispatch::InfraHold(reason)
+            if reason.contains(&toml_path.display().to_string())
+                && reason.contains(&yaml_path.display().to_string())));
+    }
+
+    #[test]
     fn queue_fixer_git_exception_uses_trusted_config_and_keeps_repo_network_policy() {
         let _state = crate::testenv::IsolatedState::new();
         let repo = tempfile::tempdir().unwrap();
@@ -2823,6 +2851,48 @@ mod tests {
                 AgentGate::RunDegraded("effective".into())
             ),
             AgentGate::RunDegraded(reason) if reason == "global"
+        ));
+    }
+
+    #[test]
+    fn compose_open_class_is_refused_or_degraded_by_the_queue_floor_policy() {
+        use thegn_core::sandbox_floor::{AgentGate, queue_agent_gate};
+
+        let spec = thegn_core::sandbox::SandboxSpec {
+            compose: Some("compose.yml".into()),
+            ..thegn_core::sandbox::SandboxSpec::default()
+        };
+        let effective = thegn_core::sandbox_compose::compose_admission_isolation(&spec);
+        assert_eq!(
+            effective,
+            thegn_core::capabilities::IsolationClass::HostProcess
+        );
+        let fail = thegn_core::config::SandboxConfig::default();
+        assert!(matches!(
+            queue_agent_gate(
+                &fail,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Fail,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::InfraHold(_)
+        ));
+        // The default [sandbox] floor is inherited and would still hold, so
+        // the degrade case opts the sandbox floor out explicitly.
+        let degrade = thegn_core::config::SandboxConfig {
+            isolation_floor: Some(thegn_core::config::IsolationFloor::Off),
+            ..thegn_core::config::SandboxConfig::default()
+        };
+        assert!(matches!(
+            queue_agent_gate(
+                &degrade,
+                thegn_core::config::IsolationFloor::SharedKernel,
+                thegn_core::config::OnFloorMiss::Degrade,
+                Some(effective),
+                effective,
+            ),
+            AgentGate::RunDegraded(_)
         ));
     }
 
@@ -4475,6 +4545,7 @@ mod tests {
             &spec,
             &thegn_core::sandbox_compose::EnsureReport {
                 compose_unverified: Some("timed out".into()),
+                ..thegn_core::sandbox_compose::EnsureReport::default()
             },
         )
         .unwrap();

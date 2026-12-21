@@ -73,6 +73,7 @@ pub(crate) async fn run(
                 issue: None,
                 branch: Some(branch),
                 env_name: None,
+                ..Default::default()
             })
             .await
             .context("create fork worktree")?;

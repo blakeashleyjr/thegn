@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::git_run::{GitOutcome, GitTextError};
+use thegn_core::git_run::{GitOutcome, GitPolicy, GitTextError};
 use thegn_core::remote::GitLoc;
 use thegn_core::store::NotificationStore;
 use thegn_core::store::WorkspaceStore;
@@ -68,6 +68,124 @@ pub struct PruneArgs {
 }
 
 const MAX_CHERRY_COMMITS: usize = 256;
+const STATUS_STDOUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Read complete porcelain records without text trimming or output truncation.
+fn read_status(git: &GitLoc) -> Result<String> {
+    let status = run_raw_status_command(
+        git,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ],
+    )?;
+    let status = String::from_utf8(status).context("git status output is not valid UTF-8")?;
+    validate_status_output(&status)?;
+
+    // Detect index-only staged renames from blobs, avoiding worktree conversion
+    // filters in status's rename detector.
+    let renames = run_raw_status_command(
+        git,
+        &[
+            "diff",
+            "--cached",
+            "--find-renames",
+            "--name-status",
+            "-z",
+            "--",
+        ],
+    )?;
+    let renames =
+        String::from_utf8(renames).context("git staged rename output is not valid UTF-8")?;
+    let mut combined = staged_rename_records(&renames)?;
+    combined.push_str(&status);
+    anyhow::ensure!(
+        wt_prune::status_is_well_formed(&combined),
+        "git status and staged rename output are malformed"
+    );
+    Ok(combined)
+}
+
+fn validate_status_output(status: &str) -> Result<()> {
+    anyhow::ensure!(
+        wt_prune::status_is_well_formed(status),
+        "git status returned malformed porcelain output"
+    );
+    Ok(())
+}
+
+fn run_raw_status_command(git: &GitLoc, args: &[&str]) -> Result<Vec<u8>> {
+    let guarded_args = guarded_raw_git_args(args);
+    let mut command = git.git_command(&guarded_args);
+    let mut policy = GitPolicy::read(std::time::Duration::from_secs(60));
+    policy.stdout_cap = STATUS_STDOUT_CAP;
+    match thegn_core::git_run::run_command(
+        &mut command,
+        &policy,
+        &std::sync::atomic::AtomicBool::new(false),
+    ) {
+        GitOutcome::Ok(bytes) => Ok(bytes),
+        GitOutcome::EmptyOk => Ok(Vec::new()),
+        outcome => Err(anyhow!(GitTextError::Failed(outcome))),
+    }
+}
+
+fn guarded_raw_git_args<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    let mut guarded_args = vec![
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "submodule.recurse=false",
+    ];
+    guarded_args.extend_from_slice(args);
+    guarded_args
+}
+
+fn staged_rename_records(diff: &str) -> Result<String> {
+    let content = if diff.is_empty() {
+        ""
+    } else {
+        diff.strip_suffix('\0')
+            .ok_or_else(|| anyhow!("git diff returned unterminated name-status output"))?
+    };
+    if content.is_empty() {
+        return Ok(String::new());
+    }
+    let mut fields = content.split('\0');
+    let mut records = String::new();
+    while let Some(code) = fields.next() {
+        if code.is_empty() {
+            anyhow::bail!("git diff returned an empty name-status code");
+        }
+        let Some(kind) = code.as_bytes().first().copied() else {
+            anyhow::bail!("git diff returned an empty name-status code");
+        };
+        if matches!(kind, b'R' | b'C') {
+            let source = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow!("git diff returned a rename without a source"))?;
+            let destination = fields
+                .next()
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| anyhow!("git diff returned a rename without a destination"))?;
+            records.push_str("R  ");
+            records.push_str(destination);
+            records.push('\0');
+            records.push_str(source);
+            records.push('\0');
+        } else if fields.next().is_none() {
+            anyhow::bail!("git diff returned a path without a name-status code");
+        }
+    }
+    Ok(records)
+}
 
 fn add_live_holds(db: &Db, path: &str, facts: &mut PruneFacts) -> Result<()> {
     let mut aliases = vec![path.to_string()];
@@ -572,21 +690,25 @@ fn facts_for_tips(
     let ancestor_of_target =
         ancestor_from_inventory || (contained_enabled && merge_class == MergeClass::Contained);
     let status = if inspect_status {
-        GitLoc::Local(dir.to_path_buf())
-            .git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ])
+        read_status(&GitLoc::Local(dir.to_path_buf()))
             .map_err(|error| anyhow!("git status --porcelain: {error}"))?
     } else {
         String::new()
     };
-    let only_thegn_dirty = wt_prune::only_thegn_dirt(&status, ignore_thegn_metadata);
+    // A gitlink's nested worktree is never inspected (host reads fence
+    // submodule state), so its cleanliness is unknown and never clean.
+    let has_gitlinks = if inspect_status {
+        let gitlinks = GitLoc::Local(dir.to_path_buf())
+            .git_text(&["ls-files", "--stage", "-z", "--"])
+            .map_err(|error| anyhow!("git ls-files --stage: {error}"))?;
+        has_gitlink_entry(&gitlinks)
+    } else {
+        false
+    };
+    let only_thegn_dirty =
+        !has_gitlinks && wt_prune::only_thegn_dirt(&status, ignore_thegn_metadata);
     let dirty_path = wt_prune::status_dirty_path(&status, ignore_thegn_metadata);
-    let tree_clean = dirty_path.is_none();
+    let tree_clean = dirty_path.is_none() && !has_gitlinks;
     let tip_equals_target = match branch_opt.as_deref() {
         Some(_) => candidate_tip
             .as_deref()
@@ -616,6 +738,69 @@ fn facts_for_tips(
         merge_queue_row: false,
         provider_sandbox,
     })
+}
+
+fn git_text_without_config_redirect(
+    git: &GitLoc,
+    args: &[&str],
+) -> std::result::Result<String, GitTextError> {
+    let mut command = git.git_command(args);
+    command.env_remove("GIT_CONFIG");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    thegn_core::git_run::run_command(
+        &mut command,
+        &thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(60)),
+        &cancel,
+    )
+    .into_text()
+    .map(|text| text.trim().to_owned())
+}
+
+fn git_text_with_literal_pathspecs_disabled(
+    git: &GitLoc,
+    args: &[&str],
+) -> std::result::Result<String, GitTextError> {
+    let mut command = git.git_command(args);
+    command.env_remove("GIT_LITERAL_PATHSPECS");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    thegn_core::git_run::run_command(
+        &mut command,
+        &thegn_core::git_run::GitPolicy::read(std::time::Duration::from_secs(60)),
+        &cancel,
+    )
+    .into_text()
+    .map(|text| text.trim().to_owned())
+}
+
+fn require_verified_filter_absence(
+    probe: std::result::Result<String, GitTextError>,
+) -> std::result::Result<(), String> {
+    match probe {
+        Err(GitTextError::Failed(GitOutcome::Exit { code: Some(1), .. })) => Ok(()),
+        Ok(_) => Err("configured Git clean/process filters make WIP staging unsafe".into()),
+        Err(error) => Err(format!(
+            "could not verify Git filters before WIP staging: {error}"
+        )),
+    }
+}
+
+fn stage_after_verified_filter_absence<T>(
+    probe: std::result::Result<String, GitTextError>,
+    stage: impl FnOnce() -> T,
+) -> std::result::Result<T, String> {
+    require_verified_filter_absence(probe)?;
+    Ok(stage())
+}
+
+fn has_gitlink_entry(entries: &str) -> bool {
+    entries
+        .split('\0')
+        .any(|entry| entry.starts_with("160000 "))
+}
+
+fn status_tree_is_clean(status: &str, gitlinks: &str, ignore_thegn_metadata: bool) -> bool {
+    wt_prune::status_dirty_path(status, ignore_thegn_metadata).is_none()
+        && !has_gitlink_entry(gitlinks)
 }
 
 /// Gather one registered worktree without letting a damaged checkout abort the
@@ -1151,15 +1336,17 @@ fn run_at(cfg: &Config, args: PruneArgs, start: std::path::PathBuf) -> Result<()
                     &revalidate,
                     Some(&|| {
                         revalidate()?;
-                        let status = GitLoc::Local(Path::new(path).to_path_buf())
-                            .git_text(&[
-                                "status",
-                                "--porcelain=v1",
-                                "-z",
-                                "--no-renames",
-                                "--untracked-files=all",
-                            ])
+                        let status = read_status(&GitLoc::Local(Path::new(path).to_path_buf()))
                             .map_err(|error| error.to_string())?;
+                        let gitlinks = GitLoc::Local(Path::new(path).to_path_buf())
+                            .git_text(&["ls-files", "--stage", "-z", "--"])
+                            .map_err(|error| error.to_string())?;
+                        if has_gitlink_entry(&gitlinks) {
+                            return Err(
+                                "uninspected gitlinks appeared immediately before worktree teardown"
+                                    .into(),
+                            );
+                        }
                         if wt_prune::only_thegn_dirt(&status, args.ignore_thegn_metadata) {
                             remove_thegn_metadata(path).map_err(|error| error.to_string())?;
                         } else if wt_prune::status_dirty_path(&status, args.ignore_thegn_metadata)
@@ -1730,36 +1917,51 @@ fn apply_plan_with_options(
             // Refuse configured clean/process filters, which can execute programs
             // while staging. `.thegn/` untracked state is disposable; tracked
             // edits there are included by `add -u` above the explicit paths.
-            let filters =
-                git.git_text(&["config", "--get-regexp", r"^filter\..*\.(clean|process)$"]);
-            if filters.is_ok() {
-                out.skipped.push((
-                    path.clone(),
-                    "configured Git clean/process filters make WIP staging unsafe".into(),
-                ));
-                continue;
-            }
-            let staged = git
-                .git_text(&["-c", "core.hooksPath=/dev/null", "add", "-u"])
-                .and_then(|_| git.git_text(&["ls-files", "--others", "--exclude-standard"]))
-                .and_then(|files| {
-                    for file in files
-                        .lines()
-                        .filter(|file| *file != ".thegn" && !file.starts_with(".thegn/"))
-                    {
-                        git.git_text(&["-c", "core.hooksPath=/dev/null", "add", "--", file])?;
-                    }
-                    Ok(String::new())
+            let filter_probe = git_text_without_config_redirect(
+                &git,
+                &["config", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+            );
+            let staged = match stage_after_verified_filter_absence(filter_probe, || {
+                git_text_with_literal_pathspecs_disabled(
+                    &git,
+                    &["-c", "core.hooksPath=/dev/null", "add", "-u"],
+                )
+                // One pathspec-driven add instead of re-feeding `ls-files`
+                // lines: those are C-quoted for unusual names and would not
+                // match. Ignored files stay out; `.thegn/` stays out.
+                .and_then(|_| {
+                    git_text_with_literal_pathspecs_disabled(
+                        &git,
+                        &[
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "add",
+                            "-A",
+                            "--",
+                            ".",
+                            ":(exclude).thegn",
+                        ],
+                    )
                 })
                 .and_then(|_| {
-                    git.git_text(&[
-                        "-c",
-                        "core.hooksPath=/dev/null",
-                        "commit",
-                        "-m",
-                        "wip: preserved before prune",
-                    ])
-                });
+                    git_text_with_literal_pathspecs_disabled(
+                        &git,
+                        &[
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "commit",
+                            "-m",
+                            "wip: preserved before prune",
+                        ],
+                    )
+                })
+            }) {
+                Ok(staged) => staged,
+                Err(reason) => {
+                    out.skipped.push((path.clone(), reason));
+                    continue;
+                }
+            };
             if let Err(error) = staged {
                 out.skipped.push((
                     path.clone(),
@@ -1783,13 +1985,8 @@ fn apply_plan_with_options(
             let has_expected_parent = parent_line
                 .as_deref()
                 .is_some_and(|line| line.split_whitespace().nth(1) == planned_tip.as_deref());
-            let status = git.git_text(&[
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-            ]);
+            let status = read_status(&git);
+            let gitlinks = git.git_text(&["ls-files", "--stage", "-z", "--"]);
             if !matches!(head.as_deref(), Ok(head) if head == expected_head)
                 || new_tip.as_ref().ok().and_then(Option::as_deref) == planned_tip.as_deref()
                 || head_tip.as_ref().ok().and_then(|tip| {
@@ -1801,9 +1998,12 @@ fn apply_plan_with_options(
                 }) != Some(true)
                 || !has_expected_parent
                 || common_git_dir(Path::new(path)).ok() != common_git_dir(root).ok()
-                || status
-                    .map(|s| wt_prune::status_dirty_path(&s, ignore_thegn_metadata).is_some())
-                    .unwrap_or(true)
+                || match (status, gitlinks) {
+                    (Ok(status), Ok(gitlinks)) => {
+                        !status_tree_is_clean(&status, &gitlinks, ignore_thegn_metadata)
+                    }
+                    _ => true,
+                }
             {
                 out.skipped.push((
                     path.clone(),
@@ -1865,6 +2065,146 @@ fn report_apply_progress(progress: usize, total: usize) {
 mod tests {
     use super::*;
     use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
+
+    #[test]
+    fn gitlink_entries_keep_prune_cleanliness_unknown() {
+        assert!(has_gitlink_entry("160000 abcdef0123456789\tmodules/lib\0"));
+        assert!(!has_gitlink_entry("100644 abcdef0123456789\tREADME.md\0"));
+        assert!(!status_tree_is_clean(
+            "",
+            "160000 abcdef0123456789 0\tmodules/lib\0",
+            false
+        ));
+    }
+
+    #[test]
+    fn raw_status_read_keeps_local_git_safety_fences() {
+        let args = guarded_raw_git_args(&[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--ignore-submodules=dirty",
+            "--untracked-files=all",
+        ]);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.hooksPath=/dev/null"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "core.fsmonitor=false"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", "submodule.recurse=false"])
+        );
+        assert!(args.contains(&"--ignore-submodules=dirty"));
+        assert!(args.contains(&"--no-renames"));
+    }
+
+    #[test]
+    fn malformed_raw_status_is_rejected_before_wip_planning() {
+        let status = "?? .thegn/a\0?? .thegn/b";
+        let mut staging_attempted = false;
+        let gathered = gather_candidate(Path::new("."), || {
+            validate_status_output(status)?;
+            staging_attempted = true;
+            Ok(())
+        });
+        assert!(gathered.is_err());
+        assert!(
+            !staging_attempted,
+            "malformed status reached stale-WIP staging"
+        );
+    }
+
+    #[test]
+    fn prune_plan_names_whitespace_and_staged_rename_destination() {
+        let repo = repo();
+        let whitespace_name = " leading and trailing ";
+        std::fs::write(repo.path().join(whitespace_name), "tracked\n").unwrap();
+        std::fs::write(repo.path().join("before.txt"), "tracked\n").unwrap();
+        git(repo.path(), &["add", "--", whitespace_name, "before.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "tracked file"]);
+        let candidate = merged_lane(repo.path(), "prune-check");
+        let candidate_s = candidate.to_string_lossy().into_owned();
+
+        let whitespace_path = candidate.join(whitespace_name);
+        std::fs::write(&whitespace_path, "dirty\n").unwrap();
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "tg/prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some(whitespace_name));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
+
+        std::fs::write(&whitespace_path, "tracked\n").unwrap();
+        git(&candidate, &["mv", "before.txt", "after.txt"]);
+        let facts = facts_for_with_contained(
+            &candidate_s,
+            "tg/prune-check",
+            "main",
+            repo.path(),
+            false,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(facts.dirty_path.as_deref(), Some("after.txt"));
+        assert_eq!(
+            wt_prune::plan(vec![facts])[0].1,
+            PruneDecision::Keep(wt_prune::KeepReason::Dirty)
+        );
+    }
+
+    #[test]
+    fn status_planning_does_not_run_worktree_clean_filters() {
+        let _state = crate::testenv::IsolatedState::new();
+        let repo = repo();
+        let marker = repo.path().join("filter-ran");
+        std::fs::write(repo.path().join(".gitattributes"), "*.txt filter=watch\n").unwrap();
+        git(repo.path(), &["add", ".gitattributes"]);
+        git(
+            repo.path(),
+            &[
+                "config",
+                "filter.watch.clean",
+                &format!("sh -c 'touch {} ; cat'", marker.display()),
+            ],
+        );
+        std::fs::write(repo.path().join("before.txt"), "same content\n").unwrap();
+        git(repo.path(), &["add", "before.txt"]);
+        git(repo.path(), &["commit", "-q", "-m", "filter fixture"]);
+        let candidate = merged_lane(repo.path(), "filter-prune");
+        let source = candidate.join("before.txt");
+        let destination = candidate.join("after.txt");
+        std::fs::rename(source, destination).unwrap();
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+
+        let status = read_status(&GitLoc::Local(candidate)).unwrap();
+
+        assert!(
+            !marker.exists(),
+            "status planning invoked a configured clean filter"
+        );
+        assert!(wt_prune::status_is_well_formed(&status));
+        assert!(status.contains(" D before.txt\0"));
+        assert!(status.contains("?? after.txt\0"));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         assert!(
@@ -1996,9 +2336,7 @@ mod tests {
         let metadata = repo.path().join(".thegn/state.json");
         std::fs::create_dir_all(metadata.parent().unwrap()).unwrap();
         std::fs::write(&metadata, "local handoff\n").unwrap();
-        let status = GitLoc::Local(repo.path().to_path_buf())
-            .git_text(&["status", "--porcelain=v1", "--untracked-files=all"])
-            .unwrap();
+        let status = read_status(&GitLoc::Local(repo.path().to_path_buf())).unwrap();
         assert!(wt_prune::only_thegn_dirt(&status, true));
         assert_eq!(wt_prune::status_dirty_path(&status, true), None);
 
@@ -2864,6 +3202,7 @@ mod tests {
                 ("GIT_CONFIG_GLOBAL", "/dev/null"),
                 ("GIT_CONFIG_NOSYSTEM", "1"),
                 ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_LITERAL_PATHSPECS", "1"),
             ],
             &["GIT_CONFIG_PARAMETERS"],
         );
@@ -2948,6 +3287,160 @@ mod tests {
             main.path(),
             &["cat-file", "-e", "tg/stale-wip:.thegn/runtime.json"]
         ));
+    }
+
+    #[test]
+    fn wip_filter_probe_timeout_refuses_staging() {
+        let mut staged = false;
+        let error = stage_after_verified_filter_absence(
+            Err(GitTextError::Failed(GitOutcome::Timeout)),
+            || staged = true,
+        )
+        .unwrap_err();
+        assert!(error.contains("could not verify Git filters"), "{error}");
+        assert!(!staged);
+    }
+
+    #[test]
+    fn stale_wip_preserves_untracked_files_with_quoted_names() {
+        // `git ls-files` C-quotes non-ASCII names by default
+        // (`"caf\303\251"`), so feeding its lines back to `git add` used to
+        // fail and the stale worktree was never preserved or pruned.
+        let _state = crate::testenv::IsolatedState::with_env_unset(
+            &[
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+                ("GIT_CONFIG_COUNT", "0"),
+                ("GIT_LITERAL_PATHSPECS", "1"),
+            ],
+            &["GIT_CONFIG_PARAMETERS"],
+        );
+        let main = repo();
+        git(main.path(), &["config", "commit.gpgsign", "false"]);
+        let wt = merged_lane(main.path(), "stale-quoted");
+        std::fs::write(wt.join("café notes"), "preserve me\n").unwrap();
+        std::fs::create_dir_all(wt.join(".thegn")).unwrap();
+        std::fs::write(wt.join(".thegn/runtime.json"), "disposable\n").unwrap();
+        let path = wt.to_string_lossy().into_owned();
+        let branch = "tg/stale-quoted";
+        let tip = branch_tip(&wt, branch).unwrap();
+        let mut facts = facts_for(&path, branch, "main", main.path(), false, false).unwrap();
+        facts.tree_clean = true;
+        let plan = wt_prune::plan(vec![facts]);
+        let tips = HashMap::from([(path.clone(), tip)]);
+        let branch_of = HashMap::from([(path.as_str(), branch)]);
+        let stale_wip = HashMap::from([(path.clone(), true)]);
+        let out = apply_plan_with_options(
+            &plan,
+            &tips,
+            &branch_of,
+            &Config::default(),
+            "main",
+            None,
+            main.path(),
+            &Db::open_memory().unwrap(),
+            ApplyOptions {
+                cherry_enabled: false,
+                contained_enabled: false,
+                // THE-2972 made ignoring untracked .thegn/ metadata opt-in.
+                ignore_thegn_metadata: true,
+                wip_enabled: true,
+                stale_wip: &stale_wip,
+                delete_branch_enabled: false,
+                merged_into_only: false,
+                merged_into_targets: &[],
+                protected_branches: &[],
+            },
+            &mut |path, _| {
+                git(main.path(), &["worktree", "remove", "--force", path]);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            out.removed, 1,
+            "skipped: {:?}; failed: {:?}",
+            out.skipped, out.failed
+        );
+        assert_eq!(
+            GitLoc::Local(main.path().to_path_buf())
+                .git_text(&["show", "tg/stale-quoted:café notes"])
+                .unwrap(),
+            "preserve me"
+        );
+        assert!(!util::git_ok(
+            main.path(),
+            &["cat-file", "-e", "tg/stale-quoted:.thegn/runtime.json"]
+        ));
+    }
+
+    #[test]
+    fn linked_worktree_on_the_target_branch_is_kept_even_with_cherry() {
+        let main = repo();
+        git(main.path(), &["switch", "-q", "-c", "side"]);
+        let wt = main.path().join("wt-main");
+        git(
+            main.path(),
+            &["worktree", "add", "-q", wt.to_str().unwrap(), "main"],
+        );
+        let target = GitLoc::Local(main.path().to_path_buf())
+            .git_text(&["rev-parse", "main^{commit}"])
+            .unwrap();
+        let mut facts = facts_for(
+            wt.to_str().unwrap(),
+            "main",
+            &target,
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        facts.live_cwd_pids.clear();
+        let target_ref = target_full_ref(main.path(), "main");
+        facts.is_target_branch =
+            target_branch_inventory(main.path(), target_ref.as_deref()).contains("main");
+        assert_eq!(
+            wt_prune::decide(&facts),
+            PruneDecision::Keep(wt_prune::KeepReason::TargetBranch)
+        );
+        for alias in ["main", "heads/main"] {
+            let target_ref = target_full_ref(main.path(), alias);
+            assert_eq!(target_ref.as_deref(), Some("refs/heads/main"));
+            assert!(is_target_branch(main.path(), "main", target_ref.as_deref()));
+        }
+
+        let same_tip = main.path().join("wt-same-tip");
+        git(
+            main.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "tg/same-tip",
+                same_tip.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let mut lane_facts = facts_for(
+            same_tip.to_str().unwrap(),
+            "tg/same-tip",
+            &target,
+            main.path(),
+            false,
+            true,
+        )
+        .unwrap();
+        lane_facts.live_cwd_pids.clear();
+        lane_facts.is_target_branch =
+            target_branch_inventory(main.path(), target_ref.as_deref()).contains("tg/same-tip");
+        // Branch deletion is the caller's `--delete-branch` opt-in; the policy
+        // verdict never sets it (HUNT-core-113).
+        assert_eq!(
+            wt_prune::decide(&lane_facts),
+            PruneDecision::Remove {
+                delete_branch: false
+            }
+        );
     }
 
     #[test]

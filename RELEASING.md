@@ -58,12 +58,14 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    just rehearse-packages deb=thegn_<version>_amd64.deb rpm=thegn-<version>-1.x86_64.rpm manifest=thegn-<tag>-manifest.json
    ```
 
-6. **Pass the pre-tag first-run gate on both release platforms.** Dispatch CI
+6. **Pass the pre-tag candidate gate.** Dispatch CI
    for the exact `main` commit you intend to tag, with the opt-in jobs enabled.
    The Linux job builds the GNU release candidate with the 2.28 glibc floor,
-   checks that floor, and runs the first-run smoke and its harness test in the
-   release Ubuntu image. The macOS job builds the Darwin release candidate and
-   runs the same checks under the isolated `nobody` account.
+   then runs `just release-gate` against it. That gate runs release-feature
+   clippy, every shell leg of `just test`, `just smoke`, and the first-run smoke
+   plus its harness test in the release Ubuntu image. The macOS job builds the
+   Darwin release candidate and runs the first-run smoke and harness test under
+   the isolated `nobody` account.
 
    ```sh
    gh workflow run ci.yml --ref main -f extras=true
@@ -73,18 +75,67 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    ```
 
    Do not tag unless both `release-smoke-linux` and `macos` completed
-   successfully and `headSha` equals the commit being tagged. A missing or
-   failed result on either platform blocks the release. `just smoke` remains
+   successfully and `headSha` equals the commit being tagged. The release
+   workflow independently checks for a successful `macos` job from a
+   `workflow_dispatch` CI run on its resolved commit before admitting any
+   release operation, so a missing or failed Darwin result also blocks release
+   admission. While `ci.yml` is disabled, a native `cargo build -p thegn-host
+--bin thegn` on a Mac at that commit can stand in: record it with
+   `gh api repos/OWNER/thegn/statuses/<sha> -f state=success -f context=darwin-native-build`. `just smoke` remains
    the ordinary local and pre-push gate; the container-only release check is
    run by this pre-tag workflow so ordinary Linux development does not require
    Docker.
 
-7. **Tag + push.**
+7. **Run the local sandbox red-team matrix before tagging.** The release host
+   matrix requires Linux bwrap with working user namespaces and Docker, plus
+   macOS Docker and Podman. If Colima is installed, its Docker socket is tested
+   as a separate endpoint. Set `TMPDIR` to a writable directory outside `/tmp`
+   because the sandbox gives `/tmp` a private mount. The recipe pulls the
+   digest-pinned fixture image before the offline policy probes, then runs both
+   test targets even if one fails.
+
+   Linux release host:
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   bwrap --unshare-user --ro-bind / / /bin/true
+   docker info
+   just sandbox-redteam
+   ```
+
+   macOS release host (Docker Desktop and Podman must both answer):
+
+   ```sh
+   export TMPDIR="$(mktemp -d /var/tmp/thegn-sandbox-redteam.XXXXXX)"
+   docker info
+   podman info
+   just sandbox-redteam
+   ```
+
+   When Colima is installed, also select its Docker daemon explicitly. The
+   default Colima socket path is shared with the test by `-H`:
+
+   ```sh
+   colima status
+   docker -H "unix://$HOME/.colima/default/docker.sock" info
+   THEGN_SANDBOX_REDTEAM_COLIMA_SOCKET="unix://$HOME/.colima/default/docker.sock" just sandbox-redteam
+   ```
+
+   `THEGN_REQUIRE_SECURITY_TESTS=1` makes each required runtime prerequisite a
+   failure when unavailable. The recipe requires Docker on Linux and Docker plus
+   Podman on macOS; the Colima pass is required only when its socket is supplied.
+
+8. **Tag + push.**
 
    ```sh
    git tag -a v<version> -m "thegn v<version>"
    git push origin v<version>
+   gh run list --workflow release.yml --branch main --limit 5
+   scripts/release-alpha.py watch <run-id>
    ```
+
+   The checked-in release watcher polls the same run until it completes, retries
+   transient GitHub reads, and stops when the run concludes with a failure.
 
    Release tags must be annotated, SemVer-shaped, and equal
    `v<workspace version>`. The `admit` job runs in the protected
@@ -214,18 +265,22 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    (schema 116 at `main` 5f8110ee1); otherwise the stable binary refuses the
    existing state.
 
-7. **Publish generated external metadata only after the draft is published.**
-   After the verified release is published, run one `publish-external` dispatch.
-   That paired operation prepares both Homebrew and AUR intents before either
-   publisher can push, and pushes the formula to `blakeashleyjr/homebrew-thegn`
-   when its protected environment is approved.
+9. **Publish AUR metadata only after the draft is published.**
+   The `publish-release` operation automatically verifies and publishes the
+   formula to `blakeashleyjr/homebrew-thegn` in the same workflow run. Approve
+   the `package-publication-homebrew` environment when prompted. It durably
+   records and verifies Homebrew's own intent and outcome; it does not wait for
+   an AUR intent. To publish AUR, run one `publish-external` dispatch; it
+   prepares both Homebrew and AUR intents before either paired publisher can
+   push, and safely resumes the Homebrew generation already recorded by
+   `publish-release`.
    These operations are isolated from `create-release`, so they cannot change
    any release asset. Each publisher refuses to proceed unless the release
    manifest is present, its attestation verifies, it names the requested tag,
    and its formula or `PKGBUILD` entry matches the downloaded file's digest.
-   Approve the `package-publication-homebrew` environment for Homebrew when
-   prompted (and `package-publication-aur` when publishing AUR). Each has a
-   required reviewer and only its matching deploy key.
+   Approve the `package-publication-aur` environment when publishing AUR. Each
+   protected environment has a required reviewer and only its matching deploy
+   key.
 
    The credential-free `aur-srcinfo` job downloads `PKGBUILD` from the
    published release and runs `makepkg --printsrcinfo`, then passes `PKGBUILD`
@@ -238,8 +293,27 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    `git ls-remote`. The per-target job summary reports the committed old and
    new OIDs, an unchanged tip, or a failure and the observed remote state, so a
    Homebrew success and AUR failure are visible separately.
-   Re-dispatching the same tag makes no commit when the repositories already
-   contain identical output.
+   Re-dispatching the same tag resumes an approved candidate only while the
+   target still has its stored old tip. A tip already at the candidate is
+   verified; any other tip is reported as divergent and left untouched.
+   Reconciliation can be invoked independently after a lost push response or
+   receipt:
+
+   ```sh
+   ledger_remote="https://x-access-token:${RELEASE_LEDGER_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+   python3 packaging/release.py publication-reconcile \
+     --remote "$ledger_remote" --tag "v<version>" \
+     --homebrew-remote "git@github.com:<owner>/homebrew-thegn.git" \
+     --aur-remote "ssh://aur@aur.archlinux.org/thegn-bin.git"
+   ```
+
+   The command prints JSON. It exits with status 0 when both targets are
+   complete and status 1 when publication remains partial.
+
+   Run it with read access to both registries and write access to the
+   publication ledger. It verifies exact registry tips and metadata before
+   recording receipts; a pending target remains eligible for a later
+   `publish-external` dispatch.
 
    Publication remains visibly pending until this one-time checklist is done:
    - Configure the `release-publication-ledger/*` ruleset for creation,
@@ -251,7 +325,7 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
      ruleset does not match this policy. Because the token has repository-wide
      contents access, protect other source refs so this writer cannot update
      them.
-   - The `homebrew-thegn` tap repository exists. Create the AUR package
+   - The public `homebrew-thegn` tap repository exists. Create the AUR package
      repository named `thegn-bin`.
    - Add separate write-enabled deploy keys scoped only to the tap and AUR
      package repositories. They are not artifact-signing keys and have no write
@@ -263,17 +337,19 @@ thegn versions follow SemVer with pre-release tags: `0.1.0-alpha.N` →
    - Create the `release-retirement` environment with required reviewers. Do
      not grant its approval role to routine release automation.
    - Set `HOMEBREW_TAP_REPOSITORY` to `<owner>/homebrew-thegn` in the
-     `package-publication-homebrew` environment, but leave
-     `PACKAGE_PUBLICATION_ENABLED` unset.
+     `package-publication-homebrew` environment.
    - Rehearse both generated outputs locally: install from a disposable local
      tap and run `makepkg --printsrcinfo` plus `makepkg` in a disposable AUR
      checkout.
    - Add the `aur.archlinux.org` host key to `.github/known_hosts` after
      checking it against the fingerprints published on the AUR home page with
      `ssh-keygen -lf`.
-   - Only after the rehearsal passes, set repository variable
-     `PACKAGE_PUBLICATION_ENABLED=true`. Then dispatch `publish-external` once
-     for the tag to create both approved intents and run both publishers.
+   - Only after the Homebrew rehearsal passes, set repository variable
+     `PACKAGE_PUBLICATION_ENABLED=true`; the next `publish-release` operation
+     will publish the formula and record a Homebrew-only ledger intent and
+     outcome. After AUR rehearsal, `publish-external` records the AUR intent,
+     requires both intents before either paired update, and safely verifies
+     Homebrew against its previously recorded generation.
 
    If any flag, repository, or credential is absent, the workflow emits an
    explicit warning containing this setup checklist and pushes nothing. It

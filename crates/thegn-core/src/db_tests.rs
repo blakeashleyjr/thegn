@@ -76,6 +76,43 @@ fn v124_upgrade_rejects_lanes_without_attempt_uniqueness() {
     assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
 }
 
+/// A native-client dev build numbered its allow-topics / idempotency
+/// migrations 142 and 143, so its database is stamped v143 with no model-proxy
+/// ledger. The open must create the ledger (and so pass the v142/v143 schema
+/// verification) instead of trusting the stamp.
+#[test]
+fn v143_stamp_without_model_proxy_ledger_gets_the_ledger_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native-client-v143.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE model_proxy_compat_links;
+         DROP TABLE model_proxy_receipt_adjustments;
+         DROP TABLE model_proxy_attempt_holds_v139;
+         DROP TABLE model_proxy_scope_balances_v139;
+         DROP TABLE model_proxy_scope_memberships;
+         DROP TABLE model_proxy_scope_balances;
+         DROP TABLE model_proxy_scope_allocations;
+         DROP TABLE model_proxy_holds;
+         DROP TABLE model_proxy_receipts;
+         DROP TABLE model_proxy_attempts;
+         DROP TABLE model_proxy_ledger_requests;
+         PRAGMA user_version=143;",
+    )
+    .unwrap();
+    assert!(!crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    drop(conn);
+
+    drop(Db::open_at(&path).expect("a v143-stamped DB without the ledger opens"));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    crate::db_model_proxy::verify_v142_schema(&conn).unwrap();
+    crate::db_model_proxy::verify_v143_schema(&conn).unwrap();
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+}
+
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn record_background_worker_name() {
@@ -1488,6 +1525,21 @@ fn pr_ci_rerun_reservation_is_atomic_and_head_changes_rearm_it() {
         db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-b")
             .unwrap()
     );
+    db.update_pr_status("/repo#7", "needs_human", None, Some("manual hold"), None)
+        .unwrap();
+    assert!(
+        !db.update_pr_status_if_unsettled("/repo#7", "merging", None, None, Some("head-b"))
+            .unwrap(),
+        "a settled hold must refuse the merge admission write"
+    );
+    assert!(
+        !db.reserve_pr_ci_rerun("/repo#7", Some("head-b"), "head-c")
+            .unwrap(),
+        "a settled hold must refuse a rerun reservation"
+    );
+    let row = db.list_pr_queue().unwrap().remove(0);
+    assert_eq!(row.status, "needs_human");
+    assert_eq!(row.detail.as_deref(), Some("manual hold"));
 }
 
 #[test]
@@ -7623,4 +7675,23 @@ fn recent_repos_propagates_row_errors() {
         )
         .unwrap();
     assert!(db.recent_repos(10).is_err());
+}
+
+#[test]
+fn live_handles_count_until_dropped() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A private counter: the process-wide one is moved by every other test.
+    let counter: &'static AtomicUsize = Box::leak(Box::new(AtomicUsize::new(0)));
+    let first = LiveHandle::on(counter);
+    let second = LiveHandle::on(counter);
+    assert_eq!(counter.load(Ordering::Relaxed), 2);
+    drop(first);
+    assert_eq!(counter.load(Ordering::Relaxed), 1);
+    drop(second);
+    assert_eq!(counter.load(Ordering::Relaxed), 0);
+    // A real handle is counted while it lives (a lower bound only: other
+    // tests' handles share the process-wide counter).
+    let db = Db::open_memory().unwrap();
+    assert!(live_db_handles() >= 1);
+    drop(db);
 }

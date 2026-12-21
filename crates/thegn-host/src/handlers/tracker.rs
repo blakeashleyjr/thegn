@@ -238,16 +238,18 @@ pub(crate) fn submit_kaneo_action(
                         .map(|_| None)
                 }
                 KaneoPanelAction::Label(issue_ref) => {
-                    let (detach, label) = parse_kaneo_label_input(&text).map_err(|error| {
-                        thegn_svc::issue::IssueError::Parse(error.into())
-                    })?;
+                    let (detach, label) = parse_kaneo_label_input(&text)
+                        .map_err(|error| thegn_svc::issue::IssueError::Parse(error.into()))?;
                     if detach {
                         router
                             .detach_label_ref(&issue_ref, &label)
                             .await
                             .map(|_| None)
                     } else {
-                        router.attach_label_ref(&issue_ref, &label).await.map(|_| None)
+                        router
+                            .attach_label_ref(&issue_ref, &label)
+                            .await
+                            .map(|_| None)
                     }
                 }
                 KaneoPanelAction::Move(issue_ref) => {
@@ -1038,7 +1040,10 @@ pub(crate) fn linked_worktree_paths(
     let accounts: std::collections::HashSet<thegn_core::issue::IssueRef> = links
         .iter()
         .filter_map(|(_, id, issue_ref, _)| {
-            (id == issue_id).then_some(issue_ref.as_ref()).flatten().cloned()
+            (id == issue_id)
+                .then_some(issue_ref.as_ref())
+                .flatten()
+                .cloned()
         })
         .collect();
     let legacy_is_unambiguous = accounts.len() <= 1;
@@ -1063,13 +1068,14 @@ pub(crate) fn linked_worktree_paths(
     out
 }
 
-fn mine_issue_id_has_multiple_accounts(
-    rows: &[thegn_core::work::WorkRow],
-    issue_id: &str,
-) -> bool {
+fn mine_issue_id_has_multiple_accounts(rows: &[thegn_core::work::WorkRow], issue_id: &str) -> bool {
     rows.iter()
         .filter(|row| row.issue_id.as_deref() == Some(issue_id))
-        .filter_map(|row| row.account.as_deref().map(|account| (row.provider.as_str(), account)))
+        .filter_map(|row| {
+            row.account
+                .as_deref()
+                .map(|account| (row.provider.as_str(), account))
+        })
         .collect::<std::collections::BTreeSet<_>>()
         .len()
         > 1
@@ -1080,9 +1086,9 @@ fn issue_start_is_pending(
     issue_id: &str,
     issue_ref: Option<&thegn_core::issue::IssueRef>,
 ) -> bool {
-    pending.values().any(|start| {
-        start.issue_id == issue_id && start.issue_ref.as_ref() == issue_ref
-    })
+    pending
+        .values()
+        .any(|start| start.issue_id == issue_id && start.issue_ref.as_ref() == issue_ref)
 }
 
 /// The selected issue as `s` needs it.
@@ -1585,6 +1591,10 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     stage: None,
                     permissions: &[],
                     widen_permissions: false,
+                    interactive_session_identity: None,
+                    working_directory: None,
+                    env: &[],
+                    handoff_issue: None,
                 },
             ) {
                 Ok(spec) => spec,

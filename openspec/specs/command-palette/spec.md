@@ -95,6 +95,12 @@ selectable; the selected index SHALL continue to refer only to result rows.
 - **WHEN** the user presses Escape in All mode
 - **THEN** the palette closes and the underlying frame is restored unchanged
 
+#### Scenario: Explain a configuration key
+
+- **WHEN** the user selects Explain configuration key and enters a setting key
+- **THEN** the key's effective value, contributing layers, and applicable
+  reload or repository clamp status are shown for the active or selected repo
+
 ### Requirement: Prefix-routed search modes
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
@@ -123,6 +129,25 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
   the palette may display a lossy replacement-character label
 - **AND** distinct paths with the same display label retain separate file
   frecency identities
+
+### Requirement: Opt-in local Atuin history source
+
+When `[palette] atuin_history = true`, Search Everywhere SHALL provide an `h:` source that searches history through the local public Atuin CLI with bounded arguments, a result limit, and a short timeout. Unless the query uses the all-history toggle, search SHALL be scoped to the active worktree path. Results SHALL contain only single-line commands without control characters; selecting one SHALL insert it into a local shell prompt without submitting it. The source SHALL be unavailable by default and disabled for remote worktrees or stream panes.
+
+- **WHEN** the setting is false, Atuin is unavailable, or the active worktree is remote
+- **THEN** the History mode shows one explanatory row and does not expose command history
+- **WHEN** a user selects a history result
+- **THEN** thegn pastes the command into the local pane and does not send Enter
+
+#### Scenario: Disabled History states
+
+- **WHEN** History is disabled, Atuin is unavailable, or the target pane is remote or sealed
+- **THEN** the History mode shows one explanatory row and exposes no commands
+
+#### Scenario: Safe History insertion
+
+- **WHEN** a user selects a History result for the same eligible local shell pane and worktree
+- **THEN** thegn inserts the command at an idle shell prompt without submitting it
 
 ### Requirement: Bounded file provider work
 
@@ -244,3 +269,20 @@ navigate to the existing in-process views and MUST NOT execute the CLI.
 
 - **WHEN** the user searches the palette for `logs tail`
 - **THEN** the System diagnostic logs action is selectable
+
+### Requirement: CLI spellings discover their equivalent UI actions
+
+Where a public CLI operation has an equivalent typed UI action, each client’s
+command palette SHALL match that action by its task name and the corresponding
+CLI command path. Selecting the match MUST dispatch through the existing typed
+action route, preserving its context checks, prompts, validation,
+authorization, confirmation, and result handling. A command without an
+equivalent UI operation MUST be documented in the CLI/UI inventory with its
+reason for exclusion or the parity owner.
+
+#### Scenario: Search by a CLI command path
+
+- **WHEN** the user searches for `thegn ci runs`, `thegn merge list`,
+  `thegn diff`, or `thegn search`
+- **THEN** the corresponding CI, merge queue, diff, or search UI action is
+  available and runs through its existing action route

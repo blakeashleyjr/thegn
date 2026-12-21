@@ -102,3 +102,21 @@ lsp/registry.rs
 # group/world-writable directory via Unix mode bits (non-Unix refuses); move
 # behind a thegn_core::fsperm helper.
 vps/controller.rs
+# host/deliver.rs: TEST-ONLY `#[cfg(unix)]` (THE-3323-S2) — the OCI staging
+# lock must refuse a symlink planted at its path, and only std::os::unix::fs::symlink
+# can build that fixture. Production staging stays platform-free.
+host/deliver.rs
+# ssh_job/exec.rs, ssh_job/stage.rs, ssh_job/tests.rs: TEST-ONLY cfgs
+# (THE-2761, THE-2762, THE-2967; fint-11). exec.rs and stage.rs gate their
+# `#[cfg(all(test, unix))] mod tests` (they spawn `sh` and write executable
+# fake git scripts); tests.rs gates one block that checks owner-only mode bits
+# with PermissionsExt. No production SSH runner logic is cfg'd.
+ssh_job/exec.rs
+ssh_job/stage.rs
+ssh_job/tests.rs
+# TEST-ONLY cfg (THE-375, fint-12): proving a dangling .gitmodules symlink is
+# an error needs std::os::unix::fs::symlink; production code is platform-free.
+git/submodule.rs
+# TEST-ONLY cfg (fint-12 lane merge): the wedged-master hygiene regression
+# fakes ssh with an executable /bin/sh script; production code is platform-free.
+host/retry.rs

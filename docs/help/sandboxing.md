@@ -21,6 +21,7 @@ while the process is contained.
 - [[sandbox-resources]] — CPU, memory and process limits, and caches
 - [[sandbox-network]] — network modes and the allow and block lists
 - [[environments]] — named environments, worktree toolchains, lifecycle hooks, remote worktrees and how a remote pane behaves (terminal identity, close versus quit, background setup)
+- [[atuin]] — Atuin shell history in panes, sandboxes and remote environments
 - [[sandbox-profiles]] — pinning a profile per worktree
 - [[sandbox-security-model]] — what the sandbox protects, what it does not, and which launches run on the host or sealed
 
@@ -49,12 +50,18 @@ In plain terms:
   `~/.aws` and other cloud CLI logins, the `gh` token, `~/.netrc` and similar)
   and the repositories beside the worktree, and keeps agent settings read-only.
   The rest of home stays readable, the agent's own login stays usable, and the
-  network is open. It stops accidental writes outside the worktree; it does not
-  stop a hostile agent from reading or sending anything else it can see.
+  network is open. On local bwrap launches, `~/.ssh/config`,
+  `~/.ssh/known_hosts` and public identity files are staged with SSH-safe
+  ownership and modes; private keys stay hidden. When `SSH_AUTH_SOCK` is
+  admitted by the sandbox environment policy and its socket is live, bwrap
+  binds that socket at its existing path so SSH can use the forwarded agent
+  without exposing the rest of `/tmp` or `/run/user`. It stops accidental
+  writes outside the worktree; it does not stop a hostile agent from reading
+  or sending anything else it can see.
 - `sealed` hides `$HOME` and the network. It shares the host's toolchain and
   package caches (cargo, rustup, npm and similar) read-only, so code in the
   sandbox cannot plant something the host later runs. Hook and compiler caches
-  (prek, pre-commit, sccache) and an out-of-tree shared target directory are
+  (prek, pre-commit, sccache, kache) and an out-of-tree shared target directory are
   private to each sandbox and start cold.
 - **Interactive worktree panes and the merge gate are sandboxed.** The gate
   runs sealed with local bwrap. Headless `thegn agent run`,
@@ -190,7 +197,14 @@ bash rc files (`~/.zshrc`, `~/.config/zsh/.zshrc`, …), `~/.profile`,
 caches. No directory is bound from the allowlist (`~/.config/git` and
 `~/.config/zsh` hold `credentials` and `.zsh_history`). Each entry is
 resolved through symlinks and bound from its real target, which must be a
-regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`.
+regular file under `$HOME`, `/nix/store`, `/usr` or `/etc`. Host git
+configuration (`~/.gitconfig`, `~/.config/git/config`) is not on the
+allowlist because it can name credential helpers. The default
+`[sandbox] mounts` entry `~/.gitconfig:ro` can still expose `~/.gitconfig`
+when the source exists on the host and the mount passes the sealed deny
+checks; remove it from `mounts` to withhold it. Because git configuration can
+contain credential-bearing values, this default exposure merits a policy
+follow-up.
 
 The default `~/.gitconfig:ro` mount (and `~/.config/git/config`) is dropped
 under sealed profiles because Git configuration can enable credential helpers
@@ -329,8 +343,11 @@ those entries are not selectable and do not create or use a credential home.
 The automatic build caches (`~/.cargo/registry`, nix, `~/.m2`, gradle and
 similar) are mounted read-only, and the sccache, prek and pre-commit caches
 are private to each sandbox, so a pane cannot poison a cache the host later
-executes. Fetching a new dependency inside the sandbox therefore fails unless
-the host already has it. The allowlist and every
+executes. Kache is currently stripped by the default `off` policy and is not
+admitted by `auto`. Fetching a new dependency inside the sandbox therefore fails unless
+the host already has it. `~/.cache/nix` is also read-only, so `nix develop` may
+fail when it needs to populate a cache; this preserves the host-execution
+boundary for cached Nix content. The allowlist and every
 mount are re-validated when the command line is built; a swap in the
 instant between that check and the runtime starting remains possible.
 
@@ -352,11 +369,15 @@ an explicitly selected backend is refused with the unsupported controls.
 
 Writable carve-outs (non-sealed): the worktree and its git dir, build
 caches, `/tmp`, and a narrow set of shell-state paths (`~/tmp`,
-`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide,atuin}`,
-`~/.zsh_history`, `~/.bash_history`). The XDG roots default to
-`~/.local/state` and `~/.local/share`; configured absolute roots outside
-`$HOME` work too. Only those application leaves are mounted. Missing,
-relative, symlinked, non-UTF-8, or overlapping roots are omitted. In agent
+`$XDG_STATE_HOME/{bash,zsh}`, `$XDG_DATA_HOME/{fish,zoxide}`, the selected
+Atuin data directory, `~/.zsh_history`, and `~/.bash_history`). Atuin's
+`~/.atuin/data` layout, legacy XDG fallback, and configured data directory are
+supported. Standard panes hide Atuin's key, session, and metadata database
+while leaving its history directory writable; syncing therefore remains a
+host or trusted-environment action. The XDG roots default to `~/.local/state`
+and `~/.local/share`; configured absolute roots outside `$HOME` work too. Only
+those application leaves are mounted. Missing, relative, symlinked, non-UTF-8,
+or overlapping roots are omitted. In agent
 config dirs (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`, or the `~/.claude` / `~/.codex`
 defaults) only the runtime state is writable for a non-sealed pane: sessions,
 project state, todos, session env, logs, the prompt history and the login file.
@@ -636,7 +657,8 @@ through the CLI:
   stable JSON array.
 - `thegn sandbox ctl stop|start|restart <name>` operates only on a
   `thegn-` owned container. It asks for confirmation unless `--yes` is given;
-  foreign names fail without invoking a runtime.
+  without a TTY, including when stdin is a pipe, it requires `--yes`; foreign
+  names fail without invoking a runtime.
 - `thegn sandbox logs <name> [--tail N]` prints a bounded, non-following tail
   (up to 10,000 lines).
 

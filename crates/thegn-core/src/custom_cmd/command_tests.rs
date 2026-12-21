@@ -251,6 +251,50 @@ fn every_data_family_is_inert_across_modes_and_transport_projections() {
 }
 
 #[test]
+fn production_remote_projection_keeps_hostile_values_literal_under_fish() {
+    let Some(fish) = crate::util::which_path("fish") else {
+        return;
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let sentinel = temp.path().join("must-not-exist");
+    let value = format!("\\';touch {};#", sentinel.display());
+    let ctx = context(&value);
+    let loc = GitLoc::Remote {
+        ssh: SshTarget::plain("example-host".into(), 22, false),
+        path: temp.path().to_string_lossy().into_owned(),
+    };
+
+    let mut safe = config("printf '%s' {{.SelectedCommit.Subject}}");
+    safe.output = GitCmdOutput::None;
+    let mut argv = config("");
+    argv.output = GitCmdOutput::None;
+    argv.template_policy = None;
+    argv.argv = vec![
+        "printf".into(),
+        "%s".into(),
+        "{{.SelectedCommit.Subject}}".into(),
+    ];
+
+    for command in [safe, argv] {
+        let expanded = compile(&command, &ctx).unwrap();
+        let projected = expanded.command(&loc);
+        let remote_command = projected.get_args().last().expect("remote wrapper");
+        let output = std::process::Command::new(&fish)
+            .arg("-c")
+            .arg(remote_command)
+            .output()
+            .expect("run production projection through fish");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.as_slice(), value.as_bytes());
+        assert!(!sentinel.exists(), "shell injection created the sentinel");
+    }
+}
+
+#[test]
 fn shell_contexts_are_conservatively_refused() {
     for script in [
         "echo '{{.SelectedFile}}'",

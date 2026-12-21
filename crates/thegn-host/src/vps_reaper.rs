@@ -349,7 +349,7 @@ fn fenced_cleanup(
 }
 
 pub(crate) fn record_account_matches(record: &registry::VpsRecord, ours: &str) -> bool {
-    record.account.is_empty() || record.account == ours
+    !record.account.is_empty() && !ours.is_empty() && record.account == ours
 }
 
 fn cleanup_candidates(
@@ -741,6 +741,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -850,7 +851,7 @@ mod tests {
         assert!(record_account_matches(&record, "acct1-ours"));
         assert!(!record_account_matches(&record, "acct1-other"));
         record.account.clear();
-        assert!(record_account_matches(&record, "acct1-other"));
+        assert!(!record_account_matches(&record, "acct1-other"));
     }
 
     #[test]
@@ -867,7 +868,8 @@ mod tests {
                 .iter()
                 .map(|record| record.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["legacy", "same"]
+            // THE-524: legacy records without an account stay out of cleanup.
+            vec!["same"]
         );
     }
 

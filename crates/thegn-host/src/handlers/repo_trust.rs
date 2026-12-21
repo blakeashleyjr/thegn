@@ -316,10 +316,6 @@ fn overlay_devcontainer(
         && inventory.refused.is_empty()
         && inventory.reserved.is_empty()
         && inventory.unknown.is_empty()
-        // The CLI consumes merged image/feature metadata which this host-side
-        // path does not inspect. Keep the original config on native OCI until
-        // startup can verify the effective CLI inputs before `up`.
-        && !has_unchecked_cli_metadata(dc)
         // The CLI receives the original config, so a protected mount refused
         // by the native overlay must also keep this config off the CLI path.
         && !outcome.warnings.iter().any(|warning| warning.starts_with("refused:"));
@@ -350,17 +346,6 @@ fn overlay_devcontainer(
         config_content: config_content.as_bytes().to_vec(),
         provider_eligible,
     })
-}
-
-fn has_unchecked_cli_metadata(dc: &thegn_core::devcontainer::DevContainer) -> bool {
-    // Image labels and feature metadata can add privilege settings after the
-    // top-level document is parsed. No merged-configuration preflight exists
-    // in the current provider startup API, so these inputs cannot be checked.
-    !dc.features.is_empty()
-        || match &dc.source {
-            ImageSource::Image(image) => !image.is_empty(),
-            ImageSource::Build(_) | ImageSource::Compose(_) => true,
-        }
 }
 
 /// The trust-gated devcontainer one-time lifecycle steps

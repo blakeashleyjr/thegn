@@ -6,6 +6,7 @@
 //! **and the API recorded zero calls** (the spec's "rejected without
 //! performing the action"), not merely rejected.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
@@ -21,7 +22,10 @@ use thegn_core::db::Db;
 use thegn_core::store::LeaseRow;
 
 use super::auth;
-use super::http::{ControlState, dispatch_local, router};
+use super::http::{
+    ControlState, dispatch_local, dispatch_owner, layout_model_matches_session,
+    matching_layout_delta, router,
+};
 use super::{
     AttachKind, AttachReply, ControlApi, ControlResult, GitFileStatus, OpenSpec, PreviewFetchReply,
     PreviewFetchRequest, SessionInfo,
@@ -50,33 +54,157 @@ fn session_info_without_state_deserializes() {
 
 /// Records every trait call; returns minimal canned data.
 #[derive(Default)]
-struct FakeApi {
+pub(super) struct FakeApi {
     calls: Mutex<Vec<String>>,
+    facts: Mutex<HashMap<String, super::SessionFacts>>,
+    wait_timeouts: Mutex<Vec<Option<i64>>>,
     active_attachments: Mutex<usize>,
     active_layout_admissions: Mutex<usize>,
+    layout_admission_ids: Mutex<std::collections::HashMap<(String, String), u64>>,
+    next_layout_admission: std::sync::atomic::AtomicU64,
     issue_filters: Mutex<Vec<thegn_core::issue::IssueFilter>>,
     issue_patches: Mutex<Vec<thegn_core::issue::IssuePatch>>,
     fail_issues_list_with_resource_exhausted: std::sync::atomic::AtomicBool,
     fail_send_input: std::sync::atomic::AtomicBool,
+    fail_send_input_internal: std::sync::atomic::AtomicBool,
     hold_send_input: std::sync::atomic::AtomicBool,
     send_input_started: tokio::sync::Notify,
     release_send_input: tokio::sync::Notify,
     reject_confined_input: std::sync::atomic::AtomicBool,
-    keep_attach_open: std::sync::atomic::AtomicBool,
+    pub(super) keep_attach_open: std::sync::atomic::AtomicBool,
+    hold_attach: std::sync::atomic::AtomicBool,
+    attach_started: tokio::sync::Notify,
+    release_attach: tokio::sync::Notify,
     suppress_pairing_frames: std::sync::atomic::AtomicBool,
     attach_sender: Mutex<Option<tokio::sync::mpsc::Sender<super::EventFrame>>>,
     events: std::sync::OnceLock<tokio::sync::broadcast::Sender<Arc<EventFrame>>>,
     /// What `list_sessions` answers (empty by default).
     sessions: Mutex<Vec<SessionInfo>>,
+    /// Canned `overview.get` reply; absent keeps the trait's 501 behavior.
+    overview: Mutex<Option<serde_json::Value>>,
+    /// Every overview request body, in call order.
+    overview_bodies: Mutex<Vec<serde_json::Value>>,
+    semantic_model: Mutex<Option<super::SessionModel>>,
     /// Every `split` spec, in call order.
     split_specs: Mutex<Vec<OpenSpec>>,
     next_attachment: std::sync::atomic::AtomicU64,
     current_attachments: Mutex<std::collections::HashMap<(String, String), u64>>,
+    /// The principal each attachment id was attached as. A same-client
+    /// attach replaces only that principal's attachment, as the daemon's
+    /// `(principal, client_id)` subscriptions do.
+    attachment_principals: Mutex<std::collections::HashMap<u64, String>>,
     attachment_senders:
         Mutex<std::collections::HashMap<u64, tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Every daemon subscription id `attach` / `detach` saw (THE-3213).
+    attached_ids: Mutex<Vec<String>>,
+    detached_ids: Mutex<Vec<String>>,
+    tickets: super::ws_ticket::WsTicketStore,
+    /// Frame senders of live attaches, held so an attach stream stays open
+    /// until the test (or the connection) ends it.
+    attach_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// Principals the transports named on attach / detach calls, in order.
+    principals: Mutex<Vec<String>>,
+    admission: super::stream_guard::AttachAdmission,
+    /// The independent feed pool (events, views, SSE); `None` = unbounded.
+    feeds: Option<super::stream_guard::FeedAdmission>,
+    /// Make every attach fail with a `Conflict`.
+    refuse_attach: std::sync::atomic::AtomicBool,
+    /// Frame senders of live view subscriptions.
+    view_frames: Mutex<Vec<tokio::sync::mpsc::Sender<EventFrame>>>,
+    /// How long `worktree_create` takes (ms): lets a test drop the caller
+    /// while the handler is still running.
+    create_delay_ms: std::sync::atomic::AtomicU64,
+}
+
+struct NoopViews;
+
+impl super::ViewControl for NoopViews {
+    fn subscribe(&self, _topics: &[thegn_core::view::TopicId]) {}
+    fn unsubscribe(&self, _topics: &[thegn_core::view::TopicId]) {}
+    fn refresh(&self, _topics: &[thegn_core::view::TopicId]) {}
 }
 
 impl FakeApi {
+    #[allow(clippy::too_many_arguments)]
+    fn attach_for<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        _rows: u16,
+        _cols: u16,
+        _history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.record(&format!("attach:{kind:?}"));
+        if self.refuse_attach.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Err(super::ControlError::Conflict("held elsewhere".into())) });
+        }
+        Box::pin(async move {
+            if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
+                self.attach_started.notify_one();
+                self.release_attach.notified().await;
+            }
+            self.attached_ids.lock().unwrap().push(client_id.to_owned());
+            *self.active_attachments.lock().unwrap() += 1;
+            let attachment_id = self
+                .next_attachment
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            let previous = self
+                .current_attachments
+                .lock()
+                .unwrap()
+                .insert((session.to_string(), client_id.to_string()), attachment_id);
+            let replaced = previous.filter(|previous| {
+                self.attachment_principals
+                    .lock()
+                    .unwrap()
+                    .get(previous)
+                    .is_some_and(|owner| owner == principal)
+            });
+            self.attachment_principals
+                .lock()
+                .unwrap()
+                .insert(attachment_id, principal.to_owned());
+            // Replacing this principal's own attachment closes the old
+            // stream; another principal's attachment under the same client
+            // id is left alone.
+            if let Some(previous) = replaced
+                && let Some(old) = self.attachment_senders.lock().unwrap().remove(&previous)
+            {
+                self.attach_frames
+                    .lock()
+                    .unwrap()
+                    .retain(|tx| !tx.same_channel(&old));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            if self
+                .keep_attach_open
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                *self.attach_sender.lock().unwrap() = Some(tx.clone());
+            }
+            // Held so an attach stream stays open until the test ends it.
+            self.attach_frames.lock().unwrap().push(tx.clone());
+            self.attachment_senders
+                .lock()
+                .unwrap()
+                .insert(attachment_id, tx);
+            Ok(AttachReply {
+                attachment_id,
+                snapshot: EventFrame::PaneSnapshot {
+                    session: "s1".into(),
+                    seq: 0,
+                    cols: 80,
+                    rows: 24,
+                    bytes: vec![],
+                },
+                frames: rx,
+                subscription: Some(7),
+            })
+        })
+    }
     fn record(&self, call: &str) {
         self.calls.lock().unwrap().push(call.to_string());
     }
@@ -96,6 +224,66 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn session_facts<'a>(
+        &'a self,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::SessionFacts>> {
+        self.record(&format!("session_facts:{session}"));
+        let facts = self.facts.lock().unwrap().get(session).cloned();
+        Box::pin(async move { facts.ok_or_else(|| super::ControlError::NotFound(session.into())) })
+    }
+
+    fn session_model<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::SessionModel>> {
+        self.record(&format!("session_model:{session}"));
+        let model = self.semantic_model.lock().unwrap().clone();
+        Box::pin(
+            async move { model.ok_or(super::ControlError::Unimplemented("test session model")) },
+        )
+    }
+
+    fn apply_layout<'a>(
+        &'a self,
+        _ctx: &'a super::auth::AuthCtx,
+        request: thegn_core::control_wire::ApplyLayoutRequest,
+    ) -> BoxFuture<'a, ControlResult<super::LayoutApplyReply>> {
+        self.record(&format!("apply_layout:{}", request.session_id));
+        Box::pin(async { Err(super::ControlError::Unimplemented("test layout apply")) })
+    }
+
+    fn launch_catalog(&self) -> BoxFuture<'_, ControlResult<super::LaunchCatalogReply>> {
+        self.record("launch_catalog");
+        Box::pin(async {
+            Ok(super::LaunchCatalogReply {
+                entries: Vec::new(),
+            })
+        })
+    }
+
+    fn launch_open(
+        &self,
+        req: super::LaunchOpenReq,
+    ) -> BoxFuture<'_, ControlResult<super::LaunchOpenReply>> {
+        self.record(&format!("launch_open:{}:{}", req.id, req.worktree));
+        Box::pin(async { Ok(super::LaunchOpenReply::default()) })
+    }
+
+    fn invoke_action(
+        &self,
+        req: super::ActionInvokeReq,
+    ) -> BoxFuture<'_, ControlResult<super::ActionInvokeReply>> {
+        self.record(&format!("invoke_action:{}", req.id));
+        Box::pin(async move {
+            Ok(super::ActionInvokeReply {
+                id: req.id,
+                result: serde_json::Value::Null,
+            })
+        })
+    }
+
     fn issues_list<'a>(
         &'a self,
         filter: &'a thegn_core::issue::IssueFilter,
@@ -246,6 +434,14 @@ impl ControlApi for FakeApi {
         let sessions = self.sessions.lock().unwrap().clone();
         Box::pin(async move { Ok(sessions) })
     }
+    fn overview_get(
+        &self,
+        request: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        self.overview_bodies.lock().unwrap().push(request);
+        let overview = self.overview.lock().unwrap().clone();
+        Box::pin(async move { overview.ok_or(super::ControlError::Unimplemented("overview.get")) })
+    }
     fn split<'a>(
         &'a self,
         session: &'a str,
@@ -265,9 +461,10 @@ impl ControlApi for FakeApi {
         &'a self,
         _session: &'a str,
         cond: super::WaitCondition,
-        _timeout_ms: Option<i64>,
+        timeout_ms: Option<i64>,
     ) -> BoxFuture<'a, ControlResult<super::WaitOutcome>> {
         self.record(&format!("wait:{cond:?}"));
+        self.wait_timeouts.lock().unwrap().push(timeout_ms);
         Box::pin(async {
             Ok(super::WaitOutcome {
                 matched: true,
@@ -385,10 +582,24 @@ impl ControlApi for FakeApi {
             "worktree_create:{:?}:{:?}:{:?}",
             req.repo, req.issue, req.branch
         ));
+        let delay = self
+            .create_delay_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         let result = if req.branch.as_deref() == Some("missing") {
             Err(super::ControlError::NotFound("branch".into()))
+        } else if req.branch.as_deref() == Some("busy") {
+            // A 429 `rate_limited` (the busy message on `Unavailable` is what
+            // `IntoResponse` maps to 429; `ResourceExhausted` is a 413): refused
+            // before doing anything.
+            Err(super::ControlError::Unavailable(
+                super::SEARCH_BUSY_MESSAGE.into(),
+            ))
+        } else if req.branch.as_deref() == Some("flaky") {
+            // A 503 that does not say `retryable`: the effect is uncertain.
+            Err(super::ControlError::Unavailable("backend vanished".into()))
         } else {
             Ok(super::WorktreeInfo {
+                id: String::new(),
                 path: "/w/new".into(),
                 branch: req.branch.unwrap_or_else(|| "feature-x".into()),
                 repo_root: "/r".into(),
@@ -396,12 +607,18 @@ impl ControlApi for FakeApi {
                 created_at: 9,
             })
         };
-        Box::pin(async move { result })
+        Box::pin(async move {
+            if delay > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            }
+            result
+        })
     }
     fn list_worktrees(&self) -> BoxFuture<'_, ControlResult<Vec<super::WorktreeInfo>>> {
         self.record("list_worktrees");
         Box::pin(async {
             Ok(vec![super::WorktreeInfo {
+                id: String::new(),
                 path: "/w".into(),
                 branch: "main".into(),
                 repo_root: "/r".into(),
@@ -413,6 +630,189 @@ impl ControlApi for FakeApi {
     fn folder_assign(&self, req: super::FolderAssignReq) -> BoxFuture<'_, ControlResult<()>> {
         self.record(&format!("folder_assign:{}:{:?}", req.worktree, req.folder));
         Box::pin(async { Ok(()) })
+    }
+    fn git_sync(
+        &self,
+        req: super::GitSyncReq,
+    ) -> BoxFuture<'_, ControlResult<super::GitSyncReply>> {
+        self.record(&format!("git_sync:{}:{:?}", req.worktree, req.op));
+        Box::pin(async move {
+            Ok(super::GitSyncReply {
+                op: req.op,
+                note: None,
+            })
+        })
+    }
+    fn git_diff(
+        &self,
+        query: super::GitDiffQuery,
+    ) -> BoxFuture<'_, ControlResult<super::GitDiffReply>> {
+        self.record(&format!("git_diff:{}:{:?}", query.worktree, query.path));
+        Box::pin(async move {
+            Ok(super::GitDiffReply {
+                worktree: query.worktree,
+                diff_id: "0".repeat(64),
+                base: "main".into(),
+                target: "HEAD".into(),
+                total_files: 0,
+                files: Vec::new(),
+                next_offset: None,
+                file: None,
+            })
+        })
+    }
+    fn bindings_list(
+        &self,
+        query: super::BindingsQuery,
+    ) -> BoxFuture<'_, ControlResult<super::BindingsReply>> {
+        self.record(&format!("bindings_list:{}", query.worktree));
+        Box::pin(async move { Ok(empty_bindings(query.worktree)) })
+    }
+    fn bindings_set(
+        &self,
+        req: super::BindingSetReq,
+    ) -> BoxFuture<'_, ControlResult<super::BindingsReply>> {
+        self.record(&format!(
+            "bindings_set:{}:{:?}:{:?}",
+            req.worktree, req.kind, req.name
+        ));
+        Box::pin(async move { Ok(empty_bindings(req.worktree)) })
+    }
+    fn workspaces_list(&self) -> BoxFuture<'_, ControlResult<Vec<super::WorkspaceInfo>>> {
+        self.record("workspaces_list");
+        Box::pin(async { Ok(vec![workspace_fixture("/r")]) })
+    }
+    fn workspace_add(
+        &self,
+        req: super::WorkspaceAddReq,
+    ) -> BoxFuture<'_, ControlResult<super::WorkspaceInfo>> {
+        self.record(&format!("workspace_add:{}", req.path));
+        Box::pin(async move { Ok(workspace_fixture(&req.path)) })
+    }
+    fn workspace_remove(
+        &self,
+        req: super::WorkspaceRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<super::WorkspaceRemoveReply>> {
+        self.record(&format!("workspace_remove:{}", req.repo));
+        Box::pin(async move {
+            Ok(super::WorkspaceRemoveReply {
+                repo: req.repo,
+                sessions_killed: 0,
+            })
+        })
+    }
+    fn worktree_remove(
+        &self,
+        req: super::WorktreeRemoveReq,
+    ) -> BoxFuture<'_, ControlResult<super::WorktreeRemoveReply>> {
+        self.record(&format!(
+            "worktree_remove:{}:files={}:force={}",
+            req.worktree, req.delete_files, req.force
+        ));
+        Box::pin(async move {
+            Ok(super::WorktreeRemoveReply {
+                worktree: req.worktree,
+                deleted_files: req.delete_files,
+            })
+        })
+    }
+    fn worktree_rename(
+        &self,
+        req: super::WorktreeRenameReq,
+    ) -> BoxFuture<'_, ControlResult<super::WorktreeInfo>> {
+        self.record(&format!("worktree_rename:{}:{}", req.worktree, req.to));
+        Box::pin(async move {
+            Ok(super::WorktreeInfo {
+                id: String::new(),
+                path: req.worktree,
+                branch: req.to,
+                repo_root: "/r".into(),
+                location: String::new(),
+                created_at: 0,
+            })
+        })
+    }
+    fn sidebar_reorder(&self, req: super::SidebarReorderReq) -> BoxFuture<'_, ControlResult<()>> {
+        self.record(&format!("sidebar_reorder:{req:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn pool_target_adjust(
+        &self,
+        req: super::PoolTargetReq,
+    ) -> BoxFuture<'_, ControlResult<super::PoolTargetReply>> {
+        self.record(&format!(
+            "pool_target_adjust:{}:{}",
+            req.worktree, req.delta
+        ));
+        Box::pin(async { Ok(super::PoolTargetReply { target: 2 }) })
+    }
+    fn notify_mark_read(&self, req: super::NotifyMarkReadReq) -> BoxFuture<'_, ControlResult<()>> {
+        self.record(&format!("notify_mark_read:{}", req.id));
+        Box::pin(async { Ok(()) })
+    }
+    fn notify_mark_all_read(
+        &self,
+        req: super::NotifyMarkAllReadReq,
+    ) -> BoxFuture<'_, ControlResult<()>> {
+        self.record(&format!("notify_mark_all_read:{:?}", req.worktree));
+        Box::pin(async { Ok(()) })
+    }
+    fn pr_queue_add(
+        &self,
+        req: super::PrQueueAddReq,
+    ) -> BoxFuture<'_, ControlResult<super::PrQueueAddReply>> {
+        self.record(&format!("pr_queue_add:{}:{:?}", req.worktree, req.pr));
+        Box::pin(async move {
+            Ok(super::PrQueueAddReply {
+                repo_root: "/r".into(),
+                number: req.pr.unwrap_or(1),
+                branch: "feat".into(),
+                base_branch: "main".into(),
+            })
+        })
+    }
+    fn pr_queue_refresh(
+        &self,
+        req: super::PrQueueRefreshReq,
+    ) -> BoxFuture<'_, ControlResult<super::PrQueueRefreshReply>> {
+        self.record(&format!("pr_queue_refresh:{}", req.repo));
+        Box::pin(async {
+            Ok(super::PrQueueRefreshReply {
+                configured: true,
+                started: true,
+                already_running: false,
+                driven_by_ui: false,
+                retry_after_ms: None,
+            })
+        })
+    }
+    fn info_get(
+        &self,
+        query: super::InfoQuery,
+        full: bool,
+    ) -> BoxFuture<'_, ControlResult<super::InfoReply>> {
+        self.record(&format!(
+            "info_get:{:?}:{:?}:full={full}",
+            query.worktree, query.workspace
+        ));
+        if query.worktree.as_deref() == Some("busy") {
+            return Box::pin(async {
+                Err(super::ControlError::Unavailable(
+                    super::INFO_BUSY_MESSAGE.into(),
+                ))
+            });
+        }
+        Box::pin(async move {
+            Ok(super::InfoReply {
+                schema: 1,
+                report: serde_json::json!({"schema": 1}),
+                redacted: if full {
+                    Vec::new()
+                } else {
+                    vec!["settings".into()]
+                },
+            })
+        })
     }
     fn worktree_sandbox_profile(
         &self,
@@ -521,47 +921,92 @@ impl ControlApi for FakeApi {
         &'a self,
         client_id: &'a str,
         session: &'a str,
-        _kind: AttachKind,
-        _rows: u16,
-        _cols: u16,
-        _history: bool,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
-        self.record("attach");
-        *self.active_attachments.lock().unwrap() += 1;
-        let attachment_id = self
-            .next_attachment
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let previous = self
-            .current_attachments
+        self.attach_for(
+            super::LOCAL_PRINCIPAL,
+            client_id,
+            session,
+            kind,
+            rows,
+            cols,
+            history,
+        )
+    }
+    fn attach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        kind: AttachKind,
+        rows: u16,
+        cols: u16,
+        history: bool,
+    ) -> BoxFuture<'a, ControlResult<AttachReply>> {
+        self.principals
             .lock()
             .unwrap()
-            .insert((session.to_string(), client_id.to_string()), attachment_id);
-        if let Some(previous) = previous {
-            self.attachment_senders.lock().unwrap().remove(&previous);
-        }
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        if self
-            .keep_attach_open
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            *self.attach_sender.lock().unwrap() = Some(tx.clone());
-        }
-        self.attachment_senders
+            .push(format!("attach:{principal}"));
+        self.attach_for(principal, client_id, session, kind, rows, cols, history)
+    }
+    fn detach_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.principals
             .lock()
             .unwrap()
-            .insert(attachment_id, tx);
+            .push(format!("detach:{principal}"));
+        self.detach(client_id, session)
+    }
+    fn detach_subscription_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(format!("detach_subscription:{principal}"));
+        self.detach_subscription(client_id, session, subscription)
+    }
+    fn detach_attachment_as<'a>(
+        &'a self,
+        principal: &'a str,
+        client_id: &'a str,
+        session: &'a str,
+        attachment_id: u64,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.principals
+            .lock()
+            .unwrap()
+            .push(format!("detach_attachment:{principal}:{client_id}"));
+        self.detach_attachment(client_id, session, attachment_id)
+    }
+    fn attach_admission(&self) -> Option<&super::stream_guard::AttachAdmission> {
+        Some(&self.admission)
+    }
+    fn feed_admission(&self) -> Option<&super::stream_guard::FeedAdmission> {
+        self.feeds.as_ref()
+    }
+    fn paste<'a>(&'a self, _session: &'a str, text: String) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("paste:{text}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn subscribe_views(&self) -> BoxFuture<'_, ControlResult<super::ViewSubscription>> {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        self.view_frames.lock().unwrap().push(tx);
         Box::pin(async move {
-            Ok(AttachReply {
-                attachment_id,
-                snapshot: EventFrame::PaneSnapshot {
-                    session: "s1".into(),
-                    seq: 0,
-                    cols: 80,
-                    rows: 24,
-                    bytes: vec![],
-                },
+            Ok(super::ViewSubscription {
                 frames: rx,
+                control: Box::new(NoopViews),
             })
         })
     }
@@ -570,28 +1015,44 @@ impl ControlApi for FakeApi {
         _ctx: &'a super::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
-    ) -> BoxFuture<'a, ControlResult<()>> {
+    ) -> BoxFuture<'a, ControlResult<u64>> {
         self.record(&format!("admit_layout:{client_id}:{session}"));
-        *self.active_layout_admissions.lock().unwrap() += 1;
-        Box::pin(async { Ok(()) })
+        let admission_id = self
+            .next_layout_admission
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        self.layout_admission_ids
+            .lock()
+            .unwrap()
+            .insert((session.to_owned(), client_id.to_owned()), admission_id);
+        let active = self.layout_admission_ids.lock().unwrap().len();
+        *self.active_layout_admissions.lock().unwrap() = active;
+        Box::pin(async move { Ok(admission_id) })
     }
     fn release_layout<'a>(
         &'a self,
         _ctx: &'a super::auth::AuthCtx,
         client_id: &'a str,
         session: &'a str,
+        admission_id: u64,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record(&format!("release_layout:{client_id}:{session}"));
-        let mut admissions = self.active_layout_admissions.lock().unwrap();
-        *admissions = admissions.saturating_sub(1);
+        let key = (session.to_owned(), client_id.to_owned());
+        let mut current = self.layout_admission_ids.lock().unwrap();
+        if current.get(&key) == Some(&admission_id) {
+            current.remove(&key);
+            let mut admissions = self.active_layout_admissions.lock().unwrap();
+            *admissions = admissions.saturating_sub(1);
+        }
         Box::pin(async { Ok(()) })
     }
     fn detach<'a>(
         &'a self,
-        _client_id: &'a str,
+        client_id: &'a str,
         _session: &'a str,
     ) -> BoxFuture<'a, ControlResult<()>> {
         self.record("detach");
+        self.detached_ids.lock().unwrap().push(client_id.to_owned());
         let mut attachments = self.active_attachments.lock().unwrap();
         *attachments = attachments.saturating_sub(1);
         Box::pin(async { Ok(()) })
@@ -605,10 +1066,23 @@ impl ControlApi for FakeApi {
         self.record(&format!(
             "detach_attachment:{client_id}:{session}:{attachment_id}"
         ));
+        self.detached_ids.lock().unwrap().push(client_id.to_owned());
+        let mut attachments = self.active_attachments.lock().unwrap();
+        *attachments = attachments.saturating_sub(1);
+        drop(attachments);
         let mut current = self.current_attachments.lock().unwrap();
         if current.get(&(session.to_string(), client_id.to_string())) == Some(&attachment_id) {
             current.remove(&(session.to_string(), client_id.to_string()));
         }
+        Box::pin(async { Ok(()) })
+    }
+    fn detach_subscription<'a>(
+        &'a self,
+        _client_id: &'a str,
+        _session: &'a str,
+        subscription: Option<u64>,
+    ) -> BoxFuture<'a, ControlResult<()>> {
+        self.record(&format!("detach_subscription:{subscription:?}"));
         Box::pin(async { Ok(()) })
     }
     fn send_input<'a>(
@@ -626,6 +1100,13 @@ impl ControlApi for FakeApi {
                 self.release_send_input.notified().await;
             }
             if self
+                .fail_send_input_internal
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(super::ControlError::Internal(anyhow::anyhow!(
+                    "internal input write failed"
+                )))
+            } else if self
                 .fail_send_input
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
@@ -871,6 +1352,45 @@ impl ControlApi for FakeApi {
                 state,
             });
         }
+        // Like the daemon, put the lifecycle frame on the broadcast feed.
+        self.publish(EventFrame::Pairing {
+            pairing_id: pairing_id.into(),
+            label: label.into(),
+            scope: scope.into(),
+            state,
+        });
+    }
+    fn ws_tickets(&self) -> Option<&super::ws_ticket::WsTicketStore> {
+        Some(&self.tickets)
+    }
+    /// Only the personal inbox is user-level in the fake; every other topic is
+    /// open to any reader (the locality tests need one of each).
+    fn view_topic_user_level(&self, topic: &thegn_core::view::TopicId) -> bool {
+        topic.wire() == "notifications"
+    }
+    /// Reaches the "API" only for the locality probe nonce; every other call
+    /// keeps the trait's `Unimplemented` default the older tests rely on.
+    fn approvals_redeem(
+        &self,
+        req: serde_json::Value,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        if req["nonce"] == "phone-nonce" {
+            self.record("approvals_redeem");
+            return Box::pin(async { Ok(serde_json::json!({ "redeemed": true })) });
+        }
+        Box::pin(async { Err(super::ControlError::Unimplemented("approvals.redeem")) })
+    }
+    /// Records whether the transport called as an admin, for the probe profile.
+    fn mcp_proxy_profile_env(
+        &self,
+        req: serde_json::Value,
+        caller: super::ProfileEnvCaller,
+    ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
+        if req["profile"] == "probe" {
+            self.record(&format!("profile_env:admin={}", caller.admin));
+            return Box::pin(async { Ok(serde_json::json!({})) });
+        }
+        Box::pin(async { Err(super::ControlError::Unimplemented("mcp_proxy.profile_env")) })
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Arc<EventFrame>> {
         self.events
@@ -996,18 +1516,23 @@ async fn issues_list_http_query_rejections_use_the_control_bad_request_envelope(
     assert!(r.api.calls().is_empty());
 }
 
-struct Rig {
-    api: Arc<FakeApi>,
-    state: ControlState,
-    db: Arc<Mutex<Db>>,
+pub(super) struct Rig {
+    pub(super) api: Arc<FakeApi>,
+    pub(super) state: ControlState,
+    pub(super) db: Arc<Mutex<Db>>,
 }
 
-fn rig(local_admin: bool) -> Rig {
-    let api = Arc::new(FakeApi::default());
+pub(super) fn rig(local_admin: bool) -> Rig {
+    rig_with(FakeApi::default(), local_admin)
+}
+
+fn rig_with(api: FakeApi, local_admin: bool) -> Rig {
+    let api = Arc::new(api);
     let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin,
         daemon_euid: Some(1000),
         require_approval: false,
@@ -1017,6 +1542,8 @@ fn rig(local_admin: bool) -> Rig {
         input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
     Rig { api, state, db }
 }
@@ -1264,6 +1791,19 @@ async fn event_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
         let _ = axum::serve(listener, app).await;
     });
     (format!("ws://{addr}/v1/events"), server)
+}
+
+async fn layout_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (
+        format!("ws://{addr}/v1/sessions/s1/layout/subscribe"),
+        server,
+    )
 }
 
 async fn connect_event_stream(
@@ -1595,6 +2135,18 @@ async fn attach_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
     )
 }
 
+/// A served router and its bare `ws://addr` base, for tests that open more
+/// than one route on it.
+async fn base_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("ws://{addr}"), server)
+}
+
 async fn connect_attach_stream(
     url: &str,
     token: &str,
@@ -1618,7 +2170,7 @@ async fn wait_for_active(metrics: &super::http::EventStreamMetrics, expected: us
 }
 
 /// Mint + persist a token with `scopes`, returning the bearer string.
-fn token(rig: &Rig, scopes: &str) -> String {
+pub(super) fn token(rig: &Rig, scopes: &str) -> String {
     let m = auth::mint(
         TokenKind::Control,
         ScopeSet::parse(scopes),
@@ -1741,10 +2293,1381 @@ async fn call_as(
         .status()
 }
 
+async fn call_response(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let body = body.unwrap_or_else(|| default_body(path));
+    let req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    router(rig.state.clone()).oneshot(req).await.unwrap()
+}
+
+const DEVICE_PEER: &str = "device-peer";
+
+async fn device_call(rig: &Rig, method: &str, path: &str, bearer: Option<&str>) -> StatusCode {
+    call_as(
+        rig,
+        method,
+        path,
+        bearer,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await
+}
+
+async fn device_call_response(
+    rig: &Rig,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> axum::response::Response {
+    let mut req = Request::builder().method(method).uri(path);
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let body = body.unwrap_or_else(|| default_body(path));
+    let mut req = req
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    router(rig.state.clone()).oneshot(req).await.unwrap()
+}
+
+fn device_token(rig: &Rig, label: &str, policy: Option<&str>) -> String {
+    device_token_with_scopes(rig, label, "read,admin", policy)
+}
+
+fn place(rig: &Rig, id: &str, worktree: Option<&str>, agent: bool) {
+    rig.api.facts.lock().unwrap().insert(
+        id.to_owned(),
+        super::SessionFacts {
+            worktree: worktree.map(str::to_owned),
+            is_agent_pane: agent,
+            live: true,
+        },
+    );
+}
+
+fn phone_token(rig: &Rig) -> String {
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"])
+        .to_json()
+        .unwrap();
+    device_token(rig, "phone", Some(&policy))
+}
+
+fn device_token_with_scopes(rig: &Rig, label: &str, scopes: &str, policy: Option<&str>) -> String {
+    use thegn_core::store::ControlStore;
+
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse(scopes),
+        label,
+        None,
+        None,
+        1_000,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = policy.map(str::to_string);
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    rig.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    minted.token
+}
+
+#[tokio::test]
+async fn device_row_with_corrupt_policy_is_401() {
+    let r = rig(true);
+    let corrupt = device_token(&r, "phone", Some("{not json"));
+    let missing = device_token(&r, "phone", None);
+
+    for token in [&corrupt, &missing] {
+        assert_eq!(
+            call_as(&r, "GET", "/v1/me", Some(token), None).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            device_call(&r, "GET", "/v1/me", Some(token)).await,
+            StatusCode::UNAUTHORIZED,
+            "matching Iroh peer must not bypass a missing or corrupt device policy"
+        );
+        assert_eq!(
+            call_as(
+                &r,
+                "GET",
+                "/v1/me",
+                Some(token),
+                Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+}
+
+/// fint-16 review (C): the device worktree fence covered only session verbs.
+/// Even with a policy that names them, `git.*` is held to the device's
+/// worktrees and the cross-worktree view/event feeds are refused.
+#[tokio::test]
+async fn device_git_verbs_are_fenced_to_policy_worktrees_and_feeds_are_refused() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    for capability in ["git.status", "git.diff", "views.get", "events"] {
+        policy.capabilities.insert(capability.into());
+    }
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    for path in [
+        "/v1/git/status?worktree=/elsewhere",
+        "/v1/git/diff?worktree=/elsewhere",
+        "/v1/views/notifications",
+    ] {
+        assert_eq!(
+            device_call(&r, "GET", path, Some(&phone)).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let calls_before = r.api.calls().len();
+    let allowed = device_call(&r, "GET", "/v1/git/status?worktree=/work", Some(&phone)).await;
+    assert!(
+        !matches!(allowed, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+        "a registered worktree passes the fence: {allowed}"
+    );
+    assert!(
+        r.api.calls().len() > calls_before,
+        "the allowed call reaches the API"
+    );
+}
+
+#[tokio::test]
+async fn device_token_allowed_verbs_pass() {
+    use thegn_core::store::ControlStore;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(true);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "lead", Some(&policy));
+
+    // Device labels and the Lead listener do not confine a bearer device token.
+    let mut lead_state = r.state.clone();
+    lead_state.lead_listener = true;
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/me")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    let response = router(lead_state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions", Some(&token)).await,
+        StatusCode::OK
+    );
+
+    // Policy permission does not grant the read scope required by `me`.
+    let under_scoped = device_token_with_scopes(&r, "phone-readless", "merge_add", Some(&policy));
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&under_scoped)).await,
+        StatusCode::FORBIDDEN
+    );
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("no_scope")
+    );
+
+    // The private pairing-management route never treats a bearer device as
+    // the matching Unix peer; tokenless same-UID management remains intact.
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    assert_eq!(
+        call_as(
+            &r,
+            "DELETE",
+            &format!("/_local/pairings/{pairing_id}"),
+            Some(&token),
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.revoked_at, None);
+    assert_eq!(
+        call_as(
+            &r,
+            "DELETE",
+            &format!("/_local/pairings/{}", row.pairing_id),
+            None,
+            Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+        )
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+fn device_session(id: &str, worktree: Option<&str>) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        worktree: worktree.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+fn device_overview_fixture() -> serde_json::Value {
+    serde_json::json!({
+        "generated_at": 123,
+        "worktrees": [
+            { "worktree": "/work", "workspace": "/repo" },
+            { "worktree": "/other", "workspace": "/other-repo" }
+        ],
+        "roster": { "stage": [{ "worktree": "/other" }] },
+        "merge_queue": [{ "worktree": "/other" }],
+        "pr_queue": [{ "worktree": "/other" }],
+        "ci_failing": [{ "worktree": "/other" }],
+        "approvals_pending": [{ "worktree": "/other" }],
+        "notifications": { "unread": 1 },
+        "calendar_today": [{ "title": "event" }],
+        "partial": ["merge_queue: unavailable"]
+    })
+}
+
+fn device_policy_json() -> String {
+    thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .expect("serialize device policy")
+}
+
+#[tokio::test]
+async fn device_list_sessions_only_shows_allowed_worktrees() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        device_session("a", Some("/work")),
+        device_session("b", Some("/work/")),
+        device_session("c", Some("/other")),
+        device_session("d", Some("/workshop")),
+    ];
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<&str> = reply["sessions"]
+        .as_array()
+        .expect("sessions array")
+        .iter()
+        .map(|session| session["id"].as_str().expect("session id"))
+        .collect();
+    assert_eq!(ids, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn device_list_sessions_drops_sessions_without_worktree() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![
+        device_session("missing", None),
+        device_session("blank", Some("  ")),
+        device_session("allowed", Some("/work")),
+    ];
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["sessions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reply["sessions"][0]["id"], "allowed");
+}
+
+#[tokio::test]
+async fn device_list_sessions_clears_pid_cwd_recording() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![SessionInfo {
+        id: "s".into(),
+        worktree: Some("/work".into()),
+        pid: Some(42),
+        cwd: Some("/home/example-host/private".into()),
+        recording: Some("/tmp/session.cast".into()),
+        forked_from: Some("source-session".into()),
+        ..Default::default()
+    }];
+    let device = device_token(&r, "phone", Some(&device_policy_json()));
+    let (status, reply) = get_json(&r, "/v1/sessions", &device).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &reply["sessions"][0];
+    assert!(session["pid"].is_null());
+    assert!(session["cwd"].is_null());
+    assert!(session["recording"].is_null());
+    assert!(session["forked_from"].is_null());
+
+    let ordinary = token(&r, "read");
+    let (status, reply) = get_json(&r, "/v1/sessions", &ordinary).await;
+    assert_eq!(status, StatusCode::OK);
+    let session = &reply["sessions"][0];
+    assert_eq!(session["pid"], 42);
+    assert_eq!(session["cwd"], "/home/example-host/private");
+    assert_eq!(session["recording"], "/tmp/session.cast");
+    assert_eq!(session["forked_from"], "source-session");
+}
+
+#[tokio::test]
+async fn device_overview_only_shows_allowed_worktrees() {
+    let r = rig(false);
+    *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work", "/other"])
+        .to_json()
+        .expect("serialize device policy");
+    let token = device_token(&r, "phone", Some(&policy));
+
+    let (status, reply) = post_json(
+        &r,
+        "/v1/overview",
+        &token,
+        serde_json::json!({ "workspace": ["ignored", "malformed"], "limit": 1 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["worktrees"].as_array().map(Vec::len), Some(1));
+    assert_eq!(reply["worktrees"][0]["worktree"], "/work");
+    assert_eq!(reply["device_filtered"], true);
+    assert_eq!(
+        *r.api.overview_bodies.lock().unwrap(),
+        [serde_json::json!({ "limit": 500 })]
+    );
+}
+
+#[tokio::test]
+async fn device_overview_drops_cross_worktree_sections() {
+    let r = rig(false);
+    *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
+    let token = device_token(&r, "phone", Some(&device_policy_json()));
+
+    let (status, reply) = post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    for key in [
+        "roster",
+        "merge_queue",
+        "pr_queue",
+        "ci_failing",
+        "approvals_pending",
+        "notifications",
+        "calendar_today",
+        "partial",
+    ] {
+        assert!(reply.get(key).is_none(), "unexpected {key}: {reply}");
+    }
+}
+
+#[tokio::test]
+async fn ordinary_overview_reply_is_unchanged() {
+    let r = rig(false);
+    let fixture = device_overview_fixture();
+    *r.api.overview.lock().unwrap() = Some(fixture.clone());
+    let token = token(&r, "read");
+    let body = serde_json::json!({ "workspace": "/w", "limit": 3 });
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/overview")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let expected = serde_json::to_vec(&fixture).unwrap();
+    assert_eq!(bytes.as_ref(), expected.as_slice());
+    assert_eq!(*r.api.overview_bodies.lock().unwrap(), [body]);
+    assert!(fixture.get("device_filtered").is_none());
+}
+
+#[tokio::test]
+async fn device_token_open_session_is_403() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let response = device_call_response(&r, "POST", "/v1/sessions", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        error.error,
+        "device-policy: sessions.open is not allowed for this device"
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_kill_session_is_403() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+
+    assert_eq!(
+        device_call(&r, "DELETE", "/v1/sessions/s1", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_with_admin_scope_still_cannot_issue_pairings() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairings_before = r.db.lock().unwrap().pairings().unwrap();
+
+    assert_eq!(
+        device_call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(r.api.calls().is_empty());
+    assert_eq!(r.db.lock().unwrap().pairings().unwrap(), pairings_before);
+}
+
+#[tokio::test]
+async fn device_token_input_over_cap_is_403() {
+    let r = rig(false);
+    place(&r, "s1", Some("/work"), true);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    policy.max_input_bytes = 512;
+    let policy = policy.to_json().unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+
+    // Enter is appended as one carriage-return byte and counts toward the cap.
+    let at_cap = serde_json::json!({"text": "x".repeat(511), "enter": true}).to_string();
+    assert_eq!(
+        device_call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/input",
+            Some(&token),
+            Some(&at_cap)
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+
+    let over_cap = serde_json::json!({"text": "x".repeat(512), "enter": true}).to_string();
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/input",
+        Some(&token),
+        Some(&over_cap),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let error: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        error.error,
+        "device-policy: sessions.input: input is 513 bytes; this device's limit is 512"
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "send_input"]);
+}
+
+#[tokio::test]
+async fn device_refusal_is_audited_with_device_policy_outcome() {
+    use thegn_core::store::ControlStore;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    let pairings_before = r.db.lock().unwrap().pairings().unwrap();
+
+    assert_eq!(
+        device_call(&r, "POST", "/v1/pairings", Some(&token)).await,
+        StatusCode::FORBIDDEN
+    );
+
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("pairing_id").map(String::as_str),
+        Some(pairing_id.as_str())
+    );
+    assert_eq!(
+        records[0].get("capability").map(String::as_str),
+        Some("pairings.issue")
+    );
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert!(r.api.calls().is_empty());
+    assert_eq!(r.db.lock().unwrap().pairings().unwrap(), pairings_before);
+}
+
+#[tokio::test]
+async fn device_snapshot_in_allowed_worktree_is_ok() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "snapshot"]);
+}
+
+#[tokio::test]
+async fn device_snapshot_outside_allowlist_is_403() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s2", Some("/wt-b"), false);
+    let token = phone_token(&r);
+
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.starts_with("device-policy: "));
+    assert!(error.error.contains("sessions.snapshot"));
+    assert_eq!(r.api.calls(), ["session_facts:s2"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s2"));
+}
+
+#[tokio::test]
+async fn device_unknown_session_and_forbidden_session_look_the_same() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s2", Some("/wt-b"), true);
+    place(&r, "no_worktree", None, true);
+    let token = phone_token(&r);
+
+    let mut expected_audit_targets = Vec::new();
+    for (path, method, body) in [
+        ("snapshot", "GET", None),
+        ("input", "POST", Some(r#"{"text":"hi","enter":true}"#)),
+        (
+            "wait",
+            "POST",
+            Some(r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#),
+        ),
+    ] {
+        for forbidden_id in ["s2", "no_worktree"] {
+            let forbidden = device_call_response(
+                &r,
+                method,
+                &format!("/v1/sessions/{forbidden_id}/{path}"),
+                Some(&token),
+                body,
+            )
+            .await;
+            let unknown = device_call_response(
+                &r,
+                method,
+                &format!("/v1/sessions/nope/{path}"),
+                Some(&token),
+                body,
+            )
+            .await;
+            assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+            assert_eq!(unknown.status(), forbidden.status());
+            let forbidden_body = axum::body::to_bytes(forbidden.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let unknown_body = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(forbidden_body, unknown_body);
+            expected_audit_targets.extend([forbidden_id, "nope"]);
+            let records = captured.records();
+            for (expected_target, record) in expected_audit_targets
+                .iter()
+                .rev()
+                .take(2)
+                .zip(records.iter().rev().take(2))
+            {
+                assert_eq!(
+                    record.get("outcome").map(String::as_str),
+                    Some("device_policy")
+                );
+                assert_eq!(
+                    record.get("resource").map(String::as_str),
+                    Some(*expected_target)
+                );
+            }
+        }
+    }
+
+    // A regex wait must not disclose its condition-specific refusal for an
+    // unknown or worktree-forbidden target.
+    let regex_body =
+        Some(r#"{"condition":{"kind":"output_matches","regex":"x"},"timeout_ms":1000}"#);
+    for forbidden_id in ["s2", "no_worktree"] {
+        let forbidden = device_call_response(
+            &r,
+            "POST",
+            &format!("/v1/sessions/{forbidden_id}/wait"),
+            Some(&token),
+            regex_body,
+        )
+        .await;
+        let unknown = device_call_response(
+            &r,
+            "POST",
+            "/v1/sessions/nope/wait",
+            Some(&token),
+            regex_body,
+        )
+        .await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_eq!(unknown.status(), forbidden.status());
+        let forbidden_body = axum::body::to_bytes(forbidden.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let unknown_body = axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(forbidden_body, unknown_body);
+        expected_audit_targets.extend([forbidden_id, "nope"]);
+    }
+
+    let records = captured.records();
+    assert_eq!(records.len(), expected_audit_targets.len());
+    assert!(
+        records
+            .iter()
+            .all(|record| record.get("outcome").map(String::as_str) == Some("device_policy"))
+    );
+    assert_eq!(
+        records
+            .iter()
+            .map(|record| record
+                .get("resource")
+                .map(String::as_str)
+                .unwrap_or_default())
+            .collect::<Vec<_>>(),
+        expected_audit_targets
+    );
+    assert!(
+        r.api
+            .calls()
+            .iter()
+            .all(|call| call.starts_with("session_facts:"))
+    );
+}
+
+#[tokio::test]
+async fn device_input_to_agent_pane_is_ok() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), true);
+    let token = phone_token(&r);
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+
+    assert_eq!(
+        device_call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/input",
+            Some(&token),
+            Some(r#"{"text":"hi","enter":true}"#),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s1", "send_input"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0].get("outcome").map(String::as_str), Some("ok"));
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s1"));
+    assert_eq!(records[0].get("pairing_id"), Some(&pairing_id));
+}
+
+#[tokio::test]
+async fn device_input_to_shell_pane_is_403() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/input",
+        Some(&token),
+        Some(r#"{"text":"hi","enter":true}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.contains("may only type into agent panes"));
+    assert_eq!(r.api.calls(), ["session_facts:s1"]);
+}
+
+#[tokio::test]
+async fn device_input_to_shell_pane_is_refused_when_policy_disables_agent_only_input() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/wt-a"]);
+    policy.input_agent_panes_only = false;
+    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/input",
+        Some(&token),
+        Some(r#"{"text":"hi","enter":true}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.contains("may only type into agent panes"));
+    assert_eq!(r.api.calls(), ["session_facts:s1"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s1"));
+}
+
+#[tokio::test]
+async fn device_input_outside_allowlist_is_403_and_nothing_is_written() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s2", Some("/wt-b"), true);
+    let token = phone_token(&r);
+
+    assert_eq!(
+        device_call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s2/input",
+            Some(&token),
+            Some(r#"{"text":"hi","enter":true}"#),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(r.api.calls(), ["session_facts:s2"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s2"));
+}
+
+#[tokio::test]
+async fn device_wait_without_timeout_is_refused() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/wait",
+        Some(&token),
+        Some(r#"{"condition":{"kind":"exited"}}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.contains("timeout_ms"));
+    assert_eq!(r.api.calls(), ["session_facts:s1"]);
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("resource").map(String::as_str), Some("s1"));
+}
+
+#[tokio::test]
+async fn device_wait_timeout_is_clamped() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    for (timeout_ms, expected) in [(600_000, Some(30_000)), (5_000, Some(5_000))] {
+        let body =
+            serde_json::json!({"condition":{"kind":"exited"},"timeout_ms":timeout_ms}).to_string();
+        assert_eq!(
+            device_call_response(
+                &r,
+                "POST",
+                "/v1/sessions/s1/wait",
+                Some(&token),
+                Some(&body),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(r.api.wait_timeouts.lock().unwrap().last(), Some(&expected));
+    }
+}
+
+#[tokio::test]
+async fn device_wait_negative_timeout_is_clamped_to_zero() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    assert_eq!(
+        device_call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/wait",
+            Some(&token),
+            Some(r#"{"condition":{"kind":"exited"},"timeout_ms":-5000}"#),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(*r.api.wait_timeouts.lock().unwrap(), [Some(0)]);
+}
+
+#[tokio::test]
+async fn device_wait_output_matches_is_403() {
+    let r = rig(false);
+    place(&r, "s1", Some("/wt-a"), false);
+    let token = phone_token(&r);
+
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/wait",
+        Some(&token),
+        Some(r#"{"condition":{"kind":"output_matches","regex":"needle"},"timeout_ms":1000}"#),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(error.error.contains("output_matches"));
+    assert_eq!(r.api.calls(), ["session_facts:s1"]);
+}
+
+#[tokio::test]
+async fn ordinary_token_snapshot_does_not_call_session_facts() {
+    let r = rig(false);
+    let token = token(&r, "read");
+
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/snapshot", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("session_facts:"))
+    );
+    assert_eq!(
+        call_response(
+            &r,
+            "POST",
+            "/v1/sessions/s1/wait",
+            Some(&token),
+            Some(r#"{"condition":{"kind":"exited"}}"#),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(*r.api.wait_timeouts.lock().unwrap(), [None]);
+}
+
+#[tokio::test]
+async fn device_token_from_tcp_is_401() {
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let response = call_response(&r, "GET", "/v1/me", Some(&token), None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response_body: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let unknown = call_response(&r, "GET", "/v1/me", Some("tgc1_garbage"), None).await;
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+    let unknown_body: super::ErrorBody = serde_json::from_slice(
+        &axum::body::to_bytes(unknown.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(response_body.code, super::ControlErrorCode::Unauthorized);
+    assert_eq!(response_body.error, "invalid or revoked token");
+    assert_eq!(response_body.code, unknown_body.code);
+    assert_eq!(response_body.error, unknown_body.error);
+    assert!(r.api.calls().is_empty());
+}
+
+#[tokio::test]
+async fn device_token_from_unix_socket_is_401_even_with_local_admin_off() {
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    for local_admin in [false, true] {
+        let r = rig(local_admin);
+        let token = device_token(&r, "phone", Some(&policy));
+        assert_eq!(
+            call_as(
+                &r,
+                "GET",
+                "/v1/me",
+                Some(&token),
+                Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+            )
+            .await,
+            StatusCode::UNAUTHORIZED,
+            "local_admin={local_admin}"
+        );
+    }
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn device_token_from_other_iroh_peer_is_401() {
+    use super::iroh::{bind_direct, direct_address, serve};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let bound_client = bind_direct([7; 32]).await.unwrap();
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+            .unwrap()
+            .unwrap();
+    row.bound_peer = Some(bound_client.id().to_string());
+    r.db.lock().unwrap().put_pairing(&row).unwrap();
+
+    let endpoint = bind_direct([9; 32]).await.unwrap();
+    let address = direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(serve(endpoint, r.state));
+
+    async fn request(
+        client: &iroh::Endpoint,
+        address: &iroh::EndpointAddr,
+        token: &str,
+    ) -> (u16, String) {
+        use tokio::io::AsyncWriteExt as _;
+
+        let connection = client
+            .connect(address.clone(), super::iroh::CONTROL_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        let request = format!(
+            "GET /v1/me HTTP/1.1\r\nHost: thegn-daemon\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        send.write_all(request.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+        let response = recv.read_to_end(64 * 1024).await.unwrap();
+        let response = String::from_utf8(response).unwrap();
+        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+        let status = headers
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, body.to_owned())
+    }
+
+    let (bound_status, _) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&bound_client, &address, &token),
+    )
+    .await
+    .expect("bound Iroh request finishes within its timeout");
+    assert_eq!(bound_status, StatusCode::OK.as_u16());
+
+    let other_client = bind_direct([8; 32]).await.unwrap();
+    assert_ne!(bound_client.id(), other_client.id());
+    let (other_status, other_body) = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        request(&other_client, &address, &token),
+    )
+    .await
+    .expect("other-peer Iroh request finishes within its timeout");
+    assert_eq!(other_status, StatusCode::UNAUTHORIZED.as_u16());
+    let other_error: super::ErrorBody = serde_json::from_str(&other_body).unwrap();
+    assert_eq!(other_error.error, "invalid or revoked token");
+
+    bound_client.close().await;
+    other_client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_token_from_bound_peer_is_ok() {
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&token)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        device_call(&r, "GET", "/v1/sessions", Some(&token)).await,
+        StatusCode::OK
+    );
+
+    let unbound = device_token(&r, "unbound-phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&unbound).unwrap().1.id;
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&pairing_id)
+            .unwrap()
+            .unwrap();
+    row.bound_peer = None;
+    r.db.lock().unwrap().put_pairing(&row).unwrap();
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&unbound)).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn peer_mismatch_is_audited_with_pairing_id() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+
+    assert_eq!(
+        call_as(
+            &r,
+            "GET",
+            "/v1/me",
+            Some(&token),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let records = captured.records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].get("pairing_id").map(String::as_str),
+        Some(pairing_id.as_str())
+    );
+    assert_eq!(
+        records[0].get("outcome").map(String::as_str),
+        Some("device_policy")
+    );
+    assert_eq!(records[0].get("capability").map(String::as_str), Some("me"));
+}
+
+#[tokio::test]
+async fn ordinary_token_is_untouched_by_device_policy() {
+    let r = rig(false);
+    let ordinary = token(&r, "read,admin");
+
+    assert_eq!(
+        call(&r, "GET", "/v1/me", Some(&ordinary)).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&r, "POST", "/v1/pairings", Some(&ordinary)).await,
+        StatusCode::OK
+    );
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let mut grpc = grpc_rig(&r);
+    grpc.local_admin = true;
+    grpc.daemon_euid = Some(1000);
+
+    for peer in [None, Some(crate::ipc::PeerIdentity::UnixEuid(1000))] {
+        let mut request = tonic::Request::new(proto::MeRequest {});
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                crate::ipc::IpcConnectInfo {
+                    endpoint: "test".into(),
+                    peer,
+                },
+            ));
+        }
+        let status = grpc.me(request).await.unwrap_err();
+        // fint-16 review (F): indistinguishable from a garbage bearer, so gRPC
+        // is no oracle for valid device tokens (the audit keeps the reason).
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.message(), "invalid or revoked token");
+    }
+    let mut garbage = tonic::Request::new(proto::MeRequest {});
+    garbage.metadata_mut().insert(
+        "authorization",
+        "Bearer tgp1_0123456789abcdef_00".parse().unwrap(),
+    );
+    let garbage = grpc.me(garbage).await.unwrap_err();
+    assert_eq!(garbage.code(), tonic::Code::Unauthenticated);
+    assert_eq!(garbage.message(), "invalid or revoked token");
+    assert!(r.api.calls().is_empty());
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn device_token_is_refused_on_every_grpc_method() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let token = device_token(&r, "phone", Some(&policy));
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    let grpc = grpc_rig(&r);
+
+    fn request<T>(token: &str, body: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(body);
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    }
+
+    let expected_message = "invalid or revoked token";
+    let statuses = [
+        grpc.list_sessions(request(&token, proto::ListSessionsRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.send_input(request(&token, proto::SendInputRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.open_session(request(&token, proto::OpenSessionRequest::default()))
+            .await
+            .unwrap_err(),
+        grpc.me(request(&token, proto::MeRequest {}))
+            .await
+            .unwrap_err(),
+    ];
+    for status in statuses {
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.message(), expected_message);
+    }
+
+    assert!(r.api.calls().is_empty());
+    let records = captured.records();
+    assert_eq!(records.len(), 4, "{records:?}");
+    let mut capabilities = records
+        .iter()
+        .map(|record| {
+            assert_eq!(
+                record.get("outcome").map(String::as_str),
+                Some("device_policy"),
+                "{record:?}"
+            );
+            assert_eq!(
+                record.get("pairing_id").map(String::as_str),
+                Some(pairing_id.as_str()),
+                "{record:?}"
+            );
+            record
+                .get("capability")
+                .expect("capability is recorded")
+                .as_str()
+        })
+        .collect::<Vec<_>>();
+    capabilities.sort_unstable();
+    assert_eq!(
+        capabilities,
+        ["me", "sessions.input", "sessions.list", "sessions.open"]
+    );
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn ordinary_token_still_works_on_grpc() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+
+    grpc.list_sessions(grpc_request(
+        &r,
+        "read",
+        proto::ListSessionsRequest::default(),
+    ))
+    .await
+    .unwrap();
+    grpc.me(grpc_request(&r, "read", proto::MeRequest {}))
+        .await
+        .unwrap();
+
+    assert_eq!(r.api.calls(), ["list_sessions"]);
+}
+
+fn empty_bindings(worktree: String) -> super::BindingsReply {
+    super::BindingsReply {
+        worktree,
+        accounts: Vec::new(),
+        bundles: super::NamedBindings::default(),
+        identities: super::NamedBindings::default(),
+        verification: None,
+    }
+}
+
+fn workspace_fixture(path: &str) -> super::WorkspaceInfo {
+    super::WorkspaceInfo {
+        repo_path: path.into(),
+        name: "r".into(),
+        kind: "repo".into(),
+        created_at: 1,
+        last_active: 2,
+    }
+}
+
 /// A syntactically valid body per POST route (contents don't matter — the
 /// scope check runs first and must reject before any parsing side effect).
 fn default_body(path: &str) -> &'static str {
-    if path.contains("/input") {
+    if path.contains("/git/sync") {
+        r#"{"worktree":"/w","op":"fetch"}"#
+    } else if path.contains("/bindings") {
+        r#"{"worktree":"/w","kind":"bundle","name":"b"}"#
+    } else if path.ends_with("/v1/workspaces") {
+        r#"{"path":"/r"}"#
+    } else if path.contains("/workspaces/remove") {
+        r#"{"repo":"/r"}"#
+    } else if path.contains("/worktrees/remove") {
+        r#"{"worktree":"/w"}"#
+    } else if path.contains("/worktrees/rename") {
+        r#"{"worktree":"/w","to":"b"}"#
+    } else if path.contains("/sidebar/reorder") {
+        r#"{"kind":"worktree","worktree":"/w"}"#
+    } else if path.contains("/pool/target") {
+        r#"{"worktree":"/w","delta":1}"#
+    } else if path.ends_with("/notify/read") {
+        r#"{"id":1}"#
+    } else if path.ends_with("/notify/read-all") {
+        "{}"
+    } else if path.contains("/input") {
         r#"{"text":"x"}"#
     } else if path.contains("/resize") {
         r#"{"rows":24,"cols":80}"#
@@ -1766,6 +3689,10 @@ fn default_body(path: &str) -> &'static str {
         r#"{"worktree":"/w","paths":["a"]}"#
     } else if path.contains("/git/commit") {
         r#"{"worktree":"/w","message":"m"}"#
+    } else if path.contains("/pr_queue/add") {
+        r#"{"worktree":"/w"}"#
+    } else if path.contains("/pr_queue/refresh") {
+        r#"{"repo":"/r"}"#
     } else if path.contains("/merge/add") || path.contains("/merge/clear") {
         r#"{"worktree":"/w"}"#
     } else if path.ends_with("/v1/notify") {
@@ -2212,6 +4139,72 @@ async fn shared_layout_routes_enforce_read_and_write_scopes() {
 }
 
 #[tokio::test]
+async fn semantic_session_routes_deny_unrelated_scopes_before_the_api() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    assert_eq!(
+        call(&r, "GET", "/v1/sessions/s1/model", Some(&git)).await,
+        StatusCode::FORBIDDEN,
+        "model read must reject a Git-only token"
+    );
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {git}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected scope refusal before WebSocket upgrade, got {other:?}"),
+    }
+    server.abort();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {git}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op1","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "layout mutation must reject a Git-only token"
+    );
+    let read = token(&r, "read");
+    let read_only_apply = Request::builder()
+        .method("POST")
+        .uri("/v1/sessions/s1/layout/apply")
+        .header("authorization", format!("Bearer {read}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"session_id":"s1","expected_epoch":"e1","base_revision":0,"operation_id":"op2","operations":[]}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(read_only_apply)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN,
+        "read-only pairing must not apply layout"
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "scope denial must precede the API"
+    );
+}
+
+#[tokio::test]
 async fn shared_layout_update_must_match_the_route_session() {
     let r = rig(false);
     let write = token(&r, "write");
@@ -2236,6 +4229,52 @@ async fn shared_layout_update_must_match_the_route_session() {
         r.api.calls().is_empty(),
         "mismatched session must not reach the API"
     );
+}
+
+#[test]
+fn semantic_layout_stream_checks_snapshot_identity_and_keeps_focus_private() {
+    let mismatched = super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    };
+    assert!(!layout_model_matches_session(&mismatched, "s1"));
+
+    let focus = EventFrame::FocusChanged(thegn_core::control_wire::FocusChanged {
+        session_id: "s1".into(),
+        pane: Some(7),
+    });
+    // Two subscribers to the same session must both be excluded: this frame
+    // describes the origin client's local view, not shared session state.
+    for (_client, session) in [("client-a", "s1"), ("client-b", "s1")] {
+        assert!(matching_layout_delta(&focus, session, 4).is_none());
+    }
+}
+
+#[tokio::test]
+async fn semantic_layout_stream_rejects_mismatched_snapshot_before_upgrade() {
+    let r = rig(false);
+    *r.api.semantic_model.lock().unwrap() = Some(super::SessionModel {
+        session_id: "other-session".into(),
+        revision: 4,
+        model: serde_json::json!({"private": true}),
+    });
+    let read = token(&r, "read");
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let (subscribe_url, server) = layout_server(&r).await;
+    let mut subscribe = subscribe_url.into_client_request().unwrap();
+    subscribe
+        .headers_mut()
+        .insert("authorization", format!("Bearer {read}").parse().unwrap());
+    let refused = tokio_tungstenite::connect_async(subscribe).await;
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        other => panic!("mismatched model must be refused before WebSocket upgrade: {other:?}"),
+    }
+    server.abort();
+    assert_eq!(r.api.calls(), ["session_model:s1"]);
 }
 
 #[tokio::test]
@@ -2350,6 +4389,262 @@ async fn folder_assignment_shape_is_strict_and_clearing_is_explicit() {
     assert_eq!(r.api.calls(), ["folder_assign:/w:None"]);
 }
 
+/// One call of the native-client catalog rows, with the scope it needs.
+struct NativeRow {
+    method: &'static str,
+    path: &'static str,
+    /// The scope the verb requires, and the lower one that must be refused.
+    needs: &'static str,
+    refused_with: &'static str,
+    body: &'static str,
+    /// What the fake must have recorded after the authorised call.
+    recorded: &'static str,
+}
+
+const NATIVE_ROWS: &[NativeRow] = &[
+    NativeRow {
+        method: "POST",
+        path: "/v1/git/sync",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","op":"push"}"#,
+        recorded: "git_sync:/w:Push",
+    },
+    NativeRow {
+        method: "GET",
+        path: "/v1/git/diff?worktree=%2Fw&path=src%2Fa.rs&offset=2&limit=5",
+        needs: "read",
+        refused_with: "",
+        body: "",
+        recorded: "git_diff:/w:Some(\"src/a.rs\")",
+    },
+    NativeRow {
+        method: "GET",
+        path: "/v1/bindings?worktree=%2Fw",
+        needs: "read",
+        refused_with: "",
+        body: "",
+        recorded: "bindings_list:/w",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/bindings",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"worktree":"/w","kind":"identity","name":"work"}"#,
+        recorded: "bindings_set:/w:Identity:Some(\"work\")",
+    },
+    NativeRow {
+        method: "GET",
+        path: "/v1/workspaces",
+        needs: "read",
+        refused_with: "",
+        body: "",
+        recorded: "workspaces_list",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/workspaces",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"path":"/r"}"#,
+        recorded: "workspace_add:/r",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/workspaces/remove",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"repo":"/r"}"#,
+        recorded: "workspace_remove:/r",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/worktrees/remove",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","delete_files":true,"force":true}"#,
+        recorded: "worktree_remove:/w:files=true:force=true",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/worktrees/rename",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","to":"feat"}"#,
+        recorded: "worktree_rename:/w:feat",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/sidebar/reorder",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"kind":"folder","repo":"/r","folder":"A","before":"B"}"#,
+        recorded: "sidebar_reorder:Folder { repo: \"/r\", folder: \"A\", before: Some(\"B\"), direction: None }",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/pool/target",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"worktree":"/w","delta":-1}"#,
+        recorded: "pool_target_adjust:/w:-1",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/notify/read",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"id":7}"#,
+        recorded: "notify_mark_read:7",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/notify/read-all",
+        needs: "write",
+        refused_with: "read",
+        body: r#"{"worktree":"/w"}"#,
+        recorded: "notify_mark_all_read:Some(\"/w\")",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/pr_queue/add",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","pr":7}"#,
+        recorded: "pr_queue_add:/w:Some(7)",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/pr_queue/refresh",
+        needs: "git",
+        refused_with: "write",
+        body: r#"{"repo":"/r"}"#,
+        recorded: "pr_queue_refresh:/r",
+    },
+    NativeRow {
+        method: "GET",
+        path: "/v1/info?worktree=%2Fw",
+        needs: "read",
+        refused_with: "",
+        body: "",
+        recorded: "info_get:Some(\"/w\"):None:full=false",
+    },
+];
+
+async fn send_native(r: &Rig, row: &NativeRow, bearer: Option<&str>, body: &str) -> StatusCode {
+    let mut req = Request::builder().method(row.method).uri(row.path);
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let mut req = req
+        .header("content-type", "application/json")
+        .body(if row.method == "POST" {
+            Body::from(body.to_string())
+        } else {
+            Body::empty()
+        })
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test".into(),
+            peer: crate::ipc::PeerIdentity::UnixEuid(1000),
+        }));
+    router(r.state.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn native_client_rows_enforce_scope_before_the_api_and_reach_it_when_allowed() {
+    for row in NATIVE_ROWS {
+        let r = rig(false);
+        // No credential: refused, and the API saw nothing.
+        assert_eq!(
+            send_native(&r, row, None, row.body).await,
+            StatusCode::UNAUTHORIZED,
+            "{} {}",
+            row.method,
+            row.path
+        );
+        // One scope short: refused before the API.
+        if !row.refused_with.is_empty() {
+            let short = token(&r, row.refused_with);
+            assert_eq!(
+                send_native(&r, row, Some(&short), row.body).await,
+                StatusCode::FORBIDDEN,
+                "{} {} with {}",
+                row.method,
+                row.path,
+                row.refused_with
+            );
+        }
+        assert!(
+            r.api.calls().is_empty(),
+            "{} {}: a refused call must not reach the API: {:?}",
+            row.method,
+            row.path,
+            r.api.calls()
+        );
+        // The required scope: through, exactly once.
+        let ok = token(&r, row.needs);
+        assert_eq!(
+            send_native(&r, row, Some(&ok), row.body).await,
+            StatusCode::OK,
+            "{} {}",
+            row.method,
+            row.path
+        );
+        assert_eq!(r.api.calls(), [row.recorded], "{} {}", row.method, row.path);
+    }
+}
+
+#[tokio::test]
+async fn native_client_request_shapes_are_strict() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    let write = token(&r, "write");
+    let sync = &NATIVE_ROWS[0];
+    for body in [
+        r#"{"worktree":"/w","op":"push","force":true}"#,
+        r#"{"worktree":"/w","op":"rebase"}"#,
+        r#"{"op":"push"}"#,
+        "{}",
+    ] {
+        let status = send_native(&r, sync, Some(&git), body).await;
+        assert!(status.is_client_error(), "{body} -> {status}");
+    }
+    let reorder = NATIVE_ROWS
+        .iter()
+        .find(|row| row.path == "/v1/sidebar/reorder")
+        .unwrap();
+    for body in [
+        r#"{"kind":"column","repo":"/r"}"#,
+        r#"{"kind":"folder","repo":"/r"}"#,
+        r#"{"kind":"workspace","repo":"/r","after":"x"}"#,
+        r#"{"repo":"/r"}"#,
+    ] {
+        let status = send_native(&r, reorder, Some(&write), body).await;
+        assert!(status.is_client_error(), "{body} -> {status}");
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+    // The three reorder kinds all decode.
+    for (body, call) in [
+        (
+            r#"{"kind":"worktree","worktree":"/w","before":"/x","folder":"F"}"#,
+            "sidebar_reorder:Worktree { worktree: \"/w\", before: Some(\"/x\"), folder: Some(\"F\"), direction: None }",
+        ),
+        (
+            r#"{"kind":"workspace","repo":"/r"}"#,
+            "sidebar_reorder:Workspace { repo: \"/r\", before: None, direction: None }",
+        ),
+    ] {
+        assert_eq!(
+            send_native(&r, reorder, Some(&write), body).await,
+            StatusCode::OK
+        );
+        assert_eq!(r.api.calls().last().map(String::as_str), Some(call));
+    }
+}
+
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
 async fn grpc_folder_assignment_requires_git_scope() {
@@ -2361,8 +4656,11 @@ async fn grpc_folder_assignment_requires_git_scope() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let req = |scope: &str, clear: bool, folder: Option<&str>| {
@@ -2407,8 +4705,11 @@ async fn grpc_new_surface_handlers_match_http_scopes_shapes_and_bounds() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -2592,8 +4893,11 @@ async fn grpc_session_verbs_refuse_a_route_to_host_token_like_http() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bound = token_with_label(
@@ -2663,8 +4967,11 @@ async fn grpc_mcp_proxy_reload_requires_write_before_calling_api() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2710,8 +5017,11 @@ async fn grpc_issue_handlers_authenticate_and_forward_context() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let bearer = token(&r, "read");
@@ -2769,8 +5079,11 @@ async fn grpc_agent_write_and_dispatch_handlers_match_http_auth_and_shapes() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     macro_rules! request {
@@ -3079,8 +5392,11 @@ async fn grpc_generic_merge_add_token_without_a_worktree_binding_fails_closed() 
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut request = tonic::Request::new(proto::MergeAddRequest {
@@ -3126,8 +5442,11 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let mut events_request = tonic::Request::new(proto::EventsRequest {
@@ -3170,6 +5489,36 @@ async fn grpc_attach_and_events_end_with_permission_denied_after_revocation() {
             .expect("gRPC stream should return a terminal status");
         assert_eq!(item.unwrap_err().code(), tonic::Code::PermissionDenied);
     }
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_events_stream_ends_when_shutdown_is_cancelled() {
+    use super::grpc::proto::{self, control_server::Control as _};
+    use futures_util::StreamExt as _;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let request = grpc_request(
+        &r,
+        "read",
+        proto::EventsRequest {
+            kinds: Vec::new(),
+            session: String::new(),
+            signal_lag: false,
+        },
+    );
+    let mut events = grpc.events(request).await.unwrap().into_inner();
+    events.next().await.expect("gRPC events hello").unwrap();
+
+    r.state.shutdown.cancel();
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(1), events.next())
+        .await
+        .expect("gRPC event stream shutdown deadline");
+    assert!(
+        ended.is_none(),
+        "shutdown should close the gRPC event stream"
+    );
 }
 
 #[tokio::test]
@@ -3243,6 +5592,35 @@ async fn sse_observer_terminates_when_pairing_expires() {
         ended.is_ok(),
         "expired SSE stream should terminate promptly"
     );
+}
+
+#[tokio::test]
+async fn sse_observer_terminates_when_shutdown_is_cancelled() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/events/sse")
+        .header("authorization", format!("Bearer {read}"))
+        .body(Body::empty())
+        .unwrap();
+    let mut response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response
+        .body_mut()
+        .frame()
+        .await
+        .expect("SSE hello frame")
+        .expect("valid SSE hello");
+
+    r.state.shutdown.cancel();
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        response.body_mut().frame(),
+    )
+    .await
+    .expect("SSE shutdown deadline");
+    assert!(ended.is_none(), "shutdown should close the SSE body");
 }
 
 #[tokio::test]
@@ -3406,8 +5784,8 @@ async fn attach_websocket_closes_when_hello_exceeds_wire_cap_and_cleans_admissio
         r.api.calls(),
         vec![
             "admit_layout:test-client:s1",
-            "attach",
-            "detach",
+            "attach:Interactive",
+            "detach_attachment:test-client:s1:1",
             "release_layout:test-client:s1",
         ]
     );
@@ -3417,11 +5795,59 @@ async fn attach_websocket_closes_when_hello_exceeds_wire_cap_and_cleans_admissio
 }
 
 #[tokio::test]
+async fn silent_events_peer_is_closed_and_releases_its_feed_slot_within_two_pings() {
+    let feeds = super::stream_guard::FeedAdmission::with_caps(1, 1);
+    let r = rig_with(
+        FakeApi {
+            feeds: Some(feeds),
+            ..Default::default()
+        },
+        false,
+    );
+    let token = token(&r, "read");
+    let (url, server) = event_server(&r).await;
+    let metrics = r.state.event_streams.clone();
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+    wait_for_active(&metrics, 1).await;
+    let feeds = r.api.feeds.as_ref().unwrap();
+    let pairing_id = pairing_id_of(&token);
+    assert_eq!(feeds.held_by(&pairing_id), 1);
+
+    // Two ping intervals plus scheduling slack.
+    let released = tokio::time::timeout(
+        super::http_liveness::PING_INTERVAL * 2 + std::time::Duration::from_millis(500),
+        async {
+            while metrics.active() != 0 {
+                tokio::task::yield_now().await;
+            }
+        },
+    )
+    .await;
+    assert!(
+        released.is_ok(),
+        "silent peer held a feed slot past two pings"
+    );
+    assert_eq!(r.api.event_receivers(), 0);
+    assert_eq!(feeds.held_by(&pairing_id), 0);
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test]
 async fn event_websocket_connection_cap_rejects_with_close_and_counts_rejection() {
     use futures_util::StreamExt as _;
     use tokio_tungstenite::tungstenite::Message;
 
-    let r = rig(false);
+    // This pins the LISTENER cap. The per-pairing and remote-total admission
+    // (8 / 128, tested separately) is widened so one token can reach it.
+    let r = rig_with(
+        FakeApi {
+            admission: super::stream_guard::AttachAdmission::with_caps(256, 256),
+            ..Default::default()
+        },
+        false,
+    );
     let token = token(&r, "read");
     let (url, server) = event_server(&r).await;
     let metrics = r.state.event_streams.clone();
@@ -3439,11 +5865,25 @@ async fn event_websocket_connection_cap_rejects_with_close_and_counts_rejection(
         .expect("cap close deadline")
         .expect("cap close frame")
         .unwrap();
+    // A refused WebSocket is told why in the error envelope (the upgrade has
+    // already happened, so it cannot be an HTTP 429), then closed.
     match close {
-        Message::Close(Some(frame)) => {
-            assert!(frame.reason.contains("connection limit"));
+        Message::Text(text) => {
+            let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+            assert_eq!(body.code, super::ControlErrorCode::RateLimited);
+            assert!(body.retryable);
+            assert!(body.error.contains("connection limit"), "{}", body.error);
         }
-        other => panic!("expected reasoned cap close, got {other:?}"),
+        other => panic!("expected the rate_limited envelope, got {other:?}"),
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(2), refused.next())
+        .await
+        .expect("close deadline")
+        .expect("close frame")
+        .unwrap()
+    {
+        Message::Close(Some(frame)) => assert_eq!(frame.reason, "rate_limited"),
+        other => panic!("expected the close after the envelope, got {other:?}"),
     }
     assert_eq!(metrics.active(), 128);
     assert_eq!(metrics.rejected(), 1);
@@ -3578,6 +6018,238 @@ async fn me_reflects_the_presented_token_scope_switch() {
 }
 
 #[tokio::test]
+async fn device_me_reports_expiry_fields() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, body) = get_json_as(
+        &r,
+        "/v1/me",
+        &minted.token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let stored_expiry =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+            .unwrap();
+    assert!(stored_expiry > expires_at);
+    assert_eq!(body["expires_at"], stored_expiry);
+    assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
+}
+
+/// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
+/// and that refusal must come before the idle-expiry slide. Otherwise every
+/// request from the wrong peer would keep the phone's token alive.
+#[tokio::test]
+async fn peer_mismatched_device_request_does_not_slide_expiry() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    // Well under half the idle window remains, so a matching request slides.
+    let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let stored = |r: &Rig| {
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+    };
+
+    for peer in [
+        None,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(
+            "other-peer".into(),
+        )),
+        Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+    ] {
+        let (status, _) = get_json_as(&r, "/v1/me", &minted.token, peer.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer:?}");
+        assert_eq!(stored(&r), Some(expires_at), "{peer:?} moved expires_at");
+    }
+
+    // The bound peer still slides it (the test above is not vacuous).
+    let (status, _) = get_json_as(
+        &r,
+        "/v1/me",
+        &minted.token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stored(&r).unwrap() > expires_at);
+}
+
+/// A legacy device row (NULL `expires_at`) still resolves through
+/// `pairing_for_auth`; both stream liveness re-checks must apply the same
+/// hard cap request auth does.
+#[tokio::test]
+async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mint_at = |created_at: i64| {
+        let mut minted = auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            None,
+            None,
+            created_at,
+        );
+        minted.row.device_kind = Some("phone".into());
+        minted.row.device_policy = Some(policy.to_json().unwrap());
+        minted.row.bound_peer = Some(DEVICE_PEER.into());
+        r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+        let ctx = auth::verify(&*r.db.lock().unwrap(), &minted.token, created_at)
+            .expect("device verifies");
+        assert!(ctx.device.is_some());
+        ctx
+    };
+    let now = super::http::now_ms();
+    let fresh = mint_at(now - 1_000);
+    let capped = mint_at(now - 90_000);
+
+    assert!(super::http::pairing_is_live(&r.state, &fresh).await);
+    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
+    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
+    assert!(
+        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
+        "the lagged re-check must apply the hard cap too"
+    );
+    assert!(super::stream_guard::still_authorised(
+        &r.state.store,
+        &fresh,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+    assert!(!super::stream_guard::still_authorised(
+        &r.state.store,
+        &capped,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+}
+
+#[tokio::test]
+async fn legacy_device_at_hard_cap_is_unauthorized() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let created_at = super::http::now_ms() - 90_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        None,
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        None
+    );
+}
+
+#[tokio::test]
+async fn device_deadline_above_new_cap_is_unauthorized_at_cap() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let created_at = super::http::now_ms() - 90_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(created_at + 7 * 86_400_000),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+
+    let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn ordinary_me_reply_is_unchanged() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/me", &bearer).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut keys = body
+        .as_object()
+        .expect("me response is an object")
+        .keys()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["label", "pairing_id", "scopes"]);
+}
+
+#[tokio::test]
 async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
     let r = rig(false);
     // Issue a code directly (the serve-startup path).
@@ -3646,7 +6318,7 @@ async fn unauthenticated_pair_redeem_mints_a_scoped_token() {
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
-    use super::client::{ControlAddr, ControlClient};
+    use super::client::{ControlAddr, ControlClient, ControlRequestError};
     use thegn_core::store::ControlStore;
 
     let r = rig(true); // direct serve must override this local-only admin setting.
@@ -3659,6 +6331,15 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
         1_000,
     );
     r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+    let expired = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "expired direct invitation",
+        None,
+        Some(1),
+        1,
+    );
+    r.db.lock().unwrap().put_pairing(&expired.row).unwrap();
 
     let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
     let address = super::iroh::direct_address(&endpoint).unwrap();
@@ -3667,40 +6348,97 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     let impostor = super::iroh::bind_direct([8; 32]).await.unwrap();
     let wrong_peer = ControlClient::new(ControlAddr::Iroh {
         endpoint: iroh::EndpointAddr::from_parts(impostor.id(), address.addrs.clone()),
-        token: String::new(),
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: code.token.clone(),
     });
+    let wrong_identity = wrong_peer
+        .pair(&code.token, "wrong identity peer")
+        .await
+        .expect_err("wrong endpoint identity must fail before pairing redemption");
     assert!(
-        wrong_peer.me().await.is_err(),
-        "Iroh handshake must pin the invitation peer ID"
+        wrong_identity
+            .chain()
+            .any(|cause| cause.to_string() == "connect to Iroh control endpoint"),
+        "wrong endpoint identity must fail during Iroh connect: {wrong_identity:#}"
+    );
+    assert!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&code.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at
+            .is_none(),
+        "wrong identity must leave the invitation unredeemed"
     );
     impostor.close().await;
 
     let anonymous = ControlClient::new(ControlAddr::Iroh {
         endpoint: address.clone(),
+        relay: super::iroh::RelayPolicy::Disabled,
         token: String::new(),
     });
     assert!(
         anonymous.me().await.is_err(),
         "Iroh peer identity must not imply local admin"
     );
+    let expired_error = anonymous
+        .pair(&expired.token, "expired direct peer")
+        .await
+        .expect_err("expired direct invitation must be refused");
+    assert_eq!(
+        expired_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(401),
+        "expired invitation must be rejected by the control API"
+    );
 
     let pairing = anonymous
         .pair(&code.token, "direct test peer")
         .await
         .unwrap();
+    assert_eq!(pairing["approved"], true);
     let pairing_id = pairing["pairing_id"].as_str().unwrap().to_owned();
     let token = pairing["token"].as_str().unwrap().to_owned();
     assert_eq!(pairing["scopes"].as_str(), Some("read"));
+    let replay_error = anonymous
+        .pair(&code.token, "replayed direct peer")
+        .await
+        .expect_err("single-use direct invitation must reject replay");
+    assert_eq!(
+        replay_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(401),
+        "replayed invitation must be rejected by the control API"
+    );
 
     // A fresh ControlClient/QUIC connection proves the saved peer address and
     // minted bearer can reconnect through the existing scoped API.
     let reconnect = ControlClient::new(ControlAddr::Iroh {
         endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
         token,
     });
     assert_eq!(
         reconnect.me().await.unwrap()["scopes"].as_str(),
         Some("read")
+    );
+    let shutdown_error = reconnect
+        .call_raw("POST", "/v1/daemon/shutdown", None)
+        .await
+        .expect_err("read-only direct pairing must not authorize an admin operation");
+    assert_eq!(
+        shutdown_error
+            .downcast_ref::<ControlRequestError>()
+            .map(ControlRequestError::status),
+        Some(403),
+        "read-only direct pairing must receive a forbidden response"
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "unauthorized direct shutdown must not reach the API"
     );
 
     let now = std::time::SystemTime::now()
@@ -3718,6 +6456,771 @@ async fn direct_iroh_pairing_is_token_scoped_reconnectable_and_revocable() {
     server.abort();
 }
 
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_default_still_refuses_relay_addresses() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let relay: iroh::RelayUrl = "https://relay.example.test".parse().unwrap();
+    for addrs in [
+        vec![
+            TransportAddr::Ip("127.0.0.1:4433".parse().unwrap()),
+            TransportAddr::Relay(relay.clone()),
+        ],
+        vec![TransportAddr::Relay(relay.clone())],
+    ] {
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: iroh::EndpointAddr::from_parts(id, addrs),
+            relay: RelayPolicy::Disabled,
+            token: String::new(),
+        });
+        let err = client.me().await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Iroh direct control refuses relay addresses"),
+            "{err:#}"
+        );
+    }
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_custom_relay_refuses_unlisted_relay_url() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[3; 32]).public();
+    let policy = RelayPolicy::Custom(vec!["https://allowed.example.test".parse().unwrap()]);
+    let address = iroh::EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip("127.0.0.1:4433".parse().unwrap()),
+            TransportAddr::Relay(
+                "https://user:pw@other.example.test/?token=secret"
+                    .parse()
+                    .unwrap(),
+            ),
+        ],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy.clone(),
+        token: String::new(),
+    });
+    let err = client.me().await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("not in the custom relay policy"),
+        "{message}"
+    );
+    assert!(!message.contains("pw"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+
+    let listed: iroh::RelayUrl = "https://allowed.example.test".parse().unwrap();
+    let invalid_ip = iroh::EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip("0.0.0.0:0".parse().unwrap()),
+            TransportAddr::Relay(listed),
+        ],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: invalid_ip,
+        relay: policy,
+        token: String::new(),
+    });
+    let err = client.me().await.unwrap_err();
+    assert!(
+        format!("{err:#}").contains("must have a concrete IP and port"),
+        "{err:#}"
+    );
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_does_not_probe_allowed_relay_omitted_from_address() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let (_map, relay_url, relay) = iroh::test_utils::run_relay_server().await.unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url]);
+    let address = iroh::EndpointAddr::from_parts(
+        iroh::SecretKey::from_bytes(&[7; 32]).public(),
+        [TransportAddr::Ip("127.0.0.1:9".parse().unwrap())],
+    );
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy,
+        token: String::new(),
+    });
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), client.me()).await;
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        relay.metrics().accepts.get(),
+        0,
+        "a configured relay omitted from the peer address must receive no client traffic"
+    );
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_rejects_credentials_on_a_listed_relay_url() {
+    use super::client::{ControlAddr, ControlClient};
+    use super::iroh::RelayPolicy;
+    use iroh::TransportAddr;
+
+    let id = iroh::SecretKey::from_bytes(&[8; 32]).public();
+    let relay: iroh::RelayUrl = "https://user:password@relay.example.test/?token=secret"
+        .parse()
+        .unwrap();
+    let policy = RelayPolicy::Custom(vec![relay.clone()]);
+    let address = iroh::EndpointAddr::from_parts(id, [TransportAddr::Relay(relay)]);
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: policy,
+        token: String::new(),
+    });
+
+    let err = client.me().await.unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("must not contain credentials"),
+        "{message}"
+    );
+    assert!(!message.contains("password"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_reports_direct_path_on_loopback() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient, ControlPath};
+        use super::iroh::{direct_address, serve};
+        use iroh::endpoint::presets::Minimal;
+        use thegn_core::store::ControlStore;
+
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = iroh::Endpoint::builder(Minimal)
+            .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+            .secret_key(iroh::SecretKey::from_bytes(&[9; 32]))
+            .relay_mode(iroh::endpoint::RelayMode::Disabled)
+            .clear_address_lookup()
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let address = direct_address(&endpoint).unwrap();
+        let expected = address.ip_addrs().next().unwrap();
+        assert!(expected.ip().is_loopback());
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let anonymous = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address.clone(),
+            relay: super::iroh::RelayPolicy::Disabled,
+            token: String::new(),
+        });
+        let pairing = anonymous
+            .pair(&code.token, "direct path test")
+            .await
+            .unwrap();
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: address.clone(),
+            relay: super::iroh::RelayPolicy::Disabled,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        let reply = reconnect.me_with_path().await.unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Direct(addr)) if *addr == expected
+        ));
+        assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
+        assert_eq!(
+            serde_json::to_value(&reply.path).unwrap()["addr"],
+            serde_json::json!(expected.to_string())
+        );
+        server.abort();
+    })
+    .await
+    .expect("direct Iroh path request should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_client_reports_relay_path_when_no_direct_address() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient, ControlPath};
+        use super::iroh::{RelayPolicy, control_address, relay_mode, relay_tls, serve};
+        use iroh::endpoint::presets::Minimal;
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = relay_tls(
+            iroh::Endpoint::builder(Minimal)
+                .alpns(vec![super::iroh::CONTROL_ALPN.to_vec()])
+                .secret_key(iroh::SecretKey::from_bytes(&[5; 32]))
+                .relay_mode(relay_mode(&policy).unwrap())
+                .clear_ip_transports(),
+            &policy,
+        )
+        .clear_address_lookup()
+        .bind()
+        .await
+        .unwrap();
+        let relay_only = control_address(&endpoint, &policy).await.unwrap();
+        assert_eq!(relay_only.ip_addrs().count(), 0);
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let anonymous = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only.clone(),
+            relay: policy.clone(),
+            token: String::new(),
+        });
+        let pairing = anonymous
+            .pair(&code.token, "relay path test")
+            .await
+            .unwrap();
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only,
+            relay: policy,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        let reply = reconnect.me_with_path().await.unwrap();
+        assert_eq!(reply.me["scopes"].as_str(), Some("read"));
+        assert!(matches!(
+            &reply.path,
+            Some(ControlPath::Relay(url)) if url == &relay_url.to_string()
+        ));
+        assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "relay");
+        server.abort();
+    })
+    .await
+    .expect("relay-only Iroh path request should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn iroh_relay_only_pairing_round_trip() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::client::{ControlAddr, ControlClient};
+        use super::iroh::{RelayPolicy, bind_control, control_address, serve};
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(true);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+
+        let endpoint = bind_control([5; 32], &policy).await.unwrap();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        assert!(address.relay_urls().any(|url| url == &relay_url));
+        let relay_only = iroh::EndpointAddr::from_parts(
+            address.id,
+            address
+                .relay_urls()
+                .cloned()
+                .map(iroh::TransportAddr::Relay),
+        );
+        assert_eq!(relay_only.ip_addrs().count(), 0);
+        let server = tokio::spawn(serve(endpoint, r.state));
+        let client = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only.clone(),
+            relay: policy.clone(),
+            token: String::new(),
+        });
+        let pairing = client.pair(&code.token, "relay peer").await.unwrap();
+        assert_eq!(pairing["approved"], true);
+        assert_eq!(pairing["scopes"].as_str(), Some("read"));
+        let reconnect = ControlClient::new(ControlAddr::Iroh {
+            endpoint: relay_only,
+            relay: policy,
+            token: pairing["token"].as_str().unwrap().to_owned(),
+        });
+        assert_eq!(
+            reconnect.me().await.unwrap()["scopes"].as_str(),
+            Some("read")
+        );
+        server.abort();
+    })
+    .await
+    .expect("relay-only pairing should complete within 30 seconds");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_disabled_matches_bind_direct() {
+    use super::iroh::{RelayPolicy, bind_control, bind_direct, control_address, direct_address};
+
+    let endpoint = bind_control([7; 32], &RelayPolicy::Disabled).await.unwrap();
+    let address = control_address(&endpoint, &RelayPolicy::Disabled)
+        .await
+        .unwrap();
+    assert_eq!(
+        address.relay_urls().count(),
+        0,
+        "Disabled must not carry a relay"
+    );
+    assert!(address.ip_addrs().count() > 0, "Disabled needs a direct IP");
+    assert_eq!(address, direct_address(&endpoint).unwrap());
+    assert!(
+        endpoint.address_lookup().unwrap().is_empty(),
+        "address lookup must stay cleared"
+    );
+
+    let direct = bind_direct([7; 32]).await.unwrap();
+    assert_eq!(direct.id(), endpoint.id());
+    assert!(direct.address_lookup().unwrap().is_empty());
+    direct.close().await;
+    endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_custom_unreachable_relay_times_out_naming_url() {
+    use super::iroh::{RelayPolicy, bind_control, control_address};
+
+    // A loopback port with nothing listening: the endpoint can never reach a
+    // home relay, so the bounded online wait must fail and name the relay.
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let relay_url: iroh::RelayUrl = format!("https://127.0.0.1:{port}").parse().unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+    let endpoint = bind_control([6; 32], &policy).await.unwrap();
+    assert!(
+        endpoint.address_lookup().unwrap().is_empty(),
+        "relay mode must not enable address lookup"
+    );
+
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        control_address(&endpoint, &policy),
+    )
+    .await
+    .expect("control address must honor its production deadline")
+    .unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(15),
+        "online wait must be bounded"
+    );
+    let message = err.to_string();
+    assert!(message.contains("did not reach a home relay"), "{message}");
+    assert!(
+        message.contains(relay_url.as_str()),
+        "error must name the relay URL: {message}"
+    );
+    endpoint.close().await;
+}
+
+#[cfg(feature = "iroh")]
+#[test]
+fn relay_policy_custom_reports_home_relay_url() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+
+    let relay_url: iroh::RelayUrl = "https://relay.example.test:3340".parse().unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+    let id = SecretKey::from_bytes(&[8; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let input = EndpointAddr::from_parts(
+        id,
+        [
+            TransportAddr::Ip(ip),
+            TransportAddr::Relay(relay_url.clone()),
+        ],
+    );
+    let address = assemble_control_address(input, &policy).unwrap();
+
+    assert_eq!(address.id, id);
+    assert_eq!(address.ip_addrs().collect::<Vec<_>>(), vec![&ip]);
+    assert_eq!(address.relay_urls().collect::<Vec<_>>(), vec![&relay_url]);
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_error_redacts_custom_url_credentials_and_query() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr};
+
+    let relay_url: iroh::RelayUrl = "https://user:password@example-host/relay?token=secret-token"
+        .parse()
+        .unwrap();
+    let policy = RelayPolicy::Custom(vec![relay_url]);
+    let id = SecretKey::from_bytes(&[9; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let address = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+
+    let message = assemble_control_address(address, &policy)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("example-host"),
+        "destination should remain identifiable: {message}"
+    );
+    assert!(
+        !message.contains("user"),
+        "username leaked in error: {message}"
+    );
+    assert!(
+        !message.contains("password"),
+        "password leaked in error: {message}"
+    );
+    assert!(
+        !message.contains("secret-token"),
+        "query token leaked in error: {message}"
+    );
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_n0_address_error_lists_default_relay_destinations() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, SecretKey, TransportAddr, endpoint::RelayMode};
+
+    let id = SecretKey::from_bytes(&[10; 32]).public();
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let address = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+    let message = assemble_control_address(address, &RelayPolicy::N0)
+        .unwrap_err()
+        .to_string();
+
+    for relay_url in RelayMode::Default.relay_map().urls::<Vec<_>>() {
+        assert!(message.contains(relay_url.host_str().unwrap()), "{message}");
+    }
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn control_address_relay_mode_allows_no_direct_ip() {
+    use super::iroh::{RelayPolicy, assemble_control_address};
+    use iroh::{EndpointAddr, RelayUrl, SecretKey, TransportAddr};
+
+    let id = SecretKey::from_bytes(&[5; 32]).public();
+    let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+    let relay_only = EndpointAddr::from_parts(id, [TransportAddr::Relay(url.clone())]);
+
+    let custom = RelayPolicy::Custom(vec![url.clone()]);
+    let addr = assemble_control_address(relay_only.clone(), &custom).unwrap();
+    assert_eq!(addr.ip_addrs().count(), 0);
+    assert_eq!(addr.relay_urls().collect::<Vec<_>>(), vec![&url]);
+    assert!(assemble_control_address(relay_only.clone(), &RelayPolicy::N0).is_ok());
+
+    let err = assemble_control_address(relay_only, &RelayPolicy::Disabled).unwrap_err();
+    assert!(
+        err.to_string().contains("concrete direct IP"),
+        "Disabled keeps the direct-only error: {err}"
+    );
+
+    let ip: std::net::SocketAddr = "192.0.2.10:4433".parse().unwrap();
+    let mixed = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip), TransportAddr::Relay(url)]);
+    let direct = assemble_control_address(mixed, &RelayPolicy::Disabled).unwrap();
+    assert_eq!(direct.relay_urls().count(), 0, "Disabled strips relay URLs");
+    assert_eq!(direct.ip_addrs().collect::<Vec<_>>(), vec![&ip]);
+
+    let no_relay = EndpointAddr::from_parts(id, [TransportAddr::Ip(ip)]);
+    let err = assemble_control_address(no_relay, &custom).unwrap_err();
+    assert!(err.to_string().contains("no home relay URL"), "{err}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relay_policy_custom_rejects_empty_url_list() {
+    use super::iroh::{RelayPolicy, bind_control};
+
+    let err = bind_control([4; 32], &RelayPolicy::Custom(Vec::new()))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("at least one relay URL"), "{err}");
+}
+
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn device_code_over_tcp_is_401_and_still_redeemable_over_iroh() {
+    use super::client::{ControlAddr, ControlClient};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false); // server approval is disabled; phone codes still park.
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut device_row = code.row.clone();
+    device_row.device_kind = Some("phone".into());
+    device_row.device_policy =
+        Some(r#"{"capabilities":["sessions.list"],"worktree_limit":1}"#.into());
+    r.db.lock().unwrap().put_pairing(&device_row).unwrap();
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock()
+        .unwrap()
+        .put_pairing(&ordinary_code.row)
+        .unwrap();
+
+    let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tcp_addr = tcp_listener.local_addr().unwrap();
+    let tcp_state = r.state.clone();
+    let tcp_server = tokio::spawn(async move {
+        let _ = axum::serve(tcp_listener, router(tcp_state)).await;
+    });
+    let http_client = crate::reqwest_client_builder().no_proxy().build().unwrap();
+    let tcp_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &code.token, "label": "phone" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tcp_response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&device_row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .redeemed_at,
+        None,
+        "TCP refusal must leave the device code redeemable"
+    );
+    let ordinary_response = http_client
+        .post(format!("http://{tcp_addr}/v1/pair"))
+        .json(&serde_json::json!({ "code": &ordinary_code.token, "label": "desktop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ordinary_response.status(), StatusCode::OK);
+    let ordinary_reply: serde_json::Value = ordinary_response.json().await.unwrap();
+    assert_eq!(ordinary_reply["approved"], true);
+    tcp_server.abort();
+
+    let mut events = r.api.subscribe();
+    let endpoint = super::iroh::bind_direct([9; 32]).await.unwrap();
+    let address = super::iroh::direct_address(&endpoint).unwrap();
+    let server = tokio::spawn(super::iroh::serve(endpoint, r.state));
+    let client = ControlClient::new(ControlAddr::Iroh {
+        endpoint: address,
+        relay: super::iroh::RelayPolicy::Disabled,
+        token: String::new(),
+    });
+    let reply = client.pair(&code.token, "phone").await.unwrap();
+    assert_eq!(reply["approved"], false);
+    let pairing_id = reply["pairing_id"].as_str().unwrap();
+    let requested = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        requested.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Requested,
+            ..
+        } if id == pairing_id
+    ));
+    let parked =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(pairing_id)
+            .unwrap()
+            .unwrap();
+    assert_eq!(parked.approved_at, None);
+    assert_eq!(parked.device_kind.as_deref(), Some("phone"));
+    assert_eq!(parked.device_policy, device_row.device_policy);
+    assert!(parked.bound_peer.is_some());
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_pair_reply_reports_unapproved_and_policy_summary() {
+    use thegn_core::device_policy::DevicePolicy;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let mut policy = DevicePolicy::phone_default(["/work/a", "/work/b"]);
+    policy.capabilities.remove("sessions.wait");
+    let policy = policy.to_json().unwrap();
+    let device_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    let mut device_row = device_code.row.clone();
+    device_row.device_kind = Some("phone".into());
+    device_row.device_policy = Some(policy);
+    r.db.lock().unwrap().put_pairing(&device_row).unwrap();
+
+    let mut events = r.api.subscribe();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"phone"}}"#,
+            device_code.token
+        )))
+        .unwrap();
+    let mut request = request;
+    request
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into()),
+        }));
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["device_kind"], "phone");
+    assert_eq!(
+        reply["device_policy"]["capability_ids"],
+        serde_json::json!([
+            "me",
+            "overview.get",
+            "sessions.input",
+            "sessions.list",
+            "sessions.snapshot"
+        ])
+    );
+    assert_eq!(reply["device_policy"]["worktree_count"], 2);
+    assert_eq!(reply["approved"], false);
+    let pairing_id = reply["pairing_id"].as_str().unwrap();
+    let requested = events.try_recv().unwrap();
+    assert!(matches!(
+        requested.as_ref(),
+        EventFrame::Pairing {
+            pairing_id: id,
+            state: thegn_core::control_wire::PairingState::Requested,
+            ..
+        } if id == pairing_id
+    ));
+
+    let ordinary_code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "",
+        None,
+        None,
+        1_000,
+    );
+    r.db.lock()
+        .unwrap()
+        .put_pairing(&ordinary_code.row)
+        .unwrap();
+    let request = Request::builder()
+        .method("POST")
+        .uri("/v1/pair")
+        .header("content-type", "application/json")
+        .body(Body::from(format!(
+            r#"{{"code":"{}","label":"desktop"}}"#,
+            ordinary_code.token
+        )))
+        .unwrap();
+    let response = router(r.state).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["approved"], true);
+    assert!(reply.get("device_kind").is_none());
+    assert!(reply.get("device_policy").is_none());
+}
+
+#[tokio::test]
+async fn pair_rejects_phone_codes_with_missing_or_malformed_policy_before_consuming() {
+    use thegn_core::store::ControlStore;
+
+    for policy in [None, Some("not-json".to_string())] {
+        let r = rig(false);
+        let code = auth::mint(
+            TokenKind::PairingCode,
+            ScopeSet::parse("read"),
+            "",
+            None,
+            None,
+            1_000,
+        );
+        let mut row = code.row.clone();
+        row.device_kind = Some("phone".into());
+        row.device_policy = policy;
+        r.db.lock().unwrap().put_pairing(&row).unwrap();
+
+        let mut events = r.api.subscribe();
+        let mut request = pair_request(&code.token, "phone");
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test-iroh".into(),
+                peer: crate::ipc::PeerIdentity::IrohEndpointId("device-peer".into()),
+            }));
+        let response = router(r.state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(reply.get("token").is_none());
+
+        let stored_code = thegn_core::control::parse_token(&code.token).unwrap().1.id;
+        let db = r.db.lock().unwrap();
+        let stored = db.pairing_by_id(&stored_code).unwrap().unwrap();
+        assert_eq!(stored.redeemed_at, None);
+        assert_eq!(db.pairings().unwrap().len(), 1);
+        drop(db);
+        assert!(matches!(
+            events.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(r.api.calls().is_empty());
+    }
+}
+
 /// The pairing lifecycle must be visible on the event feed: redeem announces
 /// `Requested` (the `require_approval` park that used to be silent), approve
 /// announces `Approved`, revoke announces `Revoked`.
@@ -3728,6 +7231,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin: true,
         daemon_euid: Some(1000),
         require_approval: true, // redeemed tokens park ⇒ Requested
@@ -3737,6 +7241,8 @@ async fn pairing_lifecycle_publishes_feed_frames() {
         input_idempotency: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
     };
     let code = auth::mint(
         TokenKind::PairingCode,
@@ -3777,7 +7283,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
     // Approve → Approved; revoke → Revoked (local_admin listener: no token).
     for (method, path) in [
         ("POST", format!("/v1/pairings/{pid}/approve")),
-        ("DELETE", format!("/v1/pairings/{pid}")),
+        ("DELETE", format!("/v1/pairings/{}", code.row.pairing_id)),
     ] {
         let req = Request::builder()
             .method(method)
@@ -3804,6 +7310,7 @@ async fn pairing_lifecycle_publishes_feed_frames() {
         vec![
             "publish_pairing:Requested".to_string(),
             "publish_pairing:Approved".to_string(),
+            "publish_pairing:Revoked".to_string(),
             "publish_pairing:Revoked".to_string(),
         ]
     );
@@ -3908,6 +7415,7 @@ async fn approve_and_revoke_refuse_unmatched_pairings_without_publishing() {
         device_kind: None,
         device_policy: None,
         bound_peer: None,
+        allow_topics: Vec::new(),
     };
     {
         let db = r.db.lock().unwrap();
@@ -4003,6 +7511,30 @@ async fn pr_status_and_notify_push_route_to_the_api() {
     );
 }
 
+/// The push inbox admits `actions.invoke` at Write scope, but dispatches as
+/// local admin: an admitted envelope must not reach the action's target (a Git
+/// or Admin action) with admin authority.
+#[tokio::test]
+async fn in_process_dispatch_never_invokes_an_action() {
+    let r = rig(true);
+    let (status, _) = dispatch_local(
+        r.state.clone(),
+        "actions.invoke",
+        "POST",
+        "/v1/actions/invoke",
+        Some(serde_json::json!({ "id": "git-push" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("invoke_action:")),
+        "the action must not reach the API"
+    );
+}
+
 #[tokio::test]
 async fn in_process_dispatch_rechecks_the_admitted_capability_after_routing() {
     let r = rig(true);
@@ -4088,6 +7620,635 @@ async fn dispatch_status_http_routes_to_proof_or_legacy_api_method() {
             "dispatch_set_status_led:43:done:repo:linear:A-1:lead-a:Some(7)".to_string()
         ]
     );
+}
+
+#[tokio::test]
+async fn idempotency_key_replays_a_mutation_without_applying_it_twice() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+
+    let send = |branch: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/worktrees")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"branch": branch, "repo": "/r"}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let first = app.clone().oneshot(send("feature-a")).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let first_body = axum::body::to_bytes(first.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let replay = app.clone().oneshot(send("feature-a")).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    let replay_body = axum::body::to_bytes(replay.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(first_body, replay_body);
+    assert_eq!(
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("worktree_create:"))
+            .count(),
+        1
+    );
+
+    let mismatch = app.oneshot(send("feature-b")).await.unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("worktree_create:"))
+            .count(),
+        1
+    );
+}
+
+/// `pr_queue.add` is keyed: a retry with the same key replays the reply
+/// without a second forge call, and the same key with another body is refused.
+/// `pr_queue.refresh` is naturally idempotent (single-flight in the daemon), so
+/// a key does not turn a second request into a replay.
+#[tokio::test]
+async fn pr_queue_add_is_replayed_by_key_and_refresh_is_not() {
+    let r = rig(false);
+    let bearer = token(&r, "git");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let send = |uri: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let count = |prefix: &str| {
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
+    };
+
+    let add = serde_json::json!({"worktree": "/w", "pr": 7});
+    let first = app
+        .clone()
+        .oneshot(send("/v1/pr_queue/add", add.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let replay = app
+        .clone()
+        .oneshot(send("/v1/pr_queue/add", add))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(
+        count("pr_queue_add:"),
+        1,
+        "one forge call however many retries"
+    );
+    let mismatch = app
+        .clone()
+        .oneshot(send(
+            "/v1/pr_queue/add",
+            serde_json::json!({"worktree": "/w", "pr": 8}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(count("pr_queue_add:"), 1);
+
+    // Refresh is not keyed: both requests reach the API (it answers the second
+    // with `already_running` itself).
+    for _ in 0..2 {
+        let status = app
+            .clone()
+            .oneshot(send(
+                "/v1/pr_queue/refresh",
+                serde_json::json!({"repo": "/r"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.status(), StatusCode::OK);
+    }
+    assert_eq!(count("pr_queue_refresh:"), 2);
+}
+
+/// One keyed `POST /v1/worktrees` through the real router.
+fn keyed_create(
+    bearer: Option<&str>,
+    key: &str,
+    body: serde_json::Value,
+    uri: &str,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("idempotency-key", key)
+        .header("content-type", "application/json");
+    if let Some(bearer) = bearer {
+        builder = builder.header("authorization", format!("Bearer {bearer}"));
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+fn create_calls(r: &Rig) -> usize {
+    r.api
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("worktree_create:"))
+        .count()
+}
+
+/// The principal of the only pairing the rig has minted so far.
+fn sole_principal(r: &Rig) -> String {
+    use thegn_core::store::ControlStore as _;
+    let rows = r.db.lock().unwrap().pairings().unwrap();
+    assert_eq!(rows.len(), 1, "call before anything else mints a pairing");
+    format!("t:{}", rows[0].pairing_id)
+}
+
+async fn body_json(response: axum::response::Response) -> serde_json::Value {
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+}
+
+#[tokio::test]
+async fn idempotent_work_finishes_and_is_recorded_when_the_caller_goes_away() {
+    let r = rig(false);
+    r.api
+        .create_delay_ms
+        .store(150, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
+
+    // The client gives up after 20 ms; the request future is dropped.
+    let abandoned = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        app.clone().oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        )),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the caller went away before the reply");
+
+    // The retry right away finds the work still running, not a second run.
+    let during = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(during.status(), StatusCode::CONFLICT);
+    assert_eq!(body_json(during).await["code"], "in_progress");
+
+    // The handler was not cancelled with the request: it completes and the
+    // outcome is recorded, so the next retry replays it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let replay = app
+        .clone()
+        .oneshot(keyed_create(Some(&bearer), key, body, "/v1/worktrees"))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(create_calls(&r), 1, "one application however many retries");
+}
+
+#[tokio::test]
+async fn a_key_is_scoped_to_its_pairing_and_never_reveals_another_pairings_outcome() {
+    let r = rig(false);
+    let a = token_with_label(&r, "admin", "pairing-a".into());
+    let b = token_with_label(&r, "admin", "pairing-b".into());
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let first = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&a),
+            key,
+            serde_json::json!({"branch": "mine", "repo": "/r"}),
+            "/v1/worktrees",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+
+    // The same key from pairing B, with ANOTHER body: not a mismatch (it
+    // cannot even see that A used the key), not a replay, a fresh application.
+    let other = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&b),
+            key,
+            serde_json::json!({"branch": "theirs", "repo": "/r"}),
+            "/v1/worktrees",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::OK);
+    assert!(other.headers().get("idempotent-replay").is_none());
+    assert_eq!(body_json(other).await["branch"], "theirs");
+    assert_eq!(create_calls(&r), 2);
+
+    // The same key AND body from pairing B replays B's own reply, once.
+    let again = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&b),
+            key,
+            serde_json::json!({"branch": "theirs", "repo": "/r"}),
+            "/v1/worktrees",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(again.headers()["idempotent-replay"], "true");
+    assert_eq!(create_calls(&r), 2);
+}
+
+#[tokio::test]
+async fn an_unauthenticated_or_unscoped_caller_never_reaches_the_key_store() {
+    let r = rig(false);
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
+    for bearer in [None, Some("not-a-real-token")] {
+        let response = app
+            .clone()
+            .oneshot(keyed_create(bearer, key, body.clone(), "/v1/worktrees"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+    // A read-only token is refused for the scope before any claim.
+    let read = token(&r, "read");
+    let refused = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&read),
+            key,
+            body.clone(),
+            "/v1/worktrees",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    assert_eq!(create_calls(&r), 0);
+    // Nothing was claimed under the key by any of them: a legitimate caller
+    // starts fresh and is not told the key was ever used.
+    let admin = token(&r, "admin");
+    let ok = app
+        .oneshot(keyed_create(Some(&admin), key, body, "/v1/worktrees"))
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert!(ok.headers().get("idempotent-replay").is_none());
+}
+
+#[tokio::test]
+async fn the_fingerprint_covers_the_body_the_query_and_the_path() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
+    let send = |body: serde_json::Value, uri: &'static str| {
+        app.clone()
+            .oneshot(keyed_create(Some(&bearer), key, body, uri))
+    };
+    assert_eq!(
+        send(body.clone(), "/v1/worktrees").await.unwrap().status(),
+        StatusCode::OK
+    );
+    // Same body, key-order shuffled: the canonical form is the same request.
+    let shuffled = serde_json::json!({"repo": "/r", "branch": "feature-a"});
+    assert_eq!(
+        send(shuffled, "/v1/worktrees").await.unwrap().headers()["idempotent-replay"],
+        "true"
+    );
+    // A query parameter changes the request.
+    let q = send(body.clone(), "/v1/worktrees?force=1").await.unwrap();
+    assert_eq!(q.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(q).await["code"], "bad_request");
+    // A different capability on the same key is also a different request.
+    let other = app
+        .clone()
+        .oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            serde_json::json!({"repo": "/r"}),
+            // Another BY-KEY capability: a route that is not replayed by key
+            // (workspaces.add) never reaches the claim and answers for itself.
+            "/v1/git/sync",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(other.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(create_calls(&r), 1);
+}
+
+#[tokio::test]
+async fn malformed_duplicate_or_missing_keys_are_handled_without_running_unprotected() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"branch": "feature-a", "repo": "/r"}).to_string();
+    let build = |keys: &[&[u8]]| {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/v1/worktrees")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("content-type", "application/json");
+        for key in keys {
+            builder = builder.header(
+                "idempotency-key",
+                axum::http::HeaderValue::from_bytes(key).unwrap(),
+            );
+        }
+        builder.body(Body::from(body.clone())).unwrap()
+    };
+    for keys in [
+        vec![b"short".as_slice()],
+        vec![
+            b"AbCdEfGhIjKlMnOpQrStUv".as_slice(),
+            b"AbCdEfGhIjKlMnOpQrStUw".as_slice(),
+        ],
+        vec!["AbCdEfGhIjKlMnOpQrStU\u{e9}".as_bytes()],
+    ] {
+        let response = app.clone().oneshot(build(&keys)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{keys:?}");
+    }
+    assert_eq!(
+        create_calls(&r),
+        0,
+        "a bad key never falls back to an unkeyed run"
+    );
+    // No key at all keeps today's behavior: it just runs, every time.
+    for _ in 0..2 {
+        let response = app.clone().oneshot(build(&[])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(create_calls(&r), 2);
+}
+
+#[tokio::test]
+async fn a_refusal_frees_the_key_and_an_uncertain_failure_poisons_it() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let app = router(r.state.clone());
+    let send = |key: &str, branch: &str| {
+        app.clone().oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            serde_json::json!({"branch": branch, "repo": "/r"}),
+            "/v1/worktrees",
+        ))
+    };
+    // 429: the handler declined before doing anything. The retry with the SAME
+    // key runs again instead of replaying the refusal forever.
+    let busy_key = "BusyBusyBusyBusyBusyBusy";
+    assert_eq!(
+        send(busy_key, "busy").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        send(busy_key, "busy").await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(create_calls(&r), 2, "a released key lets the retry run");
+    // 503 without `retryable`: the effect is uncertain. The caller sees the
+    // failure now; every later use of the key answers outcome_unknown and does
+    // NOT run the verb a second time.
+    let flaky_key = "FlakyFlakyFlakyFlakyFlaky";
+    assert_eq!(
+        send(flaky_key, "flaky").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let retry = send(flaky_key, "flaky").await.unwrap();
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(retry).await["code"], "outcome_unknown");
+    assert_eq!(create_calls(&r), 3);
+    // A deterministic refusal (404) is a real answer and is replayed.
+    let missing_key = "MissingMissingMissingMissing";
+    assert_eq!(
+        send(missing_key, "missing").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let replay = send(missing_key, "missing").await.unwrap();
+    assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(create_calls(&r), 4);
+}
+
+#[tokio::test]
+async fn a_prior_daemon_epochs_claim_answers_outcome_unknown_and_is_not_rerun() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
+    // Plant the row a crashed daemon left behind: claimed, never completed.
+    // Same fingerprint as the real request, a DIFFERENT epoch.
+    let route = super::routes::route_row_for_request("POST", "/v1/worktrees").unwrap();
+    let fp = super::idempotency_http::request_fingerprint(
+        "worktrees.create",
+        body.to_string().as_bytes(),
+        &route,
+        "/v1/worktrees",
+        "",
+    );
+    let principal = sole_principal(&r);
+    {
+        use thegn_core::idempotency::{IdempotencyKey, IdempotencyRecord, IdempotencyState};
+        use thegn_core::store::IdempotencyStore as _;
+        r.db.lock()
+            .unwrap()
+            .insert_idempotency_if_absent(&IdempotencyRecord {
+                identity: IdempotencyKey {
+                    principal,
+                    key: key.into(),
+                },
+                capability: "worktrees.create".into(),
+                fingerprint: fp,
+                state: IdempotencyState::InFlight,
+                epoch: "a-previous-daemon".into(),
+                created_ms: 1,
+                completed_ms: None,
+            })
+            .unwrap();
+    }
+    let retry = app
+        .clone()
+        .oneshot(keyed_create(Some(&bearer), key, body, "/v1/worktrees"))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(retry).await["code"], "outcome_unknown");
+    assert_eq!(
+        create_calls(&r),
+        0,
+        "an uncertain effect is never applied again"
+    );
+}
+
+#[tokio::test]
+async fn a_secret_bearing_reply_is_never_stored_and_its_replay_is_already_applied() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+    let send = || {
+        app.clone().oneshot(keyed_create(
+            Some(&bearer),
+            key,
+            serde_json::json!({"scope": "read", "label": "phone"}),
+            "/v1/pairings",
+        ))
+    };
+    let principal = sole_principal(&r);
+    let first = send().await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let issued = body_json(first).await;
+    // The secret is the longest string the reply carries (the pairing code).
+    let secret = issued
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|value| value.as_str())
+        .max_by_key(|value| value.len())
+        .expect("the issue reply carries a code")
+        .to_owned();
+    assert!(secret.len() >= 8, "{issued}");
+    let replay = send().await.unwrap();
+    assert_eq!(replay.status(), StatusCode::CONFLICT);
+    let replayed = body_json(replay).await;
+    assert_eq!(replayed["code"], "already_applied");
+    assert!(
+        !replayed.to_string().contains(&secret),
+        "the secret is never served twice"
+    );
+    // The stored row carries the status but no body.
+    let row = {
+        use thegn_core::store::IdempotencyStore as _;
+        r.db.lock()
+            .unwrap()
+            .idempotency_record(&thegn_core::idempotency::IdempotencyKey {
+                principal,
+                key: key.into(),
+            })
+            .unwrap()
+            .expect("the claim was recorded")
+    };
+    let thegn_core::idempotency::IdempotencyState::Done(stored) = row.state else {
+        panic!("completed")
+    };
+    assert!(stored.body.is_none() && stored.truncated);
+}
+
+#[tokio::test]
+async fn a_local_unix_caller_may_use_keys_under_the_local_principal() {
+    let r = rig(true);
+    let app = router(r.state.clone());
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let send = || {
+        let mut req = keyed_create(
+            None,
+            key,
+            serde_json::json!({"branch": "feature-a", "repo": "/r"}),
+            "/v1/worktrees",
+        );
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test".into(),
+                peer: crate::ipc::PeerIdentity::UnixEuid(1000),
+            }));
+        app.clone().oneshot(req)
+    };
+    assert_eq!(send().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send().await.unwrap().headers()["idempotent-replay"], "true");
+    assert_eq!(create_calls(&r), 1);
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_refuses_an_idempotency_key_on_a_keyed_verb_and_does_not_advertise_it() {
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        server_label: "test thegn".into(),
+    };
+    let bearer = token(&r, "admin");
+    let request = |key: Option<&str>| {
+        let mut request = tonic::Request::new(proto::WorktreesCreateRequest {
+            repo: Some("/r".into()),
+            issue: None,
+            branch: Some("feature-a".into()),
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        if let Some(key) = key {
+            request
+                .metadata_mut()
+                .insert("idempotency-key", key.parse().unwrap());
+        }
+        request
+    };
+    let refused = grpc
+        .worktrees_create(request(Some("AbCdEfGhIjKlMnOpQrStUv")))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unimplemented);
+    assert!(
+        refused.message().starts_with("idempotency_unsupported"),
+        "{refused}"
+    );
+    assert_eq!(create_calls(&r), 0, "a refused call never reaches the API");
+    // Unauthenticated callers get the authentication error, not a hint.
+    let mut anon = tonic::Request::new(proto::WorktreesCreateRequest::default());
+    anon.metadata_mut()
+        .insert("idempotency-key", "AbCdEfGhIjKlMnOpQrStUv".parse().unwrap());
+    assert_eq!(
+        grpc.worktrees_create(anon).await.unwrap_err().code(),
+        tonic::Code::Unauthenticated
+    );
+    // Without a key the call is unchanged.
+    grpc.worktrees_create(request(None)).await.unwrap();
+    assert_eq!(create_calls(&r), 1);
 }
 
 #[tokio::test]
@@ -4241,6 +8402,20 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
         }
         .label(),
     );
+    let inbox_read = {
+        let mut minted = auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "inbox-phone",
+            None,
+            None,
+            1_000,
+        );
+        minted.row.allow_topics = vec!["notifications".into()];
+        use thegn_core::store::ControlStore;
+        r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+        minted.token
+    };
     let post = |path: &'static str, bearer: String, body: &'static str| {
         let state = r.state.clone();
         async move {
@@ -4257,7 +8432,25 @@ async fn lead_verbs_have_catalog_routes_and_exact_scopes() {
     // The fake leaves every Lead method at its `Unimplemented` default, so an
     // authorized call answers 501 and a refused one 403.
     let authorized = StatusCode::NOT_IMPLEMENTED;
-    assert_eq!(post("/v1/overview", read.clone(), "{}").await, authorized);
+    // R9-M1: a read pairing with no `--allow-topic notifications` grant is
+    // refused the inbox-backed verbs (default-deny, as `views.get` does); the
+    // grant opens them. Verbs that do not read the inbox are not topic-gated.
+    for path in ["/v1/overview", "/v1/notifications/list"] {
+        assert_eq!(
+            post(path, read.clone(), "{}").await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+        assert_eq!(
+            post(path, inbox_read.clone(), "{}").await,
+            authorized,
+            "{path}"
+        );
+    }
+    assert_eq!(
+        post("/v1/producers/status", read.clone(), "{}").await,
+        authorized
+    );
     assert_eq!(
         post("/v1/notifications/ack", read.clone(), r#"{"all":true}"#).await,
         StatusCode::FORBIDDEN
@@ -4510,6 +8703,8 @@ fn pr_status_row_and_pushed_note_serde_round_trip() {
         body: "there".into(),
         urgency: Some("alert".into()),
         source: Some("ci".into()),
+        kind: None,
+        worktree: None,
         automation_origin: None,
     };
     let back: super::PushedNote =
@@ -4521,6 +8716,8 @@ fn pr_status_row_and_pushed_note_serde_round_trip() {
     assert!(minimal.body.is_empty());
     assert_eq!(minimal.urgency, None);
     assert_eq!(minimal.source, None);
+    assert_eq!(minimal.kind, None);
+    assert_eq!(minimal.worktree, None);
     assert_eq!(minimal.automation_origin, None);
 }
 
@@ -4888,6 +9085,39 @@ async fn mutating_calls_and_rejections_emit_audit_records() {
             assert!(!v.contains("tgc1_"), "audit record leaked a token: {m:?}");
         }
     }
+}
+
+/// A queued pull request is audited with its number, so the trail says WHICH
+/// PR a remote token queued, not just which worktree.
+#[tokio::test]
+async fn pr_queue_add_audit_names_the_pull_request() {
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+    let r = rig(false);
+    let git = token(&r, "git");
+    let (status, _) = post_json(
+        &r,
+        "/v1/pr_queue/add",
+        &git,
+        serde_json::json!({"worktree": "/w", "pr": 42}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(
+        &r,
+        "/v1/pr_queue/add",
+        &git,
+        serde_json::json!({"worktree": "/w"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let resources: Vec<String> = captured
+        .records()
+        .iter()
+        .filter(|m| m.get("capability").map(String::as_str) == Some("pr_queue.add"))
+        .filter_map(|m| m.get("resource").cloned())
+        .collect();
+    assert_eq!(resources, ["/w#42", "/w"]);
 }
 
 /// Use the shipping client encoder and the real Axum extractor/handlers. In
@@ -5272,6 +9502,15 @@ struct PluginsStatusApi {
 }
 
 impl ControlApi for PluginsStatusApi {
+    fn launch_catalog(&self) -> BoxFuture<'_, ControlResult<super::LaunchCatalogReply>> {
+        panic!("unexpected launch_catalog")
+    }
+    fn launch_open(
+        &self,
+        _req: super::LaunchOpenReq,
+    ) -> BoxFuture<'_, ControlResult<super::LaunchOpenReply>> {
+        panic!("unexpected launch_open")
+    }
     fn list_sessions(&self) -> BoxFuture<'_, ControlResult<Vec<SessionInfo>>> {
         panic!("unexpected list_sessions")
     }
@@ -5457,6 +9696,71 @@ async fn post_zone_assign(r: &Rig, bearer: &str) -> StatusCode {
     router(r.state.clone()).oneshot(req).await.unwrap().status()
 }
 
+#[tokio::test]
+async fn launch_catalog_is_read_scoped_and_launch_open_requires_exec() {
+    let rig = rig(false);
+    let api = Arc::new(FakeApi::default());
+    let mut state = rig.state.clone();
+    state.api = api.clone();
+
+    let read = token(&rig, "read");
+    let catalog = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/launch/catalog")
+                .header("authorization", format!("Bearer {read}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(catalog.status(), StatusCode::OK);
+    assert_eq!(api.calls(), vec!["launch_catalog".to_string()]);
+
+    let write = token(&rig, "write");
+    let denied = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/launch/open")
+                .header("authorization", format!("Bearer {write}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"id":"agent:codex","worktree":"/repo/wt","rows":24,"cols":80}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(api.calls(), vec!["launch_catalog".to_string()]);
+
+    let exec = token(&rig, "exec");
+    let opened = router(state)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/launch/open")
+                .header("authorization", format!("Bearer {exec}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"id":"agent:codex","worktree":"/repo/wt","rows":24,"cols":80}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), StatusCode::OK);
+    assert_eq!(
+        api.calls(),
+        vec![
+            "launch_catalog".to_string(),
+            "launch_open:agent:codex:/repo/wt".to_string()
+        ]
+    );
+}
+
 async fn post_sandbox_profile_set(r: &Rig, bearer: &str, body: &'static str) -> StatusCode {
     let req = Request::builder()
         .method("POST")
@@ -5519,12 +9823,29 @@ const SNAPSHOT_SECRET: &str =
     "tgp1_0123abcd_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 async fn get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
-    let request = Request::builder()
+    get_json_as(rig, path, bearer, None).await
+}
+
+async fn get_json_as(
+    rig: &Rig,
+    path: &str,
+    bearer: &str,
+    peer: Option<crate::ipc::PeerIdentity>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
         .method("GET")
         .uri(path)
         .header("authorization", format!("Bearer {bearer}"))
         .body(Body::empty())
         .unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test-iroh".into(),
+                peer,
+            }));
+    }
     let response = router(rig.state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -5735,9 +10056,11 @@ async fn b155_spine_verbs_scope_and_lead_rows() {
 }
 
 /// b155 review: a non-Lead Write token on a token-authenticated listener
-/// cannot redeem (the code alone must not approve; only the signed inbox,
-/// dispatching as implicit local admin, may). The API is never reached for
-/// the token caller; a same-uid implicit-local-admin caller reaches it.
+/// cannot redeem (the code alone must not approve; only the signed inbox, or
+/// the local owner's same-uid transport, may). The API is never reached for
+/// the token caller; a same-uid implicit-local-admin caller reaches it. (The
+/// same-uid peer being allowed is an open owner decision: the approval is then
+/// recorded as `push` although it did not come through the inbox.)
 #[tokio::test]
 async fn approvals_redeem_refuses_token_callers_but_not_implicit_local_admin() {
     let r = rig(false);
@@ -5853,6 +10176,127 @@ async fn lead_confined_merge_add_and_drain_are_refused_whatever_the_scopes() {
                 && text.contains("owner approval"),
             "{path}: {body}"
         );
+    }
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+/// The PR queue writes reach the forge and the Info report describes the
+/// sandbox the Lead is confined by: a Lead gets neither, whatever its scopes
+/// (`git` included), and the API is never called.
+#[tokio::test]
+async fn lead_confined_pr_queue_writes_and_info_are_refused_whatever_the_scopes() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write,git,admin", LEAD_LABEL.to_string());
+    for (path, body) in [
+        ("/v1/pr_queue/add", serde_json::json!({"worktree": "/w"})),
+        ("/v1/pr_queue/refresh", serde_json::json!({"repo": "/r"})),
+    ] {
+        let (status, body) = post_json(&r, path, &lead, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {body}");
+        assert!(
+            refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+            "{path}: {body}"
+        );
+    }
+    assert_eq!(
+        call(&r, "GET", "/v1/info?worktree=%2Fw", Some(&lead)).await,
+        StatusCode::FORBIDDEN
+    );
+    // The read the Lead is allowed stays allowed.
+    assert_eq!(
+        call(&r, "GET", "/v1/pr_queue?repo=%2Fr", Some(&lead)).await,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+}
+
+/// `info.get` hands the whole report only to the local admin and to a pairing
+/// holding `admin`; every other reader is told what was withheld.
+#[tokio::test]
+async fn info_get_is_full_only_for_the_local_admin_and_admin_pairings() {
+    let path = "/v1/info?worktree=%2Fw";
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write_git = token(&r, "read,write,git");
+    let admin = token(&r, "admin");
+    for bearer in [&read, &write_git, &admin] {
+        assert_eq!(call(&r, "GET", path, Some(bearer)).await, StatusCode::OK);
+    }
+    assert_eq!(
+        r.api.calls(),
+        [
+            "info_get:Some(\"/w\"):None:full=false",
+            "info_get:Some(\"/w\"):None:full=false",
+            "info_get:Some(\"/w\"):None:full=true",
+        ]
+    );
+    // A token holder is not the local admin because it dials from the
+    // daemon's own machine; and with no credential at all it is refused.
+    assert_eq!(call(&r, "GET", path, None).await, StatusCode::UNAUTHORIZED);
+
+    // The implicit local admin (`[serve] local_admin`, same-uid peer): whole.
+    let local = rig(true);
+    assert_eq!(call(&local, "GET", path, None).await, StatusCode::OK);
+    assert_eq!(local.api.calls(), ["info_get:Some(\"/w\"):None:full=true"]);
+}
+
+/// The push inbox dispatches in-process as the local admin on behalf of a
+/// remote sender: an admitted `info.get` must get the redacted report, never the
+/// whole one (the same guard `actions.invoke` has).
+#[tokio::test]
+async fn an_admitted_in_process_info_get_is_never_the_full_report() {
+    let r = rig(true);
+    let (status, body) = dispatch_local(
+        r.state.clone(),
+        "info.get",
+        "GET",
+        "/v1/info?worktree=%2Fw",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["info_get:Some(\"/w\"):None:full=false"]);
+    assert_eq!(body["redacted"], serde_json::json!(["settings"]));
+}
+
+/// A saturated `info.get` answers `429 rate_limited` with a retry hint, like a
+/// saturated search.
+#[tokio::test]
+async fn a_saturated_info_get_is_rate_limited_with_a_retry_hint() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (status, body) = get_json(&r, "/v1/info?worktree=busy", &read).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "rate_limited");
+    assert_eq!(body["retryable"], true);
+    assert_eq!(body["retry_after_ms"], 1000);
+}
+
+/// The two PR queue writes are strict about their bodies: an unknown field,
+/// a missing target and a wrong type are client errors that never reach the
+/// forge-calling API.
+#[tokio::test]
+async fn pr_queue_write_bodies_are_strict() {
+    let r = rig(false);
+    let git = token(&r, "git");
+    let add = NATIVE_ROWS
+        .iter()
+        .find(|row| row.path == "/v1/pr_queue/add")
+        .unwrap();
+    let refresh = NATIVE_ROWS
+        .iter()
+        .find(|row| row.path == "/v1/pr_queue/refresh")
+        .unwrap();
+    for (row, body) in [
+        (add, r#"{"worktree":"/w","base":"main"}"#),
+        (add, r#"{"pr":1}"#),
+        (add, r#"{"worktree":"/w","pr":"seven"}"#),
+        (add, "{}"),
+        (refresh, r#"{"repo":"/r","force":true}"#),
+        (refresh, "{}"),
+    ] {
+        let status = send_native(&r, row, Some(&git), body).await;
+        assert!(status.is_client_error(), "{} {body} -> {status}", row.path);
     }
     assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
 }
@@ -6197,6 +10641,30 @@ async fn completed_api_error_is_replayed_without_redispatch() {
     let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
     assert_eq!(first, replay);
     assert_eq!(first.0, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+#[tokio::test]
+async fn completed_internal_input_error_is_correlated_and_replayed() {
+    let r = rig(false);
+    r.api
+        .fail_send_input_internal
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let bearer = token(&r, "read,write");
+    let key = "k".repeat(20);
+    let body = serde_json::json!({"text":"ls"});
+    let first = post_input_keyed(&r, &bearer, Some(&key), body.clone()).await;
+    let replay = post_input_keyed(&r, &bearer, Some(&key), body).await;
+    assert_eq!(first.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(first.1, replay.1);
+    let request_id = first.1["request_id"].as_str().expect("request id");
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("internal input write failed"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("internal input write failed"));
     assert_eq!(r.api.calls(), ["send_input"]);
 }
 
@@ -6576,8 +11044,11 @@ async fn grpc_bearer_scheme_is_case_insensitive() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     let read = token(&r, "read");
@@ -6610,8 +11081,11 @@ async fn grpc_record_and_dispatch_status_audits_name_their_target() {
     let grpc = GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     };
     fn request<T>(token: &str, body: T) -> tonic::Request<T> {
@@ -6703,6 +11177,12 @@ async fn http_mutating_handlers_audit_their_target_resource() {
         (
             Verb::NotifyPush,
             "/v1/notify",
+            r#"{"title":"cli","body":"","source":"pipeline","worktree":"/w-cli"}"#,
+            "/w-cli",
+        ),
+        (
+            Verb::NotifyPush,
+            "/v1/notify",
             r#"{"title":"ordinary","body":""}"#,
             "",
         ),
@@ -6745,8 +11225,8 @@ async fn http_mutating_handlers_audit_their_target_resource() {
     }
     assert_eq!(
         audit_resources(&recs, Verb::NotifyPush, "ok"),
-        vec!["/w-hook".to_string(), "".to_string()],
-        "agent-hook and ordinary notifications: {recs:?}"
+        vec!["/w-hook".to_string(), "/w-cli".to_string(), "".to_string()],
+        "agent-hook, explicit-worktree, and ordinary notifications: {recs:?}"
     );
 }
 
@@ -7014,6 +11494,7 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
     let state = ControlState {
         api: api.clone(),
         store: db.clone(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
         local_admin: false,
         daemon_euid: None,
         require_approval: false,
@@ -7022,6 +11503,8 @@ async fn http_split_resolves_target_once_and_inherits_its_context() {
         event_streams: Default::default(),
         lead_listener: false,
         lead_token_ttl_secs: 0,
+        device_token_idle_secs: 0,
+        device_token_max_secs: 0,
         input_idempotency: Default::default(),
     };
     let bearer = auth::mint(
@@ -7220,8 +11703,11 @@ fn grpc_rig(r: &Rig) -> super::grpc::GrpcControl {
     super::grpc::GrpcControl {
         api: r.api.clone(),
         store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
         local_admin: false,
         daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
         server_label: "test thegn".into(),
     }
 }
@@ -7283,10 +11769,203 @@ async fn grpc_attach_detaches_its_client_when_the_stream_ends() {
             .api
             .calls()
             .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1"))
+            .any(|c| c == "detach_attachment:c1:s1:1")
+            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1"))
         .await,
-        "idle attach stream did not detach its client and session: {:?}",
+        "idle attach stream did not detach and release layout admission: {:?}",
         r.api.calls()
+    );
+    let calls = r.api.calls();
+    let admitted = calls
+        .iter()
+        .position(|c| c == "admit_layout:c1:s1")
+        .unwrap();
+    let attached = calls.iter().position(|c| c.starts_with("attach:")).unwrap();
+    let detached = calls
+        .iter()
+        .position(|c| c == "detach_attachment:c1:s1:1")
+        .unwrap();
+    let released = calls
+        .iter()
+        .position(|c| c == "release_layout:c1:s1")
+        .unwrap();
+    assert!(
+        admitted < attached && attached < detached && detached < released,
+        "{calls:?}"
+    );
+}
+
+/// A gRPC request from a live Lead token refreshes its sliding expiry.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_token_use_slides_expiry() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+    use thegn_core::control::{ScopeSet, TokenKind};
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let now = super::http::now_ms();
+    let minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        LEAD_LABEL,
+        None,
+        Some(now + 20_000),
+        now,
+    );
+    let pairing_id = minted.row.pairing_id.clone();
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_token_ttl_secs = 3_600;
+    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+    request.metadata_mut().insert(
+        "authorization",
+        format!("Bearer {}", minted.token).parse().unwrap(),
+    );
+    grpc.list_sessions(request).await.unwrap();
+
+    let row =
+        r.db.lock()
+            .unwrap()
+            .pairing_for_auth(&pairing_id, super::http::now_ms())
+            .unwrap()
+            .unwrap();
+    assert!(row.expires_at.unwrap() > now + 20_000);
+}
+
+/// A Lead listener confines ordinary bearer tokens on gRPC too.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_listener_confines_non_lead_tokens() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let mut grpc = grpc_rig(&r);
+    grpc.lead_listener = true;
+    let error = grpc
+        .open_session(grpc_request(
+            &r,
+            "write",
+            proto::OpenSessionRequest {
+                argv: vec!["/bin/sh".into()],
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert!(r.api.calls().is_empty());
+}
+
+/// HTTP reports the poison-specific safe response, not a generic task panic.
+#[tokio::test]
+async fn http_auth_returns_safe_error_when_store_mutex_is_poisoned() {
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let db = r.db.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison control-store mutex for regression test");
+    });
+    assert!(poisoner.join().is_err());
+
+    let request = Request::builder()
+        .method("GET")
+        .uri("/v1/sessions")
+        .header("authorization", format!("Bearer {bearer}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let body_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let request_id = body_json["request_id"].as_str().expect("request id");
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("control store mutex was poisoned during authentication"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("control store mutex was poisoned during authentication"));
+    assert!(
+        String::from_utf8_lossy(&body).contains("control store is unavailable"),
+        "poison response was not the safe internal error: {body:?}"
+    );
+}
+
+/// gRPC reports a poisoned control-store mutex as an internal status.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_auth_returns_internal_error_when_store_mutex_is_poisoned() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let request = grpc_request(&r, "read", proto::ListSessionsRequest::default());
+    let db = r.db.clone();
+    let poisoner = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        panic!("poison control-store mutex for regression test");
+    });
+    assert!(poisoner.join().is_err());
+
+    let grpc = grpc_rig(&r);
+    let error = grpc.list_sessions(request).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    let request_id = error
+        .message()
+        .split("[request id: ")
+        .nth(1)
+        .expect("correlated gRPC error")
+        .trim_end_matches(']');
+    assert!(super::http::valid_internal_request_id(request_id));
+    let logged = super::http::internal_error_log_line(
+        request_id,
+        &anyhow::anyhow!("control store mutex was poisoned during authentication"),
+    );
+    assert!(logged.contains(&format!("request_id={request_id}")));
+    assert!(logged.contains("control store mutex was poisoned during authentication"));
+}
+
+/// A held store mutex does not block a current-thread gRPC executor.
+#[cfg(feature = "control-grpc")]
+#[tokio::test(flavor = "current_thread")]
+async fn grpc_authenticated_route_waits_for_store_without_blocking_executor() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let bearer = token(&r, "read");
+    let mut request = tonic::Request::new(proto::ListSessionsRequest::default());
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+    });
+    let response = grpc_rig(&r).list_sessions(request).await.unwrap();
+    assert_eq!(response.into_inner().sessions.len(), 0);
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
     );
 }
 
@@ -7301,16 +11980,17 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
 
     let r = rig(false);
     let grpc = grpc_rig(&r);
+    let bearer = token(&r, "write");
     let request = || {
-        grpc_request(
-            &r,
-            "write",
-            proto::AttachRequest {
-                client_id: "c1".into(),
-                session: "s1".into(),
-                ..Default::default()
-            },
-        )
+        let mut request = tonic::Request::new(proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            ..Default::default()
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+        request
     };
     let mut old = grpc.attach(request()).await.unwrap().into_inner();
     assert!(old.next().await.is_some(), "old snapshot");
@@ -7321,8 +12001,15 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             .api
             .calls()
             .iter()
-            .any(|c| c == "detach_attachment:c1:s1:1"))
+            .any(|c| c == "detach_attachment:c1:s1:1")
+            && r.api.calls().iter().any(|c| c == "release_layout:c1:s1")
+            && *r.api.active_layout_admissions.lock().unwrap() == 1)
         .await
+    );
+    assert_eq!(
+        *r.api.active_layout_admissions.lock().unwrap(),
+        1,
+        "old stream cleanup must preserve the replacement's layout admission"
     );
 
     let delta = EventFrame::PaneDelta {
@@ -7344,6 +12031,37 @@ async fn grpc_old_attach_cleanup_preserves_replacement_subscription() {
             .get(&("s1".into(), "c1".into())),
         Some(&2)
     );
+    drop(replacement);
+    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
+}
+
+/// Cancelling attach setup after admission releases that attempt's layout row.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_cancelled_attach_setup_releases_layout_admission() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    r.api
+        .hold_attach
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let grpc = Arc::new(grpc_rig(&r));
+    let request = grpc_request(
+        &r,
+        "write",
+        proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            ..Default::default()
+        },
+    );
+    let attach = tokio::spawn(async move { grpc.attach(request).await });
+    r.api.attach_started.notified().await;
+    assert_eq!(*r.api.active_layout_admissions.lock().unwrap(), 1);
+    attach.abort();
+    let _ = attach.await;
+    assert!(eventually(|| *r.api.active_layout_admissions.lock().unwrap() == 0).await);
 }
 
 /// Dropping a gRPC event stream must release the broadcast receiver right
@@ -7376,7 +12094,7 @@ async fn grpc_events_release_the_subscription_when_the_client_hangs_up() {
 /// unknown or finished session is NOT_FOUND, as on HTTP.
 #[cfg(feature = "control-grpc")]
 #[tokio::test]
-async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
+async fn grpc_split_inherits_the_live_targets_worktree_and_geometry() {
     use super::grpc::proto;
     use proto::control_server::Control;
 
@@ -7408,7 +12126,9 @@ async fn grpc_split_inherits_the_live_targets_worktree_cwd_and_geometry() {
         .unwrap();
     let spec = r.api.split_specs.lock().unwrap()[0].clone();
     assert_eq!(spec.worktree.as_deref(), Some("/w"));
-    assert_eq!(spec.cwd.as_deref(), Some("/w/sub"));
+    // THE-3691: an empty cwd is passed through; the daemon resolves the
+    // target's live cwd itself, so the edge no longer copies a stale one.
+    assert_eq!(spec.cwd, None);
     assert_eq!((spec.rows, spec.cols), (40, 120));
 
     for missing in ["nope", "dead"] {
@@ -7470,5 +12190,2695 @@ async fn grpc_wait_rejects_an_unknown_condition_kind() {
         1,
         "only the empty default should reach ControlApi::wait: {:?}",
         r.api.calls()
+    );
+}
+
+// --- THE-3213: observer attach is read-only and read-scoped -----------------
+//
+// Iroh carries no attach code of its own: `control::iroh::serve` serves the
+// same `http::router`, so these WebSocket tests cover it too.
+
+type AttachStream =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The same server as `event_server`, returning its `ws://host:port` base.
+async fn observer_attach_base(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let (url, server) = event_server(r).await;
+    let base = url
+        .strip_suffix("/v1/events")
+        .expect("event url")
+        .to_owned();
+    (base, server)
+}
+
+async fn try_connect(
+    url: &str,
+    token: &str,
+) -> Result<AttachStream, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    tokio_tungstenite::connect_async(request)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+async fn next_msg(stream: &mut AttachStream) -> tokio_tungstenite::tungstenite::Message {
+    use futures_util::StreamExt as _;
+    tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("attach frame deadline")
+        .expect("attach stream open")
+        .expect("attach frame")
+}
+
+/// Read the hello and the warm-attach snapshot every attach starts with.
+async fn expect_hello_and_snapshot(stream: &mut AttachStream) {
+    use tokio_tungstenite::tungstenite::Message;
+    assert!(
+        matches!(next_msg(stream).await, Message::Binary(_)),
+        "hello"
+    );
+    let Message::Binary(bytes) = next_msg(stream).await else {
+        panic!("snapshot must be a binary frame");
+    };
+    let frame = thegn_core::control_wire::EventDecoder::decode_message(&bytes).unwrap();
+    assert!(
+        matches!(frame, EventFrame::PaneSnapshot { .. }),
+        "{frame:?}"
+    );
+}
+
+/// Send a Ping and collect every Text frame that arrives before its Pong, so
+/// a test sees exactly what the pump answered to the frames sent before it
+/// and proves the stream is still open.
+async fn texts_until_pong(stream: &mut AttachStream) -> Vec<String> {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    stream
+        .send(Message::Ping(b"p".to_vec().into()))
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    loop {
+        match next_msg(stream).await {
+            Message::Text(t) => texts.push(t.to_string()),
+            Message::Pong(_) => return texts,
+            other => panic!("unexpected frame before pong: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn observer_attach_with_read_token_receives_snapshot() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (base, server) = observer_attach_base(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1&observer=true"),
+        &read,
+    )
+    .await
+    .expect("a read token may attach as an observer");
+    expect_hello_and_snapshot(&mut stream).await;
+    assert!(
+        r.api.calls().iter().any(|c| c == "attach:Observer"),
+        "{:?}",
+        r.api.calls()
+    );
+    assert!(
+        !r.api.calls().iter().any(|c| c.starts_with("admit_layout:")),
+        "observer attach must bypass the write-only layout guard: {:?}",
+        r.api.calls()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn observer_attach_refuses_input_paste_and_resize() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+
+    let r = rig(false);
+    // A write token, so the refusal under test is the pump's, not auth's.
+    let write = token(&r, "write");
+    let (base, server) = observer_attach_base(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1&observer=true"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut stream).await;
+
+    for msg in [
+        Message::Text(r#"{"type":"paste","text":"x"}"#.into()),
+        Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
+        Message::Binary(b"hi".to_vec().into()),
+        Message::Text(r#"{"type":"resize","rows":50,"cols":200}"#.into()),
+    ] {
+        stream.send(msg).await.unwrap();
+    }
+    let texts = texts_until_pong(&mut stream).await;
+    assert_eq!(
+        texts.len(),
+        4,
+        "input, paste, binary and resize are refused: {texts:?}"
+    );
+    for text in &texts {
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["code"], "no_scope", "{text}");
+    }
+    let calls = r.api.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("send_input") || c == "resize"),
+        "observer upstream reached the PTY: {calls:?}"
+    );
+    let refusals: Vec<_> = captured
+        .records()
+        .into_iter()
+        .filter(|m| m.get("outcome").map(String::as_str) == Some("no_scope"))
+        .collect();
+    assert_eq!(
+        refusals.len(),
+        1,
+        "only the first refusal is audited: {refusals:?}"
+    );
+    assert_eq!(
+        refusals[0].get("capability").map(String::as_str),
+        Some("sessions.input")
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("send_input") || c == "resize"),
+        "paste refusal must leave PTY input and geometry unchanged: {calls:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn interactive_attach_requires_write_scope() {
+    let captured = audit_capture::Captured::default();
+    let _guard = tracing::subscriber::set_default(audit_capture::AuditSubscriber(captured.clone()));
+
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (base, server) = observer_attach_base(&r).await;
+    let error = try_connect(&format!("{base}/v1/sessions/s1/attach?client_id=c1"), &read)
+        .await
+        .expect_err("a read token may not attach interactively");
+    let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+        panic!("expected an HTTP refusal, got {error:?}");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(r.api.calls().is_empty(), "{:?}", r.api.calls());
+    let refusals: Vec<_> = captured
+        .records()
+        .into_iter()
+        .filter(|m| m.get("outcome").map(String::as_str) == Some("no_scope"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert_eq!(
+        refusals[0].get("capability").map(String::as_str),
+        Some("sessions.attach")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn interactive_attach_forwards_input_and_resize() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let write = token(&r, "write");
+    let (base, server) = observer_attach_base(&r).await;
+    let mut stream = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut stream).await;
+    for msg in [
+        Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
+        Message::Binary(b"hi".to_vec().into()),
+        Message::Text(r#"{"type":"resize","rows":50,"cols":200}"#.into()),
+    ] {
+        stream.send(msg).await.unwrap();
+    }
+    let texts = texts_until_pong(&mut stream).await;
+    assert!(
+        texts.is_empty(),
+        "interactive upstream is not refused: {texts:?}"
+    );
+    let calls = r.api.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "send_input").count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls.iter().filter(|c| *c == "resize").count(),
+        1,
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c.starts_with("admit_layout:c1:")),
+        "interactive attach still uses layout admission: {calls:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_id_observer_detach_does_not_detach_interactive_subscription() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let r = rig(false);
+    let write = token(&r, "write");
+    let (base, server) = observer_attach_base(&r).await;
+    let mut interactive = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=same"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut interactive).await;
+    let mut observer = try_connect(
+        &format!("{base}/v1/sessions/s1/attach?client_id=same&observer=true"),
+        &write,
+    )
+    .await
+    .unwrap();
+    expect_hello_and_snapshot(&mut observer).await;
+    let ids = r.api.attached_ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "observer gets an isolated subscription id");
+
+    drop(observer);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if !r.api.detached_ids.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("observer cleanup completes");
+    assert_eq!(*r.api.detached_ids.lock().unwrap(), vec![ids[1].clone()]);
+    interactive
+        .send(Message::Ping(b"still-open".to_vec().into()))
+        .await
+        .unwrap();
+    assert!(matches!(next_msg(&mut interactive).await, Message::Pong(_)));
+    server.abort();
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_observer_attach_needs_only_read_scope() {
+    use super::grpc::{GrpcControl, proto};
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        shutdown: r.state.shutdown.clone(),
+        local_admin: false,
+        daemon_euid: None,
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        server_label: "test thegn".into(),
+    };
+    let req = |scope: &str, observer: bool| {
+        let token = token(&r, scope);
+        let mut request = tonic::Request::new(proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            observer,
+            rows: 24,
+            cols: 80,
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    };
+
+    let mut stream = grpc
+        .attach(req("read", true))
+        .await
+        .expect("a read token may attach as an observer")
+        .into_inner();
+    let first = stream.next().await.expect("snapshot").expect("snapshot ok");
+    assert!(
+        matches!(first.kind, Some(proto::event::Kind::Snapshot(_))),
+        "{first:?}"
+    );
+    assert_eq!(r.api.calls(), ["attach:Observer"]);
+    let observer_id = r.api.attached_ids.lock().unwrap()[0].clone();
+
+    drop(stream);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if r.api.detached_ids.lock().unwrap().contains(&observer_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("quiet disconnected observer is detached without more PTY output");
+
+    let error = grpc
+        .attach(req("read", false))
+        .await
+        .err()
+        .expect("refused");
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    let attaches = |calls: &[String]| calls.iter().filter(|c| c.starts_with("attach:")).count();
+    let calls = r.api.calls();
+    assert_eq!(
+        attaches(&calls),
+        1,
+        "denial must not reach the API: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|c| c.starts_with("admit_layout:")),
+        "observer and refused attaches take no layout admission: {calls:?}"
+    );
+
+    let _interactive = grpc
+        .attach(req("write", false))
+        .await
+        .expect("a write token may attach interactively");
+    let calls = r.api.calls();
+    assert_eq!(attaches(&calls), 2, "{calls:?}");
+    assert!(
+        calls.iter().any(|c| c.starts_with("admit_layout:c1:")),
+        "interactive gRPC attach still uses layout admission: {calls:?}"
+    );
+}
+
+// ── browser websocket tickets (auth.ws_ticket) ──────────────────────────────
+
+type WsClient =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn serve(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (format!("ws://{addr}"), server)
+}
+
+/// `POST /v1/auth/ws-ticket` as `bearer`; `(status, body)`.
+async fn mint_ticket(r: &Rig, bearer: Option<&str>) -> (StatusCode, serde_json::Value) {
+    let mut req = Request::builder().method("POST").uri("/v1/auth/ws-ticket");
+    if let Some(t) = bearer {
+        req = req.header("authorization", format!("Bearer {t}"));
+    }
+    let res = router(r.state.clone())
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// fint-16 review (B): a ticket carries no Iroh peer, so redeeming one would
+/// skip the THE-3149 peer binding and the device hard cap. A device token is
+/// refused at mint even when its policy names `auth.ws_ticket`.
+#[tokio::test]
+async fn a_device_token_cannot_mint_a_ws_ticket_even_when_its_policy_allows_it() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    policy.capabilities.insert("auth.ws_ticket".into());
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    // The token itself is good: an allowed verb from the bound peer passes.
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&phone)).await,
+        StatusCode::OK
+    );
+    let refused = device_call_response(&r, "POST", "/v1/auth/ws-ticket", Some(&phone), None).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    // An ordinary pairing token still mints.
+    let _ = ticket_for(&r, "read").await;
+}
+
+async fn ticket_for(r: &Rig, scopes: &str) -> String {
+    let bearer = token(r, scopes);
+    let (status, body) = mint_ticket(r, Some(&bearer)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["ticket"].as_str().unwrap().to_string()
+}
+
+/// Open a browser-shaped WebSocket: no Authorization header, the ticket in the
+/// subprotocol list. `Err(status)` when the upgrade is refused.
+async fn ws_with_protocols(
+    url: &str,
+    protocols: &str,
+) -> Result<(WsClient, Option<String>), StatusCode> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", protocols.parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((stream, response)) => {
+            let echoed = response
+                .headers()
+                .get("sec-websocket-protocol")
+                .map(|v| v.to_str().unwrap().to_string());
+            Ok((stream, echoed))
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(StatusCode::from_u16(response.status().as_u16()).unwrap())
+        }
+        Err(other) => panic!("unexpected websocket error: {other}"),
+    }
+}
+
+fn ticket_protocols(ticket: &str) -> String {
+    format!("thegn.v1, thegn.ticket.{ticket}")
+}
+
+async fn hello_scopes(stream: &mut WsClient) -> Vec<thegn_core::control::Scope> {
+    use futures_util::StreamExt as _;
+    let message = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("hello deadline")
+        .expect("hello frame")
+        .unwrap();
+    let tokio_tungstenite::tungstenite::Message::Binary(bytes) = message else {
+        panic!("hello must be binary: {message:?}");
+    };
+    match thegn_core::control_wire::EventDecoder::decode_message(&bytes).unwrap() {
+        EventFrame::Hello(hello) => hello.scopes,
+        other => panic!("first frame must be Hello, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ws_ticket_mint_requires_an_authenticated_reader() {
+    let r = rig(false);
+    let (status, body) = mint_ticket(&r, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "unauthorized");
+    let none = token(&r, "");
+    assert_eq!(mint_ticket(&r, Some(&none)).await.0, StatusCode::FORBIDDEN);
+    assert!(r.api.tickets.is_empty(), "rejected mints store nothing");
+
+    let read = token(&r, "read");
+    let (status, body) = mint_ticket(&r, Some(&read)).await;
+    assert_eq!(status, StatusCode::OK);
+    let ticket = body["ticket"].as_str().unwrap();
+    assert!(ticket.starts_with("tgw1_"), "{ticket}");
+    assert_eq!(
+        body["protocols"],
+        serde_json::json!(["thegn.v1", format!("thegn.ticket.{ticket}")])
+    );
+    assert!(body["expires_at"].as_i64().unwrap() > 0);
+    assert_eq!(r.api.tickets.len(), 1);
+    assert!(
+        r.api.calls().is_empty(),
+        "minting never reaches the session API"
+    );
+}
+
+#[tokio::test]
+async fn ws_ticket_cannot_mint_another_ticket_or_authorize_plain_http() {
+    let r = rig(false);
+    let ticket = ticket_for(&r, "read,write").await;
+    for (method, path) in [("POST", "/v1/auth/ws-ticket"), ("GET", "/v1/me")] {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("sec-websocket-protocol", ticket_protocols(&ticket))
+            .body(Body::empty())
+            .unwrap();
+        let res = router(r.state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+}
+
+#[tokio::test]
+async fn ws_ticket_authorizes_one_upgrade_with_the_minting_scopes() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read").await;
+    let (mut stream, echoed) =
+        ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+            .await
+            .expect("a fresh ticket opens the event feed");
+    assert_eq!(
+        echoed.as_deref(),
+        Some("thegn.v1"),
+        "only the non-secret subprotocol is echoed"
+    );
+    assert_eq!(
+        hello_scopes(&mut stream).await,
+        [thegn_core::control::Scope::Read]
+    );
+    assert!(r.api.tickets.is_empty(), "the ticket was consumed");
+
+    // Replay: refused with the unauthorized error.
+    assert_eq!(
+        ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+            .await
+            .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_ticket_is_consumed_even_when_the_upgrade_is_refused() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    // A read ticket cannot open an interactive (write-scoped) attach…
+    let ticket = ticket_for(&r, "read").await;
+    let url = format!("{base}/v1/sessions/s1/attach?client_id=c");
+    assert_eq!(
+        ws_with_protocols(&url, &ticket_protocols(&ticket))
+            .await
+            .err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert!(
+        r.api.calls().is_empty(),
+        "no attach ran for a refused ticket"
+    );
+    // …and the refusal burned it: even a read route now rejects it.
+    assert_eq!(
+        ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+            .await
+            .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_ticket_from_a_write_token_attaches_interactively() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read,write").await;
+    let url = format!("{base}/v1/sessions/s1/attach?client_id=c");
+    let (mut stream, echoed) = ws_with_protocols(&url, &ticket_protocols(&ticket))
+        .await
+        .expect("write ticket attaches");
+    assert_eq!(echoed.as_deref(), Some("thegn.v1"));
+    let scopes = hello_scopes(&mut stream).await;
+    assert!(
+        scopes.contains(&thegn_core::control::Scope::Write),
+        "{scopes:?}"
+    );
+    assert!(r.api.calls().contains(&"attach:Interactive".to_string()));
+    drop(stream);
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_ticket_expired_is_refused() {
+    // A zero-lifetime table: every ticket is expired the moment it is minted.
+    let r = rig_with(
+        FakeApi {
+            tickets: super::ws_ticket::WsTicketStore::new(0, 8),
+            ..Default::default()
+        },
+        false,
+    );
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read").await;
+    assert_eq!(
+        ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+            .await
+            .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_ticket_dies_with_its_minting_token() {
+    use thegn_core::store::ControlStore;
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let bearer = token(&r, "read");
+    let (_, body) = mint_ticket(&r, Some(&bearer)).await;
+    let ticket = body["ticket"].as_str().unwrap().to_string();
+    let pairing_id = bearer.split('_').nth(1).unwrap();
+    r.db.lock()
+        .unwrap()
+        .revoke_pairing(pairing_id, super::http::now_ms())
+        .unwrap();
+    assert_eq!(
+        ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&ticket))
+            .await
+            .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_credentials_in_the_query_string_are_never_accepted() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let bearer = token(&r, "read,write");
+    let ticket = ticket_for(&r, "read,write").await;
+    for query in [
+        format!("access_token={bearer}"),
+        format!("token={bearer}"),
+        format!("authorization=Bearer%20{bearer}"),
+        format!("ticket={ticket}"),
+        format!("protocol=thegn.ticket.{ticket}"),
+    ] {
+        for path in ["/v1/events", "/v1/sessions/s1/attach"] {
+            let sep = if path.contains("attach") {
+                "?client_id=c&"
+            } else {
+                "?"
+            };
+            let url = format!("{base}{path}{sep}{query}");
+            assert_eq!(
+                ws_with_protocols(&url, "thegn.v1").await.err(),
+                Some(StatusCode::UNAUTHORIZED),
+                "{path}?{query}"
+            );
+        }
+    }
+    assert_eq!(r.api.tickets.len(), 1, "a ticket in a URL is not even read");
+    assert!(r.api.calls().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn ws_header_bearer_auth_is_unchanged() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let bearer = token(&r, "read");
+    let mut stream = connect_event_stream(&format!("{base}/v1/events"), &bearer).await;
+    assert_eq!(
+        hello_scopes(&mut stream).await,
+        [thegn_core::control::Scope::Read]
+    );
+    drop(stream);
+    server.abort();
+}
+
+// --- read-only observer attach (add-native-client 1.8) + connection-owned
+// detach (1.7) --------------------------------------------------------------
+
+type ClientWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Serve the real router on a loopback port and return its `ws://` base.
+async fn attach_base_server(r: &Rig) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(r.state.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await; // best-effort: test server; aborted at the end
+    });
+    (format!("ws://{addr}"), server)
+}
+
+/// Open the attach WebSocket; `Err` carries the refused upgrade's HTTP status.
+async fn connect_attach(base: &str, token: &str, observer: bool) -> Result<ClientWs, StatusCode> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let url = format!("{base}/v1/sessions/s1/attach?client_id=c1&observer={observer}");
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(StatusCode::from_u16(response.status().as_u16()).unwrap())
+        }
+        Err(other) => panic!("attach connect failed unexpectedly: {other}"),
+    }
+}
+
+async fn next_message(ws: &mut ClientWs) -> tokio_tungstenite::tungstenite::Message {
+    use futures_util::StreamExt as _;
+    tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("attach message deadline")
+        .expect("attach stream open")
+        .unwrap()
+}
+
+/// Read the mandatory `Hello` and the warm snapshot.
+async fn receive_hello_and_snapshot(ws: &mut ClientWs) {
+    use thegn_core::control_wire::EventDecoder;
+    use tokio_tungstenite::tungstenite::Message;
+    for expect_hello in [true, false] {
+        let Message::Binary(bytes) = next_message(ws).await else {
+            panic!("attach frames are binary");
+        };
+        let frame = EventDecoder::decode_message(&bytes).unwrap();
+        if expect_hello {
+            assert!(matches!(frame, EventFrame::Hello(_)), "{frame:?}");
+        } else {
+            assert!(
+                matches!(frame, EventFrame::PaneSnapshot { .. }),
+                "{frame:?}"
+            );
+        }
+    }
+}
+
+/// [`wait_for_call`] for a call whose tail (an attachment id, a hashed
+/// observer suffix) the test cannot predict.
+async fn wait_for_call_prefix(api: &FakeApi, prefix: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !api.calls().iter().any(|c| c.starts_with(prefix)) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {prefix}* call recorded; calls: {:?}", api.calls()));
+}
+
+async fn wait_for_call(api: &FakeApi, call: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !api.calls().iter().any(|c| c == call) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{call} never recorded; calls: {:?}", api.calls()));
+}
+
+#[tokio::test]
+async fn read_scope_observer_attach_streams_hello_and_snapshot() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let (base, server) = attach_base_server(&r).await;
+    let mut ws = connect_attach(&base, &read, true)
+        .await
+        .expect("read scope may observe");
+    receive_hello_and_snapshot(&mut ws).await;
+    assert_eq!(r.api.calls(), ["attach:Observer"]);
+    ws.close(None).await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn read_scope_interactive_attach_is_forbidden_before_the_api() {
+    let r = rig(false);
+    let read = token(&r, "read");
+    let none = token(&r, "");
+    let (base, server) = attach_base_server(&r).await;
+    assert_eq!(
+        connect_attach(&base, &read, false).await.err(),
+        Some(StatusCode::FORBIDDEN),
+        "an interactive attach still needs write"
+    );
+    assert_eq!(
+        connect_attach(&base, &none, true).await.err(),
+        Some(StatusCode::FORBIDDEN),
+        "an observer still needs read"
+    );
+    assert_eq!(r.api.calls(), Vec::<String>::new());
+    server.abort();
+}
+
+/// The observer boundary is the attach mode, not the token: even a
+/// write-scoped observer's input and resize are refused with the stable
+/// `no_scope` error, never reach the API, and the view keeps streaming.
+#[tokio::test]
+async fn observer_input_and_resize_are_refused_and_never_reach_the_pty() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    for scope in ["read", "write"] {
+        let r = rig(false);
+        let bearer = token(&r, scope);
+        let (base, server) = attach_base_server(&r).await;
+        let mut ws = connect_attach(&base, &bearer, true).await.unwrap();
+        receive_hello_and_snapshot(&mut ws).await;
+        let upstream = [
+            Message::Binary(b"typed".to_vec().into()),
+            Message::Text(r#"{"type":"input","b64":"aGk="}"#.into()),
+            Message::Text(r#"{"type":"resize","rows":10,"cols":20}"#.into()),
+        ];
+        for message in upstream {
+            ws.send(message).await.unwrap();
+            let Message::Text(text) = next_message(&mut ws).await else {
+                panic!("refusal is a JSON text frame");
+            };
+            let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+            assert_eq!(body.code, super::ControlErrorCode::NoScope, "{scope}");
+        }
+        // Still a live view after the refusals.
+        let frame = EventFrame::PaneDelta {
+            session: "s1".into(),
+            seq: 1,
+            bytes: b"out".to_vec(),
+        };
+        let senders = r.api.attach_frames.lock().unwrap().clone();
+        senders[0].send(frame).await.unwrap();
+        assert!(matches!(next_message(&mut ws).await, Message::Binary(_)));
+        ws.close(None).await.unwrap();
+        wait_for_call_prefix(&r.api, "detach").await;
+        let calls = r.api.calls();
+        assert!(
+            !calls.iter().any(|c| c == "send_input" || c == "resize"),
+            "{scope}: observer upstream reached the API: {calls:?}"
+        );
+        server.abort();
+    }
+}
+
+/// An interactive attach applies input and resize, and its close detaches
+/// it (main detaches an HTTP attach by client id).
+#[tokio::test]
+async fn interactive_attach_applies_upstream_and_detaches_its_own_subscription() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let write = token(&r, "write");
+    let (base, server) = attach_base_server(&r).await;
+    let mut ws = connect_attach(&base, &write, false).await.unwrap();
+    receive_hello_and_snapshot(&mut ws).await;
+    ws.send(Message::Binary(b"typed".to_vec().into()))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        r#"{"type":"resize","rows":10,"cols":20}"#.into(),
+    ))
+    .await
+    .unwrap();
+    wait_for_call(&r.api, "send_input").await;
+    wait_for_call(&r.api, "resize").await;
+    ws.close(None).await.unwrap();
+    // The close detaches this attachment, scoped to the caller's principal.
+    wait_for_call_prefix(&r.api, "detach_attachment:").await;
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals.contains(&format!("detach_attachment:t:{}:c1", pairing_id_of(&write))),
+        "{principals:?}"
+    );
+    server.abort();
+}
+
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_attach_scope_follows_the_observer_flag() {
+    use super::grpc::{GrpcControl, proto};
+    use proto::control_server::Control;
+    use thegn_core::store::ControlStore;
+
+    let r = rig(false);
+    let grpc = GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        server_label: "test thegn".into(),
+    };
+    let req = |scope: &str, observer: bool| {
+        let token = token(&r, scope);
+        let mut request = tonic::Request::new(proto::AttachRequest {
+            client_id: "c1".into(),
+            session: "s1".into(),
+            observer,
+            rows: 24,
+            cols: 80,
+        });
+        request
+            .metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    };
+    let error = grpc.attach(req("read", false)).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    let error = grpc.attach(req("", true)).await.err().unwrap();
+    assert_eq!(error.code(), tonic::Code::PermissionDenied);
+    assert!(r.api.calls().is_empty(), "denial must not reach the API");
+    // Hold the streams: dropping one detaches it, which is recorded too.
+    let _observer = grpc.attach(req("read", true)).await.unwrap();
+    assert_eq!(r.api.calls(), ["attach:Observer"]);
+    let _interactive = grpc.attach(req("write", false)).await.unwrap();
+    // An interactive attach is admitted to the session layout first (main).
+    assert_eq!(
+        r.api.calls(),
+        [
+            "attach:Observer",
+            "admit_layout:c1:s1",
+            "attach:Interactive"
+        ]
+    );
+}
+
+// ── lane C: revocation, principals, caps, origin/host, paste ────────────────
+
+/// Read until the server closes the socket (a Close frame or the end of the
+/// stream), ignoring any data frames before it.
+async fn expect_closed(ws: &mut ClientWs) {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("the server did not close the stream");
+}
+
+/// The pairing id of a bearer token (`tgc1_<id>_<secret>`).
+fn pairing_id_of(bearer: &str) -> String {
+    bearer.split('_').nth(1).unwrap().to_string()
+}
+
+/// `DELETE /v1/pairings/{id}` as `admin`.
+async fn revoke_through_the_route(r: &Rig, admin: &str, id: &str) {
+    let res = router(r.state.clone())
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/pairings/{id}"))
+                .header("authorization", format!("Bearer {admin}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+/// Revoke in the store only, without publishing the lifecycle frame (as a
+/// direct database edit or a lagged feed would leave it).
+fn revoke_silently(r: &Rig, id: &str) {
+    use thegn_core::store::ControlStore;
+    r.db.lock()
+        .unwrap()
+        .revoke_pairing(id, super::http::now_ms())
+        .unwrap();
+}
+
+/// Open a WebSocket with arbitrary extra headers; `Err` is the refused status.
+async fn ws_with_headers(
+    url: &str,
+    headers: &[(&'static str, String)],
+) -> Result<ClientWs, StatusCode> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    for (name, value) in headers {
+        request.headers_mut().insert(*name, value.parse().unwrap());
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(StatusCode::from_u16(response.status().as_u16()).unwrap())
+        }
+        Err(other) => panic!("websocket connect failed unexpectedly: {other}"),
+    }
+}
+
+fn bearer_header(token: &str) -> (&'static str, String) {
+    ("authorization", format!("Bearer {token}"))
+}
+
+/// An attach socket for `client_id`, with the bearer header.
+async fn attach_as_client(
+    base: &str,
+    token: &str,
+    observer: bool,
+    client_id: &str,
+) -> Result<ClientWs, StatusCode> {
+    ws_with_headers(
+        &format!("{base}/v1/sessions/s1/attach?client_id={client_id}&observer={observer}"),
+        &[bearer_header(token)],
+    )
+    .await
+}
+
+/// H2: revoking a read token closes its event stream promptly.
+#[tokio::test]
+async fn revoking_a_token_closes_its_event_stream() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    // An unrelated pairing's revocation is just another frame on this feed.
+    let other = token(&r, "read");
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&other)).await;
+    assert!(
+        matches!(
+            next_message(&mut ws).await,
+            tokio_tungstenite::tungstenite::Message::Binary(_)
+        ),
+        "an unrelated revocation must not close this stream"
+    );
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
+/// H2: the same for the view stream.
+#[tokio::test]
+async fn revoking_a_token_closes_its_view_stream() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = ws_with_headers(&format!("{base}/v1/views"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut ws).await;
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
+/// H2: a READ token's observer attach — the new way a read token holds live
+/// terminal contents — ends on revocation, and is detached by its own token.
+#[tokio::test]
+async fn revoking_a_read_token_closes_its_observer_attach() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let mut ws = attach_as_client(&base, &read, true, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut ws).await;
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    wait_for_call_prefix(&r.api, "detach").await;
+    server.abort();
+}
+
+/// H2: a revoked WRITE token's interactive attach stops typing. Revoked
+/// silently (no lifecycle frame), the very next input re-authorises, finds the
+/// pairing gone, closes, and never reaches the PTY.
+#[tokio::test]
+async fn a_revoked_write_token_cannot_keep_typing_into_an_open_attach() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let write = token(&r, "write");
+    let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut ws).await;
+    ws.send(Message::Binary(b"before".to_vec().into()))
+        .await
+        .unwrap();
+    wait_for_call(&r.api, "send_input").await;
+
+    revoke_silently(&r, &pairing_id_of(&write));
+    ws.send(Message::Binary(b"after".to_vec().into()))
+        .await
+        .unwrap();
+    ws.send(Message::Text(
+        r#"{"type":"resize","rows":10,"cols":20}"#.into(),
+    ))
+    .await
+    .ok(); // the socket may already be closing
+    expect_closed(&mut ws).await;
+    let calls = r.api.calls();
+    assert_eq!(
+        calls.iter().filter(|c| *c == "send_input").count(),
+        1,
+        "only the pre-revocation input reached the API: {calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c == "resize"), "{calls:?}");
+    server.abort();
+}
+
+/// H2: a stream opened with a ticket minted from a token dies with that token.
+#[tokio::test]
+async fn a_ticket_opened_stream_closes_when_its_minting_token_is_revoked() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let (_, body) = mint_ticket(&r, Some(&read)).await;
+    let ticket = body["ticket"].as_str().unwrap().to_string();
+    let (mut ws, _) = ws_with_protocols(
+        &format!("{base}/v1/sessions/s1/attach?client_id=c1&observer=true"),
+        &ticket_protocols(&ticket),
+    )
+    .await
+    .unwrap();
+    receive_hello_and_snapshot(&mut ws).await;
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    expect_closed(&mut ws).await;
+    server.abort();
+}
+
+/// H2: the SSE feed ends when its token is revoked.
+#[tokio::test]
+async fn the_sse_feed_ends_when_its_token_is_revoked() {
+    use http_body_util::BodyExt as _;
+    let r = rig(false);
+    let read = token(&r, "read");
+    let admin = token(&r, "admin");
+    let res = router(r.state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/v1/events/sse")
+                .header("authorization", format!("Bearer {read}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+    let hello = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+        .await
+        .expect("hello deadline");
+    assert!(hello.is_some(), "the feed opens with a greeting");
+    revoke_through_the_route(&r, &admin, &pairing_id_of(&read)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        // Drain the pairing frame(s) the filter lets through, then the end.
+        while body.frame().await.is_some() {}
+    })
+    .await
+    .expect("the SSE stream must end after revocation");
+}
+
+/// M1: transports hand the daemon the caller's principal, never a shared one,
+/// so two tokens that pick the same client id own different subscriptions.
+#[tokio::test]
+async fn attach_and_detach_name_the_callers_principal() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let a = token(&r, "read,write");
+    let b = token(&r, "read");
+    let mut wa = attach_as_client(&base, &a, true, "compositor-1")
+        .await
+        .unwrap();
+    let mut wb = attach_as_client(&base, &b, true, "compositor-1")
+        .await
+        .unwrap();
+    // Both attaches have reached the API once their snapshots arrive.
+    receive_hello_and_snapshot(&mut wa).await;
+    receive_hello_and_snapshot(&mut wb).await;
+    let res = router(r.state.clone())
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/sessions/s1/detach")
+                .header("authorization", format!("Bearer {a}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"client_id":"compositor-1"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let principals = r.api.principals.lock().unwrap().clone();
+    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
+    assert!(
+        principals.contains(&format!("attach:t:{ia}")),
+        "{principals:?}"
+    );
+    assert!(
+        principals.contains(&format!("attach:t:{ib}")),
+        "{principals:?}"
+    );
+    assert!(
+        principals.contains(&format!("detach:t:{ia}")),
+        "{principals:?}"
+    );
+    assert!(
+        !principals.iter().any(|p| p.ends_with("local")),
+        "a token is never the local principal: {principals:?}"
+    );
+    server.abort();
+}
+
+/// M4: a pairing may hold only so many attach streams; the refusal is a typed
+/// `rate_limited` frame, another pairing is unaffected, and closing a
+/// stream frees its slot.
+#[tokio::test]
+async fn attach_streams_are_admitted_per_pairing() {
+    use futures_util::StreamExt as _;
+    let r = rig_with(
+        FakeApi {
+            admission: super::stream_guard::AttachAdmission::with_caps(2, 100),
+            ..Default::default()
+        },
+        false,
+    );
+    let (base, server) = base_server(&r).await;
+    let a = token(&r, "read");
+    let b = token(&r, "read");
+    let mut one = attach_as_client(&base, &a, true, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut one).await;
+    let mut two = attach_as_client(&base, &a, true, "c2").await.unwrap();
+    receive_hello_and_snapshot(&mut two).await;
+
+    let mut refused = attach_as_client(&base, &a, true, "c3").await.unwrap();
+    let tokio_tungstenite::tungstenite::Message::Text(text) = next_message(&mut refused).await
+    else {
+        panic!("the refusal is a JSON text frame");
+    };
+    let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+    assert_eq!(body.code, super::ControlErrorCode::RateLimited);
+    assert!(body.retryable);
+    assert_eq!(body.retry_after_ms, Some(1_000));
+    assert_eq!(
+        r.api.calls(),
+        ["attach:Observer", "attach:Observer"],
+        "refused before the API"
+    );
+
+    let mut other = attach_as_client(&base, &b, true, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut other).await;
+
+    // Closing one frees a slot for the pairing.
+    one.close(None).await.unwrap();
+    while one.next().await.is_some() {}
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while r.api.admission.held_by(&pairing_id_of(&a)) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the closed stream releases its slot");
+    let mut again = attach_as_client(&base, &a, true, "c4").await.unwrap();
+    receive_hello_and_snapshot(&mut again).await;
+    server.abort();
+}
+
+/// The attach refusal over a socket carries the stable error code (it used to
+/// be a bare `{"error"}`), so a socket client and an in-process one agree.
+#[tokio::test]
+async fn an_attach_refusal_carries_a_stable_code() {
+    let r = rig(false);
+    r.api
+        .refuse_attach
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (base, server) = base_server(&r).await;
+    let write = token(&r, "write");
+    let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
+    let tokio_tungstenite::tungstenite::Message::Text(text) = next_message(&mut ws).await else {
+        panic!("a refused attach is a JSON text frame");
+    };
+    let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+    assert_eq!(body.code, super::ControlErrorCode::Conflict);
+    assert!(body.error.contains("held elsewhere"), "{}", body.error);
+    server.abort();
+}
+
+/// M3 (server half): a genuine token awaiting approval gets the distinct
+/// `pending_approval` code, everything else stays `unauthorized`.
+#[tokio::test]
+async fn a_token_awaiting_approval_gets_the_pending_approval_code() {
+    use thegn_core::store::ControlStore;
+    let r = rig(false);
+    let mut m = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "browser",
+        None,
+        None,
+        1_000,
+    );
+    m.row.approved_at = None;
+    r.db.lock().unwrap().put_pairing(&m.row).unwrap();
+    let get_me = |bearer: String| {
+        let router = router(r.state.clone());
+        async move {
+            let res = router
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/me")
+                        .header("authorization", format!("Bearer {bearer}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let (status, body) = get_me(m.token.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "pending_approval", "{body}");
+
+    let (_, parts) = thegn_core::control::parse_token(&m.token).unwrap();
+    let forged = thegn_core::control::format_token(
+        TokenKind::Control,
+        &parts.id,
+        &"0".repeat(thegn_core::control::TOKEN_SECRET_HEX),
+    );
+    let (status, body) = get_me(forged).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (StatusCode::UNAUTHORIZED, Some("unauthorized"))
+    );
+    let (_, body) = get_me("garbage".into()).await;
+    assert_eq!(body["code"], "unauthorized");
+
+    r.db.lock()
+        .unwrap()
+        .approve_pairing(&m.row.pairing_id, 2_000)
+        .unwrap();
+    assert_eq!(get_me(m.token).await.0, StatusCode::OK);
+}
+
+/// L3 over HTTP: one token minting in a loop cannot flush another's ticket.
+#[tokio::test]
+async fn one_token_minting_tickets_cannot_flush_another_tokens_ticket() {
+    let r = rig(false);
+    let victim = ticket_for(&r, "read").await;
+    let flooder = token(&r, "read");
+    for _ in 0..(super::ws_ticket::MAX_TICKETS_PER_PAIRING * 3) {
+        assert_eq!(mint_ticket(&r, Some(&flooder)).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        r.api.tickets.len(),
+        1 + super::ws_ticket::MAX_TICKETS_PER_PAIRING,
+        "the flooder holds only its own cap"
+    );
+    let (base, server) = serve(&r).await;
+    ws_with_protocols(&format!("{base}/v1/events"), &ticket_protocols(&victim))
+        .await
+        .expect("the victim's ticket survived");
+    server.abort();
+}
+
+/// A browser client may send `Idempotency-Key` on a mutation and read
+/// `Retry-After` off a 429/503: the allowed origin's preflight names the former
+/// and the response exposes the latter.
+#[tokio::test]
+async fn cors_allows_the_idempotency_key_header_and_exposes_retry_after() {
+    let mut r = rig(false);
+    r.state.cors_origins = vec!["https://gui.example".into()];
+    let preflight = Request::builder()
+        .method("OPTIONS")
+        .uri("/v1/worktrees")
+        .header("origin", "https://gui.example")
+        .header("access-control-request-method", "POST")
+        .header(
+            "access-control-request-headers",
+            "authorization,content-type,idempotency-key",
+        )
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(preflight).await.unwrap();
+    assert!(response.status().is_success(), "{}", response.status());
+    let allowed = response.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(allowed.contains("idempotency-key"), "{allowed}");
+
+    let call = Request::builder()
+        .method("GET")
+        .uri("/health")
+        .header("origin", "https://gui.example")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(r.state.clone()).oneshot(call).await.unwrap();
+    let exposed = response.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(exposed.contains("retry-after"), "{exposed}");
+}
+
+/// L4: a browser origin that is neither allowed nor this listener is refused
+/// even with a perfectly valid ticket — and refused BEFORE the ticket is
+/// redeemed, so the legitimate page can still use it.
+#[tokio::test]
+async fn a_foreign_browser_origin_is_refused_even_with_a_valid_ticket() {
+    let mut r = rig(false);
+    r.state.cors_origins = vec!["https://gui.example".into()];
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read").await;
+    let url = format!("{base}/v1/events");
+    let protocols = ("sec-websocket-protocol", ticket_protocols(&ticket));
+    for evil in ["https://evil.example", "null", "http://gui.example"] {
+        assert_eq!(
+            ws_with_headers(&url, &[protocols.clone(), ("origin", evil.into())])
+                .await
+                .err(),
+            Some(StatusCode::FORBIDDEN),
+            "{evil}"
+        );
+    }
+    for path in [
+        "/v1/sessions/s1/attach?client_id=c&observer=true",
+        "/v1/views",
+    ] {
+        assert_eq!(
+            ws_with_headers(
+                &format!("{base}{path}"),
+                &[protocols.clone(), ("origin", "https://evil.example".into())]
+            )
+            .await
+            .err(),
+            Some(StatusCode::FORBIDDEN),
+            "{path}"
+        );
+    }
+    assert_eq!(r.api.tickets.len(), 1, "no refusal consumed the ticket");
+    // The allowed origin, with the same ticket, opens the feed.
+    ws_with_headers(&url, &[protocols, ("origin", "https://gui.example".into())])
+        .await
+        .expect("an allowed origin may use the ticket");
+    // A non-browser client sends no Origin at all.
+    let t2 = ticket_for(&r, "read").await;
+    ws_with_protocols(&url, &ticket_protocols(&t2))
+        .await
+        .unwrap();
+    server.abort();
+}
+
+/// The Lead's loopback listener installs an empty Host policy: IP literals and
+/// localhost only, never an advertised name.
+#[tokio::test]
+async fn an_empty_host_policy_serves_only_loopback_names() {
+    let mut r = rig(false);
+    r.state.event_streams =
+        super::http::EventStreamMetrics::with_host_policy(super::ws_policy::HostPolicy::default());
+    let status = |host: &'static str| {
+        let router = router(r.state.clone());
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        status("rebound.example:5390").await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(status("127.0.0.1:5390").await, StatusCode::OK);
+    assert_eq!(status("localhost:5390").await, StatusCode::OK);
+}
+
+/// L4 (DNS rebinding): a page whose hostname was re-pointed at the daemon
+/// reaches it with that name as `Host`. With a Host policy installed, the name
+/// is refused on every route — including the unauthenticated ones and the
+/// WebSocket upgrade, even when the page's Origin matches its own Host.
+#[tokio::test]
+async fn a_rebound_host_name_is_refused_on_every_route() {
+    let mut r = rig(false);
+    // Minted before the policy exists: an in-process `oneshot` request carries
+    // no `Host`, which the policy (rightly) refuses.
+    let ticket = ticket_for(&r, "read").await;
+    r.state.event_streams =
+        super::http::EventStreamMetrics::with_host_policy(super::ws_policy::HostPolicy::new([
+            "box.example".to_string(),
+        ]));
+    let get_health = |host: &'static str| {
+        let router = router(r.state.clone());
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .uri("/health")
+                        .header("host", host)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(
+        get_health("evil.example:5390").await,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    assert_eq!(get_health("127.0.0.1:5390").await, StatusCode::OK);
+    assert_eq!(get_health("localhost").await, StatusCode::OK);
+    assert_eq!(get_health("box.example").await, StatusCode::OK);
+
+    let (base, server) = serve(&r).await;
+    let addr = base.trim_start_matches("ws://");
+    // A raw handshake, because a WebSocket client library derives `Host` from
+    // the URL and a rebound page's `Host` is exactly what it cannot be made to
+    // send. Origin agrees with Host, as a rebound page's does.
+    let upgrade = |host: &str, origin: &str| {
+        format!(
+            "GET /v1/events HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Protocol: {}\r\n\r\n",
+            ticket_protocols(&ticket)
+        )
+    };
+    assert_eq!(
+        raw_status_line(
+            addr,
+            &upgrade("evil.example:5390", "http://evil.example:5390")
+        )
+        .await,
+        421
+    );
+    // The same handshake to an allowed Host (the listener's own address, same
+    // origin) is accepted — the refusal above was the Host, and it did not
+    // burn the ticket.
+    assert_eq!(
+        raw_status_line(addr, &upgrade(addr, &format!("http://{addr}"))).await,
+        101
+    );
+    server.abort();
+}
+
+/// Paste: a `paste` message on an interactive attach reaches the daemon's
+/// paste path (not the raw-input path); an observer's is refused; an oversized
+/// one is refused with a typed error and the stream stays open.
+#[tokio::test]
+async fn paste_messages_are_routed_to_the_paste_path() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let write = token(&r, "write");
+    let mut ws = attach_as_client(&base, &write, false, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut ws).await;
+    ws.send(Message::Text(
+        r#"{"type":"paste","text":"hello\nworld"}"#.into(),
+    ))
+    .await
+    .unwrap();
+    wait_for_call(&r.api, "paste:hello\nworld").await;
+    assert!(
+        !r.api.calls().iter().any(|c| c == "send_input"),
+        "a paste is not raw input"
+    );
+
+    let big = "x".repeat(super::MAX_PASTE_BYTES + 1);
+    ws.send(Message::Text(
+        serde_json::json!({ "type": "paste", "text": big })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let Message::Text(text) = next_message(&mut ws).await else {
+        panic!("the refusal is a text frame");
+    };
+    let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+    assert_eq!(body.code, super::ControlErrorCode::ResourceExhausted);
+    assert_eq!(
+        r.api
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("paste:"))
+            .count(),
+        1,
+        "the oversized paste never reached the API"
+    );
+
+    let read = token(&r, "read");
+    let mut observer = attach_as_client(&base, &read, true, "o1").await.unwrap();
+    receive_hello_and_snapshot(&mut observer).await;
+    observer
+        .send(Message::Text(r#"{"type":"paste","text":"nope"}"#.into()))
+        .await
+        .unwrap();
+    let Message::Text(text) = next_message(&mut observer).await else {
+        panic!("the refusal is a text frame");
+    };
+    let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+    assert_eq!(body.code, super::ControlErrorCode::NoScope);
+    assert!(!r.api.calls().iter().any(|c| c == "paste:nope"));
+    server.abort();
+}
+
+/// The status code of the first response line to a raw request.
+async fn raw_status_line(addr: &str, request: &str) -> u16 {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = [0u8; 64];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(2), stream.read(&mut buf))
+        .await
+        .expect("a status line within 2s")
+        .unwrap();
+    let line = String::from_utf8_lossy(&buf[..n]).into_owned();
+    line.split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {line:?}"))
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_for(r: &Rig) -> super::grpc::GrpcControl {
+    use thegn_core::store::ControlStore;
+    super::grpc::GrpcControl {
+        api: r.api.clone(),
+        store: r.db.clone() as Arc<Mutex<dyn ControlStore + Send>>,
+        local_admin: false,
+        daemon_euid: None,
+        shutdown: r.state.shutdown.clone(),
+        lead_listener: false,
+        lead_token_ttl_secs: 0,
+        server_label: "test thegn".into(),
+    }
+}
+
+#[cfg(feature = "control-grpc")]
+fn grpc_authed<T>(token: &str, message: T) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
+/// M4: a gRPC attach detaches its own subscription when its stream ends — it
+/// used to leak the subscription until a later failed send pruned it.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn a_dropped_grpc_attach_detaches_its_subscription() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+    let r = rig(false);
+    let grpc = grpc_for(&r);
+    let read = token(&r, "read");
+    let stream = grpc
+        .attach(grpc_authed(
+            &read,
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                observer: true,
+                rows: 24,
+                cols: 80,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !r.api.calls().iter().any(|c| c.starts_with("detach")),
+        "still attached while the stream is held"
+    );
+    drop(stream);
+    wait_for_call_prefix(&r.api, "detach").await;
+    // The close detaches by the server-held attachment id AND the caller's
+    // principal: a client id is the client's choice, never a capability.
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals
+            .iter()
+            .any(|p| p.starts_with(&format!("detach_attachment:t:{}:", pairing_id_of(&read)))),
+        "{principals:?}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while r.api.admission.held_by(&pairing_id_of(&read)) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the admission slot is released with the stream");
+}
+
+/// H2 over gRPC: revoking a token ends its attach and event streams, and a
+/// pending token gets the stable code in the status message.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn revoking_a_token_ends_its_grpc_streams() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+    use thegn_core::control_wire::PairingState;
+    let r = rig(false);
+    let grpc = grpc_for(&r);
+    let read = token(&r, "read");
+    let id = pairing_id_of(&read);
+    let mut events = grpc
+        .events(grpc_authed(&read, proto::EventsRequest::default()))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut attach = grpc
+        .attach(grpc_authed(
+            &read,
+            proto::AttachRequest {
+                client_id: "c1".into(),
+                session: "s1".into(),
+                observer: true,
+                rows: 24,
+                cols: 80,
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(events.next().await.unwrap().is_ok(), "hello");
+    assert!(attach.next().await.unwrap().is_ok(), "snapshot");
+
+    revoke_silently(&r, &id);
+    r.api.publish(EventFrame::Pairing {
+        pairing_id: id,
+        label: String::new(),
+        scope: "read".into(),
+        state: PairingState::Revoked,
+    });
+    for (name, stream) in [("events", &mut events), ("attach", &mut attach)] {
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while let Some(item) = stream.next().await {
+                if let Err(status) = item {
+                    return Some(status.code());
+                }
+            }
+            None
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} stream did not end after revocation"));
+        assert!(
+            // Main ends a revoked event stream with PermissionDenied.
+            matches!(
+                ended,
+                None | Some(tonic::Code::Unauthenticated | tonic::Code::PermissionDenied)
+            ),
+            "{name}: {ended:?}"
+        );
+    }
+
+    use thegn_core::store::ControlStore;
+    let mut pending = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "p",
+        None,
+        None,
+        1_000,
+    );
+    pending.row.approved_at = None;
+    r.db.lock().unwrap().put_pairing(&pending.row).unwrap();
+    let error = grpc
+        .events(grpc_authed(&pending.token, proto::EventsRequest::default()))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    assert!(
+        error.message().starts_with("pending_approval"),
+        "{}",
+        error.message()
+    );
+}
+
+/// `GET /v1/hello` is the stream greeting as one read-scoped call: the same
+/// protocol version, server label, features and the caller's own scopes.
+#[tokio::test]
+async fn hello_is_the_stream_greeting_as_one_unary_call() {
+    use thegn_core::control_wire::{Hello, PROTO_VERSION};
+    let r = rig(false);
+    let get_hello = |bearer: Option<String>| {
+        let router = router(r.state.clone());
+        async move {
+            let mut req = Request::builder().uri("/v1/hello");
+            if let Some(t) = bearer {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let res = router
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, body)
+        }
+    };
+    assert_eq!(get_hello(None).await.0, StatusCode::UNAUTHORIZED);
+    let none = token(&r, "");
+    assert_eq!(get_hello(Some(none)).await.0, StatusCode::FORBIDDEN);
+
+    let read = token(&r, "read");
+    let (status, body) = get_hello(Some(read.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    let unary: Hello = serde_json::from_slice(&body).unwrap();
+    assert_eq!(unary.proto, PROTO_VERSION);
+    assert_eq!(unary.server, "test thegn");
+    assert!(
+        unary
+            .features
+            .iter()
+            .any(|feature| feature == "idempotency.v1")
+    );
+    assert_eq!(unary.scopes, [thegn_core::control::Scope::Read]);
+
+    // Identical to what the event stream greets with.
+    let (base, server) = base_server(&r).await;
+    let mut ws = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    let tokio_tungstenite::tungstenite::Message::Binary(bytes) = next_message(&mut ws).await else {
+        panic!("the stream greeting is binary");
+    };
+    match thegn_core::control_wire::EventDecoder::decode_message(&bytes).unwrap() {
+        EventFrame::Hello(streamed) => assert_eq!(streamed, unary),
+        other => panic!("expected Hello, got {other:?}"),
+    }
+    assert!(
+        r.api.calls().is_empty(),
+        "a greeting never reaches the session API"
+    );
+    server.abort();
+}
+
+/// H2: `thegn pair revoke` edits the database directly, so no lifecycle frame
+/// reaches the daemon's feed. Idle event, view and observer-attach streams still
+/// end, at the next periodic re-verification.
+#[tokio::test]
+async fn a_revocation_no_frame_announced_still_closes_idle_streams() {
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let mut events = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut events).await;
+    let mut views = ws_with_headers(&format!("{base}/v1/views"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut views).await;
+    let mut attach = attach_as_client(&base, &read, true, "c1").await.unwrap();
+    receive_hello_and_snapshot(&mut attach).await;
+
+    revoke_silently(&r, &pairing_id_of(&read));
+    expect_closed(&mut events).await;
+    expect_closed(&mut views).await;
+    expect_closed(&mut attach).await;
+    wait_for_call_prefix(&r.api, "detach").await;
+    server.abort();
+}
+
+/// `POST /v1/actions/invoke` for `id` as `bearer`.
+async fn invoke_action_as(rig: &Rig, bearer: &str, id: &str) -> StatusCode {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({ "id": id }).to_string()))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test".into(),
+            peer: crate::ipc::PeerIdentity::UnixEuid(1000),
+        }));
+    router(rig.state.clone())
+        .oneshot(req)
+        .await
+        .unwrap()
+        .status()
+}
+
+/// fint-16 review (A): `actions.invoke` authenticates outside `authed_with`,
+/// so it must apply the device policy itself. A device token with every scope
+/// is refused (403, `device-policy:`) both directly and through the durable
+/// idempotency middleware, and never reaches the action.
+#[tokio::test]
+async fn device_tokens_cannot_invoke_actions_directly_or_through_idempotency() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write,git,exec,admin", Some(&policy));
+    let body = r#"{"id":"apply-layout"}"#;
+
+    let direct =
+        device_call_response(&r, "POST", "/v1/actions/invoke", Some(&phone), Some(body)).await;
+    assert_eq!(direct.status(), StatusCode::FORBIDDEN);
+    let bytes = direct.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    let records = captured.records();
+    assert!(
+        records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("apply-layout")
+        }),
+        "{records:?}"
+    );
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("authorization", format!("Bearer {phone}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "device-action-key-0001")
+        .body(Body::from(body))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    let before = captured.records().len();
+    let keyed = router(r.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(keyed.status(), StatusCode::FORBIDDEN);
+    // The middleware refuses before claiming the key, so the handler (which
+    // audits against the action id) never runs.
+    let keyed_records: Vec<_> = captured.records().into_iter().skip(before).collect();
+    assert!(
+        keyed_records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("/v1/actions/invoke")
+        }),
+        "{keyed_records:?}"
+    );
+    assert!(
+        !keyed_records
+            .iter()
+            .any(|record| record.get("resource").map(String::as_str) == Some("apply-layout")),
+        "the handler must not run behind the idempotency middleware: {keyed_records:?}"
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("invoke_action:")),
+        "a device token must never reach the action"
+    );
+
+    // A non-device token with the same scopes still invokes the action.
+    let owner = token(&r, "read,write,git,exec,admin");
+    assert_eq!(
+        invoke_action_as(&r, &owner, "apply-layout").await,
+        StatusCode::OK
+    );
+}
+
+/// An action needs write plus its mapped capability scope independently:
+/// scopes are not an ordering, so Git alone cannot satisfy Write.
+#[tokio::test]
+async fn actions_invoke_requires_the_mapped_capability_scope_for_every_audited_action() {
+    use thegn_core::control::{Scope, required_scope};
+    let rows: Vec<(String, String, String)> = include_str!("../../../../test/action-routes.tsv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut f = line.split('\t');
+            Some((f.next()?.into(), f.next()?.into(), f.next()?.into()))
+        })
+        .collect();
+    assert!(rows.len() > 100, "the route audit should list every action");
+    let r = rig(false);
+    let read = token(&r, "read");
+    let write = token(&r, "write");
+    let git = token(&r, "git");
+    let mut elevated_rows = 0;
+    for (id, route, target) in &rows {
+        let mapped = if route == "Catalog" {
+            let cap = thegn_core::capability::lookup(target)
+                .unwrap_or_else(|| panic!("{id}: unknown capability {target}"));
+            required_scope(cap.verb)
+        } else {
+            Scope::Write
+        };
+        assert_eq!(
+            invoke_action_as(&r, &read, id).await,
+            StatusCode::FORBIDDEN,
+            "{id}: a read token must never invoke an action"
+        );
+        if mapped == Scope::Git {
+            elevated_rows += 1;
+            assert_eq!(
+                invoke_action_as(&r, &git, id).await,
+                StatusCode::FORBIDDEN,
+                "{id}: Git does not imply the independent Write grant"
+            );
+        }
+        if matches!(
+            mapped,
+            Scope::Git | Scope::Exec | Scope::Admin | Scope::MergeAdd
+        ) {
+            elevated_rows += 1;
+            assert_eq!(
+                invoke_action_as(&r, &write, id).await,
+                StatusCode::FORBIDDEN,
+                "{id}: a mapped capability needs {} in addition to Write",
+                mapped.as_str()
+            );
+            let exact = token(&r, &format!("write,{}", mapped.as_str()));
+            assert_eq!(
+                invoke_action_as(&r, &exact, id).await,
+                StatusCode::OK,
+                "{id}: a {} token should reach the action",
+                mapped.as_str()
+            );
+        } else {
+            assert_eq!(
+                invoke_action_as(&r, &write, id).await,
+                StatusCode::OK,
+                "{id}: a write token should reach the action"
+            );
+        }
+    }
+    assert!(
+        elevated_rows >= 5,
+        "git/admin-scoped actions must be covered"
+    );
+    let invoked: Vec<String> = r
+        .api
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("invoke_action:"))
+        .collect();
+    // Exactly one successful invocation per row; refused calls never reached the API.
+    assert_eq!(invoked.len(), rows.len());
+    let anon = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"id":"git-push"}"#))
+        .unwrap();
+    assert_eq!(
+        router(r.state.clone())
+            .oneshot(anon)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// H5: the feed budget and the attach budget are separate, end to end. One
+/// remote pairing holds a views stream, an events stream and twelve pane
+/// attaches at once (the old shared pool of eight refused the seventh pane);
+/// feeds stop at their own cap without taking a pane slot, and every stream's
+/// slot comes back when it closes.
+#[tokio::test]
+async fn one_pairing_holds_feeds_and_twelve_pane_attaches_within_the_split_budgets() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig_with(
+        FakeApi {
+            feeds: Some(super::stream_guard::AttachAdmission::feeds()),
+            ..Default::default()
+        },
+        false,
+    );
+    let (base, server) = base_server(&r).await;
+    let read = token(&r, "read");
+    let id = pairing_id_of(&read);
+    let feeds = r.api.feeds.as_ref().unwrap();
+
+    let mut views = ws_with_headers(&format!("{base}/v1/views"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut views).await;
+    let mut events = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    hello_scopes(&mut events).await;
+    let mut panes = Vec::new();
+    for n in 0..12 {
+        let mut pane = attach_as_client(&base, &read, true, &format!("pane{n}"))
+            .await
+            .unwrap();
+        receive_hello_and_snapshot(&mut pane).await;
+        panes.push(pane);
+    }
+    assert_eq!(feeds.held_by(&id), 2);
+    assert_eq!(r.api.admission.held_by(&id), 12);
+
+    // Two more feeds fit (4 per pairing); the fifth is refused with a reasoned close.
+    let mut more = Vec::new();
+    for _ in 0..2 {
+        let mut feed = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+            .await
+            .unwrap();
+        hello_scopes(&mut feed).await;
+        more.push(feed);
+    }
+    let mut refused = ws_with_headers(&format!("{base}/v1/events"), &[bearer_header(&read)])
+        .await
+        .unwrap();
+    match next_message(&mut refused).await {
+        Message::Text(text) => {
+            let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+            assert_eq!(body.code, super::ControlErrorCode::RateLimited);
+            assert!(body.retryable);
+            assert!(body.error.contains("connection limit"), "{}", body.error);
+        }
+        other => panic!("expected the rate_limited envelope, got {other:?}"),
+    }
+    match next_message(&mut refused).await {
+        Message::Close(Some(frame)) => assert_eq!(frame.reason, "rate_limited"),
+        other => panic!("expected the close after the envelope, got {other:?}"),
+    }
+    assert_eq!(feeds.held_by(&id), 4);
+    // A full feed budget leaves the pane budget alone.
+    let mut pane = attach_as_client(&base, &read, true, "pane12")
+        .await
+        .unwrap();
+    receive_hello_and_snapshot(&mut pane).await;
+    panes.push(pane);
+
+    // Every exit path releases: closing the streams empties both pools.
+    for mut stream in [views, events].into_iter().chain(more) {
+        stream.close(None).await.unwrap();
+        while stream.next().await.is_some() {}
+    }
+    for mut pane in panes {
+        pane.close(None).await.unwrap();
+        while pane.next().await.is_some() {}
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while feeds.held_by(&id) != 0 || r.api.admission.held_by(&id) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("every closed stream releases its slot");
+    server.abort();
+}
+
+// --- R14: an admitted in-process dispatch is never the local owner ----------
+//
+// The push inbox runs an envelope from a REMOTE sender through `dispatch_local`.
+// Every entitlement that is "the caller is the local owner" must treat it as a
+// remote caller: refused or redacted, while a genuine local caller (the unix
+// peer) and a token caller are unchanged. One test per entitlement site.
+
+/// `GET`/`POST` through the inbox executor as an admitted `capability`.
+async fn admitted(
+    r: &Rig,
+    capability: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    dispatch_local(r.state.clone(), capability, method, path, body).await
+}
+
+/// A read token that holds `--allow-topic notifications` (when `topic`).
+fn read_token_with_topic(r: &Rig, topic: bool) -> String {
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        None,
+        1_000,
+    );
+    if topic {
+        minted.row.allow_topics = vec!["notifications".into()];
+    }
+    use thegn_core::store::ControlStore;
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    minted.token
+}
+
+/// Site: the user-level view topic allowlist (`views.get notifications`).
+#[tokio::test]
+async fn an_admitted_dispatch_is_refused_user_level_view_topics() {
+    let r = rig(true);
+    let (status, body) = admitted(&r, "views.get", "GET", "/v1/views/notifications", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "forbidden_topic");
+    // The admission still reaches the one capability it was admitted for: a
+    // non-user-level topic is not refused (the fake has no view body: 501).
+    let (status, body) = admitted(&r, "views.get", "GET", "/v1/views/weather", None).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}");
+
+    // A genuine local caller is unchanged (reaches the handler: 501).
+    assert_eq!(
+        call(&r, "GET", "/v1/views/notifications", None).await,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    // Token callers are unchanged: refused without the grant, allowed with it.
+    let rt = rig(false);
+    let plain = read_token_with_topic(&rt, false);
+    let granted = read_token_with_topic(&rt, true);
+    assert_eq!(
+        get_json(&rt, "/v1/views/notifications", &plain).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get_json(&rt, "/v1/views/notifications", &granted).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+}
+
+/// Site: the inbox-backed Lead-surface verbs (`notifications.list`,
+/// `overview.get`), gated on the same topic.
+#[tokio::test]
+async fn an_admitted_dispatch_is_refused_the_notification_inbox_verbs() {
+    let r = rig(true);
+    for (capability, path) in [
+        ("notifications.list", "/v1/notifications/list"),
+        ("overview.get", "/v1/overview"),
+    ] {
+        let (status, body) =
+            admitted(&r, capability, "POST", path, Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{capability}: {body}");
+        assert_eq!(body["code"], "forbidden_topic", "{capability}");
+        // Genuine local caller: unchanged (the fake leaves the verb
+        // unimplemented, so an authorized call answers 501).
+        assert_eq!(
+            call(&r, "POST", path, None).await,
+            StatusCode::NOT_IMPLEMENTED,
+            "{capability}"
+        );
+    }
+    // Token callers: unchanged.
+    let rt = rig(false);
+    let plain = read_token_with_topic(&rt, false);
+    let granted = read_token_with_topic(&rt, true);
+    for path in ["/v1/notifications/list", "/v1/overview"] {
+        assert_eq!(
+            call(&rt, "POST", path, Some(&plain)).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&rt, "POST", path, Some(&granted)).await,
+            StatusCode::NOT_IMPLEMENTED
+        );
+    }
+}
+
+/// Site: `merge.add` for an admitted capability still works (the route-to-host
+/// binding exists to confine provider tokens, not the inbox's own admission),
+/// but the admission is the one capability only: it cannot reach another verb.
+#[tokio::test]
+async fn an_admitted_dispatch_holds_exactly_its_one_capability() {
+    let r = rig(true);
+    let (status, body) = admitted(
+        &r,
+        "merge.add",
+        "POST",
+        "/v1/merge/add",
+        Some(serde_json::json!({ "worktree": "/w" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(r.api.calls(), ["merge_add"]);
+
+    // A Read-scope admission does not hold Write: the verb routed is not the
+    // one admitted, so it is refused before the API.
+    let r = rig(true);
+    for (capability, method, path) in [
+        ("info.get", "POST", "/v1/merge/add"),
+        ("sessions.list", "POST", "/v1/merge/add"),
+    ] {
+        let (status, _) = admitted(
+            &r,
+            capability,
+            method,
+            path,
+            Some(serde_json::json!({ "worktree": "/w" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{capability}");
+    }
+    assert!(r.api.calls().is_empty());
+}
+
+/// Site: the ws-ticket mint (an inbox grant must not become a WebSocket
+/// credential) and the hello/me scopes the admitted caller reports.
+#[tokio::test]
+async fn an_admitted_dispatch_reports_only_its_capability_scope_and_mints_no_ticket() {
+    let r = rig(true);
+    let (status, body) = admitted(&r, "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["scopes"], "read",
+        "an admitted read capability holds read only"
+    );
+    assert_ne!(body["label"], "local unix-socket peer");
+    let (status, _) = admitted(&r, "auth.ws_ticket", "POST", "/v1/auth/ws-ticket", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // The owner is unchanged: whole scope on `me`.
+    assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
+}
+
+/// The phone approval flow: the push inbox executes `approvals.redeem` as an
+/// admitted caller, which must reach the API and succeed.
+#[tokio::test]
+async fn an_admitted_approvals_redeem_reaches_the_api_and_succeeds() {
+    let r = rig(true);
+    let (status, body) = admitted(
+        &r,
+        "approvals.redeem",
+        "POST",
+        "/v1/approvals/redeem",
+        Some(serde_json::json!({ "nonce": "phone-nonce", "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["redeemed"], true);
+    assert_eq!(r.api.calls(), ["approvals_redeem"]);
+}
+
+/// `mcp_proxy.profile_env` through the inbox executor is never an admin call.
+#[tokio::test]
+async fn an_admitted_profile_env_call_is_not_admin() {
+    let r = rig(true);
+    let body = Some(serde_json::json!({ "profile": "probe" }));
+    let (status, reply) = admitted(
+        &r,
+        "mcp_proxy.profile_env",
+        "POST",
+        "/v1/mcp_proxy/profile_env",
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "mcp_proxy.profile_env",
+        "POST",
+        "/v1/mcp_proxy/profile_env",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        r.api.calls(),
+        ["profile_env:admin=false", "profile_env:admin=true"]
+    );
+}
+
+/// The owner's in-process handle is the local admin; the same cross-check on
+/// the routed verb applies, and a mismatch is a 400 before the API.
+#[tokio::test]
+async fn dispatch_owner_is_the_local_admin_and_cross_checks_the_route() {
+    let r = rig(true);
+    let (status, body) = dispatch_owner(r.state.clone(), "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["scopes"].as_str().unwrap().contains("admin"), "{body}");
+    assert_eq!(body["label"], "local unix-socket peer");
+    // The owner is the whole Info report (the admitted caller never is).
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "info.get",
+        "GET",
+        "/v1/info?worktree=%2Fw",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(r.api.calls(), ["info_get:Some(\"/w\"):None:full=true"]);
+    // A capability that is not the routed verb: refused before the API.
+    let r = rig(true);
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "info.get",
+        "POST",
+        "/v1/merge/add",
+        Some(serde_json::json!({ "worktree": "/w" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(r.api.calls().is_empty());
+}
+
+/// An admitted capability on a listener that does not trust in-process
+/// dispatch (`local_admin = false`) is refused outright, never downgraded to a
+/// token or a local caller.
+#[tokio::test]
+async fn a_stray_admitted_extension_on_a_network_listener_is_a_401() {
+    let r = rig(false);
+    let (status, _) = admitted(&r, "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(r.api.calls().is_empty());
+}
+
+/// An admitted `sessions.detach` is its own principal: it cannot detach the
+/// owner's subscriptions (the owner is `local`).
+#[tokio::test]
+async fn an_admitted_detach_never_acts_as_the_owner() {
+    let r = rig(true);
+    let body = Some(serde_json::json!({ "client_id": "owner-client" }));
+    let (status, _) = admitted(
+        &r,
+        "sessions.detach",
+        "POST",
+        "/v1/sessions/s1/detach",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        call(&r, "POST", "/v1/sessions/s1/detach", None).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        r.api.principals.lock().unwrap().as_slice(),
+        ["detach:a:sessions.detach", "detach:local"]
+    );
+}
+
+/// A streaming capability is refused in-process (it would never complete under
+/// `oneshot` and would pin the sequential inbox executor).
+#[tokio::test]
+async fn in_process_dispatch_refuses_streaming_capabilities() {
+    let r = rig(true);
+    for capability in ["events.subscribe", "sessions.attach", "views.subscribe"] {
+        let (status, _) = admitted(&r, capability, "GET", "/v1/events/sse", None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{capability}");
+    }
+    let (status, _) = dispatch_owner(
+        r.state.clone(),
+        "events.subscribe",
+        "GET",
+        "/v1/events/sse",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// Send one live delta down the `index`th attachment the fake handed out.
+async fn push_delta_to_attachment(r: &Rig, index: usize) {
+    let sender = r.api.attach_frames.lock().unwrap()[index].clone();
+    sender
+        .send(EventFrame::PaneDelta {
+            session: "s1".into(),
+            seq: 1,
+            bytes: b"still-mine".to_vec(),
+        })
+        .await
+        .expect("attachment still has a live receiver");
+}
+
+/// Cross-principal isolation over HTTP: pairing B, holding A's client id,
+/// cannot detach or evict A's attachment. B's explicit detach and B's socket
+/// close are both scoped to B's own principal (the daemon keys subscriptions
+/// on `(principal, client_id)` and close-detaches also on the server-held
+/// attachment id), and A keeps receiving frames. A read-only B cannot type
+/// into or resize the session at all.
+#[tokio::test]
+async fn another_principal_cannot_detach_or_drive_an_attachment_over_http() {
+    use tokio_tungstenite::tungstenite::Message;
+    let r = rig(false);
+    let (base, server) = base_server(&r).await;
+    let a = token(&r, "read,write");
+    let b = token(&r, "read,write");
+    let b_read = token(&r, "read");
+    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
+
+    let mut wa = attach_as_client(&base, &a, false, "shared").await.unwrap();
+    receive_hello_and_snapshot(&mut wa).await;
+    let mut wb = attach_as_client(&base, &b, false, "shared").await.unwrap();
+    receive_hello_and_snapshot(&mut wb).await;
+
+    // B names A's client id in an explicit detach: scoped to B only.
+    let res = call_response(
+        &r,
+        "POST",
+        "/v1/sessions/s1/detach",
+        Some(&b),
+        Some(r#"{"client_id":"shared"}"#),
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    // B's socket closes: its close-detach is scoped to B as well.
+    wb.close(None).await.unwrap();
+    wait_for_call_prefix(&r.api, "detach_attachment:").await;
+
+    // A read-only B is refused input and resize outright.
+    for (path, body) in [
+        ("/v1/sessions/s1/input", r#"{"text":"x"}"#),
+        ("/v1/sessions/s1/resize", r#"{"rows":10,"cols":20}"#),
+    ] {
+        let res = call_response(&r, "POST", path, Some(&b_read), Some(body)).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals.contains(&format!("detach:t:{ib}")),
+        "{principals:?}"
+    );
+    assert!(
+        principals.contains(&format!("detach_attachment:t:{ib}:shared")),
+        "{principals:?}"
+    );
+    assert!(
+        !principals
+            .iter()
+            .any(|p| p.starts_with("detach") && (p.contains(&ia) || p.contains("local"))),
+        "nothing B did detached as A or as the local principal: {principals:?}"
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c == "send_input" || c == "resize"),
+        "the refused input and resize never reached the session: {:?}",
+        r.api.calls()
+    );
+
+    // A is unaffected: its attachment still streams.
+    push_delta_to_attachment(&r, 0).await;
+    assert!(matches!(next_message(&mut wa).await, Message::Binary(_)));
+    server.abort();
+}
+
+/// Cross-principal isolation over gRPC: the same guarantees as the HTTP
+/// test above, through the gRPC attach, detach, input and resize verbs.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn another_principal_cannot_detach_or_drive_an_attachment_over_grpc() {
+    use super::grpc::proto;
+    use futures_util::StreamExt as _;
+    use proto::control_server::Control;
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let a = token(&r, "read,write");
+    let b = token(&r, "read,write");
+    let b_read = token(&r, "read");
+    let (ia, ib) = (pairing_id_of(&a), pairing_id_of(&b));
+    let attach = |bearer: &str| {
+        grpc_authed(
+            bearer,
+            proto::AttachRequest {
+                client_id: "shared".into(),
+                session: "s1".into(),
+                observer: false,
+                rows: 24,
+                cols: 80,
+            },
+        )
+    };
+
+    let mut sa = grpc.attach(attach(&a)).await.unwrap().into_inner();
+    assert!(sa.next().await.is_some(), "A's snapshot");
+    let mut sb = grpc.attach(attach(&b)).await.unwrap().into_inner();
+    assert!(sb.next().await.is_some(), "B's snapshot");
+
+    grpc.detach(grpc_authed(
+        &b,
+        proto::DetachRequest {
+            client_id: "shared".into(),
+            session: "s1".into(),
+        },
+    ))
+    .await
+    .unwrap();
+    drop(sb);
+    assert!(
+        eventually(|| r
+            .api
+            .principals
+            .lock()
+            .unwrap()
+            .contains(&format!("detach_attachment:t:{ib}:shared")))
+        .await,
+        "B's dropped stream detaches as B: {:?}",
+        r.api.principals.lock().unwrap()
+    );
+
+    let input = grpc
+        .send_input(grpc_authed(
+            &b_read,
+            proto::SendInputRequest {
+                session: "s1".into(),
+                bytes: b"x".to_vec(),
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(input.code(), tonic::Code::PermissionDenied);
+    let resize = grpc
+        .resize(grpc_authed(
+            &b_read,
+            proto::ResizeRequest {
+                session: "s1".into(),
+                rows: 10,
+                cols: 20,
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(resize.code(), tonic::Code::PermissionDenied);
+
+    let principals = r.api.principals.lock().unwrap().clone();
+    assert!(
+        principals.contains(&format!("detach:t:{ib}")),
+        "{principals:?}"
+    );
+    assert!(
+        !principals
+            .iter()
+            .any(|p| p.starts_with("detach") && (p.contains(&ia) || p.contains("local"))),
+        "nothing B did detached as A or as the local principal: {principals:?}"
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c == "send_input" || c == "resize"),
+        "{:?}",
+        r.api.calls()
+    );
+
+    push_delta_to_attachment(&r, 0).await;
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), sa.next())
+        .await
+        .expect("A's stream still delivers");
+    assert!(
+        matches!(frame, Some(Ok(_))),
+        "A's stream still open: {frame:?}"
     );
 }

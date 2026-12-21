@@ -17,10 +17,18 @@ pub enum EventKind {
     Output(String),
     /// Exact command requiring operator approval; providers must not replace
     /// it with a prose summary.
-    ApprovalRequested { request_id: String, command: String },
-    ApprovalResolved { request_id: String },
+    ApprovalRequested {
+        request_id: String,
+        command: String,
+    },
+    ApprovalResolved {
+        request_id: String,
+    },
     Artifact(ResultArtifact),
     Cost(f64),
+    /// The provider stopped the worker at its server-side spend cap
+    /// (`WorkerCaps::HARD_BUDGET`); the ledger maps it to `paused_budget`.
+    BudgetReached,
 }
 
 pub fn encode(event: &ProviderEvent) -> NewWorkerEvent {
@@ -49,6 +57,7 @@ pub fn encode(event: &ProviderEvent) -> NewWorkerEvent {
             None,
         ),
         EventKind::Cost(usd) => ("cost", usd.to_string(), None, None),
+        EventKind::BudgetReached => ("budget_reached", String::new(), None, None),
     };
     NewWorkerEvent {
         provider_event_id: event.id.clone(),

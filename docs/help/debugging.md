@@ -25,7 +25,8 @@ verified, an SSH pane has no persistence path for its configured transport, or
 a remote launch requires an unavailable resident bridge. Unreachable SSH
 targets and daemon identities that cannot be checked are marked unverified.
 Mosh persistence requires a local `mosh` client and remote `mosh-server`; if
-either is missing, the SSH fallback needs remote `dtach`. An available update
+either is missing, the SSH fallback needs remote `dtach` on the non-interactive
+SSH PATH; the doctor hint includes that requirement. An available update
 and optional features that are off do not fail strict mode. With `--json`, the
 `strict` object lists each violation and its next step, plus daemon and bridge
 claim states.
@@ -35,6 +36,14 @@ channel and build, daemon reachability, log sinks, crash reports, and other
 local diagnostics. `--json` emits the same kind of report as one
 machine-readable object, which is useful when collecting a report in a
 script.
+The **Headless server posture** section checks keyring-only SecretRefs, file
+secret permissions, Sprites model-credential explicitness, live admin-scoped
+remote pairings, and the configured TCP bind. Its JSON object is
+`headless_posture`; it reports field paths, labels, bind addresses, and full
+permission modes only, never secret contents. Missing or uninspectable files
+and unavailable pairing data are shown as unknown; an absent state database
+means there are no persisted pairings. Unknown checks make the posture
+incomplete unless another known finding already determines the result.
 
 The **Execution placement** row shows the current process's cgroup path,
 delegated v2 CPU controller, `cpu.max`, `cpu.weight`, and throttling counters on
