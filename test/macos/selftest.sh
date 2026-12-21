@@ -59,6 +59,27 @@ expect_contains "$(macos_ws05_network_verdict 0 0 connected expected 0 connected
 expect_contains "$(macos_ws05_network_verdict 0 0 connected expected 0 connected 124 timeout 0 timeout none)" "inconclusive:"
 expect_contains "$(macos_ws05_network_verdict 125 125 missing none 125 missing 125 missing 125 missing none)" "inconclusive:"
 
+# Seatbelt attack rows: a deny is evidence only when the unsandboxed control worked.
+[ "$(macos_sb_control_verdict 0 1)" = pass ] || fail "control ok + sandbox denied must pass"
+[ "$(macos_sb_control_verdict 0 0)" = fail ] || fail "control ok + sandbox allowed must fail"
+[ "$(macos_sb_control_verdict 1 1)" = inconclusive ] || fail "failed control must be inconclusive"
+[ "$(macos_sb_control_verdict -1 1)" = inconclusive ] || fail "skipped control must be inconclusive"
+[ "$(macos_sb_control_verdict 0 124)" = inconclusive ] || fail "sandbox timeout must be inconclusive"
+[ "$(macos_sb_control_verdict 0 -1)" = inconclusive ] || fail "skipped sandbox row must be inconclusive"
+
+# The Seatbelt case file refuses to run off macOS before touching anything.
+never="${TMPDIR:-/tmp}/thegn-sb-never-$$"
+if out="$(bash "$root/test/macos/cases/seatbelt-primitives.sh" "$never" 2>&1)"; then
+  fail "seatbelt-primitives ran on a non-Darwin host"
+fi
+case "$(uname -s)" in
+Darwin) ;;
+*)
+  expect_contains "$out" "macOS only"
+  [ ! -e "$never" ] || fail "seatbelt-primitives created its outdir off macOS"
+  ;;
+esac
+
 export SP_REDACT_USER=alice SP_REDACT_HOST=alice-mac SP_REDACT_EXTRA_1=10.2.3.4 SP_REDACT_EXTRA_2=private/image
 redacted="$(printf '%s' '/Users/alice on alice-mac 10.2.3.4 private/image' | sp_redact)"
 case "$redacted" in

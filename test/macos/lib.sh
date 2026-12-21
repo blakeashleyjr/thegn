@@ -45,6 +45,21 @@ sys.stdout.write(text)
 '
 }
 
+# macos_sb_control_verdict CONTROL_RC SANDBOX_RC -> pass | fail | inconclusive
+# A Seatbelt denial counts only when the same command succeeded unsandboxed:
+# a dead listener, a stale tty node or a missing file must not read as a deny.
+# -1 (skipped) or 124 (timed out) on either side is never a verdict.
+macos_sb_control_verdict() {
+  local control="$1" sandboxed="$2"
+  if [ "$control" != 0 ] || [ "$sandboxed" = -1 ] || [ "$sandboxed" = 124 ]; then
+    printf '%s\n' inconclusive
+  elif [ "$sandboxed" = 0 ]; then
+    printf '%s\n' fail
+  else
+    printf '%s\n' pass
+  fi
+}
+
 macos_ws05_network_verdict() {
   local network_rc="$1" host_rc="$2" host_kind="$3" host_body="$4"
   local internet_control_rc="$5" internet_control_kind="$6"
