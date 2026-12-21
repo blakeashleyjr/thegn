@@ -577,21 +577,28 @@ fn list(json: bool) -> Result<()> {
 /// is pending; any other failure is kept so the listing can say the state is
 /// unreadable.
 fn pending_reader() -> impl Fn(&str) -> Result<Vec<u16>> {
+    pending_reader_with(|wt| {
+        let sidecar = thegn_core::sandbox::vpn_sidecar_name(
+            &thegn_core::sandbox::container_name_with_profile(
+                wt,
+                Some(&thegn_core::profile::name()),
+            ),
+        );
+        thegn_svc::vpn::pending_teardowns_if_recorded(&sidecar)
+    })
+}
+
+fn pending_reader_with(
+    read: impl Fn(&str) -> Result<Vec<u16>>,
+) -> impl Fn(&str) -> Result<Vec<u16>> {
     let memo: std::cell::RefCell<
         std::collections::BTreeMap<String, std::result::Result<Vec<u16>, String>>,
     > = std::cell::RefCell::new(std::collections::BTreeMap::new());
     move |wt: &str| {
         let mut memo = memo.borrow_mut();
-        let cached = memo.entry(wt.to_owned()).or_insert_with(|| {
-            let sidecar = thegn_core::sandbox::vpn_sidecar_name(
-                &thegn_core::sandbox::container_name_with_profile(
-                    wt,
-                    Some(&thegn_core::profile::name()),
-                ),
-            );
-            thegn_svc::vpn::pending_teardowns_if_recorded(&sidecar)
-                .map_err(|error| format!("{error:#}"))
-        });
+        let cached = memo
+            .entry(wt.to_owned())
+            .or_insert_with(|| read(wt).map_err(|error| format!("{error:#}")));
         match cached {
             Ok(ports) => Ok(ports.clone()),
             Err(message) => Err(anyhow::anyhow!("{message}")),
@@ -728,6 +735,15 @@ fn list_lines(
     owner_state: impl Fn(&ShareRow) -> ShareOwnerState,
     pending: impl Fn(&str) -> Result<Vec<u16>>,
 ) -> Vec<String> {
+    list_lines_with_port(rows, owner_state, pending, url_port)
+}
+
+fn list_lines_with_port(
+    rows: &[ShareRow],
+    owner_state: impl Fn(&ShareRow) -> ShareOwnerState,
+    pending: impl Fn(&str) -> Result<Vec<u16>>,
+    port_of: impl Fn(&str) -> Option<u16>,
+) -> Vec<String> {
     let mut lines: Vec<String> = rows
         .iter()
         .map(|row| {
@@ -765,7 +781,7 @@ fn list_lines(
         std::collections::BTreeSet::new();
     for row in rows {
         if row.provider == "tailscale"
-            && let Some(port) = row.public_url.as_deref().and_then(url_port)
+            && let Some(port) = row.public_url.as_deref().and_then(|url| port_of(url))
         {
             recorded_tailscale.insert((row.worktree.as_str(), port));
         }
@@ -1272,6 +1288,112 @@ mod tests {
         );
         assert_eq!(listed.len(), non_tailscale.len());
         assert_eq!(unused_lookups.get(), 0);
+    }
+
+    #[test]
+    fn pending_reader_is_lazy_and_memoizes_successful_reads() {
+        let reads = std::cell::Cell::new(0);
+        let pending = pending_reader_with(|_: &str| -> Result<Vec<u16>> {
+            reads.set(reads.get() + 1);
+            Ok(vec![8443])
+        });
+        let frp_only = vec![pending_row("frp", Some("https://frp.test:8443"), 3001)];
+        let listed = listed_shares(
+            &frp_only,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            &pending,
+        );
+        assert_eq!(listed.len(), frp_only.len());
+        assert_eq!(reads.get(), 0);
+
+        let mut first = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000);
+        first.worktree = "/worktree/first".into();
+        let mut second = pending_row("tailscale", Some("https://demo.ts.net:9443"), 3001);
+        second.worktree = "/worktree/second".into();
+        let rows = vec![first, second];
+        let lines = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(lines.len(), rows.len());
+        assert_eq!(reads.get(), 2);
+
+        let lines = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(lines.len(), rows.len());
+        let listed = listed_shares(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(listed.len(), rows.len());
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn pending_reader_reuses_a_cached_read_error() {
+        let reads = std::cell::Cell::new(0);
+        let pending = pending_reader_with(|_: &str| -> Result<Vec<u16>> {
+            reads.set(reads.get() + 1);
+            Err(anyhow::anyhow!("sidecar unreadable"))
+        });
+        let mut row = pending_row("tailscale", Some("https://demo.ts.net:8443"), 3000);
+        row.worktree = "/worktree/error".into();
+        let rows = vec![row];
+        let first = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first[1],
+            "/worktree/error: pending teardown state unreadable (sidecar unreadable)"
+        );
+        let second = list_lines(&rows, |_: &ShareRow| ShareOwnerState::Alive, &pending);
+        assert_eq!(reads.get(), 1);
+        assert_eq!(second, first);
+    }
+
+    #[test]
+    fn orphan_port_matching_inspects_recorded_rows_once() {
+        let mut rows = Vec::new();
+        for (worktree, port) in [
+            ("/worktree/a", 8443u16),
+            ("/worktree/a", 9443),
+            ("/worktree/a", 10443),
+            ("/worktree/b", 8443),
+            ("/worktree/b", 9443),
+        ] {
+            let url = format!("https://demo.ts.net:{port}");
+            let mut row = pending_row("tailscale", Some(&url), port);
+            row.worktree = worktree.into();
+            rows.push(row);
+        }
+        let mut frp = pending_row("frp", Some("https://frp.test:8443"), 7777);
+        frp.worktree = "/worktree/c".into();
+        rows.push(frp);
+
+        let port_inspections = std::cell::Cell::new(0);
+        let lines = list_lines_with_port(
+            &rows,
+            |_: &ShareRow| ShareOwnerState::Alive,
+            |worktree| match worktree {
+                "/worktree/a" => Ok(vec![8443, 9443, 10443]),
+                "/worktree/b" => Ok(vec![8443, 9443]),
+                "/worktree/c" => Ok(vec![8443]),
+                _ => Ok(Vec::new()),
+            },
+            |url| {
+                port_inspections.set(port_inspections.get() + 1);
+                url_port(url)
+            },
+        );
+        // One inspection per recorded tailscale row, not one per pending port
+        // per row in the orphan scan.
+        assert_eq!(port_inspections.get(), 5);
+        // The port 8443 recorded on /worktree/a and /worktree/b must not
+        // suppress the orphan for /worktree/c.
+        assert!(lines.iter().any(|line| {
+            line.as_str()
+                == "/worktree/c: tailscale serve port 8443 teardown pending (no share record)"
+        }));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.contains("(no share record)"))
+                .count(),
+            1
+        );
     }
 
     #[test]
