@@ -49,6 +49,14 @@ thread_local! {
 static DEFAULT_NET_ICON: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| thegn_core::config::StatsConfig::default().net_icon);
 
+#[cfg(test)]
+thread_local! {
+    /// Per-thread counts of the two layout passes a frame must run only once:
+    /// tab-chip layouts and statusbar right-cluster builds.
+    static TAB_CHIP_LAYOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STATUSBAR_ITEM_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn resolve_slots(p: &theme::Palette) -> [ColorAttribute; S::COUNT] {
     S::ALL.map(|s| theme_color(slot_rgb(p, s)))
 }
@@ -1119,6 +1127,8 @@ struct TabStripChip {
 /// Lay out tab chips within `available` cells. Display strings and widths are
 /// kept together so painting and pointer geometry use identical cell math.
 fn layout_tab_chips(titles: &[String], active: usize, available: usize) -> Vec<TabStripChip> {
+    #[cfg(test)]
+    TAB_CHIP_LAYOUTS.with(|n| n.set(n.get() + 1));
     if titles.is_empty() || available == 0 {
         return Vec::new();
     }
@@ -1518,10 +1528,20 @@ fn worktree_label_fits_tab_reservation(model: &FrameModel, strip: Rect, end: usi
 }
 
 fn build_tab_chip_row(model: &FrameModel, strip: Rect) -> crate::element::ChipRow {
+    tab_chip_row(model, strip, &strip_chip_layout(model, strip))
+}
+
+/// The chip row for an already computed `strip_chip_layout`, so the painter
+/// lays the strip out once per frame instead of once for the origin and again
+/// for the row.
+fn tab_chip_row(
+    model: &FrameModel,
+    strip: Rect,
+    chips: &[TabStripChip],
+) -> crate::element::ChipRow {
     use crate::element::{ChipRow, ElementAction};
     use crate::seg::{Tok, seg};
 
-    let chips = strip_chip_layout(model, strip);
     let start = chips.first().map(|chip| chip.x).unwrap_or_else(|| {
         let mut x = strip.x + 1;
         if worktree_label_fits_tab_reservation(model, strip, strip_chip_end(model, strip))
@@ -2188,14 +2208,17 @@ fn draw_center_tabs(surface: &mut Surface, strip: Rect, model: &FrameModel) {
     // The chips render as padded pills: the active tab in the focus color on
     // a raised focus tint, inactive tabs quiet on a raised surface — easy to
     // scan, clearly grouped, clearly clickable.
-    if let Some(first) = strip_chip_layout(model, strip).first() {
-        let row = build_tab_chip_row(model, strip);
+    // `chips_end` is `strip_chip_end`: the env cluster's left edge, or the pin
+    // strip's start when there is no cluster.
+    let chips = strip_chip_layout(model, strip);
+    if let Some(first) = chips.first() {
+        let (line, _hits) = tab_chip_row(model, strip, &chips).into_parts();
         crate::seg::draw_line(
             surface,
             first.x,
             strip.y,
-            strip_chip_end(model, strip).saturating_sub(first.x),
-            &row.line(),
+            chips_end.saturating_sub(first.x),
+            &line,
             crate::seg::Tok::Slot(S::Bg1),
         );
     }
@@ -2797,6 +2820,8 @@ pub fn bottombar_widget(id: &str, model: &FrameModel) -> Option<MastheadWidget> 
 /// [`statusbar_item_spans`] (mouse + popup anchoring), so they can never drift.
 pub fn statusbar_items(model: &FrameModel) -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
     use crate::seg::{Seg, Tok, seg};
+    #[cfg(test)]
+    STATUSBAR_ITEM_BUILDS.with(|n| n.set(n.get() + 1));
     let mut items: Vec<(BarItemId, Vec<Seg>)> = Vec::new();
 
     // Config widgets (PR / tests / LOC / disk / transient status). `mq` is a
@@ -3167,8 +3192,12 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
 pub fn statusbar_left_budget(model: &FrameModel, rect: Rect) -> usize {
     use crate::seg::seg_width;
     let (r, _) = statusbar_right_layout(&statusbar_items_fitted(model, rect.cols), None);
-    let rl = seg_width(&r);
-    rect.cols.saturating_sub(rl + usize::from(rl > 0))
+    left_budget_for_right_width(rect.cols, seg_width(&r))
+}
+
+/// The left budget for a right cluster already laid out to `right_w` cells.
+fn left_budget_for_right_width(cols: usize, right_w: usize) -> usize {
+    cols.saturating_sub(right_w + usize::from(right_w > 0))
 }
 
 /// The bottom widget bar: the `?` help chip + mode chip + `[bars] bottom_left`
@@ -3235,12 +3264,16 @@ pub fn draw_statusbar(surface: &mut Surface, rect: Rect, model: &FrameModel) {
     // Cells the left cluster gets once the right wins its space — mirrors
     // `Line::split`'s math so keyhints can be trimmed at whole-binding
     // boundaries here instead of being cut mid-chord by the generic ellipsis.
-    let (l, _spans) = crate::statusbar_left::left_layout(model, statusbar_left_budget(model, rect));
+    // Derived from the cluster just laid out (the selection highlight recolors
+    // without changing width) rather than `statusbar_left_budget`, which would
+    // rebuild and refit every item a second time on each frame.
+    let right_w = crate::seg::seg_width(&r);
+    let (l, _spans) =
+        crate::statusbar_left::left_layout(model, left_budget_for_right_width(rect.cols, right_w));
 
     // Plugin segments render into the free gap between the two clusters, so
     // remember the cluster widths before `Line::split` consumes the segs.
     let left_w = crate::seg::seg_width(&l);
-    let right_w = crate::seg::seg_width(&r);
 
     draw_line(
         surface,
