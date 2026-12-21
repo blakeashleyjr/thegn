@@ -397,6 +397,17 @@ members) and each `[[accounts]]` credential home — MUST land owner-only
 If an account-home write fails after any write was attempted, including a
 first write that times out, thegn MUST make a bounded best-effort attempt to
 discard the staging directory, even when the upload step budget has expired.
+Account homes MUST be read and uploaded one at a time under a per-account byte
+cap (an oversized home is refused and its previous sandbox generation kept),
+packed into archives with a bounded-concurrency per-file fallback, and the
+upload step budget MUST include the host-side reads.
+
+#### Scenario: Large account homes stay bounded
+
+- **WHEN** an authed account's home holds thousands of files
+- **THEN** thegn buffers only that account's files, ships them as archives
+  rather than one write per file, and refuses a home over the byte cap
+  without publishing a partial generation
 
 #### Scenario: Account credential homes stay owner-only
 

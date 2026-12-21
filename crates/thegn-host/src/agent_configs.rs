@@ -1634,8 +1634,112 @@ struct AccountUpload {
     provider_id: String,
     dest_root: String,
     stage_root: String,
-    files: Vec<(String, Vec<u8>, bool)>,
-    read_failure: Option<String>,
+    source_dir: std::path::PathBuf,
+    is_claude: bool,
+}
+
+/// Uncompressed-byte ceiling for one account home (THE-3826). Accounts are read
+/// and shipped one at a time, so this bounds the host memory the account-home
+/// upload holds at once; an account over it is refused (its previous sandbox
+/// generation is kept) rather than partially published.
+const ACCOUNT_HOME_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read the walked files of one account home into upload entries, stripping
+/// host-only Claude hooks. A file that vanished since the walk is skipped; any
+/// other read error, or a running total over `cap` bytes, is an `Err` — the
+/// reading stops there, so at most `cap` plus one file is ever buffered.
+fn read_account_files(
+    walked: Vec<(std::path::PathBuf, String, bool)>,
+    is_claude: bool,
+    cap: u64,
+) -> Result<Vec<PackEntry>, String> {
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    for (abs, rel, exec) in walked {
+        let data = match std::fs::read(&abs) {
+            Ok(data) => data,
+            Err(error) if account_file_vanished(&error) => continue,
+            Err(error) => return Err(format!("read {}: {error}", abs.display())),
+        };
+        total = total.saturating_add(data.len() as u64);
+        if total > cap {
+            return Err(format!(
+                "account home exceeds the {} MiB upload cap",
+                cap / (1024 * 1024)
+            ));
+        }
+        // Account settings have a bare rel; normalize before stripping
+        // host-only hooks, as in the prior account upload path.
+        let data = if is_claude {
+            strip_sandbox_hooks(&format!(".claude/{rel}"), data)
+        } else {
+            data
+        };
+        files.push((rel, data, exec));
+    }
+    Ok(files)
+}
+
+/// Write `indices` of `files` under `stage_root` one by one, `UPLOAD_CONCURRENCY`
+/// at a time, under `deadline`. Returns `(attempted, written, failure)`; stops
+/// after the first chunk with a failure or once the budget is spent.
+async fn write_account_files_bounded(
+    provider: &thegn_svc::provider::Provider,
+    id: &str,
+    stage_root: &str,
+    files: &[PackEntry],
+    indices: &[usize],
+    deadline: std::time::Instant,
+) -> (usize, usize, Option<String>) {
+    let mut attempted = 0;
+    let mut written = 0;
+    for chunk in indices.chunks(UPLOAD_CONCURRENCY) {
+        let Some(remaining) = remaining(deadline) else {
+            return (
+                attempted,
+                written,
+                Some("account upload step budget exhausted".to_string()),
+            );
+        };
+        let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
+        let mut futs = Vec::with_capacity(chunk.len());
+        for &idx in chunk {
+            let (rel, data, exec) = &files[idx];
+            if !rel_is_confined(rel) {
+                return (
+                    attempted,
+                    written,
+                    Some(format!("refusing an unconfined path {rel:?}")),
+                );
+            }
+            futs.push(async move {
+                let dest = format!("{stage_root}/{rel}");
+                let r = tokio::time::timeout(
+                    write_timeout,
+                    write_account_file(provider, id, &dest, data, *exec),
+                )
+                .await;
+                (rel, r)
+            });
+        }
+        attempted += futs.len();
+        let mut failure = None;
+        for (rel, result) in futures::future::join_all(futs).await {
+            match result {
+                Ok(Ok(())) => written += 1,
+                Ok(Err(error)) => {
+                    failure.get_or_insert_with(|| format!("write {rel}: {error}"));
+                }
+                Err(_) => {
+                    failure.get_or_insert_with(|| format!("write {rel} timed out"));
+                }
+            }
+        }
+        if failure.is_some() {
+            return (attempted, written, failure);
+        }
+    }
+    (attempted, written, None)
 }
 
 fn account_stage_root(parent: &str, identity: &str, nonce: &str) -> String {
@@ -1779,8 +1883,11 @@ pub(crate) fn agent_configs_step_result(
 /// path-preserving bind-mounting the host dir (what the local path does) can't
 /// cross to a sprite, so we upload the dir's contents instead. Each account is
 /// staged separately and its remote home is published all-or-nothing only after
-/// every file succeeds within the step budget. Only *authed* accounts are
-/// shipped. Best-effort + budget-bounded; a missing/unreadable dir is skipped.
+/// every file succeeds within the step budget. Accounts are read and shipped one
+/// at a time (at most `ACCOUNT_HOME_MAX_BYTES` buffered), each packed into
+/// gzip'd tar archives like Phase 2, with a bounded-concurrency per-file
+/// fallback; the step budget covers the host reads too. Only *authed* accounts
+/// are shipped. Best-effort + budget-bounded; a missing/unreadable dir is skipped.
 /// No-op when no `[[accounts]]`/managed accounts exist — the default
 /// `~/.claude` upload in [`upload_agent_configs`] still covers the single-home case.
 pub(crate) fn upload_agent_accounts(
@@ -1798,6 +1905,8 @@ pub(crate) fn upload_agent_accounts(
         }
     };
     let base = sprite_home.trim_end_matches('/');
+    // The budget covers reading each account home as well as shipping it.
+    let deadline = std::time::Instant::now() + AGENT_CONFIG_STEP_BUDGET;
     let mut uploads: Vec<AccountUpload> = Vec::new();
     let mut failures = Vec::new();
     for p in thegn_core::account::providers() {
@@ -1846,90 +1955,91 @@ pub(crate) fn upload_agent_accounts(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
             let stage_root = account_stage_root(&parent, &identity, &nonce);
-            let is_claude = p.id == "claude";
-            let mut files = Vec::new();
-            let mut read_failure = None;
-            for (abs, rel, exec) in collect_agent_config_files(&source_dir) {
-                match std::fs::read(&abs) {
-                    Ok(data) => {
-                        // Account settings have a bare rel; normalize before stripping
-                        // host-only hooks, as in the prior account upload path.
-                        let data = if is_claude {
-                            strip_sandbox_hooks(&format!(".claude/{rel}"), data)
-                        } else {
-                            data
-                        };
-                        files.push((rel, data, exec));
-                    }
-                    Err(error) if account_file_vanished(&error) => {}
-                    Err(error) => {
-                        read_failure = Some(format!("read {}: {error}", abs.display()));
-                        break;
-                    }
-                }
-            }
-            if !files.is_empty() || read_failure.is_some() {
-                uploads.push(AccountUpload {
-                    provider_id: p.id.to_string(),
-                    dest_root,
-                    stage_root,
-                    files,
-                    read_failure,
-                });
-            }
+            // Files are read per account inside the upload loop, so only one
+            // account home is ever buffered.
+            uploads.push(AccountUpload {
+                provider_id: p.id.to_string(),
+                dest_root,
+                stage_root,
+                source_dir,
+                is_claude: p.id == "claude",
+            });
         }
     }
     if uploads.is_empty() {
         return failures;
     }
-    let deadline = std::time::Instant::now() + AGENT_CONFIG_STEP_BUDGET;
+    // Per account: writes that may have touched its stage (for cleanup if the
+    // provider runtime itself fails).
     let mut written_by_upload = vec![0; uploads.len()];
     let result = block_on_provider(|| async {
         let mut publish_failures = Vec::new();
         for (upload_index, upload) in uploads.iter().enumerate() {
             let identity = upload.dest_root.rsplit('/').next().unwrap_or("unknown");
-            let mut failure = upload.read_failure.clone();
+            let (files, mut failure) = match read_account_files(
+                collect_agent_config_files(&upload.source_dir),
+                upload.is_claude,
+                ACCOUNT_HOME_MAX_BYTES,
+            ) {
+                // Nothing to ship: no stage, no publish, no failure.
+                Ok(files) if files.is_empty() => continue,
+                Ok(files) => (files, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
             let mut written = 0;
             let mut attempted = 0;
+            if failure.is_none() && remaining(deadline).is_none() {
+                failure = Some("account upload step budget exhausted".to_string());
+            }
             if failure.is_none() {
-                for (rel, data, exec) in &upload.files {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
+                // Pack the account into as few archives as the cap allows and
+                // extract each into the stage in one exec, like Phase 2.
+                let (archives, mut per_file) = pack_batches(&files, AGENT_CONFIG_ARCHIVE_CAP);
+                for archive in &archives {
+                    if remaining(deadline).is_none() {
                         failure = Some("account upload step budget exhausted".to_string());
                         break;
                     }
-                    attempted += 1;
-                    let remaining = deadline.saturating_duration_since(now);
-                    let write_timeout = AGENT_CONFIG_UPLOAD_TIMEOUT.min(remaining);
-                    match tokio::time::timeout(
-                        write_timeout,
-                        write_account_file(
-                            provider,
-                            id,
-                            &format!("{}/{rel}", upload.stage_root),
-                            data,
-                            *exec,
-                        ),
-                    )
-                    .await
+                    attempted += archive.members.len();
+                    written_by_upload[upload_index] = attempted;
+                    match ship_archive(provider, id, &upload.stage_root, &archive.bytes, deadline)
+                        .await
                     {
-                        Ok(Ok(())) => {
-                            written += 1;
-                            written_by_upload[upload_index] = written;
-                        }
-                        Ok(Err(error)) => {
-                            failure = Some(format!("write {rel}: {error}"));
-                            break;
-                        }
-                        Err(_) => {
-                            failure = Some(format!("write {rel} timed out"));
-                            break;
+                        Ok(()) => written += archive.members.len(),
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "thegn::startup",
+                                provider = %upload.provider_id,
+                                account = %identity,
+                                files = archive.members.len(),
+                                error = %error,
+                                "account home archive failed; falling back to per-file uploads"
+                            );
+                            per_file.extend_from_slice(&archive.members);
                         }
                     }
                 }
+                if failure.is_none() && !per_file.is_empty() {
+                    per_file.sort_unstable();
+                    let (tried, wrote, write_failure) = write_account_files_bounded(
+                        provider,
+                        id,
+                        &upload.stage_root,
+                        &files,
+                        &per_file,
+                        deadline,
+                    )
+                    .await;
+                    attempted += tried;
+                    written_by_upload[upload_index] = attempted;
+                    // Archive members that fell back were counted once, as
+                    // unwritten; the per-file pass is what writes them.
+                    written += wrote;
+                    failure = write_failure;
+                }
             }
             if account_upload_ready(
-                upload.files.len(),
+                files.len(),
                 written,
                 failure.is_some(),
                 std::time::Instant::now() < deadline,
@@ -3068,22 +3178,22 @@ mod tests {
                 provider_id: "claude".to_string(),
                 dest_root: "/home/.thegn/accounts/claude/acct1".to_string(),
                 stage_root: "/stage/acct1".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
             AccountUpload {
                 provider_id: "codex".to_string(),
                 dest_root: "/home/.thegn/accounts/codex/work".to_string(),
                 stage_root: "/stage/work".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
             AccountUpload {
                 provider_id: "pi".to_string(),
                 dest_root: "/home/.thegn/accounts/pi/partial".to_string(),
                 stage_root: "/stage/partial".to_string(),
-                files: Vec::new(),
-                read_failure: None,
+                source_dir: std::path::PathBuf::new(),
+                is_claude: false,
             },
         ];
         let failures =
@@ -3098,6 +3208,59 @@ mod tests {
         let step_error = agent_configs_step_result(Ok(()), &failures).unwrap_err();
         assert!(step_error.to_string().contains("claude/acct1"));
         assert!(step_error.to_string().contains("codex/work"));
+    }
+
+    #[test]
+    fn account_home_read_refuses_past_the_byte_cap() {
+        // THE-3826: an oversized account tree must be refused instead of
+        // buffered whole before any write.
+        let dir = tempfile::tempdir().unwrap();
+        let mut walked = Vec::new();
+        for i in 0..4 {
+            let path = dir.path().join(format!("f{i}"));
+            std::fs::write(&path, vec![b'x'; 1000]).unwrap();
+            walked.push((path, format!("f{i}"), false));
+        }
+        let error = read_account_files(walked.clone(), false, 2500).unwrap_err();
+        assert!(error.contains("upload cap"), "{error}");
+        let files = read_account_files(walked, false, 4000).unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files.iter().map(|f| f.1.len()).sum::<usize>(), 4000);
+    }
+
+    #[test]
+    fn account_home_read_skips_vanished_files_and_strips_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, br#"{"hooks":{"Stop":[]},"model":"x"}"#).unwrap();
+        let walked = vec![
+            (dir.path().join("gone"), "gone".to_string(), false),
+            (settings, "settings.json".to_string(), false),
+        ];
+        let files = read_account_files(walked, true, ACCOUNT_HOME_MAX_BYTES).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "settings.json");
+        let v: serde_json::Value = serde_json::from_slice(&files[0].1).unwrap();
+        assert!(v.get("hooks").is_none(), "{v}");
+    }
+
+    #[test]
+    fn account_home_packs_into_one_archive_for_a_large_tree() {
+        // THE-3826: thousands of small account files ship as one archive
+        // (one write + one exec), not one round-trip per file.
+        let files: Vec<PackEntry> = (0..3000)
+            .map(|i| {
+                (
+                    format!("projects/p{i}/settings.json"),
+                    b"{}".to_vec(),
+                    false,
+                )
+            })
+            .collect();
+        let (archives, leftover) = pack_batches(&files, AGENT_CONFIG_ARCHIVE_CAP);
+        assert!(leftover.is_empty());
+        assert_eq!(archives.len(), 1);
+        assert_eq!(archives[0].members.len(), 3000);
     }
 
     #[test]
