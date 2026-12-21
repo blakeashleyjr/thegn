@@ -1,0 +1,48 @@
+window "thegn"
+  dialog "Calendar and world clocks" [modal]
+    button "Close" (actionable)
+    text "Stale: Calendar data is stale · as of 5m ago"
+    listbox "Calendar days"
+      listboxoption "Mon 1 Mar" (actionable)
+      listboxoption "Tue 2 Mar, has events" (actionable)
+      listboxoption "Wed 3 Mar" (actionable)
+      listboxoption "Thu 4 Mar" (actionable)
+      listboxoption "Fri 5 Mar" (actionable)
+      listboxoption "Sat 6 Mar" (actionable)
+      listboxoption "Sun 7 Mar" (actionable)
+      listboxoption "Mon 8 Mar" (actionable)
+      listboxoption "Tue 9 Mar" (actionable)
+      listboxoption "Wed 10 Mar, today, has events" [focused, selected] (actionable)
+      listboxoption "Thu 11 Mar, has events" (actionable)
+      listboxoption "Fri 12 Mar" (actionable)
+      listboxoption "Sat 13 Mar" (actionable)
+      listboxoption "Sun 14 Mar" (actionable)
+      listboxoption "Mon 15 Mar, has events" (actionable)
+      listboxoption "Tue 16 Mar, has events" (actionable)
+      listboxoption "Wed 17 Mar, has events" (actionable)
+      listboxoption "Thu 18 Mar" (actionable)
+      listboxoption "Fri 19 Mar" (actionable)
+      listboxoption "Sat 20 Mar" (actionable)
+      listboxoption "Sun 21 Mar" (actionable)
+      listboxoption "Mon 22 Mar, has events" (actionable)
+      listboxoption "Tue 23 Mar" (actionable)
+      listboxoption "Wed 24 Mar" (actionable)
+      listboxoption "Thu 25 Mar" (actionable)
+      listboxoption "Fri 26 Mar" (actionable)
+      listboxoption "Sat 27 Mar" (actionable)
+      listboxoption "Sun 28 Mar" (actionable)
+      listboxoption "Mon 29 Mar" (actionable)
+      listboxoption "Tue 30 Mar" (actionable)
+      listboxoption "Wed 31 Mar" (actionable)
+      listboxoption "Thu 1 Apr" (actionable)
+      listboxoption "Fri 2 Apr" (actionable)
+      listboxoption "Sat 3 Apr" (actionable)
+      listboxoption "Sun 4 Apr" (actionable)
+    text "all day, Quarterly planning"
+    text "09:30–10:00, Standup"
+    text "13:00–14:30, Design review"
+    text "23:00 →, Deploy window"
+    text "home  04:00  UTC-8"
+    text "berlin  13:00  UTC+1"
+    text "kolkata  17:30  UTC+5:30"
+    ... 2 more text lines

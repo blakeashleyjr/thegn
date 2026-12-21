@@ -603,6 +603,38 @@ fn run_read_only_bwrap(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("THEGN_CHANNEL", "stable")
+        .env("THEGN_SANDBOX", "1")
+        .env_remove("THEGN_LOG")
+        .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
+        .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY");
+    run_bounded(&mut command, capture_dir, label, PROCESS_TIMEOUT)
+}
+
+fn run_host_read_only_bwrap(
+    bwrap: &Path,
+    capture_dir: &Path,
+    label: &str,
+    state_root: &Path,
+    cwd: &Path,
+    args: &[&str],
+) -> Captured {
+    let mut command = Command::new(bwrap);
+    command
+        .args(["--unshare-user", "--die-with-parent", "--ro-bind", "/", "/"])
+        .arg("--ro-bind")
+        .arg(state_root)
+        .arg(state_root)
+        .arg("--chdir")
+        .arg(cwd)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_thegn"))
+        .args(args)
+        .envs(state_env_all(state_root))
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("THEGN_CHANNEL", "stable")
+        .env_remove("THEGN_SANDBOX")
         .env_remove("THEGN_LOG")
         .env_remove("THEGN_DATABASE_MIGRATION_EXECUTABLE")
         .env_remove("THEGN_DATABASE_MIGRATION_AUTHORITY");
@@ -1035,6 +1067,102 @@ fn read_only_state_commands_work_in_pipeline_sandbox_without_mutation() {
         .find(|candidate| candidate.is_file())
         .expect("prerequisite check found bwrap");
     let state_dir = state.state_home();
+    let wal_root = tempfile::tempdir().expect("private residual-WAL state root");
+    let wal_db_path = wal_root.path().join("state/thegn/thegn.db");
+    fs::create_dir_all(wal_db_path.parent().expect("residual-WAL DB parent"))
+        .expect("create residual-WAL DB parent");
+    let wal_db = thegn_core::db::Db::open_at(&wal_db_path).expect("create residual-WAL DB");
+    wal_db
+        .set_worktree_env("/repo/residual-wal", "saved")
+        .expect("write residual-WAL fixture row");
+    let wal_path = wal_db_path.with_file_name("thegn.db-wal");
+    assert!(
+        fs::metadata(&wal_path)
+            .expect("residual WAL exists while its connection is open")
+            .len()
+            > 0
+    );
+    fs::remove_file(wal_db_path.with_file_name("thegn.db-shm"))
+        .expect("remove residual-WAL shared-memory index");
+    let wal_failure = run_read_only_bwrap(
+        &bwrap,
+        captures.path(),
+        "readonly-wal-without-index",
+        wal_root.path(),
+        &repo,
+        &["info", "--json"],
+    );
+    let wal_stderr = String::from_utf8_lossy(&wal_failure.stderr);
+    assert!(
+        !wal_failure.status.success(),
+        "WAL without index was accepted"
+    );
+    assert!(
+        wal_stderr.contains("sandbox restriction")
+            && wal_stderr.contains("sandbox cannot recover it")
+            && wal_stderr.contains("allowed host or daemon path"),
+        "missing residual-WAL recovery guidance: {wal_stderr}"
+    );
+    assert!(!wal_stderr.contains(wal_db_path.to_string_lossy().as_ref()));
+
+    let host_readonly_failure = run_host_read_only_bwrap(
+        &bwrap,
+        captures.path(),
+        "host-readonly-wal-without-index",
+        wal_root.path(),
+        &repo,
+        &["info", "--json"],
+    );
+    let host_readonly_stderr = String::from_utf8_lossy(&host_readonly_failure.stderr);
+    assert!(
+        !host_readonly_failure.status.success(),
+        "host-side read-only WAL without index was accepted"
+    );
+    assert!(
+        host_readonly_stderr.contains("check host state directory access")
+            && !host_readonly_stderr.contains("sandbox cannot recover it")
+            && !host_readonly_stderr.contains(wal_db_path.to_string_lossy().as_ref()),
+        "host-side failure received the wrong diagnostic: {host_readonly_stderr}"
+    );
+
+    let mcp_input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"fixture\",\"version\":\"1\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"semantic.map\",\"arguments\":{\"worktree\":\"/repo/residual-wal\"}}}\n"
+    );
+    let mcp_wal_failure = run_read_only_bwrap_with_stdin(
+        &bwrap,
+        captures.path(),
+        "readonly-mcp-wal-without-index",
+        wal_root.path(),
+        (runtime.path(), &repo),
+        &["mcp", "serve", "--scopes", "read"],
+        mcp_input,
+    );
+    assert!(
+        mcp_wal_failure.status.success(),
+        "read-scope MCP process failed: {}",
+        String::from_utf8_lossy(&mcp_wal_failure.stderr)
+    );
+    let responses = String::from_utf8_lossy(&mcp_wal_failure.stdout)
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("MCP response JSON"))
+        .collect::<Vec<_>>();
+    let response = responses
+        .iter()
+        .find(|response| response["id"] == 2)
+        .expect("semantic.map response");
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|message| {
+                message.contains("sandbox cannot recover it")
+                    && message.contains("allowed host or daemon path")
+                    && !message.contains(wal_db_path.to_string_lossy().as_ref())
+            }),
+        "missing safe MCP WAL diagnostic: {response}"
+    );
+    drop(wal_db);
     let before = tree_snapshot(&state_dir);
     for (label, args) in [
         (

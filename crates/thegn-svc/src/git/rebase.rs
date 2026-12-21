@@ -445,10 +445,12 @@ fn classify(loc: &GitLoc, res: Result<String>) -> Result<RebaseOutcome> {
                 return Err(e);
             }
             verify_interactive_pause(loc, false).map_err(uncertain_rebase)?;
-            let conflicts = run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
+            // This is only a presence probe; `-z` makes any path bytes safe to
+            // frame, and even a lossy display conversion remains nonempty.
+            let conflicts = run_read(loc, &["diff", "--name-only", "-z", "--diff-filter=U"])
                 .context("probe unmerged paths while classifying rebase")
                 .map_err(uncertain_rebase)?;
-            if !conflicts.trim().is_empty() {
+            if !conflicts.is_empty() {
                 Ok(RebaseOutcome::Conflict)
             } else {
                 verify_interactive_pause(loc, true).map_err(uncertain_rebase)?;
@@ -868,13 +870,15 @@ pub trait RebaseOps: GitBackend {
             b.map(|b| String::from_utf8_lossy(&b).trim().to_string())
                 .unwrap_or_default()
         };
-        let conflicts = match run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
+        // Only presence is consumed here. NUL framing means a newline or other
+        // delimiter in a path cannot be mistaken for a record boundary.
+        let conflicts = match run_read(loc, &["diff", "--name-only", "-z", "--diff-filter=U"])
             .context("probe unmerged paths in rebase status")
         {
             Ok(conflicts) => conflicts,
             Err(error) => return Ok(RebaseState::Unknown(format!("{error:#}"))),
         };
-        let conflicted = !conflicts.trim().is_empty();
+        let conflicted = !conflicts.is_empty();
         let stopped_sha = match read_rebase_marker(loc, "rebase-merge/stopped-sha") {
             Ok(stopped_sha) => stopped_sha,
             Err(error) => return Ok(RebaseState::Unknown(format!("{error:#}"))),

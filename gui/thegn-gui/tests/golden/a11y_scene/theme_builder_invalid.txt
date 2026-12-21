@@ -1,0 +1,29 @@
+window "thegn"
+  dialog "Theme builder" [modal]
+    button "Close" (actionable)
+    button "Save" [disabled] -- "Use lower-case letters, digits, - and _"
+    button "Reset" (actionable)
+    button "‹" (actionable)
+    text "Base theme: prism"
+    button "›" (actionable)
+    textfield "Theme name" [focused] (actionable) -- "Use lower-case letters, digits, - and _" = "My Theme!"
+    text "Use lower-case letters, digits, - and _"
+    listbox "Theme colour roles"
+      listboxoption "Background, #0b0e16, 16.9:1 AA ✓" (actionable)
+      listboxoption "Bars, #10141f, 16.1:1 AA ✓" (actionable)
+      listboxoption "Panels, #151a28, 15.2:1 AA ✓" (actionable)
+      listboxoption "Selection, #1a2031, 14.2:1 AA ✓" (actionable)
+      listboxoption "Raised, #222942, 12.6:1 AA ✓" (actionable)
+      listboxoption "Borders, #6f788e, 3.7:1 AA ✓" (actionable)
+      listboxoption "Focus ring, #6ee7d8, 10.9:1 AA ✓" (actionable)
+      listboxoption "Accent, #6ee7d8, 10.9:1 AA ✓" [selected] (actionable)
+      listboxoption "Text, #edf0f8, 14.2:1 AA ✓" (actionable)
+      listboxoption "Secondary text, #c6ccdb, 10.1:1 AA ✓" (actionable)
+      listboxoption "Muted text, #7a8197, 4.2:1 AA 4.5 ✗" (actionable)
+      listboxoption "Disabled text, #6f788e, 3.7:1 AA ✓" (actionable)
+      listboxoption "Red, #ef6f6f, 5.5:1 AA ✓" (actionable)
+      listboxoption "Green, #7fdca0, 9.8:1 AA ✓" (actionable)
+      listboxoption "Amber, #e6c264, 9.5:1 AA ✓" (actionable)
+    textfield "Hex value" (actionable) -- "2 hex digits; a colour is #rrggbb (six)" = "#12"
+    button "−" (actionable)
+    button "+" (actionable)

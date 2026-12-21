@@ -72,6 +72,27 @@ failing; a duplicate id within one page is a malformed response.
 - **THEN** the incomplete reason names the shorter budget with its available
   fractional-second precision
 
+### Requirement: CI mutations from the checks surface
+
+The checks surface and searchable command palette SHALL offer workflow trigger,
+run rerun and run cancellation. Every operation MUST remain bound to the
+displayed worktree and selected workflow or run, show its target before sending,
+use the `ci-control.v1` permission and provider capability checks, validate
+workflow inputs through the shared CI validator, and refresh only rows for the
+affected run.
+
+#### Scenario: A provider cannot trigger workflows
+
+- **WHEN** the selected provider does not advertise trigger capability
+- **THEN** trigger is unavailable with a reason and no mutation is sent
+
+#### Scenario: The displayed target becomes stale
+
+- **WHEN** the sidebar selection or selected run changes while a mutation is
+  pending
+- **THEN** its result remains bound to the original worktree and run, and a
+  refresh cannot replace unrelated rows
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
@@ -176,6 +197,21 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **WHEN** `thegn ci runs --json` receives a partial run list
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
+
+### Requirement: Provider response diagnostics are value-free
+
+CI provider error diagnostics SHALL NOT interpolate raw provider response
+values. When a provider detail response has a missing, non-numeric, or otherwise
+invalid identifier or required field, the provider SHALL return a value-free
+malformed-response diagnostic so configured token material cannot appear in
+error text or logs.
+
+#### Scenario: Malformed provider detail identifier
+
+- **WHEN** a GitHub or GitLab detail response carries a non-numeric identifier
+  value
+- **THEN** the provider returns a malformed-response error without the raw
+  identifier value
 
 ### Requirement: Daemon CI run reads keep the shared run cache whole
 

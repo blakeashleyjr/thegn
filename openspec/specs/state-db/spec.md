@@ -169,6 +169,14 @@ store. Static CLI help SHALL complete before state startup.
 - **THEN** checked location and selection lookups report the read failure rather
   than falling back to local placement or the default environment
 
+#### Scenario: A read-only sandbox cannot recover a residual WAL
+
+- **WHEN** a read-only state command finds a non-empty WAL without its shared-
+  memory index
+- **THEN** its diagnostic identifies the sandbox restriction and directs the
+  caller to retry through the allowed host or daemon path
+- **AND** the diagnostic does not expose the database path
+
 ### Requirement: DB is a cache, not the source of truth
 
 The database SHALL function as a cache and resurrection layer, and git MUST remain authoritative for worktrees such that the DB never contradicts git's view.

@@ -1370,12 +1370,11 @@ pub(crate) struct PlainOpen<'a> {
 /// `--stage` without `--issue` applies that stage's `model`/`env`/
 /// `permissions` (THE-83) and defaults the agent to the stage's configured
 /// one. A promptless open stays an interactive launch. Returns the opened
-/// session and, with `track`, the dispatch row written for it. With `track`
-/// the duplicate-issue refusal runs before the session is opened
-/// (THE-2681); the post-open insert re-runs the same gate, so a row admitted
-/// in the gap still tears the opened session down. Shared by `session open`
-/// and `agent run` (THE-2005); prints nothing itself beyond the private-/tmp
-/// warning, so each caller owns its output shape.
+/// session and, with `track`, the dispatch row written for it. With `track`,
+/// an atomic dispatch reservation is written before opening the session and
+/// the daemon session id is published before the roster is checked. Shared
+/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
+/// private-/tmp warning, so each caller owns its output shape.
 pub(crate) async fn open_plain(
     cfg: &Config,
     client: &ControlClient,
@@ -1408,6 +1407,8 @@ pub(crate) async fn open_plain(
     let spec = OpenSpec {
         automation_origin: None,
         secret_env_file_path: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -1442,24 +1443,49 @@ pub(crate) async fn open_plain(
         already_capped: false,
         pane_request_id: None,
     };
-    // A duplicate issue is knowable before the session exists (THE-2681):
-    // refuse it here rather than opening a worker only to kill it when the
-    // post-open insert runs the same active-row gate. `track_opened` still
-    // re-runs that gate after the open, so a row admitted in the gap is
-    // caught and the opened session torn down.
-    if let Some(track_issue) = track {
-        let db = Db::open()?;
-        crate::cmd::session_track::refuse_duplicate_track(&db, track_issue, &wt)?;
-    }
-    let info = client.open(&spec).await?;
-    confirm_opened(client, &info.id).await?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse.
     let tracked_row = match track {
-        Some(track_issue) => Some(
-            crate::cmd::session_track::track_opened(client, track_issue, &wt, &agent, &info.id)
-                .await?,
-        ),
+        Some(track_issue) => {
+            let db = Db::open()?;
+            Some(crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+            )?)
+        }
         None => None,
     };
+    let info = match client.open(&spec).await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(row_id) = tracked_row {
+                let db = Db::open()?;
+                match crate::cmd::session_track::fail_reservation(
+                    &db,
+                    row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(row_id) = tracked_row {
+        let db = Db::open()?;
+        crate::cmd::session_track::publish_reserved(&db, row_id, &info.id)?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
     Ok((info, tracked_row))
 }
 
@@ -2232,6 +2258,8 @@ pub(crate) async fn open_stage_dispatch(
         let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2750,6 +2778,8 @@ async fn resume_work(
         )?;
         let spec = OpenSpec {
             automation_origin: None,
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -4397,6 +4427,7 @@ pub fn cli_control_caps() -> Vec<&'static str> {
     v.push("sessions.attach"); // thegn attach / session attach
     v.push("events.subscribe"); // thegn events tail
     v.push("session.subscribe_layout"); // semantic layout stream
+    v.push("views.subscribe"); // thegn views tail
     v.push("launch.preset"); // thegn open --preset (intents mailbox, not a route)
     // Local operator verbs driven by a dedicated `thegn` subcommand (not the
     // generic control client): the debug bundle reads local files directly.

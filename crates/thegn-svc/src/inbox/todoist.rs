@@ -16,6 +16,7 @@
 use super::{InboxBackend, InboxCaps, InboxError};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::time::Duration;
 use thegn_core::config::InboxAccount;
 use thegn_core::inbox::{InboxItem, InboxPage, PageMode};
@@ -79,6 +80,7 @@ impl TodoistBackend {
             .build()
             .map_err(|_| InboxError::Network("http client configuration failed".into()))?;
         let mut items = Vec::new();
+        let mut seen_ids = HashSet::new();
         let mut truncated = false;
         let mut cursor: Option<String> = None;
         // The last page fetched named a next page that was not fetched (the
@@ -120,11 +122,15 @@ impl TodoistBackend {
             let page: TaskPage = serde_json::from_slice(&body)
                 .map_err(|_| InboxError::Parse("unexpected Todoist response shape".into()))?;
             for task in page.results {
+                let item = task.into_item();
+                if !seen_ids.insert(item.id.clone()) {
+                    continue;
+                }
                 if items.len() >= max_items {
                     truncated = true;
                     break;
                 }
-                items.push(task.into_item());
+                items.push(item);
             }
             if truncated {
                 break;

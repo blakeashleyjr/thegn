@@ -507,6 +507,14 @@ impl GitLoc {
         Self::from_db(&p, loc.as_deref())
     }
 
+    /// [`GitLoc::for_worktree`] through a handle the caller already holds: no
+    /// second connection (and its descriptors) is opened for the lookup.
+    pub fn for_worktree_in(db: &crate::db::Db, path: &Path) -> GitLoc {
+        let p = path.to_string_lossy().into_owned();
+        let loc = db.location_for(&p).ok().flatten();
+        Self::from_db(&p, loc.as_deref())
+    }
+
     /// Resolve a worktree's location for an operation that writes to the worktree, its branch, its PR or CI, or runs
     /// repository code. Unlike [`GitLoc::for_worktree`], a state DB that exists but cannot be opened or read, or an
     /// unrecognised recorded location, refuses: the operation must not run against the host checkout of what may be a

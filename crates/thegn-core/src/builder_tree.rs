@@ -462,49 +462,79 @@ fn is_protected_relative_path(path: &Path) -> bool {
     is_protected_path(&text)
 }
 
+const PROTECTED_COMPONENTS: &[&str] = &[
+    ".git",
+    ".thegn",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".claude",
+    ".codex",
+    ".kube",
+    ".docker",
+    ".direnv",
+    ".env",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".pgpass",
+    ".dockercfg",
+    ".git-credentials",
+    "credentials.json",
+];
+
+const PROTECTED_SUFFIXES: &[&str] = &[".pem", ".key", ".p12", ".pfx", ".tfvars"];
+
+fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(value: &str, suffix: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= suffix.len()
+        && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn contains_ignore_ascii_case(value: &str, needle: &str) -> bool {
+    let haystack = value.as_bytes();
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Shared secret and credential exclusion policy for worktree snapshots.
 pub fn is_protected_path(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').collect();
-    parts.iter().enumerate().any(|(index, part)| {
-        let lower = part.to_ascii_lowercase();
-        [
-            ".git",
-            ".thegn",
-            ".ssh",
-            ".aws",
-            ".gnupg",
-            ".claude",
-            ".codex",
-            ".kube",
-            ".docker",
-            ".direnv",
-            ".env",
-            ".netrc",
-            ".npmrc",
-            ".pypirc",
-            ".pgpass",
-            ".dockercfg",
-            ".git-credentials",
-            "credentials.json",
-        ]
-        .contains(&lower.as_str())
-            || (lower.starts_with("id_") && !lower.ends_with(".pub"))
-            || [".pem", ".key", ".p12", ".pfx", ".tfvars"]
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        let next = parts.peek().copied();
+        if PROTECTED_COMPONENTS
+            .iter()
+            .any(|name| part.eq_ignore_ascii_case(name))
+            || (starts_with_ignore_ascii_case(part, "id_")
+                && !ends_with_ignore_ascii_case(part, ".pub"))
+            || PROTECTED_SUFFIXES
                 .iter()
-                .any(|suffix| lower.ends_with(suffix))
-            || lower.starts_with(".env.")
-            || lower.starts_with(".envrc")
-            || lower.contains(".tfstate")
-            || (lower.starts_with("service-account") && lower.ends_with(".json"))
-            || (lower == ".cargo"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.to_ascii_lowercase().starts_with("credentials")))
-            || (lower == ".config"
-                && parts
-                    .get(index + 1)
-                    .is_some_and(|next| next.eq_ignore_ascii_case("gh")))
-    })
+                .any(|suffix| ends_with_ignore_ascii_case(part, suffix))
+            || starts_with_ignore_ascii_case(part, ".env.")
+            || starts_with_ignore_ascii_case(part, ".envrc")
+            || contains_ignore_ascii_case(part, ".tfstate")
+            || (starts_with_ignore_ascii_case(part, "service-account")
+                && ends_with_ignore_ascii_case(part, ".json"))
+            || (part.eq_ignore_ascii_case(".cargo")
+                && next.is_some_and(|name| starts_with_ignore_ascii_case(name, "credentials")))
+            || (part.eq_ignore_ascii_case(".config")
+                && next.is_some_and(|name| name.eq_ignore_ascii_case("gh")))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn git_bytes(

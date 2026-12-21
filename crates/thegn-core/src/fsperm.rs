@@ -267,10 +267,7 @@ fn rotate_log_if_over_checked(
             Err(nix::errno::Errno::EACCES) => openat(
                 &parent_fd,
                 name,
-                OFlag::O_RDONLY
-                    | OFlag::O_NONBLOCK
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
+                OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(nix_io_error)?,
@@ -363,7 +360,10 @@ fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::Fi
             if nofollow && error == nix::errno::Errno::ELOOP {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("could not resolve {} without following symlinks", path.display()),
+                    format!(
+                        "could not resolve {} without following symlinks",
+                        path.display()
+                    ),
                 )
             } else {
                 std::io::Error::from_raw_os_error(error as i32)
@@ -1526,6 +1526,7 @@ impl PrivateDir {
     /// Check that `name` still refers to the same directory inode held by
     /// `child`, without following a replacement symlink.
     pub fn child_is_same_directory(&self, name: &str, child: &PrivateDir) -> std::io::Result<bool> {
+        #[cfg(unix)]
         let name_path = single_component(name)?;
         #[cfg(unix)]
         {
@@ -1545,11 +1546,10 @@ impl PrivateDir {
         }
         #[cfg(not(unix))]
         {
-            let _ = (name_path, child);
-            Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "cannot compare held directory identity on this platform",
-            ))
+            let Some(current) = self.open_child_nofollow(name)? else {
+                return Ok(false);
+            };
+            Ok(current.identity_handle()? == child.identity_handle()?)
         }
     }
 
@@ -1700,6 +1700,31 @@ impl PrivateDir {
                 Err(error) => Err(error),
             }
         }
+    }
+
+    /// Exclusively create a private child directory relative to this held
+    /// directory, then open it without following a replacement symlink.
+    pub(crate) fn create_private_child_dir_exclusive(
+        &self,
+        name: &str,
+    ) -> std::io::Result<PrivateDir> {
+        let name_path = single_component(name)?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, mkdirat};
+            mkdirat(&self.fd, name_path, Mode::from_bits_truncate(0o700)).map_err(nix_io_error)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(self.path.join(name_path))?;
+            restrict_dir_to_owner(&self.path.join(name_path))?;
+        }
+        self.open_child_nofollow(name)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "new private child directory could not be opened without following links",
+            )
+        })
     }
 
     /// Open or create one private child directory relative to this held handle.
@@ -3602,6 +3627,12 @@ pub fn mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
     Ok(mode_bits_from_metadata(&std::fs::metadata(path)?))
 }
 
+/// The file's Unix permission bits including setuid/setgid/sticky (`mode &
+/// 0o7777`), or `None` on platforms without Unix mode bits.
+pub fn full_mode_bits(path: &Path) -> std::io::Result<Option<u32>> {
+    Ok(full_mode_bits_from_metadata(&std::fs::metadata(path)?))
+}
+
 /// The permission bits from already-open file metadata, or `None` on
 /// platforms with no mode bits.
 pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
@@ -3609,20 +3640,6 @@ pub fn mode_bits_from_metadata(_metadata: &std::fs::Metadata) -> Option<u32> {
     {
         use std::os::unix::fs::PermissionsExt;
         Some(_metadata.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
-
-/// The permission bits including setuid/setgid/sticky (`mode & 0o7777`), or
-/// `None` on platforms with no mode bits.
-fn full_mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(_metadata.permissions().mode() & 0o7777)
     }
     #[cfg(not(unix))]
     {
@@ -3652,7 +3669,8 @@ pub fn restore_normal_directory_mode(path: &Path) -> std::io::Result<()> {
     std::fs::create_dir(&probe)?;
     // Keep setuid/setgid/sticky too (`mode & 0o7777`): under a setgid parent a
     // normal mkdir inherits S_ISGID, and later files need the shared group.
-    let mode_result = std::fs::metadata(&probe).map(|metadata| full_mode_bits(&metadata));
+    let mode_result = std::fs::metadata(&probe)
+        .map(|metadata| full_mode_bits_from_metadata(&metadata));
     let remove_result = std::fs::remove_dir(&probe);
     remove_result?;
     let mode = mode_result?;
@@ -5701,9 +5719,7 @@ mod tests {
         );
         // The no-follow open still names the leaf symlink.
         let error = open_regular_file_nofollow(&a).unwrap_err();
-        assert!(
-            error.to_string().contains("could not resolve")
-        );
+        assert!(error.to_string().contains("could not resolve"));
     }
 
     #[test]
@@ -5717,7 +5733,11 @@ mod tests {
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("could not resolve"), "{error}");
-        assert!(!error.to_string().contains("is a symlink, not a regular file"));
+        assert!(
+            !error
+                .to_string()
+                .contains("is a symlink, not a regular file")
+        );
     }
 
     #[test]

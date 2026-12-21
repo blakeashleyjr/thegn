@@ -127,12 +127,18 @@ impl Hello {
 pub fn sign_assignment(assignment: &mut Assignment, key: &[u8]) -> io::Result<()> {
     validate_assignment(assignment)?;
     validate_key(key)?;
-    let mut unsigned = assignment.clone();
-    unsigned.authenticator.clear();
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key).map_err(|_| invalid("invalid assignment key"))?;
-    mac.update(&unsigned.encode_to_vec());
+    let previous = std::mem::take(&mut assignment.authenticator);
+    let payload = assignment.encode_to_vec();
+    let mut mac = match Hmac::<Sha256>::new_from_slice(key) {
+        Ok(mac) => mac,
+        Err(_) => {
+            assignment.authenticator = previous;
+            return Err(invalid("invalid assignment key"));
+        }
+    };
+    mac.update(&payload);
     assignment.authenticator = mac.finalize().into_bytes().to_vec();
+    drop(previous);
     Ok(())
 }
 

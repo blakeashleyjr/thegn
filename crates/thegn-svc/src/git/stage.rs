@@ -21,6 +21,17 @@ fn partial(diff: &str, sel: &Selection, reverse: bool) -> Result<String> {
 }
 
 pub trait StageOps: GitBackend {
+    /// Unstage one literal path. Control-plane callers treat paths as names,
+    /// never as git pathspec programs.
+    fn unstage_literal(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["reset", "-q", "HEAD", "--", path],
+        )
+        .map(|_| ())
+    }
+
     /// Stage the selected lines of an unstaged diff
     /// (`git apply --cached -`).
     fn stage_lines(&self, loc: &GitLoc, diff: &str, sel: &Selection) -> Result<()> {
@@ -137,6 +148,17 @@ pub trait StageOps: GitBackend {
         } else {
             run_w(loc, LIT, &["rm", "-f", "--", path]).map(|_| ())
         }
+    }
+
+    /// Discard reviewed unstaged tracked content while preserving the index.
+    /// The daemon checks that the index still matches HEAD before calling this.
+    fn discard_worktree_file(&self, loc: &GitLoc, path: &str) -> Result<()> {
+        run_w(
+            loc,
+            &[("GIT_LITERAL_PATHSPECS", "1")],
+            &["restore", "--source=HEAD", "--worktree", "--", path],
+        )
+        .map(|_| ())
     }
 
     /// Stage everything (`git add -A`).

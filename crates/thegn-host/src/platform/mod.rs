@@ -21,6 +21,9 @@ mod unix;
 #[cfg(unix)]
 pub use unix::*;
 
+mod tcp_socket;
+pub(crate) use tcp_socket::configure_tcp_stream;
+
 #[cfg(all(test, unix))]
 #[path = "forward_bridge_tests.rs"]
 mod forward_bridge_tests;
