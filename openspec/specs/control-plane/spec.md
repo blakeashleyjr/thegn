@@ -885,6 +885,13 @@ when no tracing subscriber is installed.
   `agent-hook:<agent>@<worktree>` over HTTP
 - **THEN** the audit record's resource is the worktree; an ordinary push with
   no agent-hook source keeps an empty resource
+- **AND** the delimiter is an `@` in the agent-name portion (which cannot
+  contain `/` or `\`) followed by an absolute worktree path (a leading `/` or
+  `\`, or a Windows drive prefix such as `C:/` or `C:\`), so an agent name
+  containing `@` keeps the whole absolute worktree
+- **AND** a relative worktree path still splits at the first `@`, so an agent
+  name containing `@` followed by a relative path is ambiguous and the worktree
+  is taken from the first `@`
 
 ### Requirement: Sessions record server-side as asciicast
 

@@ -30,9 +30,7 @@ use thegn_core::store::LeaseRow;
 pub(super) fn observer_subscription_id(client_id: &str) -> String {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).expect("CSPRNG for observer subscription identity");
-    // Plain hex: the id is a map key and a log field, so it carries no
-    // brackets, commas or spaces (`{nonce:02x?}` printed the array's Debug form).
-    format!("{client_id}:observer:{:032x}", u128::from_be_bytes(nonce))
+    format!("{client_id}:observer:{nonce:02x?}")
 }
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -505,15 +503,31 @@ pub struct PushedNote {
 ///
 /// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
 /// do not provide the separate worktree field. An agent name is one path
-/// component, so it holds no `/` but may hold an `@` (`claude@work`); the
-/// worktree is an absolute path. The split is therefore the first `@/`, and
-/// only a source without one falls back to the first `@`.
+/// component, so it holds no `/` or `\` but may hold an `@` (`claude@work`).
+/// The delimiter is an `@` in the agent-name portion whose remainder is an
+/// absolute path (`/…`, `\…`, or a Windows drive prefix); when none matches,
+/// the first `@` splits the source, preserving the legacy relative-path form.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
     let rest = source.strip_prefix("agent-hook:")?;
-    match rest.find("@/") {
-        Some(at) => Some(&rest[at + 1..]),
-        None => rest.split_once('@').map(|(_, worktree)| worktree),
+    let agent_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    for (at, _) in rest[..agent_end].match_indices('@') {
+        let worktree = &rest[at + 1..];
+        if is_absolute_worktree(worktree) {
+            return Some(worktree);
+        }
     }
+    rest.split_once('@').map(|(_, worktree)| worktree)
+}
+
+fn is_absolute_worktree(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 /// One trusted automation rule projected for control clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

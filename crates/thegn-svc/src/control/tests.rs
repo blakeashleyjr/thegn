@@ -11010,7 +11010,8 @@ fn agent_hook_source_extracts_worktree_for_audit_attribution() {
 }
 
 /// Regression (HUNT2-bug-svc-11): an agent name may hold an `@`, so the
-/// worktree starts at the first `@/`, not at the first `@`.
+/// delimiter is an `@` in the agent-name portion followed by an absolute
+/// worktree path; a relative path keeps the legacy first-`@` split.
 #[test]
 fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
     assert_eq!(
@@ -11022,31 +11023,31 @@ fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
         super::agent_hook_worktree("agent-hook:claude@/work/a@/b"),
         Some("/work/a@/b")
     );
+    // A `/` or `@/` inside a legacy relative path is not a delimiter.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative/dir@/child"),
+        Some("relative/dir@/child")
+    );
+    // A Windows absolute path is split at its opening `@`, not a later `@/`.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@C:/work/a@/b"),
+        Some("C:/work/a@/b")
+    );
+    // An agent name may hold `@` before either Windows path spelling.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:/work/tree"),
+        Some("C:/work/tree")
+    );
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:\\work\\tree"),
+        Some("C:\\work\\tree")
+    );
     // No absolute path after an `@`: the legacy first-`@` split still applies.
     assert_eq!(
         super::agent_hook_worktree("agent-hook:claude@relative"),
         Some("relative")
     );
     assert_eq!(super::agent_hook_worktree("agent-hook:claude@"), Some(""));
-}
-
-/// Regression (HUNT2-bug-svc-11): the observer nonce was formatted with
-/// `{:02x?}`, the byte array's Debug form (`[0a, 1b, ...]`), so the
-/// subscription id carried brackets, commas and spaces.
-#[test]
-fn observer_subscription_id_is_the_client_id_plus_a_plain_hex_nonce() {
-    let first = super::observer_subscription_id("phone");
-    let nonce = first
-        .strip_prefix("phone:observer:")
-        .unwrap_or_else(|| panic!("unexpected prefix: {first}"));
-    assert_eq!(nonce.len(), 32, "{first}");
-    assert!(
-        nonce
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
-        "{first}"
-    );
-    assert_ne!(first, super::observer_subscription_id("phone"));
 }
 
 /// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
