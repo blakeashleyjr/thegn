@@ -74,11 +74,9 @@ fn check_component(s: &str) -> Result<()> {
 
 /// Refuse an upload that `get` could never read back (same limit as the fs
 /// backend, checked before any bytes are sent).
-fn check_size(len: usize) -> Result<()> {
-    if u64::try_from(len).map_or(true, |len| len > MAX_SNAPSHOT_OBJECT_BYTES) {
-        anyhow::bail!(
-            "snapshot object exceeds the {MAX_SNAPSHOT_OBJECT_BYTES}-byte snapshot limit"
-        );
+fn check_size(len: usize, cap: u64) -> Result<()> {
+    if u64::try_from(len).map_or(true, |len| len > cap) {
+        anyhow::bail!("snapshot object exceeds the {cap}-byte snapshot limit");
     }
     Ok(())
 }
@@ -251,7 +249,13 @@ impl S3SnapshotStore {
     }
 
     fn put_bytes(&self, object: &str, data: &[u8]) -> Result<()> {
-        check_size(data.len()).with_context(|| format!("PUT {object}"))?;
+        self.put_bytes_capped(object, data, MAX_SNAPSHOT_OBJECT_BYTES)
+    }
+
+    fn put_bytes_capped(&self, object: &str, data: &[u8], cap: u64) -> Result<()> {
+        if let Err(error) = check_size(data.len(), cap) {
+            anyhow::bail!("PUT {object}: {error}");
+        }
         let request = self.put_request(object, data)?;
         self.rt.block_on(async {
             let response = self
@@ -406,6 +410,10 @@ impl SnapshotStore for S3SnapshotStore {
             if !k.ends_with("/manifest.json") {
                 continue;
             }
+            anyhow::ensure!(
+                k.strip_prefix(&root).is_some(),
+                "LIST returned manifest key outside requested snapshot prefix: {k}"
+            );
             let Some(id) = manifest_id_from_key(&root, &k) else {
                 // A stray object (nested or id-less manifest) is not a
                 // snapshot; it must not block restore or retention.
@@ -455,8 +463,12 @@ impl SnapshotStore for S3SnapshotStore {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::{SocketAddr, TcpListener};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::thread::JoinHandle;
+    use std::time::Instant;
+
+    /// A wrong request sequence must fail the test instead of hanging it.
+    const TEST_SERVER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     fn cfg(endpoint: &str) -> SnapshotStoreConfig {
         SnapshotStoreConfig {
@@ -486,21 +498,61 @@ mod tests {
         }
     }
 
+    fn accept_before(listener: &TcpListener, deadline: Instant) -> Option<TcpStream> {
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => return Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => panic!("test server accept failed: {error}"),
+            }
+        }
+    }
+
+    fn read_request_head(stream: &mut TcpStream) -> Vec<u8> {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(TEST_SERVER_TIMEOUT))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream
+                .read(&mut buffer)
+                .expect("test server timed out or failed reading request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+        }
+        request
+    }
+
+    fn write_response(stream: &mut TcpStream, response: &str) {
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_write_timeout(Some(TEST_SERVER_TIMEOUT))
+            .unwrap();
+        stream
+            .write_all(response.as_bytes())
+            .expect("test server could not write response");
+    }
+
     fn response_server(response: String) -> (SocketAddr, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut buffer).unwrap();
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-            }
-            stream.write_all(response.as_bytes()).unwrap();
+            let deadline = Instant::now() + TEST_SERVER_TIMEOUT;
+            let Some(mut stream) = accept_before(&listener, deadline) else {
+                panic!("test server timed out waiting for a request");
+            };
+            let _request = read_request_head(&mut stream);
+            write_response(&mut stream, &response);
         });
         (address, handle)
     }
@@ -509,22 +561,21 @@ mod tests {
     fn sequence_server(responses: Vec<String>) -> (SocketAddr, JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
         let handle = std::thread::spawn(move || {
             let mut request_lines = Vec::new();
             for response in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = Vec::new();
-                let mut buffer = [0_u8; 1024];
-                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let read = stream.read(&mut buffer).unwrap();
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buffer[..read]);
-                }
+                let deadline = Instant::now() + TEST_SERVER_TIMEOUT;
+                let Some(mut stream) = accept_before(&listener, deadline) else {
+                    panic!(
+                        "test server timed out waiting for request {}",
+                        request_lines.len() + 1
+                    );
+                };
+                let request = read_request_head(&mut stream);
                 let text = String::from_utf8_lossy(&request);
                 request_lines.push(text.lines().next().unwrap_or_default().to_string());
-                stream.write_all(response.as_bytes()).unwrap();
+                write_response(&mut stream, &response);
             }
             request_lines
         });
@@ -876,8 +927,8 @@ mod tests {
         ]);
         let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
         let listed = s.list(&key()).unwrap();
-        server.join().unwrap();
         assert_eq!(listed, vec![kept]);
+        server.join().unwrap();
     }
 
     #[test]
@@ -896,9 +947,28 @@ mod tests {
         ]);
         let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
         let listed = s.list(&key()).unwrap();
-        let requests = server.join().unwrap();
         assert_eq!(listed, vec![kept]);
+        let requests = server.join().unwrap();
         assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    #[test]
+    fn list_refuses_a_manifest_key_outside_the_requested_prefix() {
+        // A malformed list must not look like an empty one: the hibernator
+        // uses absence from a successful list to authorize garbage cleanup.
+        let (address, server) = sequence_server(vec![list_response(&[
+            "thegn/v2/repo/other/hetzner/id1/manifest.json",
+        ])]);
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let error = s.list(&key()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("LIST returned manifest key outside requested snapshot prefix"),
+            "{error:#}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "{requests:?}");
     }
 
     #[test]
@@ -918,13 +988,26 @@ mod tests {
     #[test]
     fn oversized_uploads_are_refused_before_sending() {
         let limit = usize::try_from(MAX_SNAPSHOT_OBJECT_BYTES).unwrap();
-        assert!(check_size(limit).is_ok());
+        assert!(check_size(limit, MAX_SNAPSHOT_OBJECT_BYTES).is_ok());
+        let error = check_size(limit + 1, MAX_SNAPSHOT_OBJECT_BYTES).unwrap_err();
         assert!(
-            check_size(limit + 1)
-                .unwrap_err()
+            error
                 .to_string()
-                .contains("exceeds the")
+                .contains(&format!("{MAX_SNAPSHOT_OBJECT_BYTES}-byte snapshot limit")),
+            "{error}"
         );
+
+        let (address, server) = sequence_server(Vec::new());
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let error = s
+            .put_bytes_capped("thegn/x/bundle", b"0123456789", 8)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "PUT thegn/x/bundle: snapshot object exceeds the 8-byte snapshot limit",
+            "{error:#}"
+        );
+        assert!(server.join().unwrap().is_empty());
     }
 
     #[test]
