@@ -392,6 +392,17 @@ fn required_array<'a>(value: &'a Value, field: &str) -> Result<&'a Value> {
     Ok(value)
 }
 
+fn take_required_array(value: &mut Value, field: &str) -> Result<Value> {
+    let field_value = value
+        .get_mut(field)
+        .ok_or_else(|| anyhow!("control response is missing required `{field}` field"))?;
+    anyhow::ensure!(
+        field_value.is_array(),
+        "control response field `{field}` was not an array"
+    );
+    Ok(std::mem::take(field_value))
+}
+
 fn is_json_content_type(value: &str) -> bool {
     value
         .split(';')
@@ -884,13 +895,12 @@ fn view_body_json(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()))
 }
 
-fn parse_session_roster(v: Value) -> Result<Vec<SessionInfo>> {
-    let sessions: Vec<SessionInfo> = serde_json::from_value(
-        v.get("sessions")
-            .context("session roster is missing sessions")?
-            .clone(),
-    )
-    .context("invalid session roster")?;
+fn parse_session_roster(mut v: Value) -> Result<Vec<SessionInfo>> {
+    let sessions_value = v
+        .get_mut("sessions")
+        .ok_or_else(|| anyhow!("session roster is missing sessions"))?;
+    let sessions: Vec<SessionInfo> =
+        serde_json::from_value(std::mem::take(sessions_value)).context("invalid session roster")?;
     anyhow::ensure!(
         sessions.iter().all(|session| !session.id.is_empty()),
         "session roster contains an empty identifier"
@@ -1235,10 +1245,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `worktrees` array or
     /// it does not decode.
     pub async fn worktrees(&self) -> Result<Vec<super::WorktreeInfo>> {
-        let v = self.request_long("GET", "/v1/worktrees", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&v, "worktrees")?.clone(),
-        )?)
+        let mut v = self.request_long("GET", "/v1/worktrees", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut v, "worktrees",
+        )?)?)
     }
 
     /// Open a session. Every client path that opens one goes through here, so
@@ -1523,8 +1533,8 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `prs` array or it
     /// does not decode.
     pub async fn pr_status(&self) -> Result<Vec<super::PrStatusRow>> {
-        let v = self.request_long("GET", "/v1/pr/status", None).await?;
-        Ok(serde_json::from_value(required_array(&v, "prs")?.clone())?)
+        let mut v = self.request_long("GET", "/v1/pr/status", None).await?;
+        Ok(serde_json::from_value(take_required_array(&mut v, "prs")?)?)
     }
 
     /// `GET /v1/ci/runs` — cache-first CI run history for a worktree.
@@ -1596,10 +1606,10 @@ impl ControlClient {
     /// ([`ControlRequestError`]; redirects are refused); or the reply has no `rules` array or it
     /// does not decode.
     pub async fn automations_list(&self) -> Result<Vec<super::AutomationRuleInfo>> {
-        let value = self.request("GET", "/v1/automations", None).await?;
-        Ok(serde_json::from_value(
-            required_array(&value, "rules")?.clone(),
-        )?)
+        let mut value = self.request("GET", "/v1/automations", None).await?;
+        Ok(serde_json::from_value(take_required_array(
+            &mut value, "rules",
+        )?)?)
     }
 
     /// `POST /v1/automations/test` — dry-run a rule against a sample event.
@@ -4906,6 +4916,44 @@ mod tests {
         ] {
             assert!(parse_session_roster(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn session_roster_moves_owned_sessions_without_copying_ids() {
+        let session = SessionInfo {
+            id: "roster-session-id-retained".into(),
+            ..Default::default()
+        };
+        let response = serde_json::json!({"sessions": [session]});
+        let source_ptr = response["sessions"][0]["id"]
+            .as_str()
+            .expect("fixture id is a string")
+            .as_ptr();
+        let parsed = parse_session_roster(response).unwrap();
+        assert_eq!(parsed[0].id.as_ptr(), source_ptr);
+    }
+
+    #[test]
+    fn take_required_array_moves_the_field_and_preserves_shape_errors() {
+        let mut response = serde_json::json!({"items": [{"name": "retained-name"}]});
+        let source_ptr = response["items"][0]["name"]
+            .as_str()
+            .expect("fixture name is a string")
+            .as_ptr();
+        let moved = take_required_array(&mut response, "items").unwrap();
+        assert_eq!(moved[0]["name"].as_str().unwrap().as_ptr(), source_ptr);
+        assert!(response["items"].is_null());
+
+        let mut missing = serde_json::json!({});
+        assert!(take_required_array(&mut missing, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("missing required `items` field"));
+        let mut wrong_shape = serde_json::json!({"items": {}});
+        assert!(take_required_array(&mut wrong_shape, "items")
+            .unwrap_err()
+            .to_string()
+            .contains("was not an array"));
     }
 
     #[test]
