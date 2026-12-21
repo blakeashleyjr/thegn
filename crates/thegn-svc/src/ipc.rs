@@ -2019,6 +2019,15 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, IpcL
 /// Create and owner-restrict a Unix socket's parent directory. Unix endpoint
 /// parents are hardened for both local-admin and token-only listeners.
 pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::Result<()> {
+    prepare_control_directory_with(path, &mut || {})
+}
+
+/// `after_symlink_check` runs between the symlink refusal and the hardening
+/// (a test seam for a parent swapped in that window).
+fn prepare_control_directory_with(
+    path: &Path,
+    after_symlink_check: &mut dyn FnMut(),
+) -> io::Result<()> {
     // Windows control endpoints are named pipes, so their security comes from
     // the pipe DACL and there is no filesystem parent to harden.
     if cfg!(windows) {
@@ -2041,9 +2050,15 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             ),
         ));
     }
-    let result = thegn_core::fsperm::restrict_dir_to_owner(path);
+    after_symlink_check();
+    // The check above only names the refusal. On Unix the directory is opened
+    // without following a symlink and owner-checked and tightened through that
+    // descriptor, so a parent swapped for a symlink after the check can never
+    // redirect the chmod to another directory.
     #[cfg(unix)]
-    let result = result.and_then(|()| verify_unix_owner_mode(path, 0o700, true));
+    let result = harden_unix_control_directory(path);
+    #[cfg(not(unix))]
+    let result = thegn_core::fsperm::restrict_dir_to_owner(path);
     result.map_err(|error| {
         io_error_with_path_context(
             error,
@@ -2051,6 +2066,53 @@ pub fn prepare_control_directory(path: &Path, _require_hardening: bool) -> io::R
             path,
         )
     })
+}
+
+/// Tighten the control directory at `path` to owner-only `0700`, refusing a
+/// symlink, a non-directory and a directory owned by another user. The open
+/// does not follow a symlink, and the ownership check, the chmod and the final
+/// mode check all use that one descriptor, so they target the same inode.
+#[cfg(unix)]
+fn harden_unix_control_directory(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let metadata = dir.metadata()?;
+    let expected_uid = effective_uid().expect("unix has an effective uid");
+    if !metadata.is_dir() || metadata.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by uid {expected_uid} (found uid {})",
+                path.display(),
+                metadata.uid()
+            ),
+        ));
+    }
+    // Skip a redundant chmod, as the path-based owner restriction does.
+    if metadata.mode() & 0o7777 == 0o700 {
+        return Ok(());
+    }
+    // SAFETY: `dir` is an open directory descriptor; fchmod does not follow a
+    // path and the ownership check above came from fstat on this same fd.
+    if unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mode = dir.metadata()?.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be an owner-owned directory with mode 0700 (found mode {mode:04o})",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Create `path` and every missing ancestor with an explicit `0700` mode.
@@ -2331,6 +2393,47 @@ mod tests {
             std::fs::metadata(&repairable).unwrap().permissions().mode() & 0o777,
             0o700
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn control_directory_hardening_never_chmods_through_a_swapped_symlink() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let root = private_tempdir();
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let parent = root.path().join("control");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // The parent passes the symlink check as a real directory, then is
+        // swapped for a symlink to another directory before the hardening.
+        let error = prepare_control_directory_with(&parent, &mut || {
+            std::fs::remove_dir(&parent).unwrap();
+            symlink(&victim, &parent).unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("move [daemon] socket into a private directory"),
+            "{error}"
+        );
+        assert_eq!(
+            mode(&victim),
+            0o755,
+            "the chmod must not follow the swapped-in symlink"
+        );
+
+        // An ordinary owner-owned parent is still tightened to 0700.
+        let broad = root.path().join("broad");
+        std::fs::create_dir(&broad).unwrap();
+        std::fs::set_permissions(&broad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        prepare_control_directory(&broad, false).unwrap();
+        assert_eq!(mode(&broad), 0o700);
     }
 
     #[test]
