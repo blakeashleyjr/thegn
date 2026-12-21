@@ -59,7 +59,7 @@ pub struct Registration {
 struct Owner {
     registration: Registration,
     identity: GitWorktreeIdentity,
-    _lock: GitLock,
+    lock: GitLock,
 }
 
 #[derive(Default)]
@@ -121,7 +121,7 @@ impl Owners {
             Owner {
                 registration: registration.clone(),
                 identity: after,
-                _lock: lock,
+                lock,
             },
         );
         Ok(registration)
@@ -140,6 +140,10 @@ impl Owners {
         if current != owner.identity {
             bail!("remote Git worktree generation is stale");
         }
+        owner
+            .lock
+            .verify_current()
+            .context("remote Git mutation lock is no longer current")?;
         Ok(owner.registration.clone())
     }
 
@@ -321,6 +325,55 @@ mod tests {
             after_crash
                 .acquire(AcquireParams { worktree: path })
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn held_lock_identity_refuses_missing_replaced_and_symlinked_lock_file() {
+        let (_temp, root, worktree) = fixture();
+        let lock_path = root.join(".git").join("thegn-git.lock");
+        let held_alias = root.join("held-thegn-git.lock");
+        let replacement_target = root.join("replacement-thegn-git.lock");
+        let mut owners = Owners::default();
+        let registration = owners
+            .acquire(AcquireParams {
+                worktree: worktree.to_str().unwrap().into(),
+            })
+            .unwrap();
+        let verify = || {
+            owners.verify(VerifyParams {
+                capability: registration.capability.clone(),
+            })
+        };
+
+        assert_eq!(verify().unwrap(), registration);
+        let alias_created = std::fs::hard_link(&lock_path, &held_alias).is_ok();
+        if std::fs::remove_file(&lock_path).is_err() {
+            // Platforms that pin an open lock file cannot model unlink-then-replace.
+            return;
+        }
+        assert!(alias_created, "fixture must retain the held lock inode");
+        assert!(verify().is_err(), "missing lock file must refuse admission");
+
+        std::fs::write(&lock_path, b"replacement\n").unwrap();
+        assert!(
+            verify().is_err(),
+            "recreated lock file must refuse admission"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        std::fs::write(&replacement_target, b"other\n").unwrap();
+        thegn_core::fsperm::create_symlink(&replacement_target, &lock_path, false).unwrap();
+        assert!(
+            verify().is_err(),
+            "symlinked replacement lock file must refuse admission"
+        );
+        std::fs::remove_file(&lock_path).unwrap();
+
+        thegn_core::fsperm::create_symlink(&held_alias, &lock_path, false).unwrap();
+        assert!(
+            verify().is_err(),
+            "symlink resolving to the held inode must refuse admission"
         );
     }
 }
