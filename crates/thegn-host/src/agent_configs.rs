@@ -559,11 +559,8 @@ fn pack_batches_until(
 /// field length-prefixed, under a format tag so a scheme change re-syncs.
 #[cfg(test)]
 fn content_hash(entries: &[PackEntry]) -> String {
-    match content_hash_until(entries, None) {
-        Some(hash) => hash,
-        // No deadline means `None` is unreachable; keep the return total.
-        None => String::new(),
-    }
+    // No deadline means `None` is unreachable; keep the return total.
+    content_hash_until(entries, None).unwrap_or_default()
 }
 
 /// `content_hash` bounded by `deadline`: `None` when the deadline expires while
@@ -883,6 +880,7 @@ fn collect_allowed_agent_files(
 
 /// `collect_allowed_agent_files` bounded by `deadline`, returning `(kept,
 /// walked, incomplete)`.
+#[cfg(test)]
 fn collect_allowed_agent_files_until(
     agent: &str,
     dir: &Path,

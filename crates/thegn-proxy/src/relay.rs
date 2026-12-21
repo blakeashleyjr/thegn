@@ -33,8 +33,8 @@ mod test_probe {
     use std::cell::Cell;
 
     thread_local! {
-        static PARSE_CALLS: Cell<usize> = Cell::new(0);
-        static OUTPUT_CHECKS: Cell<usize> = Cell::new(0);
+        static PARSE_CALLS: Cell<usize> = const { Cell::new(0) };
+        static OUTPUT_CHECKS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record_parse() {
