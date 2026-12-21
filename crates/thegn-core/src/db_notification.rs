@@ -30,6 +30,13 @@ impl std::fmt::Display for RosterActiveCeiling {
 
 impl std::error::Error for RosterActiveCeiling {}
 
+/// Decode a stored snake_case notification kind without splicing the stored
+/// text into JSON source.
+pub(crate) fn decode_notification_kind(kind: &str) -> crate::notification::NotificationKind {
+    serde_json::from_value(serde_json::Value::String(kind.to_string()))
+        .unwrap_or(crate::notification::NotificationKind::StatusChanged)
+}
+
 impl NotificationStore for Db {
     fn record_usage_alert(
         &self,
@@ -388,10 +395,10 @@ impl NotificationStore for Db {
                 i64::try_from(limit).unwrap_or(i64::MAX)
             ],
             |row| {
+                let kind = row.get::<_, String>(1)?;
                 Ok(crate::notification::Notification {
                     id: row.get(0)?,
-                    kind: serde_json::from_str(&format!("\"{}\"", row.get::<_, String>(1)?))
-                        .unwrap_or(crate::notification::NotificationKind::StatusChanged),
+                    kind: decode_notification_kind(&kind),
                     source_ref: row.get(2)?,
                     message: row.get(3)?,
                     created_at_ms: row.get(4)?,
@@ -422,8 +429,7 @@ impl NotificationStore for Db {
                 [source_ref],
                 |row| {
                     let kind_name = row.get::<_, String>(1)?;
-                    let kind = serde_json::from_str(&format!("\"{kind_name}\""))
-                        .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+                    let kind = decode_notification_kind(&kind_name);
                     Ok(crate::notification::Notification {
                         id: row.get(0)?,
                         kind,
@@ -2119,6 +2125,66 @@ mod tests {
                 ));
                 assert!(db.list_dispatches().unwrap().is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn stored_kind_is_decoded_as_data_not_json_source() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("agent_done", "normal", "msg", "/wt")
+            .unwrap();
+        db.put_notification("inbox\\u005fitem", "escaped", "msg", "/wt")
+            .unwrap();
+        db.put_notification("inbox_item", "inbox", "msg", "/wt")
+            .unwrap();
+
+        let (rows, _) = db
+            .list_notifications(None, false, None, None, 10)
+            .unwrap();
+        let kind_for = |rows: &[crate::notification::Notification], source: &str| {
+            rows.iter()
+                .find(|row| row.source_ref == source)
+                .map(|row| row.kind)
+        };
+        assert_eq!(
+            kind_for(&rows, "normal"),
+            Some(crate::notification::NotificationKind::AgentDone)
+        );
+        assert_eq!(
+            kind_for(&rows, "escaped"),
+            Some(crate::notification::NotificationKind::StatusChanged),
+            "a JSON escape in the stored text must not select another kind"
+        );
+        assert_eq!(
+            db.get_latest_notification_by_source("escaped")
+                .unwrap()
+                .map(|row| row.kind),
+            Some(crate::notification::NotificationKind::StatusChanged)
+        );
+        let inbox_items = db.get_inbox_item_notifications(10).unwrap();
+        assert_eq!(
+            kind_for(&inbox_items, "inbox"),
+            Some(crate::notification::NotificationKind::InboxItem)
+        );
+        for (label, rows) in [
+            ("unread", db.get_unread_notifications().unwrap()),
+            (
+                "unread limited",
+                db.get_unread_notifications_limited(10).unwrap(),
+            ),
+            ("all", db.get_all_notifications(10).unwrap()),
+            ("inbox", db.get_inbox_notifications(10).unwrap()),
+        ] {
+            assert_eq!(
+                kind_for(&rows, "normal"),
+                Some(crate::notification::NotificationKind::AgentDone),
+                "{label}: normal kind decodes"
+            );
+            assert_eq!(
+                kind_for(&rows, "escaped"),
+                Some(crate::notification::NotificationKind::StatusChanged),
+                "{label}: a JSON escape in the stored text must not select another kind"
+            );
         }
     }
 
