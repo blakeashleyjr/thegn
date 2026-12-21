@@ -957,3 +957,22 @@ for canonical/legacy collisions during the compatibility window.
 - **WHEN** an accepted compatibility spelling appears beside a real schema,
   syntax, type or semantic error
 - **THEN** validation counts the warning separately and fails on the error
+
+### Requirement: SSH destinations cannot be read as ssh options
+
+Validation SHALL refuse a configuration whose `sandbox.remote.host`,
+`env.<name>.ssh.host`, `env.<name>.sandbox.remote.host` or
+`profiles.<name>.sandbox.remote.host` starts with `-` after trimming, or
+contains inner whitespace or a control character. An empty value means unset.
+`host.<name>.ssh.host` keeps its stricter `[user@]host` grammar.
+
+#### Scenario: Option-shaped remote host
+
+- **WHEN** `[sandbox.remote] host = "-oProxyCommand=id"` is validated
+- **THEN** validation fails naming `sandbox.remote.host`, and no ssh command
+  is built from the value
+
+#### Scenario: IPv6 destination outside a host table
+
+- **WHEN** `[env.build.ssh] host = "user@2001:db8::1"` is validated
+- **THEN** the destination rule reports no error
