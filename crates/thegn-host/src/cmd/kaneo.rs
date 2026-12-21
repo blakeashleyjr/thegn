@@ -367,11 +367,7 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
         for line in device_prompt_lines(&code) {
             outln!("{line}");
         }
-        let timeout = if code.expires_in > 0 {
-            Duration::from_secs(code.expires_in)
-        } else {
-            Duration::from_secs(15 * 60)
-        };
+        let timeout = device_flow_timeout(code.expires_in);
         kaneo_auth::poll_access_token(
             &base,
             &client_id,
@@ -394,6 +390,21 @@ fn login(cfg: &Config, base_url: Option<String>, client_id: String) -> Result<()
         },
         Err(e) => msg::die(&format!("kaneo login failed: {e}")),
     }
+}
+
+/// The longest `kaneo login` waits for browser approval, whatever the server
+/// says.
+const MAX_DEVICE_FLOW_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// How long to poll for approval. `expires_in` is the server's number: an
+/// absurd value overflowed the poll deadline (`Instant + Duration` panics) and
+/// a merely large one kept the login waiting for as long as the server liked,
+/// so it is capped. Zero (the field was omitted) keeps the 15 minute default.
+fn device_flow_timeout(expires_in: u64) -> Duration {
+    if expires_in == 0 {
+        return Duration::from_secs(15 * 60);
+    }
+    Duration::from_secs(expires_in).min(MAX_DEVICE_FLOW_WAIT)
 }
 
 fn device_prompt_lines(code: &kaneo_auth::DeviceCode) -> Vec<String> {
@@ -777,6 +788,23 @@ mod tests {
             assert!(!line.contains('\x1b') && !line.contains('\x07'), "{line:?}");
         }
         assert!(lines.iter().any(|line| line.contains("kaneo.example")));
+    }
+
+    /// The server's `expires_in` is untrusted: `u64::MAX` seconds overflowed the
+    /// poll deadline and panicked the login. It is capped; the default and
+    /// ordinary values are unchanged.
+    #[test]
+    fn device_flow_wait_is_capped_whatever_the_server_claims() {
+        assert_eq!(device_flow_timeout(0), Duration::from_secs(15 * 60));
+        assert_eq!(device_flow_timeout(600), Duration::from_secs(600));
+        assert_eq!(device_flow_timeout(u64::MAX), MAX_DEVICE_FLOW_WAIT);
+        assert_eq!(device_flow_timeout(86_400 * 365), MAX_DEVICE_FLOW_WAIT);
+        // The deadline the poll loop builds from it cannot overflow.
+        assert!(
+            std::time::Instant::now()
+                .checked_add(device_flow_timeout(u64::MAX))
+                .is_some()
+        );
     }
 
     /// A broker that echoes the raw value back (a misbehaving store) is refused,

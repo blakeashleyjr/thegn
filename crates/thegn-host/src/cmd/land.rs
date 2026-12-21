@@ -657,8 +657,15 @@ trait SandboxRelease {
     fn clear_location(&self, worktree: &str) -> std::result::Result<(), String>;
     /// Print one user-facing line (a seam so tests can read what was said).
     fn say(&self, line: &str) {
-        outln!("{line}");
+        outln!("{}", release_line(line));
     }
+}
+
+/// A release line as it reaches stdout. The lines carry provider text (a
+/// sandbox name from an inventory, an API error from a failed destroy), which
+/// is remote input: its control characters are made inert first.
+fn release_line(line: &str) -> std::borrow::Cow<'_, str> {
+    thegn_core::msg::terminal_safe(line)
 }
 
 struct LiveRelease<'a> {
@@ -1561,6 +1568,23 @@ mod landed_row_tests {
             ..FakeRelease::default()
         };
         assert_eq!(release_after_land(&fake, wt, true, false), Release::Failed);
+    }
+
+    /// The release lines quote the provider (sandbox name, destroy error).
+    /// Before the fix the default sink printed them raw to stdout.
+    #[test]
+    fn release_lines_make_provider_text_inert() {
+        let hostile = "! sandbox tg\u{1b}]0;owned\u{7} kept: api 500 \u{1b}[2J\u{202e}";
+        let line = super::release_line(hostile);
+        assert!(
+            !line.chars().any(char::is_control) && !line.contains('\u{202e}'),
+            "{line:?}"
+        );
+        assert!(line.contains("kept: api 500"), "{line:?}");
+        assert_eq!(
+            super::release_line("released sandbox tg-lane-abc"),
+            "released sandbox tg-lane-abc"
+        );
     }
 
     #[test]

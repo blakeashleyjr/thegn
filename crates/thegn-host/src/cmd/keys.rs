@@ -202,12 +202,41 @@ fn super_chords(actions: &[thegn_core::keymap::Resolved]) -> Vec<(String, String
         .collect()
 }
 
+/// A chord or action id made inert for the terminal. A chord's key may be any
+/// single character, and a repo's `.thegn.*` overlay (untrusted) can bind one:
+/// an ESC, a C1 control or a bidi override must not reach the tty raw.
+fn safe(value: &str) -> String {
+    thegn_core::msg::terminal_safe(value).into_owned()
+}
+
+/// The lines `validate` prints for each collision.
+fn collision_lines(collisions: &[Collision]) -> Vec<String> {
+    collisions
+        .iter()
+        .map(|c| match c {
+            Collision::Duplicate { chord, ids } => format!(
+                "✗ {} is bound to {} actions: {}",
+                safe(chord),
+                ids.len(),
+                safe(&ids.join(", "))
+            ),
+            Collision::Reserved { chord, id } => format!(
+                "✗ {} is bound to {}, which is reserved for the terminal",
+                safe(id),
+                safe(chord)
+            ),
+        })
+        .collect()
+}
+
 fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Result<()> {
     let actions = keymap::effective_with_keybind_layers(cfg, layers);
     for (chord, id) in super_chords(&actions) {
         outln!(
-            "! {chord} ({id}) uses Super/Cmd, which macOS terminals do not \
-             forward — this binding will never fire"
+            "! {} ({}) uses Super/Cmd, which macOS terminals do not \
+             forward — this binding will never fire",
+            safe(&chord),
+            safe(&id)
         );
     }
     let collisions = keymap::detect_collisions(&actions);
@@ -215,19 +244,8 @@ fn validate(cfg: &Config, layers: &[thegn_core::config::KeybindConfig]) -> Resul
         outln!("✓ no keybind conflicts");
         return Ok(());
     }
-    for c in &collisions {
-        match c {
-            Collision::Duplicate { chord, ids } => {
-                outln!(
-                    "✗ {chord} is bound to {} actions: {}",
-                    ids.len(),
-                    ids.join(", ")
-                );
-            }
-            Collision::Reserved { chord, id } => {
-                outln!("✗ {id} is bound to {chord}, which is reserved for the terminal");
-            }
-        }
+    for line in collision_lines(&collisions) {
+        outln!("{line}");
     }
     outln!("");
     outln!("{} conflict(s) — fix them in [keybinds].", collisions.len());
@@ -262,7 +280,7 @@ fn hints(cfg: &Config, layers: &[thegn_core::config::KeybindConfig], zone: &str)
         .max()
         .unwrap_or(0);
     for (chord, label) in &pairs {
-        outln!("  {chord:<w$}  {label}");
+        outln!("  {:<w$}  {}", safe(chord), safe(label));
     }
     Ok(())
 }
@@ -360,6 +378,40 @@ mod tests {
         let rendered = display_chords(&["scroll\u{1b}[31m".to_string()]);
         assert_eq!(rendered, "scroll\\u{1b}[31m");
         assert!(!rendered.chars().any(char::is_control));
+    }
+
+    /// A repo overlay can bind any single character as a key, so two actions
+    /// on `Alt <ESC>` reach `validate`'s collision report. Before the fix the
+    /// chord was printed raw.
+    #[test]
+    fn validate_report_makes_hostile_chords_inert() {
+        let mut cfg = Config::default();
+        for id in ["toggle-sidebar", "palette"] {
+            cfg.keybinds.insert(id.into(), "Alt \u{1b}".into());
+        }
+        let layers = cfg.effective_keybinds(None, None);
+        let actions = keymap::effective_with_keybind_layers(&cfg, &layers);
+        let collisions = keymap::detect_collisions(&actions);
+        assert!(
+            collisions.iter().any(|c| matches!(
+                c,
+                Collision::Duplicate { chord, .. } if chord.contains('\u{1b}')
+            )),
+            "the fixture must produce a collision on the hostile chord"
+        );
+        let lines = collision_lines(&collisions);
+        assert!(!lines.is_empty());
+        for line in &lines {
+            assert!(!line.chars().any(char::is_control), "{line:?}");
+        }
+        let reserved = collision_lines(&[Collision::Reserved {
+            chord: "Ctrl \u{9b}".into(),
+            id: "x\u{202e}".into(),
+        }]);
+        assert!(
+            !reserved[0].contains('\u{9b}') && !reserved[0].contains('\u{202e}'),
+            "{reserved:?}"
+        );
     }
 
     #[test]

@@ -449,3 +449,38 @@ fn writing_the_wrappers_twice_is_idempotent() {
     assert_eq!(first, second);
     assert!(is_executable(&first.join("cargo")));
 }
+
+/// A link planted at the wrapper's name is replaced, never written through.
+/// Before the fix `write_wrappers` wrote via `std::fs::write`, which followed
+/// the link: the victim file became the wrapper script and was made executable.
+#[cfg(unix)]
+#[test]
+fn a_symlink_at_the_wrapper_name_is_replaced_not_followed() {
+    if !crate::platform::JOB_SHIM_SUPPORTED {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("shim");
+    std::fs::create_dir(&target).unwrap();
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, "keep me").unwrap();
+    std::os::unix::fs::symlink(&victim, target.join("cargo")).unwrap();
+
+    let installed = write_wrappers(&target).unwrap();
+
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    assert!(!is_executable(&victim), "the victim must not gain +x");
+    let wrapper = installed.join("cargo");
+    assert!(
+        !wrapper.symlink_metadata().unwrap().file_type().is_symlink(),
+        "the wrapper name is a regular file after install"
+    );
+    assert!(is_executable(&wrapper));
+    assert!(is_thegn_wrapper(&wrapper));
+    // No staging file is left behind.
+    let names: Vec<_> = std::fs::read_dir(&installed)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("cargo")], "{names:?}");
+}
