@@ -64,7 +64,12 @@ pub fn take_selector(
     let mut late_selector = false;
     while index < args.len() {
         let Some(text) = args[index].to_str() else {
-            command_seen = true;
+            // A non-UTF-8 token is still an option when its ASCII prefix starts
+            // with `-` (for example `--config=<native path>`); only operands
+            // mark the command as seen. The original OsString is forwarded.
+            if !args[index].to_string_lossy().starts_with('-') {
+                command_seen = true;
+            }
             index += 1;
             continue;
         };
@@ -547,13 +552,14 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn non_utf8_operand_before_the_selector_counts_as_the_command() {
-        use std::os::unix::ffi::OsStringExt;
+        let Some(non_utf8) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
         let args = vec![
             OsString::from("thegn"),
-            OsString::from_vec(vec![b'w', b't', 0xff]),
+            non_utf8,
             OsString::from("--instance"),
             OsString::from("dev"),
         ];
@@ -561,6 +567,29 @@ mod tests {
         assert!(
             error.contains("--instance must appear before the command"),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn non_utf8_attached_global_option_before_the_selector_is_forwarded() {
+        let Some(non_utf8) = crate::platform::test_non_utf8_file_name() else {
+            return;
+        };
+        let mut config_arg = OsString::from("--config=/tmp/");
+        config_arg.push(&non_utf8);
+        let args = vec![
+            OsString::from("thegn"),
+            config_arg.clone(),
+            OsString::from("--instance"),
+            OsString::from("dev"),
+            OsString::from("info"),
+        ];
+        let (instance, forwarded) = take_selector(args).unwrap().unwrap();
+        assert_eq!(instance, Instance::Dev);
+        assert_eq!(
+            forwarded,
+            [config_arg, OsString::from("info")],
+            "the original argument must be forwarded unchanged"
         );
     }
 
