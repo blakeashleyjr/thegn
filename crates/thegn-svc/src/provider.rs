@@ -2812,8 +2812,6 @@ pub(crate) fn join_remote(base: &str, rel: &str) -> String {
         } else {
             trimmed.to_string()
         }
-    } else if trimmed.is_empty() {
-        format!("/{rel}")
     } else {
         format!("{trimmed}/{rel}")
     }
@@ -7545,6 +7543,7 @@ mod tests {
         corrupt_stage: bool,
         fail_remove_previous: bool,
         limited_reads: std::sync::atomic::AtomicUsize,
+        limited_read_limits: std::sync::Mutex<Vec<(String, usize)>>,
     }
 
     impl MemFiles {
@@ -7562,6 +7561,7 @@ mod tests {
                 corrupt_stage,
                 fail_remove_previous,
                 limited_reads: std::sync::atomic::AtomicUsize::new(0),
+                limited_read_limits: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -7761,6 +7761,10 @@ mod tests {
             Box::pin(async move {
                 self.limited_reads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.limited_read_limits
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((path.to_string(), max));
                 let data = self.read(id, path).await?;
                 anyhow::ensure!(
                     data.len() <= max,
@@ -7924,6 +7928,24 @@ mod tests {
                 .map(Vec::as_slice),
             Some(&b"new binary"[..])
         );
+        let limits = files
+            .limited_read_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let expected_len = b"new binary".len();
+        assert_eq!(
+            limits.len(),
+            3,
+            "install should bound current, staged, and published executable reads"
+        );
+        assert_eq!(limits[0], (path.to_string(), expected_len));
+        assert!(
+            limits[1].0.starts_with(&format!("{path}.tg-stage-")),
+            "second bounded read should verify the staged executable, got {:?}",
+            limits[1].0
+        );
+        assert_eq!(limits[1].1, expected_len);
+        assert_eq!(limits[2], (path.to_string(), expected_len));
     }
 
     #[tokio::test]
@@ -12804,7 +12826,7 @@ mod tests {
             _id: &'a str,
             path: &'a str,
         ) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
-            let entries = if path.is_empty() {
+            let entries = if path.is_empty() || path == "/" {
                 (0..300)
                     .map(|index| FileEntry {
                         name: format!("directory-{index}"),
@@ -12965,7 +12987,7 @@ mod tests {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 *high_water = (*high_water).max(count);
             }
-            let entries = if path.is_empty() {
+            let entries = if path.is_empty() || path == "/" {
                 (0..300)
                     .map(|index| FileEntry {
                         name: format!("directory-{index}"),
@@ -13004,6 +13026,9 @@ mod tests {
 
         provider.download_dir("id", "/", &root).await.unwrap();
 
+        for index in 0..300 {
+            assert!(root.join(format!("directory-{index}")).is_dir());
+        }
         let high_water = *provider
             .high_water
             .lock()
