@@ -281,7 +281,9 @@ reported as an error. The declared `metrics` serde aliases SHALL be accepted
 in trusted layers and compose as their canonical fields. Non-finite display
 floats in trusted layers SHALL be retained with warnings, while non-finite
 duration values and literal null for required numeric fields SHALL be
-rejected.
+rejected. Validation findings and per-layer success status lines SHALL be
+rendered single-line with terminal controls and line breaks neutralized,
+including untrusted repository paths and repo-derived diagnostic fields.
 
 #### Scenario: Typo'd key
 
@@ -341,6 +343,13 @@ rejected.
   `notifications.sound.volume` to `null`
 - **THEN** validation reports a numeric type error for that field
 
+#### Scenario: Repo text cannot forge validation output
+
+- **WHEN** a repo `.thegn.toml` has a malformed mount containing a newline and
+  escape sequence, or a config path contains terminal controls
+- **THEN** every rendered finding and per-layer status line stays on one line
+  with no terminal-sensitive character, and no forged line appears
+
 ### Requirement: The home-manager module derives from the schema
 
 `nix/hm-module.nix` SHALL render only keys that exist in the `Config` schema. For every family covered by the Home Manager disposition check, each public schema key SHALL be rendered or have a tested omission rationale. Notification rules and named modes SHALL be exposed with nullable defaults so the binary retains default ownership. Rule sound overrides, `notifications.sound.command`, `notifications.sound.per_priority` and push sinks SHALL remain omitted while they can carry executable commands or credentials into the Nix store. Rule routes SHALL accept only local channels (`inbox`, `desktop`, `toast`, `sound`), including an empty list to disable delivery. Home Manager enum values and numeric ranges SHALL match their Rust destination fields. The exposed notification rule and mode containers and their string values SHALL respect the corresponding TOML admission budgets.
@@ -371,7 +380,10 @@ rejected.
 `thegn config get` and `thegn config set` SHALL include the effective config
 path when reporting an unknown key, parse failure, or validation failure.
 `config get --json` MUST continue to return the effective value with its real
-type, and `config set` MUST retain its atomic rollback behavior.
+type, and `config set` MUST retain its atomic rollback behavior. `config set`
+refusals MUST NOT echo the proposed value or TOML parser source snippets: they
+name the key and config path, so composite values and existing malformed
+credentials are never disclosed, and the file is left unchanged.
 
 #### Scenario: Set failure identifies file
 
@@ -379,6 +391,20 @@ type, and `config set` MUST retain its atomic rollback behavior.
   invalid
 - **THEN** the error names `sandbox.enabled` and the config file path, and the
   invalid value is not written
+
+#### Scenario: Refusal hides a credential inside a composite value
+
+- **WHEN** `thegn config set calendar.accounts` is refused a composite table
+  containing a signed URL and a wrong-typed field
+- **THEN** the error names `calendar.accounts` and the config path without the
+  signed URL or proposed value, and the file is unchanged
+
+#### Scenario: Refusal hides an existing malformed credential
+
+- **WHEN** the config already holds a wrong-typed credential field and an
+  unrelated key is set
+- **THEN** the refusal names the edited key and config path without quoting
+  the existing parsing snippet or credential, and the file is unchanged
 
 #### Scenario: Digit-only value for a string key stays a string
 

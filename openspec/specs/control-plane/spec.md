@@ -729,12 +729,38 @@ The control API SHALL expose `POST /v1/daemon/shutdown` (capability
 clear message when no daemon is running. Local owner-protected unix-socket
 requests reach it through implicit admin (`[serve] local_admin`) only when the
 listener's verified Unix peer effective UID matches the daemon's effective UID.
-TCP callers MUST present an admin-scoped token.
+TCP callers MUST present an admin-scoped token. The CLI SHALL render
+listener-supplied errors, reported scopes, socket paths, aggregate failure or
+unknown labels and registry endpoints single-line with terminal controls and
+line breaks neutralized, and registry discovery SHALL reject endpoints
+containing such characters. Startup diagnostic error chains written to stderr
+or the startup log SHALL also remain single-line and terminal-safe.
 
 #### Scenario: An operator stops the daemon from the CLI
 
 - **WHEN** `thegn daemon stop` runs against a live daemon
 - **THEN** the daemon shuts down gracefully and the command reports it
+
+#### Scenario: A hostile listener cannot forge stop status lines
+
+- **WHEN** a listener answering `thegn daemon stop` returns a refusal
+  containing a newline and a forged status line, or a registry/socket path
+  contains controls
+- **THEN** each status line and the final aggregate failure or unknown verdict
+  stays on one line with no terminal-sensitive character
+
+#### Scenario: Registry endpoint with terminal controls is ignored
+
+- **WHEN** the daemon registry has an absolute current-user-owned socket path
+  containing a newline or escape sequence
+- **THEN** discovery rejects that endpoint instead of connecting to it
+
+#### Scenario: Startup error diagnostics stay single-line
+
+- **WHEN** an error chain written to the startup stderr detail or log contains
+  a newline and escape sequence
+- **THEN** the logged and stderr detail each render the chain on one line with
+  no terminal-sensitive character
 
 #### Scenario: A signal stops the daemon while event streams are open
 

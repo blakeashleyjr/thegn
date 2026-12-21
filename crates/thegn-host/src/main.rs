@@ -1540,7 +1540,10 @@ fn open_startup_log_dir(
 fn redacted_error_chain(error: &anyhow::Error) -> String {
     error
         .chain()
-        .map(|cause| thegn_core::log_redact::redact_text(&cause.to_string()))
+        .map(|cause| {
+            let redacted = thegn_core::log_redact::redact_text(&cause.to_string());
+            thegn_core::terminal_text::display_text(&redacted).into_owned()
+        })
         .collect::<Vec<_>>()
         .join(": ")
 }
@@ -1783,6 +1786,56 @@ mod user_error_tests {
         assert!(chain.contains("outer startup context"));
         assert!(chain.contains("***redacted***"));
         assert!(!chain.contains("private-material"));
+    }
+
+    #[test]
+    fn startup_error_diagnostics_keep_hostile_causes_on_one_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/thegn-stderr.log");
+        std::fs::create_dir(dir.path().join("logs")).unwrap();
+        let error = anyhow::anyhow!(
+            "listener refused\nstopped /run/user/1000/thegn/daemon.sock\u{1b}[2J\u{202e}"
+        )
+        .context("outer\nforged startup line");
+        let mut stderr = Vec::new();
+        super::report_startup_error(
+            &error,
+            &path,
+            super::StartupErrorPolicy {
+                record: true,
+                allow_chain_stderr: true,
+                stdio_bridge: false,
+            },
+            true,
+            &mut stderr,
+            || super::write_startup_error_log(&error, &path),
+        );
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert_eq!(stderr.lines().count(), 3, "{stderr:?}");
+        assert!(
+            !stderr
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{stderr:?}"
+        );
+        assert!(
+            !stderr.lines().any(|line| {
+                line.starts_with("stopped ") || line.starts_with("forged startup line")
+            }),
+            "{stderr:?}"
+        );
+        let logged = std::fs::read_to_string(&path).unwrap();
+        let body = logged
+            .strip_prefix("startup error:\n")
+            .expect("startup log prefix")
+            .trim_end_matches('\n');
+        assert_eq!(body.lines().count(), 1, "{logged:?}");
+        assert!(
+            !body
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive),
+            "{logged:?}"
+        );
     }
 
     #[test]

@@ -2467,7 +2467,10 @@ repository. The display SHALL preserve the CLI's redaction for the effective
 value and every contributing layer, and SHALL show reload or clamp status plus a
 clear result for invalid or unavailable keys. The lookup MUST run off the UI
 event loop, and a result MUST be discarded if its request or selected repository
-is no longer current.
+is no longer current. Untrusted repository overlay text and repository paths
+shown in the text trace SHALL be rendered single-line with terminal controls
+and line breaks neutralized. JSON explanations SHALL escape terminal-sensitive
+scalar characters while preserving formatting and the decoded values.
 
 #### Scenario: Explain shows why egress was clamped
 
@@ -2475,6 +2478,20 @@ is no longer current.
   a repo whose overlay requested `network = "host"`
 - **THEN** the output shows the effective value, its origin layer, and the denial
   reason for the repo request
+
+#### Scenario: Repo overlay text cannot forge clamp trace lines
+
+- **WHEN** the repo overlay requests a mount containing a newline, escape
+  sequence or bidi format character
+- **THEN** the text explanation contains no raw terminal-sensitive character
+  and no separate line begins with the forged text
+
+#### Scenario: JSON explanation stays terminal-safe and value-preserving
+
+- **WHEN** `thegn config explain sandbox.mounts --repo <path> --json` renders
+  an untrusted pending mount
+- **THEN** the JSON document contains no raw terminal-sensitive scalar and
+  parsing it recovers the original pending request string
 
 #### Scenario: Explain a key from project Info
 
