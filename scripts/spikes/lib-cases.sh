@@ -45,13 +45,46 @@ PY
     "$SP_ITEM" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(sc_json "$SC_MACOS")" "$SC_ARCH" "$SC_COMMIT" "$(sc_json "$script_path")" >>"$SP_EVID"
 }
 
-sc_line() { # sc_line ID CMD RC EXPECT SHA OUT ERR VERDICT
+sc_line() { # sc_line ID CMD RC EXPECT SHA OUT ERR VERDICT [ARGV_JSON]
   local command_text stdout_text stderr_text
   command_text="$(printf '%s' "$2" | sp_redact)"
   stdout_text="$(printf '%s' "$6" | sp_redact)"
   stderr_text="$(printf '%s' "$7" | sp_redact)"
-  printf '{"id":"%s","macos":%s,"arch":"%s","thegn_commit":"%s","cmd":%s,"rc":%s,"expect":"%s","stdout_sha":"%s","stdout_head":%s,"stderr_head":%s,"verdict":"%s"}\n' \
-    "$1" "$(sc_json "$SC_MACOS")" "$SC_ARCH" "$SC_COMMIT" "$(sc_json "$command_text")" "$3" "$4" "$5" "$(sc_json "$stdout_text")" "$(sc_json "$stderr_text")" "$8" >>"$SP_EVID"
+  printf '{"id":"%s","macos":%s,"arch":"%s","thegn_commit":"%s","cmd":%s,"argv":%s,"rc":%s,"expect":"%s","stdout_sha":"%s","stdout_head":%s,"stderr_head":%s,"verdict":"%s"}\n' \
+    "$1" "$(sc_json "$SC_MACOS")" "$SC_ARCH" "$SC_COMMIT" "$(sc_json "$command_text")" "${9:-[]}" "$3" "$4" "$5" "$(sc_json "$stdout_text")" "$(sc_json "$stderr_text")" "$8" >>"$SP_EVID"
+}
+
+sc_argv_json() {
+  python3 -c '
+import json, os, re, sys
+args = sys.argv[1:]
+home = os.environ.get("HOME", "")
+user = os.environ.get("SP_REDACT_USER") or os.environ.get("USER", "")
+host = os.environ.get("SP_REDACT_HOST", "")
+values = [(home, "<HOME>"), ("/Users/" + user if user else "", "/Users/<USER>"),
+          ("/home/" + user if user else "", "/home/<USER>"),
+          (os.environ.get("SP_REDACT_EXTRA_1", ""), "<LOCAL>"),
+          (os.environ.get("SP_REDACT_EXTRA_2", ""), "<LOCAL>")]
+for i, value in enumerate(args):
+    for source, replacement in sorted(values, key=lambda pair: len(pair[0]), reverse=True):
+        if source:
+            value = value.replace(source, replacement)
+    for source, replacement in ((user, "<USER>"), (host, "<HOST>")):
+        if source:
+            value = re.sub(r"(?<![A-Za-z0-9_.-])" + re.escape(source) + r"(?![A-Za-z0-9_.-])", replacement, value)
+    args[i] = value
+print(json.dumps(args, ensure_ascii=False), end="")
+' "$@"
+}
+
+sc_classify_rc() { # sc_classify_rc EXPECT RC -> pass | fail | recorded
+  local expect="$1" rc="$2"
+  case "$expect" in
+  rc0) [ "$rc" -eq 0 ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  rcnz) [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  any) printf '%s\n' recorded ;;
+  *) [ "$rc" -eq "$expect" ] && printf '%s\n' pass || printf '%s\n' fail ;;
+  esac
 }
 
 sc_skip() {
@@ -64,19 +97,14 @@ sc_case() {
   needs="${SC_NEEDS:-$1}"
   base="$SP_OUT/$SP_ITEM/$id"
   if ! command -v "$needs" >/dev/null 2>&1; then
-    sc_line "$id" "$*" -1 "$expect" "" "" "not installed: $needs" skipped-not-installed
+    sc_line "$id" "$*" -1 "$expect" "" "" "not installed: $needs" skipped-not-installed "$(sc_argv_json "$@")"
     return 0
   fi
   sp_timeout "${SC_TIMEOUT:-30}" "$@" >"$base.out" 2>"$base.err" </dev/null || rc=$?
   sp_redact <"$base.out" >"$base.out.r" && mv "$base.out.r" "$base.out"
   sp_redact <"$base.err" >"$base.err.r" && mv "$base.err.r" "$base.err"
   sha="$(shasum -a 256 <"$base.out" 2>/dev/null | cut -d' ' -f1)"
-  case "$expect" in
-  rc0) if [ "$rc" -eq 0 ]; then verdict=pass; else verdict=fail; fi ;;
-  rcnz) if [ "$rc" -ne 0 ]; then verdict=pass; else verdict=fail; fi ;;
-  any) verdict=recorded ;;
-  *) if [ "$rc" -eq "$expect" ]; then verdict=pass; else verdict=fail; fi ;;
-  esac
+  verdict="$(sc_classify_rc "$expect" "$rc")"
   if [ "${SC_SUMMARY_PRIVATE:-0}" = 1 ]; then
     out="[private raw capture omitted from JSONL]"
     err="[private raw capture omitted from JSONL]"
@@ -84,7 +112,7 @@ sc_case() {
     out="$(head -c 400 "$base.out")"
     err="$(head -c 400 "$base.err")"
   fi
-  sc_line "$id" "$*" "$rc" "$expect" "$sha" "$out" "$err" "$verdict"
+  sc_line "$id" "$*" "$rc" "$expect" "$sha" "$out" "$err" "$verdict" "$(sc_argv_json "$@")"
   # shellcheck disable=SC2034 # read by the sourcing scripts
   SC_LAST_RC=$rc
   # shellcheck disable=SC2034
