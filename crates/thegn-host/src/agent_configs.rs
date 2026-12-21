@@ -188,7 +188,7 @@ where
     block_on_provider(|| async move { bounded(label, to, f()).await })
 }
 
-/// The timeout half of [`with_provision_timeout`], for callers that batch several
+/// The timeout half of `with_provision_timeout`, for callers that batch several
 /// provider awaits inside one `block_on_provider` runtime.
 async fn bounded<T>(
     label: &str,
@@ -223,7 +223,7 @@ where
     Ok(())
 }
 
-/// [`write_all_bounded`] driven to completion on a single provider runtime.
+/// `write_all_bounded` driven to completion on a single provider runtime.
 /// No thread or runtime is spun up for an empty batch.
 fn provision_writes<'a, F, Fut>(
     label: &str,
@@ -239,6 +239,45 @@ where
         return Ok(());
     }
     block_on_provider(|| write_all_bounded(label, to, writes, write))
+}
+
+/// Run the carried Atuin credentials and optional sync exec on one provider
+/// runtime: every write is individually bounded and stops the batch on error,
+/// the sync runs only when a token was carried, and a sync failure is warned
+/// and swallowed (best-effort) instead of failing the provisioning step.
+fn provision_atuin_creds<'a, W, WFut, E, EFut>(
+    writes: &'a [ProvisionWrite],
+    token_carried: bool,
+    argv: &'a [String],
+    exec_env: &'a [(String, String)],
+    write: W,
+    exec: E,
+) -> anyhow::Result<()>
+where
+    W: Fn(&'a str, &'a [u8]) -> WFut + Send,
+    WFut: std::future::Future<Output = anyhow::Result<()>>,
+    E: FnOnce(&'a [String], &'a [(String, String)]) -> EFut + Send,
+    EFut: std::future::Future<Output = anyhow::Result<(i32, String)>>,
+{
+    let sync = block_on_provider(move || async move {
+        write_all_bounded("atuin cred write", PROVISION_WRITE_TIMEOUT, writes, write).await?;
+        if !token_carried {
+            return Ok(Ok(()));
+        }
+        Ok(bounded(
+            "atuin sync",
+            provision_step_timeout("atuin"),
+            exec(argv, exec_env),
+        )
+        .await
+        .map(drop))
+    })?;
+    if let Err(e) = sync {
+        thegn_core::msg::warn(&format!(
+            "atuin sync: priming history failed ({e}); it will fill in on auto_sync."
+        ));
+    }
+    Ok(())
 }
 
 /// Whole-step wall-clock budget for Phase 2 (the full tree walk). Phase 1
@@ -2261,33 +2300,15 @@ pub(crate) fn upload_atuin_creds(
             .to_string(),
     ];
     // The cred writes and the sync exec share one provider thread/runtime. A write
-    // error aborts the step (before the sync); a sync error is returned separately
-    // so it only warns.
-    let sync = block_on_provider(|| async {
-        write_all_bounded(
-            "atuin cred write",
-            PROVISION_WRITE_TIMEOUT,
-            &writes,
-            |dest, data| provider.write(id, dest, data),
-        )
-        .await?;
-        if !token_carried {
-            return Ok(Ok(()));
-        }
-        Ok(bounded(
-            "atuin sync",
-            provision_step_timeout("atuin"),
-            provider.run_exec(id, &argv, None, exec_env),
-        )
-        .await
-        .map(drop))
-    })?;
-    if let Err(e) = sync {
-        thegn_core::msg::warn(&format!(
-            "atuin sync: priming history failed ({e}); it will fill in on auto_sync."
-        ));
-    }
-    Ok(())
+    // error aborts the step (before the sync); a sync error only warns.
+    provision_atuin_creds(
+        &writes,
+        token_carried,
+        &argv,
+        exec_env,
+        |dest, data| provider.write(id, dest, data),
+        |argv, env| provider.run_exec(id, argv, None, env),
+    )
 }
 
 #[cfg(test)]
@@ -2728,6 +2749,148 @@ mod tests {
             2,
             "empty batch writes nothing"
         );
+    }
+
+    /// THE-3828: Atuin's whole orchestration — every carried cred write and the
+    /// subsequent `atuin sync -f` exec — shares one off-caller provider
+    /// thread/runtime, not a fresh runtime per write plus another for the sync.
+    #[test]
+    fn provision_atuin_creds_writes_and_sync_share_one_runtime_thread() {
+        use std::sync::Mutex;
+        let writes: Vec<ProvisionWrite> = (0..4)
+            .map(|i| (format!("/root/.atuin/file{i}"), vec![b'x'; i]))
+            .collect();
+        let argv: Vec<String> = vec!["/bin/sh".into(), "-lc".into(), "atuin sync -f".into()];
+        let seen = Mutex::new(Vec::new());
+        provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |dest, _| {
+                seen.lock().unwrap().push((
+                    dest.to_string(),
+                    std::thread::current().id(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                ));
+                async { Ok(()) }
+            },
+            |argv, _| {
+                seen.lock().unwrap().push((
+                    argv.join(" "),
+                    std::thread::current().id(),
+                    tokio::runtime::Handle::try_current().is_ok(),
+                ));
+                async { Ok::<_, anyhow::Error>((0, String::new())) }
+            },
+        )
+        .expect("writes + sync should succeed");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen.len(), writes.len() + 1, "writes then one sync exec");
+        let caller = std::thread::current().id();
+        let thread = seen[0].1;
+        assert_ne!(thread, caller, "runs off the caller thread");
+        assert!(
+            seen.iter().all(|(_, t, rt)| *t == thread && *rt),
+            "writes and sync share one provider runtime thread: {seen:?}"
+        );
+        let events: Vec<String> = seen.into_iter().map(|(label, _, _)| label).collect();
+        let mut want: Vec<String> = writes.iter().map(|(dest, _)| dest.clone()).collect();
+        want.push(argv.join(" "));
+        assert_eq!(events, want, "writes in order, then the sync exec");
+    }
+
+    /// THE-3828: Atuin skips the sync exec when no token was carried or a cred
+    /// write fails, and a sync failure stays best-effort (does not fail the step).
+    #[test]
+    fn provision_atuin_creds_sync_is_gated_and_best_effort() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let writes: Vec<ProvisionWrite> = vec![
+            (
+                "/root/.config/atuin/config.toml".to_string(),
+                b"cfg".to_vec(),
+            ),
+            ("/root/.local/share/atuin/key".to_string(), b"key".to_vec()),
+        ];
+        let argv: Vec<String> = vec!["/bin/sh".into(), "-lc".into(), "true".into()];
+
+        // No token carried (only config/key): every write runs, sync does not.
+        let written = AtomicUsize::new(0);
+        let synced = AtomicUsize::new(0);
+        provision_atuin_creds(
+            &writes,
+            false,
+            &argv,
+            &[],
+            |_, _| {
+                written.fetch_add(1, Ordering::SeqCst);
+                async { Ok(()) }
+            },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Ok((0, String::new())) }
+            },
+        )
+        .expect("token-absent batch is clean");
+        assert_eq!(written.load(Ordering::SeqCst), writes.len());
+        assert_eq!(
+            synced.load(Ordering::SeqCst),
+            0,
+            "sync skipped without token"
+        );
+
+        // A write error fails the batch before the (token-carrying) sync runs.
+        let write_calls = AtomicUsize::new(0);
+        let synced = AtomicUsize::new(0);
+        let e = provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |dest, _| {
+                write_calls.fetch_add(1, Ordering::SeqCst);
+                let fail = dest.ends_with("config.toml");
+                async move {
+                    if fail {
+                        anyhow::bail!("fs write refused");
+                    }
+                    Ok(())
+                }
+            },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Ok((0, String::new())) }
+            },
+        )
+        .expect_err("write error propagates");
+        assert!(e.to_string().contains("fs write refused"), "got: {e}");
+        assert_eq!(
+            write_calls.load(Ordering::SeqCst),
+            1,
+            "stops at failed write"
+        );
+        assert_eq!(
+            synced.load(Ordering::SeqCst),
+            0,
+            "sync skipped after write error"
+        );
+
+        // A sync failure is best-effort: the writes landed, the sync was tried,
+        // and the orchestration still returns Ok so the step does not fail.
+        let synced = AtomicUsize::new(0);
+        provision_atuin_creds(
+            &writes,
+            true,
+            &argv,
+            &[],
+            |_, _| async { Ok(()) },
+            |_, _| {
+                synced.fetch_add(1, Ordering::SeqCst);
+                async { Err::<(i32, String), _>(anyhow::anyhow!("sync server offline")) }
+            },
+        )
+        .expect("sync failure stays best-effort");
+        assert_eq!(synced.load(Ordering::SeqCst), 1, "sync attempted");
     }
 
     #[test]
