@@ -329,7 +329,10 @@ the multiplexer has no distinct attach event.
 With `devcontainer.features` approved, thegn SHALL plan enabled feature OCI
 artifacts after toolchain provisioning and before one-time lifecycle commands,
 map scalar feature options to the install environment, fetch in-container with
-`oras` or the curl fallback, and invoke `install.sh`.
+`oras` or the curl fallback, and invoke `install.sh`. A feature ref with an
+explicit `localhost/` registry SHALL preserve that registry instead of
+defaulting to `ghcr.io`, and a digest-selected feature ref SHALL retain its
+`@` digest selector when rendered for `oras`.
 `overrideFeatureInstallOrder` SHALL take priority over the planner's
 deterministic fallback order. Fetched `installsAfter`/`dependsOn` metadata,
 dependency topological sorting, cycle handling, and generated-Dockerfile
