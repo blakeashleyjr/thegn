@@ -34,7 +34,12 @@ Plugin IDs SHALL be 1 to 64 ASCII bytes using `[A-Za-z0-9._-]` and SHALL NOT
 be `.` or `..`. `thegn plugin check` SHALL report these invalid IDs, while
 runtime admission refuses only the invalid plugin and permits valid siblings
 to start. Untrusted plugins SHALL receive allowlisted ambient environment
-values as OS strings, preserving non-UTF-8 values.
+values as OS strings, preserving non-UTF-8 values. The host SHALL set
+`THEGN_PLUGIN_STATE_DIR` to the plugin's private state directory; a
+`THEGN_PLUGIN_STATE_DIR` entry in a user `[[plugins]]` config entry SHALL be
+ignored and overwritten without parsing or resolving its value, including an
+unresolved secret reference, while a secret reference for that key in a
+directory `plugin.toml` SHALL still be refused without calling the resolver.
 
 An enabled plugin is capability-gated when its manifest declares any
 non-surface capability or any scope. The host SHALL refuse to run an enabled
@@ -42,9 +47,10 @@ gated plugin unless its user-config `[[plugins]]` entry sets
 `trusted_native = true`; a directory plugin's own `plugin.toml` SHALL NOT
 grant that trust.
 
-Directory-plugin relative `cwd` values SHALL
-resolve beneath the canonical plugin directory; drive-relative, root-relative,
-and canonical targets outside that directory SHALL be refused.
+Directory-plugin relative `cwd` values SHALL resolve beneath the canonical
+plugin directory and SHALL name a directory; drive-relative, root-relative,
+canonical targets outside that directory, and canonical targets that are not
+directories SHALL be refused.
 
 If any enabled plugin fails set validation during startup or config reload, no
 plugin in that set SHALL start. The status line SHALL show a bounded,
@@ -72,6 +78,26 @@ user to `thegn plugin check` for details.
 - **WHEN** a directory plugin uses a relative `cwd` that resolves through a
   parent component or symlink outside its canonical plugin directory
 - **THEN** launch validation refuses the plugin before creating its sandbox
+
+#### Scenario: A directory plugin cwd names a non-directory
+
+- **WHEN** a directory plugin's relative `cwd` resolves inside its canonical
+  plugin directory to a regular file
+- **THEN** launch validation refuses the plugin before creating its sandbox
+
+#### Scenario: A user config state-dir entry is overwritten by the host
+
+- **WHEN** a user `[[plugins]]` entry sets `THEGN_PLUGIN_STATE_DIR` to an
+  unresolved secret reference
+- **THEN** the reference is not resolved, the plugin is not refused for it,
+  and the launched plugin receives the host-owned state directory
+
+#### Scenario: A directory manifest state-dir reference is refused
+
+- **WHEN** a directory `plugin.toml` sets `THEGN_PLUGIN_STATE_DIR` to a secret
+  reference
+- **THEN** launch validation refuses the plugin without calling the secret
+  resolver
 
 ### Requirement: Trusted-native launches preserve the ambient environment
 

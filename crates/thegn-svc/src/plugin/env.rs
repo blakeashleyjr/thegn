@@ -191,7 +191,7 @@ fn resolve_env_entries(
                 ),
             });
         }
-        if ignore_state_dir && key == PLUGIN_STATE_DIR_ENV {
+        if ignore_state_dir && plugin.dir.is_none() && key == PLUGIN_STATE_DIR_ENV {
             continue;
         }
         let reference = SecretRef::parse(raw, BareAs::Literal);
@@ -570,5 +570,27 @@ mod tests {
             resolved[PLUGIN_STATE_DIR_ENV],
             anchor.join("plugins/hello").to_str().unwrap()
         );
+    }
+
+    #[test]
+    fn launch_env_refuses_directory_manifest_state_dir_reference() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("state");
+        let plugin = make_plugin(
+            &[(PLUGIN_STATE_DIR_ENV, "keyring:work")],
+            Some("plugin-dir".into()),
+        );
+        let mut called = false;
+        let result = resolve_launch_env_with(&plugin, &anchor, |_, _| {
+            called = true;
+            Some("unexpected".into())
+        });
+        assert!(!called);
+        let Err(problem) = result else {
+            panic!("directory manifest state-dir reference was accepted")
+        };
+        assert!(problem.problem.contains(PLUGIN_STATE_DIR_ENV));
+        assert!(problem.problem.contains("plugin.toml"));
+        assert!(problem.problem.contains("[[plugins]]"));
     }
 }

@@ -1078,6 +1078,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("plugins/hello");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.toml"), "").unwrap();
         let mut plugin = LoadedPlugin {
             spec: spec("dir-hello", vec!["true".into()]),
             dir: Some(dir),
@@ -1152,11 +1153,10 @@ mod tests {
     #[test]
     fn invalid_id_is_reported_without_blocking_a_valid_sibling() {
         let tmp = tempfile::tempdir().unwrap();
+        let mut hello = spec("hello", vec!["true".into()]);
+        hello.trusted_native = true;
         let cfg = Config {
-            plugins: vec![
-                spec("has:delimiter", vec!["true".into()]),
-                spec("hello", vec!["true".into()]),
-            ],
+            plugins: vec![spec("has:delimiter", vec!["true".into()]), hello],
             ..Default::default()
         };
 

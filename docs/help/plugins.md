@@ -49,7 +49,11 @@ secret-looking names such as `*_TOKEN`.
 Every plugin gets `THEGN_PLUGIN_STATE_DIR`, a private (owner-only) directory
 under thegn's state directory (`plugins/<id>`), created before the plugin
 starts; if it cannot be created safely (for example a symlink sits in its
-place) that plugin is refused and the others still start. It is a place to
+place) that plugin is refused and the others still start. The host always
+overwrites this variable: a `THEGN_PLUGIN_STATE_DIR` entry in a `[[plugins]]`
+config entry is ignored without parsing or resolving its value, so even an
+unresolved secret reference there does not refuse the plugin. A directory
+`plugin.toml` still refuses a secret reference for this key. It is a place to
 keep state, not a sandbox. The plugin sandbox, below, is what contains the
 process.
 
