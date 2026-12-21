@@ -235,6 +235,54 @@ pub fn seed_if_absent(path: &Path, bytes: &[u8]) -> Result<bool> {
     Ok(true)
 }
 
+fn read_config_generation(path: &Path) -> Result<Option<Vec<u8>>> {
+    match crate::fsperm::open_regular_file_nofollow(path) {
+        Ok(mut file) => {
+            let metadata = file.metadata().context("inspect config destination")?;
+            anyhow::ensure!(
+                crate::fsperm::owned_by_current_user(&metadata),
+                "config destination is not owned by the current user"
+            );
+            reject_shared_hard_link(&metadata)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .context("read config generation")?;
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(config_path_error(path, error)),
+    }
+}
+
+/// Verify the writer lock and that the config generation still matches
+/// `expected`, without replacing the file. Used by no-op removals so credential
+/// cleanup cannot race a writer that is publishing a reference to the entry.
+fn check_config_generation(path: &Path, expected: Option<&[u8]>) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // No parent means no config and no writer can hold a lock there.
+            anyhow::ensure!(
+                expected.is_none(),
+                "config changed during edit; retry the operation"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
+    }
+    let _writer_lock = lock_config_writer(path)?;
+    let current = read_config_generation(path)?;
+    anyhow::ensure!(
+        current.as_deref() == expected,
+        "config changed during edit; retry the operation"
+    );
+    Ok(())
+}
+
 fn write_doc_fenced(
     path: &Path,
     prior: &str,
@@ -255,22 +303,7 @@ fn write_doc_fenced(
         Err(error) => return Err(error).with_context(|| format!("inspect {}", parent.display())),
     }
     let _writer_lock = lock_config_writer(path)?;
-    let current = match crate::fsperm::open_regular_file_nofollow(path) {
-        Ok(mut file) => {
-            let metadata = file.metadata().context("inspect config destination")?;
-            anyhow::ensure!(
-                crate::fsperm::owned_by_current_user(&metadata),
-                "config destination is not owned by the current user"
-            );
-            reject_shared_hard_link(&metadata)?;
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .context("read config generation")?;
-            Some(bytes)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(config_path_error(path, error)),
-    };
+    let current = read_config_generation(path)?;
     anyhow::ensure!(
         current.as_deref() == expected,
         "config changed during edit; retry the operation"
@@ -447,7 +480,7 @@ pub fn env_in_file(config_path: &Path, name: &str) -> Result<bool> {
 pub fn remove_env(config_path: &Path, name: &str) -> Result<()> {
     let (mut doc, expected) = read_doc(config_path)?;
     if !remove_key_at(doc.as_table_mut(), &["env", name]) {
-        return Ok(());
+        return check_config_generation(config_path, expected.as_deref());
     }
     write_doc(config_path, &doc, expected.as_deref())
 }
@@ -1316,7 +1349,20 @@ mod tests {
             .unwrap();
         held.try_lock().unwrap();
 
+        assert!(
+            remove_env(&p, "absent").is_err(),
+            "an absent-env removal must still respect the writer lock"
+        );
+        assert_eq!(std::fs::read(&p).unwrap(), original);
+        drop(held);
+
+        WRITE_SERIALIZATIONS.with(|calls| calls.set(0));
         remove_env(&p, "absent").unwrap();
+        assert_eq!(
+            WRITE_SERIALIZATIONS.with(|calls| calls.get()),
+            0,
+            "an uncontended absent removal must skip the rewrite funnel"
+        );
         assert_eq!(std::fs::read(&p).unwrap(), original);
     }
 
