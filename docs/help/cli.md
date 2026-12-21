@@ -564,16 +564,18 @@ build may own it, otherwise `unknown`. Only build output is removed: a
 checkout lane keeps its `.git`, `Cargo.toml` and sources.
 
 A bare Cargo target lane (no `Cargo.toml`, no `.git`) is removed whole only when
-it carries an owner marker, `.thegn-lane-owner`: a small JSON file with
-`creator_path`, `worktree_id`, `created_at` and `last_used_at` (Unix seconds).
-The `worktree_id` must equal the absolute `creator_path` and match a row in the
-worktree store. The host writes this marker atomically when it prepares a
-per-worktree target under `[disk].shared_target_dir`. The lane is reclaimable
-only when that registered creator path no longer exists and its parent
-directory exists, the marker shows no use
-inside the recent-activity window, the lane holds no `.git`, `Cargo.toml`, `src/`
-or `.rs` file, and its Cargo locks are free. A lane without a marker, or with an
-unregistered or mismatched marker, is reported `unknown` and kept. A failed
+it carries an owner marker, `.thegn-lane-owner`: a regular JSON file with
+`creator_path`, `worktree_id`, `created_at` and `last_used_at` (Unix seconds),
+read without following symlinks and bounded in size. The `worktree_id` must
+equal the absolute `creator_path` and match a row in the worktree store. The
+host writes this marker atomically when it prepares a per-worktree target under
+`[disk].shared_target_dir`, refuses a marker over the size limit, and keeps any
+existing marker when it refuses. The lane is reclaimable only when that
+registered creator path no longer exists and its parent directory exists, the
+marker shows no use inside the recent-activity window, the lane holds no `.git`,
+`Cargo.toml`, `src/` or `.rs` file, and its Cargo locks are free. A lane
+without a marker, or with a marker that is a symlink, not a regular file,
+oversized, unregistered or mismatched, is reported `unknown` and kept. A failed
 removal exits non-zero, and measuring rebuild cost is a manual step. Review the
 dry run first. Cleanup only happens when you pass `--apply`.
 
