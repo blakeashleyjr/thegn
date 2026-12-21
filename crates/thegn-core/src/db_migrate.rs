@@ -3,7 +3,7 @@
 //! are exercised by the ladder tests in `db.rs`.
 
 use anyhow::{Result, bail};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
 const V69_WORKTREE_INSTANCES_TABLE_DDL: &str = "CREATE TABLE worktree_instances (
            instance_id       BLOB NOT NULL PRIMARY KEY CHECK(length(instance_id)=32),
@@ -2676,6 +2676,41 @@ pub(crate) fn verify_v109_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+enum LegacyDispatchField<'a> {
+    Absent,
+    Text(&'a str),
+    Unreadable,
+}
+
+fn legacy_dispatch_field(value: ValueRef<'_>) -> LegacyDispatchField<'_> {
+    match value {
+        ValueRef::Null => LegacyDispatchField::Absent,
+        ValueRef::Text(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => LegacyDispatchField::Text(text),
+            Err(_) => LegacyDispatchField::Unreadable,
+        },
+        ValueRef::Blob(_) | ValueRef::Integer(_) | ValueRef::Real(_) => {
+            LegacyDispatchField::Unreadable
+        }
+    }
+}
+
+fn classify_legacy_dispatch(stage: ValueRef<'_>, artifact: ValueRef<'_>) -> &'static str {
+    let stage = match legacy_dispatch_field(stage) {
+        LegacyDispatchField::Absent => return "plain",
+        LegacyDispatchField::Text(text) if text.trim().is_empty() => return "plain",
+        LegacyDispatchField::Text(text) => text,
+        LegacyDispatchField::Unreadable => return "legacy_held",
+    };
+    let artifact = match legacy_dispatch_field(artifact) {
+        LegacyDispatchField::Absent => return "legacy_held",
+        LegacyDispatchField::Text(text) if text.trim().is_empty() => return "legacy_held",
+        LegacyDispatchField::Text(text) => text,
+        LegacyDispatchField::Unreadable => return "legacy_held",
+    };
+    crate::pipeline_run::classify_dispatch_kind(Some(stage), Some(artifact))
+}
+
 /// v110: agent_dispatches.dispatch_kind, the typed trust class of a roster row (THE-241).
 pub(crate) fn migrate_v110(conn: &Connection) -> Result<()> {
     if !has_column(conn, "agent_dispatches", "dispatch_kind") {
@@ -2687,7 +2722,9 @@ pub(crate) fn migrate_v110(conn: &Connection) -> Result<()> {
     // Conservative, idempotent backfill: only rows never classified. Use the
     // same Rust trim as classify_dispatch_kind; SQLite's trim() removes only
     // ASCII spaces, so a legacy tab/newline/non-breaking-space would otherwise
-    // be classified differently from every later write.
+    // be classified differently from every later write. Decode raw values
+    // instead of requiring UTF-8 text so malformed legacy fields stay held
+    // rather than aborting the whole migration.
     let tx = conn.unchecked_transaction()?;
     let rows = {
         let mut stmt = tx.prepare(
@@ -2696,17 +2733,12 @@ pub(crate) fn migrate_v110(conn: &Connection) -> Result<()> {
         stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
+                classify_legacy_dispatch(row.get_ref(1)?, row.get_ref(2)?),
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?
     };
-    for (id, stage, artifact_path) in rows {
-        let kind = crate::pipeline_run::classify_dispatch_kind(
-            stage.as_deref(),
-            artifact_path.as_deref(),
-        );
+    for (id, kind) in rows {
         tx.execute(
             "UPDATE agent_dispatches SET dispatch_kind=?1 WHERE id=?2",
             params![kind, id],
@@ -3430,7 +3462,19 @@ pub(crate) fn migrate_v126(conn: &Connection) -> Result<()> {
            ON cloud_workers(env, provider, provider_account, provider_ref) WHERE provider_ref IS NOT NULL;",
     )?;
     tx.execute_batch(
-        "INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
+        "DELETE FROM cloud_worker_approvals
+          WHERE request_id = ''
+            AND EXISTS (
+              SELECT 1 FROM cloud_worker_events e
+               WHERE e.worker_id = cloud_worker_approvals.worker_id
+                 AND e.kind = 'approval_requested'
+                 AND e.approval_id IS NULL
+                 AND e.detail IS NOT NULL
+                 AND e.detail <> ''
+                 AND instr(e.detail, char(10)) = 0
+                 AND COALESCE(e.approval_summary, e.detail) = cloud_worker_approvals.summary
+            );
+         INSERT OR IGNORE INTO cloud_worker_event_ids(worker_id, provider_event_id)
            SELECT worker_id, provider_event_id FROM cloud_worker_events;
          INSERT OR IGNORE INTO cloud_worker_approvals(worker_id, request_id, summary, resolved)
            SELECT worker_id,
@@ -6552,6 +6596,71 @@ mod tests {
     }
 
     #[test]
+    fn v110_backfill_tolerates_malformed_legacy_pipeline_fields() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_dispatches (
+                 id INTEGER PRIMARY KEY, stage TEXT, artifact_path TEXT, dispatch_kind TEXT);
+             INSERT INTO agent_dispatches (id, stage, artifact_path) VALUES
+                 (1, NULL, CAST(X'FF' AS TEXT)),
+                 (2, 'code', X'FF'),
+                 (3, CAST(X'FF' AS TEXT), 'a.md'),
+                 (4, X'FF', 'a.md'),
+                 (5, 'code', 'a.md'),
+                 (6, 'code', NULL);",
+        )
+        .unwrap();
+        let raw_rows = |conn: &Connection| -> Vec<(i64, String, String, String, String)> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, typeof(stage), COALESCE(hex(stage), ''),
+                            typeof(artifact_path), COALESCE(hex(artifact_path), '')
+                     FROM agent_dispatches ORDER BY id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let before = raw_rows(&conn);
+        super::migrate_v110(&conn).unwrap();
+        assert_eq!(
+            raw_rows(&conn),
+            before,
+            "malformed legacy fields must be preserved verbatim"
+        );
+        let kinds = {
+            let mut stmt = conn
+                .prepare("SELECT id, dispatch_kind FROM agent_dispatches ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        assert_eq!(
+            kinds,
+            vec![
+                (1, "plain".to_string()),
+                (2, "legacy_held".to_string()),
+                (3, "legacy_held".to_string()),
+                (4, "legacy_held".to_string()),
+                (5, "stage".to_string()),
+                (6, "legacy_held".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn v111_creates_automation_rules_idempotently_and_verifies() {
         let fresh = Db::open_memory().unwrap();
         super::verify_v111_schema(fresh.conn()).unwrap();
@@ -9065,31 +9174,59 @@ mod tests {
              INSERT INTO cloud_worker_events (worker_id, provider_event_id, at_ms, kind, detail)
                VALUES ('w1', 'evt-1', 1, 'approval_requested', 'req-1'),
                       ('w1', 'evt-2', 2, 'approval_requested',
-                       'req-2' || char(10) || 'run it');",
+                       'req-2' || char(10) || 'run it'),
+                      ('w1', 'evt-3', 3, 'approval_resolved', 'req-1');
+             INSERT INTO cloud_worker_approvals (worker_id, request_id, summary, resolved)
+               VALUES ('w1', '', 'req-1', 0),
+                      ('w1', 'req-2', 'run it', 0),
+                      ('w1', 'genuine', 'operator hold', 0);",
         )
         .unwrap();
-        super::migrate_v126(&conn).unwrap();
-        let rows = {
+        let ledger = |conn: &Connection| -> Vec<(String, String, i64)> {
             let mut stmt = conn
                 .prepare(
-                    "SELECT request_id, summary FROM cloud_worker_approvals
+                    "SELECT request_id, summary, resolved FROM cloud_worker_approvals
                      WHERE worker_id='w1' ORDER BY request_id",
                 )
                 .unwrap();
             stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
             })
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap()
         };
-        assert_eq!(
-            rows,
-            vec![
-                ("req-1".to_string(), String::new()),
-                ("req-2".to_string(), "run it".to_string()),
-            ]
-        );
+        let open = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT request_id FROM cloud_worker_approvals
+                     WHERE worker_id='w1' AND resolved=0 ORDER BY request_id",
+                )
+                .unwrap();
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let expected = vec![
+            ("genuine".to_string(), "operator hold".to_string(), 0),
+            ("req-1".to_string(), String::new(), 1),
+            ("req-2".to_string(), "run it".to_string(), 0),
+        ];
+        let expected_open = vec!["genuine".to_string(), "req-2".to_string()];
+        for _ in 0..2 {
+            super::migrate_v126(&conn).unwrap();
+            assert_eq!(ledger(&conn), expected);
+            assert_eq!(
+                open(&conn),
+                expected_open,
+                "the old empty-ID projection must not remain outstanding"
+            );
+        }
     }
 
     #[test]
