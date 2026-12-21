@@ -84,7 +84,12 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
 
 /// Embed `title` in the top border row of `rect` (see [`fitted_title`]).
 fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &CardStyle) {
+    // Titles reach here from pane programs and from the network (a pull
+    // request title): bidi controls are dropped, then every other control or
+    // line separator becomes a visible replacement, so nothing in a title can
+    // move the cursor off the border row or reach the terminal as a control.
     let safe_title = thegn_core::neutralize_bidi_controls(title);
+    let safe_title = crate::chrome_text::chrome_safe_text(&safe_title);
     let Some(shown) = fitted_title(&safe_title, rect.cols) else {
         return;
     };
@@ -364,6 +369,44 @@ mod tests {
         let top = row_text(&mut s, 0);
         assert!(top.contains("provider evil branch · שלום"), "{top:?}");
         assert!(!top.contains('\u{202e}') && !top.contains('\u{2066}'), "{top:?}");
+    }
+
+    /// Regression: a card title can come from the network (a pull request
+    /// title in the PR overlay). Only bidi controls were neutralized, so a line
+    /// break moved the cursor and painted the rest of the title into the card
+    /// body, and C0/C1 controls reached the surface.
+    #[test]
+    fn card_title_controls_never_leave_the_border_row() {
+        let mut s = Surface::new(40, 4);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 4,
+        };
+        draw_card(
+            &mut s,
+            r,
+            "PR #7 \u{b7} fix\r\nMERGED\u{1b}[2J\u{9b}31m\u{2028}ok",
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        let top = row_text(&mut s, 0);
+        assert!(top.starts_with("\u{256d}\u{2500} PR #7 \u{b7} fix"), "{top:?}");
+        assert!(top.contains("MERGED") && top.contains("ok"), "{top:?}");
+        assert!(top.ends_with('\u{256e}'), "the ring survives: {top:?}");
+        let body = format!("{}{}", row_text(&mut s, 1), row_text(&mut s, 2));
+        assert!(!body.contains("MERGED"), "title text left the border: {body:?}");
+        for y in 0..4 {
+            let row = row_text(&mut s, y);
+            assert!(
+                !row.chars().any(|c| c.is_control() || c == '\u{2028}'),
+                "control reached row {y}: {row:?}"
+            );
+        }
     }
 
     #[test]
