@@ -10,9 +10,10 @@
 //! ([`Client::secret_key_bytes`], [`Client::token`]) to store however the host
 //! app likes.
 //!
-//! The invitation schema accepted by [`parse_invitation`] is provisional until
-//! M-REL-5 lands; see `mobile/spike/README.md`.
+//! The invitation schema accepted by [`parse_invitation`] follows the M-REL-5
+//! wire contract; see `mobile/spike/README.md`.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::str::FromStr;
@@ -21,18 +22,21 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body, Bytes};
 use hyper::client::conn::http1::SendRequest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use url::Url;
 
 /// ALPN the daemon's control listener accepts.
 pub const ALPN: &[u8] = b"thegn/control/v1";
 /// Largest response body accepted (mirrors the desktop client's default).
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Largest invitation text accepted (mirrors `pair direct add`).
-pub const MAX_INVITE_BYTES: usize = 16 * 1024;
+/// Largest invitation text accepted, matching the desktop invitation contract.
+pub const MAX_INVITE_BYTES: usize = 4 * 1024;
 /// Prefix of the QR / text form of an invitation.
 pub const INVITE_PREFIX: &str = "thegn-invite:";
 
@@ -44,7 +48,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 // ---------------------------------------------------------------------------
 
 /// A parsed, validated invitation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Invitation {
     pub endpoint_id: String,
     pub addresses: Vec<SocketAddr>,
@@ -53,64 +57,79 @@ pub struct Invitation {
     pub label: String,
 }
 
+impl fmt::Debug for Invitation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Invitation")
+            .field("endpoint_id", &self.endpoint_id)
+            .field("addresses", &self.addresses)
+            .field("relay_urls", &self.relay_urls)
+            .field("code", &"[REDACTED]")
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireInvitation {
+    #[serde(default = "default_invitation_version")]
+    v: u64,
+    endpoint_id: String,
+    #[serde(default)]
+    addresses: Vec<String>,
+    #[serde(default)]
+    relay_urls: Vec<String>,
+    code: String,
+    #[serde(default)]
+    label: String,
+}
+
+fn default_invitation_version() -> u64 {
+    1
+}
+
 /// Parse invitation text: JSON, or `thegn-invite:` followed by base64url JSON.
 ///
-/// Provisional v2 schema: `{v?, endpoint_id, addresses?, relay_urls?, code,
-/// label?}`. Unknown fields are ignored.
+/// M-REL-5 schema: `{v?, endpoint_id, addresses?, relay_urls?, code, label?}`.
+/// An omitted version means v1, which cannot contain relay URLs.
 pub fn parse_invitation(text: &str) -> Result<Invitation> {
-    let text = text.trim();
     ensure!(
-        text.len() < MAX_INVITE_BYTES,
+        text.len() <= MAX_INVITE_BYTES,
         "invitation exceeds {MAX_INVITE_BYTES} bytes"
     );
-    let json: Value = if let Some(rest) = text.strip_prefix(INVITE_PREFIX) {
-        let rest = rest.trim();
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(rest.trim_end_matches('='))
-            .context("invitation text form is not base64url")?;
-        serde_json::from_slice(&bytes).context("invitation text form is not JSON")?
-    } else {
-        serde_json::from_str(text).context("invitation is not JSON")?
-    };
-    let obj = json
-        .as_object()
-        .context("invitation must be a JSON object")?;
-    if let Some(v) = obj.get("v") {
-        ensure!(
-            matches!(v.as_u64(), Some(1 | 2)),
-            "unsupported invitation version {v}"
+    let input = text.trim_ascii();
+    let json: &[u8] = if let Some(rest) = input.strip_prefix(INVITE_PREFIX) {
+        let padded = GeneralPurpose::new(
+            &base64::alphabet::URL_SAFE,
+            GeneralPurposeConfig::new()
+                .with_decode_padding_mode(DecodePaddingMode::Indifferent),
         );
-    }
-    let str_field = |name: &str| -> Result<String> {
-        match obj.get(name) {
-            None | Some(Value::Null) => Ok(String::new()),
-            Some(Value::String(s)) => Ok(s.clone()),
-            Some(_) => bail!("invitation field {name} must be a string"),
-        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(rest)
+            .or_else(|_| padded.decode(rest))
+            .context("invitation text form is not base64url")?;
+        ensure!(
+            bytes.len() <= MAX_INVITE_BYTES,
+            "invitation exceeds {MAX_INVITE_BYTES} bytes"
+        );
+        bytes.as_slice()
+    } else {
+        input.as_bytes()
     };
-    let list_field = |name: &str| -> Result<Vec<String>> {
-        match obj.get(name) {
-            None | Some(Value::Null) => Ok(Vec::new()),
-            Some(Value::Array(items)) => items
-                .iter()
-                .map(|item| {
-                    item.as_str()
-                        .map(str::to_owned)
-                        .with_context(|| format!("invitation {name} entries must be strings"))
-                })
-                .collect(),
-            Some(_) => bail!("invitation field {name} must be an array"),
-        }
-    };
-
-    let endpoint_id = str_field("endpoint_id")?;
+    let wire: WireInvitation = serde_json::from_slice(json).context("invalid invitation JSON")?;
+    let version = wire.v;
+    ensure!(
+        matches!(version, 1 | 2),
+        "unsupported invitation version {version}"
+    );
+    let endpoint_id = wire.endpoint_id;
     iroh::EndpointId::from_str(&endpoint_id).context("invalid invitation endpoint ID")?;
-    let code = str_field("code")?;
+    let code = wire.code;
     ensure!(!code.is_empty(), "invitation has no pairing code");
-    let label = str_field("label")?;
+    let label = wire.label;
 
     let mut addresses = Vec::new();
-    for address in list_field("addresses")? {
+    for address in wire.addresses {
         let socket = SocketAddr::from_str(&address)
             .with_context(|| format!("invalid direct socket address {address:?}"))?;
         ensure!(
@@ -120,13 +139,14 @@ pub fn parse_invitation(text: &str) -> Result<Invitation> {
         addresses.push(socket);
     }
     let mut relay_urls = Vec::new();
-    for raw in list_field("relay_urls")? {
-        let url =
-            iroh::RelayUrl::from_str(&raw).with_context(|| format!("invalid relay URL {raw:?}"))?;
-        ensure!(
-            !relay_url_has_credentials(&url),
-            "invitation relay URLs must not contain credentials or a query"
-        );
+    ensure!(
+        version != 1 || wire.relay_urls.is_empty(),
+        "version 1 invitations cannot carry relay URLs"
+    );
+    for (index, raw) in wire.relay_urls.into_iter().enumerate() {
+        ensure!(is_valid_relay_url(&raw), "invalid relay URL at index {index}");
+        let url = iroh::RelayUrl::from_str(&raw)
+            .with_context(|| format!("invalid relay URL at index {index}"))?;
         relay_urls.push(url.to_string());
     }
     ensure!(
@@ -142,8 +162,15 @@ pub fn parse_invitation(text: &str) -> Result<Invitation> {
     })
 }
 
-fn relay_url_has_credentials(url: &iroh::RelayUrl) -> bool {
-    !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+fn is_valid_relay_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 /// Relay mode for the client endpoint: a custom map of exactly the
@@ -421,11 +448,21 @@ pub enum Path {
 }
 
 /// Result of `POST /v1/pair`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Paired {
     pub token: String,
     pub pairing_id: String,
     pub approved: bool,
+}
+
+impl fmt::Debug for Paired {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Paired")
+            .field("token", &"[REDACTED]")
+            .field("pairing_id", &self.pairing_id)
+            .field("approved", &self.approved)
+            .finish()
+    }
 }
 
 /// The spike client: one endpoint, at most one live connection.
@@ -449,6 +486,24 @@ impl Client {
         secret_key: Option<[u8; 32]>,
         token: Option<String>,
     ) -> Result<Self> {
+        Self::new_with_ip_transports(invitation_text, secret_key, token, true).await
+    }
+
+    /// Parse the invitation and bind with IP transports disabled for relay-only checks.
+    pub async fn new_relay_only(
+        invitation_text: &str,
+        secret_key: Option<[u8; 32]>,
+        token: Option<String>,
+    ) -> Result<Self> {
+        Self::new_with_ip_transports(invitation_text, secret_key, token, false).await
+    }
+
+    async fn new_with_ip_transports(
+        invitation_text: &str,
+        secret_key: Option<[u8; 32]>,
+        token: Option<String>,
+        ip_transports: bool,
+    ) -> Result<Self> {
         use iroh::endpoint::presets::Minimal;
 
         let invitation = parse_invitation(invitation_text)?;
@@ -458,6 +513,9 @@ impl Client {
             .alpns(vec![ALPN.to_vec()])
             .relay_mode(relay_mode_for(&invitation)?)
             .clear_address_lookup();
+        if !ip_transports {
+            builder = builder.clear_ip_transports();
+        }
         if let Some(bytes) = secret_key {
             builder = builder.secret_key(iroh::SecretKey::from_bytes(&bytes));
         }
@@ -715,6 +773,15 @@ mod tests {
         .to_string()
     }
 
+    fn v1_json() -> String {
+        json!({
+            "endpoint_id": endpoint_id(),
+            "addresses": ["192.0.2.1:4433"],
+            "code": "c",
+        })
+        .to_string()
+    }
+
     #[test]
     fn parses_v2_invitation_with_relay() {
         let inv = parse_invitation(&v2_json()).unwrap();
@@ -753,6 +820,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_v1_without_version_and_rejects_v1_relay() {
+        let inv = parse_invitation(&v1_json()).unwrap();
+        assert!(inv.relay_urls.is_empty());
+        assert_eq!(inv.addresses, vec!["192.0.2.1:4433".parse().unwrap()]);
+        let with_relay = json!({
+            "endpoint_id": endpoint_id(), "relay_urls": ["https://relay.example/"], "code": "c",
+        }).to_string();
+        assert!(parse_invitation(&with_relay).is_err());
+        let explicit_v1 = with_relay.replace("{", "{\"v\":1,");
+        assert!(parse_invitation(&explicit_v1).is_err());
+    }
+
+    #[test]
+    fn invitation_size_limit_is_checked_before_trimming() {
+        let json = v1_json();
+        let at_limit = format!("{json}{}", " ".repeat(MAX_INVITE_BYTES - json.len()));
+        assert_eq!(at_limit.len(), MAX_INVITE_BYTES);
+        assert!(parse_invitation(&at_limit).is_ok());
+        assert!(parse_invitation(&format!("{at_limit} ")).is_err());
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
+        let qr = format!("{INVITE_PREFIX}{encoded}");
+        let at_qr_limit = format!("{qr}{}", " ".repeat(MAX_INVITE_BYTES - qr.len()));
+        assert!(parse_invitation(&at_qr_limit).is_ok());
+        assert!(parse_invitation(&format!("{at_qr_limit} ")).is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_duplicate_and_invalid_invitation_fields() {
+        let base = v1_json();
+        assert!(parse_invitation(&base.replace("{", "{\"unknown\":true,")).is_err());
+        assert!(parse_invitation(&base.replace("{", "{\"code\":\"other\",")).is_err());
+        for invalid in [
+            base.replace("{", "{\"v\":null,"),
+            base.replace("{", "{\"v\":3,"),
+            base.replace("\"code\":\"c\"", "\"code\":null"),
+            base.replace("\"addresses\":[", "\"addresses\":null,\"unused\":["),
+            base.replace("\"addresses\":[", "\"addresses\":[null,"),
+            base.replace("\"endpoint_id\":", "\"endpoint_id\":null,\"unused\":"),
+        ] {
+            assert!(parse_invitation(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
     fn parses_qr_text_form() {
         let json = v2_json();
         let from_json = parse_invitation(&json).unwrap();
@@ -772,7 +883,9 @@ mod tests {
     #[test]
     fn rejects_invitation_with_credentialed_relay() {
         for url in [
-            "https://user:pw@relay.example/",
+            "http://relay.example/",
+            "https://relay.example/#fragment",
+            "https://user:secret@relay.example",
             "https://relay.example/?token=x",
         ] {
             let text = json!({
@@ -780,8 +893,25 @@ mod tests {
             })
             .to_string();
             let err = parse_invitation(&text).unwrap_err().to_string();
-            assert!(err.contains("credentials"), "{url}: {err}");
+            assert!(err.contains("index 0"), "{err}");
+            assert!(!err.contains("secret"), "{err}");
         }
+    }
+
+    #[test]
+    fn invitation_and_pair_debug_redact_secrets() {
+        let invite = v2_json().replace("\"code\":\"c\"", "\"code\":\"pair-secret\"");
+        let debug = format!("{:?}", parse_invitation(&invite).unwrap());
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("pair-secret"));
+        let paired = Paired {
+            token: "bearer-secret".into(),
+            pairing_id: "pairing".into(),
+            approved: true,
+        };
+        let debug = format!("{paired:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("bearer-secret"));
     }
 
     #[test]

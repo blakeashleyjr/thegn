@@ -1,7 +1,7 @@
 //! Desktop driver for the spike core: pair (or reuse a token), list sessions,
 //! print a snapshot, send `echo spike-ok`, and report the network path.
 //!
-//! Usage: spike-cli <invite-file|-> [--label L] [--token T --key HEX] [--print-secrets]
+//! Usage: spike-cli <invite-file|-> [--label L] [--token T --key HEX] [--relay-only] [--print-secrets]
 
 // A throwaway stdout tool: the repo's println ban targets the product crates.
 #![allow(clippy::disallowed_macros)]
@@ -17,6 +17,7 @@ struct Args {
     token: Option<String>,
     key: Option<[u8; 32]>,
     print_secrets: bool,
+    relay_only: bool,
 }
 
 fn parse_hex_key(hex: &str) -> Result<[u8; 32]> {
@@ -44,6 +45,7 @@ fn parse_args() -> Result<Args> {
         token: None,
         key: None,
         print_secrets: false,
+        relay_only: false,
     };
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -51,12 +53,13 @@ fn parse_args() -> Result<Args> {
             "--token" => args.token = Some(it.next().context("--token needs a value")?),
             "--key" => args.key = Some(parse_hex_key(&it.next().context("--key needs a value")?)?),
             "--print-secrets" => args.print_secrets = true,
+            "--relay-only" => args.relay_only = true,
             other if invite.is_none() => invite = Some(other.to_owned()),
             other => bail!("unexpected argument {other:?}"),
         }
     }
     let invite = invite.context(
-        "usage: spike-cli <invite-file|-> [--label L] [--token T --key HEX] [--print-secrets]",
+        "usage: spike-cli <invite-file|-> [--label L] [--token T --key HEX] [--relay-only] [--print-secrets]",
     )?;
     let mut text = String::new();
     if invite == "-" {
@@ -73,7 +76,11 @@ fn parse_args() -> Result<Args> {
 async fn main() -> Result<()> {
     let args = parse_args()?;
     let reuse = args.token.is_some();
-    let mut client = Client::new(&args.invite, args.key, args.token).await?;
+    let mut client = if args.relay_only {
+        Client::new_relay_only(&args.invite, args.key, args.token).await?
+    } else {
+        Client::new(&args.invite, args.key, args.token).await?
+    };
 
     if reuse {
         println!("token: reused");
