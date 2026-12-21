@@ -122,9 +122,11 @@ fn now_ms() -> i64 {
 
 /// The longest single sleep before the wall clock is read again. The timer
 /// runs on the monotonic clock, which stops while the host is suspended, so
-/// one long sleep would fire a slot as late as the suspension lasted (a 9:00
-/// cron slot slept through an overnight suspend fires in the afternoon).
-/// Waking at least once a minute bounds that lateness to one cron slot.
+/// one long sleep would add the suspension's length to a slot's lateness (a
+/// 9:00 cron slot slept through an overnight suspend fires in the afternoon).
+/// Re-reading the wall clock at least once a minute bounds the additional
+/// waiting after the host resumes; a slot that came due during the suspension
+/// still fires once when it wakes.
 const MAX_WAIT_MS: u64 = 60_000;
 
 /// How long to sleep before `earliest_secs` is due: just past it (so the
@@ -145,29 +147,46 @@ fn compute_next(rules: &[(String, Schedule)], now: i64, anchor: i64) -> BTreeMap
         .collect()
 }
 
+/// The slots due at one wake sample and the schedule advanced from that same
+/// sample. Deciding whether to fire and what comes next on one `now_secs`
+/// read keeps an early capped poll from recomputing past a slot it has not
+/// fired yet.
+fn wake_advance(
+    rules: &[(String, Schedule)],
+    next: &BTreeMap<String, i64>,
+    now_secs: i64,
+    anchor: i64,
+) -> (Vec<String>, BTreeMap<String, i64>) {
+    (due_rules(next, now_secs), compute_next(rules, now_secs, anchor))
+}
+
 async fn run() {
     let anchor = now_ms() / 1000;
     let mut rules = reload().await;
+    let mut next = compute_next(&rules, now_ms() / 1000, anchor);
     loop {
-        let now = now_ms() / 1000;
-        let next = compute_next(&rules, now, anchor);
         let Some(earliest) = next.values().copied().min() else {
             // Nothing scheduled (or nothing ever due): exit. A rearm that
             // raced the exit is picked up by the zero-wait permit check.
             if exit_or_resume(&RUNNING, &ARMED, &REARM).await {
                 rules = reload().await;
+                next = compute_next(&rules, now_ms() / 1000, anchor);
                 continue;
             }
             return;
         };
         ARMED.store(true, Ordering::SeqCst);
-        let wait_ms = wait_ms(earliest, now_ms());
+        let wait = wait_ms(earliest, now_ms());
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(wait_ms)) => {
-                fire(&next, now_ms() / 1000).await;
+            () = tokio::time::sleep(Duration::from_millis(wait)) => {
+                let now_secs = now_ms() / 1000;
+                let (due, advanced) = wake_advance(&rules, &next, now_secs, anchor);
+                fire(&next, &due, now_secs).await;
+                next = advanced;
             }
             () = REARM.notified() => {
                 rules = reload().await;
+                next = compute_next(&rules, now_ms() / 1000, anchor);
             }
         }
     }
@@ -205,9 +224,9 @@ async fn resume_after_release(running: &AtomicBool, armed: &AtomicBool, rearm: &
     true
 }
 
-async fn fire(next: &BTreeMap<String, i64>, now: i64) {
-    for rule in due_rules(next, now) {
-        let due = next[&rule];
+async fn fire(next: &BTreeMap<String, i64>, due: &[String], now: i64) {
+    for rule in due {
+        let due_secs = next[rule];
         let id = rule.clone();
         let live = tokio::task::spawn_blocking(move || {
             crate::automation_runtime::rule_has_live_session(&id)
@@ -226,7 +245,7 @@ async fn fire(next: &BTreeMap<String, i64>, now: i64) {
             );
             continue;
         }
-        crate::automation_runtime::submit(schedule_event(&rule, due));
+        crate::automation_runtime::submit(schedule_event(rule, due_secs));
     }
 }
 
@@ -261,6 +280,34 @@ mod tests {
             "a slot hours away is re-checked against the wall clock"
         );
         assert_eq!(wait_ms(i64::MAX, now), MAX_WAIT_MS);
+    }
+
+    /// HUNT2-bug-host-9: a capped poll that wakes one second before a due
+    /// slot must leave that slot pending. Recomputing on the next loop pass
+    /// from a fresh `now` would skip it because `next_due` is strictly after
+    /// `now`.
+    #[test]
+    fn early_capped_wake_keeps_the_due_slot_until_the_wake_that_fires_it() {
+        let anchor = 1_700_000_000_i64;
+        let due = anchor + 60;
+        let rules = vec![(
+            "every-minute".to_string(),
+            Schedule::Every { secs: 60 },
+        )];
+        let next = compute_next(&rules, due - 1, anchor);
+        assert_eq!(next.get("every-minute"), Some(&due));
+
+        // Wake just before the due second: nothing fires and the outstanding
+        // slot survives the recompute.
+        let (fired, advanced) = wake_advance(&rules, &next, due - 1, anchor);
+        assert!(fired.is_empty());
+        assert_eq!(advanced.get("every-minute"), Some(&due));
+
+        // Wake at the due second: the slot fires once and the schedule moves
+        // to the next interval from that same sample.
+        let (fired, advanced) = wake_advance(&rules, &advanced, due, anchor);
+        assert_eq!(fired, vec!["every-minute".to_string()]);
+        assert_eq!(advanced.get("every-minute"), Some(&due + 60));
     }
 
     /// THE-3415: both the replacement and the old task can be exiting when

@@ -1069,24 +1069,21 @@ const ORPHAN_ORIGIN_GRACE: Duration = Duration::from_secs(30);
 /// delivered within the broadcast's capacity (1024) or lost to a new lag.
 const RECONCILED_EXIT_HORIZON: u64 = 4096;
 
-/// How long an exited session is remembered regardless of frame count. A lag
-/// reconcile replays every exit the daemon graveyard still retains, so an
-/// exit this subscriber already handled must be remembered at least as long
-/// as its tombstone is, or a later lag exits it a second time.
-const RECONCILED_EXIT_TTL: Duration =
-    Duration::from_millis(crate::daemon::tombstone::TOMBSTONE_TTL_MS.unsigned_abs());
-
-/// Sessions this subscriber already exited: the frame position and the time
-/// at which it did so.
-type ReconciledExits = BTreeMap<String, (u64, tokio::time::Instant)>;
+/// Sessions this subscriber already exited: the frame position and the
+/// wall-clock Unix milliseconds at which it did so. The timestamp uses the
+/// same clock the daemon buries and reads tombstones with, so retention can
+/// follow the graveyard's expiry rule.
+type ReconciledExits = BTreeMap<String, (u64, i64)>;
 
 /// Forget an exited session only once both its late `SessionExit` frame can
 /// no longer arrive (`RECONCILED_EXIT_HORIZON`) and its tombstone can no
-/// longer be replayed by a lag reconcile (`RECONCILED_EXIT_TTL`).
-fn retain_reconciled(reconciled: &mut ReconciledExits, position: u64, now: tokio::time::Instant) {
-    reconciled.retain(|_, (at, when)| {
+/// longer be replayed by a lag reconcile. Tombstone expiry is measured on the
+/// same Unix-millisecond clock as `thegn_core::graveyard`, including its
+/// treatment of backward wall-clock skew as unexpired.
+fn retain_reconciled(reconciled: &mut ReconciledExits, position: u64, now_ms: i64) {
+    reconciled.retain(|_, (at, exited_ms)| {
         position.saturating_sub(*at) <= RECONCILED_EXIT_HORIZON
-            || now.saturating_duration_since(*when) <= RECONCILED_EXIT_TTL
+            || now_ms.saturating_sub(*exited_ms) <= crate::daemon::tombstone::TOMBSTONE_TTL_MS
     });
 }
 
@@ -1116,6 +1113,51 @@ fn reconcile_lagged(
             .cloned()
             .collect(),
     }
+}
+
+/// Drop a session whose exit is now handled from any pending orphan re-check
+/// so its grace timer cannot run the same exit actions again.
+fn clear_orphan_pending(
+    orphan_check: &mut Option<(tokio::time::Instant, std::collections::BTreeSet<String>)>,
+    session: &str,
+) {
+    let empty = if let Some((_, pending)) = orphan_check.as_mut() {
+        pending.remove(session);
+        pending.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        *orphan_check = None;
+    }
+}
+
+/// Split a due orphan re-check into exits whose tombstones are now readable
+/// and sessions that still need another read. A session already handled
+/// through a lag reconcile or exit frame is dropped instead of exited twice.
+fn resolve_orphans(
+    pending: std::collections::BTreeSet<String>,
+    lifecycle: &SessionLifecycle,
+    reconciled: &ReconciledExits,
+    sessions: &BTreeMap<String, SessionView>,
+    origins: &std::collections::BTreeSet<String>,
+) -> (Vec<(String, SessionExitFacts)>, std::collections::BTreeSet<String>) {
+    let mut exited = Vec::new();
+    let mut still_unresolved = std::collections::BTreeSet::new();
+    for session in pending {
+        if reconciled.contains_key(&session) {
+            continue;
+        }
+        if let Some(facts) = lifecycle.exited.get(&session) {
+            exited.push((session, facts.clone()));
+        } else if lifecycle.live.contains(&session)
+            || sessions.contains_key(&session)
+            || origins.contains(&session)
+        {
+            still_unresolved.insert(session);
+        }
+    }
+    (exited, still_unresolved)
 }
 
 /// One session exit, from its frame or authoritative daemon exit record.
@@ -1251,6 +1293,7 @@ pub fn subscribe_daemon_events(
                                 "daemon event feed lagged; reconciling sessions from the live list"
                             );
                             for (session, facts) in lag.exited {
+                                clear_orphan_pending(&mut orphan_check, &session);
                                 if reconciled.contains_key(&session) {
                                     continue;
                                 }
@@ -1261,7 +1304,10 @@ pub fn subscribe_daemon_events(
                                     facts.code,
                                     facts.worktree,
                                 );
-                                reconciled.insert(session, (position, tokio::time::Instant::now()));
+                                reconciled.insert(
+                                    session,
+                                    (position, thegn_core::util::now_ms()),
+                                );
                             }
                             if !lag.recheck_sessions.is_empty() {
                                 let deadline = tokio::time::Instant::now() + ORPHAN_ORIGIN_GRACE;
@@ -1273,7 +1319,7 @@ pub fn subscribe_daemon_events(
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     };
                     position = position.saturating_add(1);
-                    retain_reconciled(&mut reconciled, position, tokio::time::Instant::now());
+                    retain_reconciled(&mut reconciled, position, thegn_core::util::now_ms());
                     match frame.as_ref() {
                         EventFrame::Activity { json } => {
                             let Ok(activity) = serde_json::from_str::<SessionActivityEvent>(json) else { continue };
@@ -1308,16 +1354,17 @@ pub fn subscribe_daemon_events(
                             }
                         }
                         EventFrame::SessionExit { session, code } => {
+                            clear_orphan_pending(&mut orphan_check, session);
                             // Already exited by a lag reconcile: the frame
                             // was still in the broadcast when it ran.
                             if reconciled.contains_key(session) {
                                 continue;
                             }
-                            if let Some((_, pending)) = orphan_check.as_mut() {
-                                pending.remove(session);
-                            }
                             on_session_exit(&boot, &mut sessions, session, *code, None);
-                            reconciled.insert(session.clone(), (position, tokio::time::Instant::now()));
+                            reconciled.insert(
+                                session.clone(),
+                                (position, thegn_core::util::now_ms()),
+                            );
                         }
                         _ => {}
                     }
@@ -1328,23 +1375,21 @@ pub fn subscribe_daemon_events(
                     let now = tokio::time::Instant::now();
                     if let Some((_, pending)) = orphan_check.take_if(|(deadline, _)| *deadline <= now) {
                         let lifecycle = live_sessions().await;
-                        let mut still_unresolved = std::collections::BTreeSet::new();
-                        for session in pending {
-                            if let Some(facts) = lifecycle.exited.get(&session) {
-                                on_session_exit(
-                                    &boot,
-                                    &mut sessions,
-                                    &session,
-                                    facts.code,
-                                    facts.worktree.clone(),
-                                );
-                                reconciled.insert(session, (position, now));
-                            } else if lifecycle.live.contains(&session)
-                                || sessions.contains_key(&session)
-                                || session_origin(&session).is_some()
-                            {
-                                still_unresolved.insert(session);
-                            }
+                        let origins = origin_session_ids();
+                        let (exited, still_unresolved) =
+                            resolve_orphans(pending, &lifecycle, &reconciled, &sessions, &origins);
+                        for (session, facts) in exited {
+                            on_session_exit(
+                                &boot,
+                                &mut sessions,
+                                &session,
+                                facts.code,
+                                facts.worktree,
+                            );
+                            reconciled.insert(
+                                session,
+                                (position, thegn_core::util::now_ms()),
+                            );
                         }
                         if !still_unresolved.is_empty() {
                             orphan_check = Some((
@@ -2209,23 +2254,36 @@ mod tests {
     /// daemon graveyard for `TOMBSTONE_TTL_MS`. Forgetting it after only
     /// `RECONCILED_EXIT_HORIZON` frames let a later lag reconcile replay it,
     /// filing a second `session_exited` (without its automation origin) and a
-    /// second pull-back. It is forgotten once both bounds have passed.
+    /// second pull-back. Retention follows the graveyard's wall clock rather
+    /// than monotonic time, so backward skew keeps both alive together.
     #[tokio::test(start_paused = true)]
     async fn reconciled_exit_outlives_the_frame_horizon_while_its_tombstone_lives() {
-        let exited_at = tokio::time::Instant::now();
+        let ttl = crate::daemon::tombstone::TOMBSTONE_TTL_MS;
+        let exited_at = 1_700_000_000_000_i64;
         let mut reconciled = ReconciledExits::new();
         reconciled.insert("busy-exit".into(), (10, exited_at));
         let far_frame = 10 + RECONCILED_EXIT_HORIZON + 1;
 
-        tokio::time::advance(Duration::from_secs(60)).await;
-        retain_reconciled(&mut reconciled, far_frame, tokio::time::Instant::now());
+        retain_reconciled(&mut reconciled, far_frame, exited_at + 60_000);
         assert!(
             reconciled.contains_key("busy-exit"),
             "a tombstone a lag reconcile can still replay keeps the exit remembered"
         );
 
+        // Wall clock rolls back five minutes, then eleven minutes of
+        // monotonic time pass (more than the TTL): only six wall minutes
+        // elapsed since the exit, and the graveyard still returns the
+        // tombstone, so the dedup entry must stay too.
+        tokio::time::advance(Duration::from_secs(11 * 60)).await;
+        let wall = exited_at - 5 * 60_000 + 11 * 60_000;
+        retain_reconciled(&mut reconciled, far_frame, wall);
+        assert!(
+            reconciled.contains_key("busy-exit"),
+            "backward wall-clock skew keeps the dedup entry while the tombstone lives"
+        );
+
         let near_frame = 10 + RECONCILED_EXIT_HORIZON;
-        let past_ttl = exited_at + RECONCILED_EXIT_TTL + Duration::from_millis(1);
+        let past_ttl = exited_at + ttl + 1;
         retain_reconciled(&mut reconciled, near_frame, past_ttl);
         assert!(
             reconciled.contains_key("busy-exit"),
@@ -2234,6 +2292,75 @@ mod tests {
 
         retain_reconciled(&mut reconciled, far_frame, past_ttl);
         assert!(reconciled.is_empty(), "both bounds passed: forgotten");
+    }
+
+    /// HUNT2-bug-host-9: a session left pending by a first lag can have its
+    /// exit reconciled by a second lag before the orphan grace timer runs.
+    /// The grace re-check must drop that pending id and never exit it again.
+    #[tokio::test(start_paused = true)]
+    async fn orphan_recheck_does_not_repeat_an_exit_reconciled_by_a_lag() {
+        let sessions: BTreeMap<String, SessionView> = [(
+            "twice-lagged",
+            (Some("/wt/twice".to_string()), false, "busy".to_string()),
+        )]
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect();
+        let origins = ids(&["twice-lagged"]);
+
+        let first_lifecycle = SessionLifecycle {
+            live: ids(&["twice-lagged"]),
+            exited: BTreeMap::new(),
+        };
+        let first = reconcile_lagged(&sessions, &origins, &first_lifecycle);
+        assert!(first.exited.is_empty());
+        assert_eq!(first.recheck_sessions, ids(&["twice-lagged"]));
+        let mut orphan_check = Some((
+            tokio::time::Instant::now(),
+            first.recheck_sessions,
+        ));
+
+        let second_lifecycle = SessionLifecycle {
+            live: Default::default(),
+            exited: [(
+                "twice-lagged".into(),
+                SessionExitFacts {
+                    code: Some(0),
+                    worktree: Some("/wt/twice".into()),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let second = reconcile_lagged(&sessions, &origins, &second_lifecycle);
+        let mut reconciled = ReconciledExits::new();
+        let mut handled = Vec::new();
+        for (session, facts) in second.exited {
+            clear_orphan_pending(&mut orphan_check, &session);
+            if reconciled.contains_key(&session) {
+                continue;
+            }
+            handled.push((session.clone(), facts));
+            reconciled.insert(session, (1, thegn_core::util::now_ms()));
+        }
+        assert_eq!(handled.len(), 1, "the second lag handles the exit once");
+        assert_eq!(handled[0].1.code, Some(0));
+        assert!(
+            orphan_check.is_none(),
+            "the pending orphan id is cleared when its exit is handled"
+        );
+
+        // Even if a stale id remained pending, the grace re-check shares the
+        // deduplication guard and does not handle the exit a second time.
+        let (exited, still_unresolved) = resolve_orphans(
+            ids(&["twice-lagged"]),
+            &second_lifecycle,
+            &reconciled,
+            &sessions,
+            &origins,
+        );
+        assert!(exited.is_empty());
+        assert!(still_unresolved.is_empty());
     }
 
     /// THE-3415: a burst that overruns the daemon event broadcast must not
