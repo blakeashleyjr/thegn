@@ -442,3 +442,52 @@ fn real_small_reads_do_not_follow_a_symlinked_file() {
     let error = fs.read_small(7, "cmdline", &mut buf).unwrap_err();
     assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
 }
+
+#[test]
+fn real_reads_do_not_follow_a_symlinked_pid_directory() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(&root).unwrap();
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("cmdline"), b"outside\0").unwrap();
+    std::fs::write(
+        outside.join("stat"),
+        b"7 (p7) S 1 1 1 0 0 0 0 0 0 0 3 0 0 0 0 0 1 0 10 1 1",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("7")).unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    let mut buf = [0u8; 64];
+    let error = fs.read_small(7, "cmdline", &mut buf).unwrap_err();
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    ));
+    let error = fs.open_stat(7).unwrap_err();
+    assert!(matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    ));
+}
+
+#[test]
+fn real_small_reads_reject_parent_traversal() {
+    use super::RealProcFs;
+    use crate::procs_fs::ProcFs;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("proc");
+    std::fs::create_dir_all(root.join("7")).unwrap();
+    std::fs::create_dir_all(root.join("8")).unwrap();
+    std::fs::write(root.join("8/cmdline"), b"outside\0").unwrap();
+    let mut fs = RealProcFs::at(&root).unwrap();
+
+    let mut buf = [0u8; 64];
+    let error = fs.read_small(7, "../8/cmdline", &mut buf).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}

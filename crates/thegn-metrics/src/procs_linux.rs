@@ -38,17 +38,41 @@ impl RealProcFs {
 
     /// Open `<pid>/<name>` relative to the held root descriptor, so every
     /// per-process read comes from the tree opened by [`RealProcFs::at`] even
-    /// if its path is later renamed or replaced. The final component is not
-    /// followed if it is a symlink.
+    /// if its path is later renamed or replaced. The PID directory and the
+    /// file are opened without following symlinks, and `name` must be a single
+    /// normal path component.
     fn open_in_root(&self, pid: u32, name: &str) -> io::Result<File> {
-        let relative = CString::new(format!("{pid}/{name}"))
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "process file name must be a single path component",
+            ));
+        }
+        let pid_name = CString::new(pid.to_string())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-        // SAFETY: `root` owns a valid directory fd and `relative` is a live,
-        // NUL-terminated path for the duration of the call.
-        let fd = unsafe {
+        let file_name = CString::new(name)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        // SAFETY: `root` owns a valid directory fd and `pid_name` is a live,
+        // NUL-terminated path component for the duration of the call.
+        let pid_fd = unsafe {
             libc::openat(
                 self.root.as_raw_fd(),
-                relative.as_ptr(),
+                pid_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if pid_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a new fd, and ownership is transferred to
+        // exactly one `File` here, which closes it when this function returns.
+        let pid_dir = unsafe { File::from_raw_fd(pid_fd) };
+        // SAFETY: `pid_dir` owns a valid directory fd and `file_name` is a
+        // live, NUL-terminated path component for the duration of the call.
+        let fd = unsafe {
+            libc::openat(
+                pid_dir.as_raw_fd(),
+                file_name.as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
