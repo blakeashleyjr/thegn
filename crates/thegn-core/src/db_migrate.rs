@@ -1870,11 +1870,7 @@ pub(crate) fn migrate_v85(conn: &Connection) -> Result<()> {
 /// Verify all fields of the v85 forced-completion record.
 pub(crate) fn verify_v85_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "agent_dispatches");
-    for column in [
-        "override_kind",
-        "override_reason",
-        "override_at_ms",
-    ] {
+    for column in ["override_kind", "override_reason", "override_at_ms"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v85 migration did not add agent_dispatches.{column}");
         }
@@ -1903,11 +1899,7 @@ pub(crate) fn migrate_v86(conn: &Connection) -> Result<()> {
 /// Verify all fields of the v86 durable transport-retry budget.
 pub(crate) fn verify_v86_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "agent_dispatches");
-    for column in [
-        "retry_attempt",
-        "retry_counted_gen",
-        "retry_last_class",
-    ] {
+    for column in ["retry_attempt", "retry_counted_gen", "retry_last_class"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v86 migration did not add agent_dispatches.{column}");
         }
@@ -2137,10 +2129,7 @@ pub(crate) fn migrate_v92(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v92_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "calendar_reminder_claims");
-    for column in [
-        "source_ref",
-        "claimed_ms",
-    ] {
+    for column in ["source_ref", "claimed_ms"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v92 migration did not add calendar_reminder_claims.{column}");
         }
@@ -2207,10 +2196,7 @@ pub(crate) fn migrate_v94(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v94_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "merge_queue");
-    for column in [
-        "enqueue_common_dir",
-        "enqueue_admin_dir",
-    ] {
+    for column in ["enqueue_common_dir", "enqueue_admin_dir"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v94 migration did not add merge_queue.{column}");
         }
@@ -2461,10 +2447,7 @@ pub(crate) fn migrate_v101(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v101_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "shares");
-    for column in [
-        "owner_pid",
-        "owner_start_ticks",
-    ] {
+    for column in ["owner_pid", "owner_start_ticks"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v101 migration did not add shares.{column}");
         }
@@ -2511,10 +2494,7 @@ pub(crate) fn migrate_v103(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v103_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "ci_log_cache");
-    for column in [
-        "attempt",
-        "redaction_changed",
-    ] {
+    for column in ["attempt", "redaction_changed"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v103 migration did not add ci_log_cache.{column}");
         }
@@ -2667,10 +2647,7 @@ pub(crate) fn migrate_v107(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v107_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "merge_queue");
-    for column in [
-        "landed_source_oid",
-        "landed_target_base_oid",
-    ] {
+    for column in ["landed_source_oid", "landed_target_base_oid"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v107 migration did not add merge_queue.{column}");
         }
@@ -2698,11 +2675,7 @@ pub(crate) fn migrate_v108(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v108_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "pr_queue");
-    for column in [
-        "agent_outcome",
-        "agent_outcome_gen",
-        "agent_outcome_at",
-    ] {
+    for column in ["agent_outcome", "agent_outcome_gen", "agent_outcome_at"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v108 migration did not add pr_queue.{column}");
         }
@@ -3001,10 +2974,7 @@ pub(crate) fn migrate_v117(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v117_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "pr_queue");
-    for column in [
-        "admission_refusal",
-        "admission_refusal_head",
-    ] {
+    for column in ["admission_refusal", "admission_refusal_head"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v117 migration did not add pr_queue.{column}");
         }
@@ -3126,10 +3096,7 @@ pub(crate) fn migrate_v121(conn: &Connection) -> Result<()> {
 
 pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
     let present = table_columns(conn, "agent_dispatches");
-    for column in [
-        "lead_lease_owner",
-        "lead_lease_generation",
-    ] {
+    for column in ["lead_lease_owner", "lead_lease_generation"] {
         if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v121 migration did not add agent_dispatches.{column}");
         }
@@ -4392,9 +4359,13 @@ fn first_missing_column(
 /// rebuild-and-copy, which must run exactly once). Returns false when the table
 /// doesn't exist — the base DDL will have created it in its current shape.
 fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    table_columns(conn, table)
-        .iter()
-        .any(|name| name.as_str() == col)
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return false;
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return false;
+    };
+    rows.flatten().any(|name| name == col)
 }
 
 /// The legacy additive ladder is intentionally best-effort for cache-only
@@ -5735,8 +5706,9 @@ mod tests {
         let probes = count_table_info_probes(&mut conn);
 
         super::verify_v96_schema(&conn).unwrap();
-        assert!(
-            probes.load(std::sync::atomic::Ordering::Relaxed) <= 2,
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
             "verify_v96_schema must probe merge_queue_events once, not once per column"
         );
     }
@@ -5749,8 +5721,9 @@ mod tests {
         let probes = count_table_info_probes(&mut conn);
 
         super::migrate_v83(&conn).unwrap();
-        assert!(
-            probes.load(std::sync::atomic::Ordering::Relaxed) <= 2,
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
             "migrate_v83 must probe merge_queue once, not once per added column"
         );
         assert!(has_column(&conn, "merge_queue", "claim_owner"));
