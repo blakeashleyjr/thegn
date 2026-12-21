@@ -488,17 +488,24 @@ fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
     }
 
     let path = path.replace('/', "\\");
-    let path = match path.strip_prefix(r"\\.\") {
-        Some(rest) if is_unc_device_path(rest) => format!(r"\\{}", &rest[4..]),
-        Some(rest) if is_drive_rooted(rest) => rest.to_owned(),
-        // An unmatched device prefix is a different namespace from a UNC
-        // server name and must not collapse into `\\<name>`.
-        Some(_) => return path.to_lowercase().into_bytes(),
-        None => path,
+    let (path, device_root) = if let Some(rest) = path.strip_prefix(r"\\.\") {
+        if is_unc_device_path(rest) {
+            (format!(r"\\{}", &rest[4..]), false)
+        } else if is_drive_rooted(rest) {
+            (rest.to_owned(), false)
+        } else {
+            // An unmatched device prefix is a different namespace from a UNC
+            // server name and must not collapse into `\\<name>`.
+            (path.clone(), true)
+        }
+    } else {
+        (path.clone(), false)
     };
 
     // Keep the path kind and root while folding ordinary Win32 aliases.
-    let (root, rest) = if let Some(rest) = path.strip_prefix(r"\\") {
+    let (root, rest) = if device_root {
+        (r"\\.\", &path[4..])
+    } else if let Some(rest) = path.strip_prefix(r"\\") {
         (r"\\", rest)
     } else if is_drive_rooted(&path) {
         (&path[..3], &path[3..])
@@ -510,7 +517,13 @@ fn pipe_identity_bytes(path: &Path) -> Vec<u8> {
         ("", path.as_str())
     };
     let trailing_separator = path.ends_with('\\');
-    let protected_root_components = if root == r"\\" { 2 } else { 0 };
+    let protected_root_components = if root == r"\\" {
+        2
+    } else if device_root {
+        1
+    } else {
+        0
+    };
     let mut components: Vec<&str> = Vec::new();
     for component in rest.split('\\') {
         match component {
@@ -2969,6 +2982,21 @@ mod tests {
                 r"\\.\volume{B75E2C83-0000-0000-0000-602F00000000}/thegn/daemon.sock"
             ))
         );
+        // Ordinary alias folding still applies within the device namespace,
+        // and `..` cannot escape the protected device root.
+        for spelling in [
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\\thegn\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\.\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\thegn\run\..\daemon.sock",
+            r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\..\thegn\daemon.sock",
+        ] {
+            assert_eq!(
+                pipe_name_for_path(Path::new(spelling)),
+                device,
+                "{spelling} aliases the device-namespace socket"
+            );
+        }
+        assert_ne!(device, unc, "device namespace must not fold into UNC");
     }
 
     #[test]
