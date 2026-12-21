@@ -2540,6 +2540,33 @@ async fn device_token_allowed_verbs_pass() {
     assert_eq!(call(&r, "GET", "/v1/me", None).await, StatusCode::OK);
 }
 
+/// GET as the device's own bound Iroh peer: a device token presented from any
+/// other peer (or none) is a 401 before the device filters under test run.
+async fn device_get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
+    get_json_as(
+        rig,
+        path,
+        bearer,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await
+}
+
+/// POST a JSON body as the device's own bound Iroh peer.
+async fn device_post_json(
+    rig: &Rig,
+    path: &str,
+    bearer: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let body = body.to_string();
+    let response = device_call_response(rig, "POST", path, Some(bearer), Some(&body)).await;
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, value)
+}
+
 fn device_session(id: &str, worktree: Option<&str>) -> SessionInfo {
     SessionInfo {
         id: id.into(),
@@ -2583,7 +2610,7 @@ async fn device_list_sessions_only_shows_allowed_worktrees() {
     ];
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
     assert_eq!(status, StatusCode::OK);
     let ids: Vec<&str> = reply["sessions"]
         .as_array()
@@ -2604,7 +2631,7 @@ async fn device_list_sessions_drops_sessions_without_worktree() {
     ];
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = get_json(&r, "/v1/sessions", &token).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &token).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(reply["sessions"].as_array().map(Vec::len), Some(1));
     assert_eq!(reply["sessions"][0]["id"], "allowed");
@@ -2623,7 +2650,7 @@ async fn device_list_sessions_clears_pid_cwd_recording() {
         ..Default::default()
     }];
     let device = device_token(&r, "phone", Some(&device_policy_json()));
-    let (status, reply) = get_json(&r, "/v1/sessions", &device).await;
+    let (status, reply) = device_get_json(&r, "/v1/sessions", &device).await;
     assert_eq!(status, StatusCode::OK);
     let session = &reply["sessions"][0];
     assert!(session["pid"].is_null());
@@ -2650,7 +2677,7 @@ async fn device_overview_only_shows_allowed_worktrees() {
         .expect("serialize device policy");
     let token = device_token(&r, "phone", Some(&policy));
 
-    let (status, reply) = post_json(
+    let (status, reply) = device_post_json(
         &r,
         "/v1/overview",
         &token,
@@ -2673,7 +2700,7 @@ async fn device_overview_drops_cross_worktree_sections() {
     *r.api.overview.lock().unwrap() = Some(device_overview_fixture());
     let token = device_token(&r, "phone", Some(&device_policy_json()));
 
-    let (status, reply) = post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
+    let (status, reply) = device_post_json(&r, "/v1/overview", &token, serde_json::json!({})).await;
     assert_eq!(status, StatusCode::OK);
     for key in [
         "roster",
@@ -2694,7 +2721,8 @@ async fn ordinary_overview_reply_is_unchanged() {
     let r = rig(false);
     let fixture = device_overview_fixture();
     *r.api.overview.lock().unwrap() = Some(fixture.clone());
-    let token = token(&r, "read");
+    // `overview.get` folds in the inbox, so a pairing needs the topic grant.
+    let token = read_token_with_topic(&r, true);
     let body = serde_json::json!({ "workspace": "/w", "limit": 3 });
     let request = Request::builder()
         .method("POST")
@@ -6561,7 +6589,7 @@ async fn iroh_client_does_not_probe_allowed_relay_omitted_from_address() {
 
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert_eq!(
-        relay.metrics().accepts.get(),
+        relay.metrics().server.accepts.get(),
         0,
         "a configured relay omitted from the peer address must receive no client traffic"
     );
@@ -6649,7 +6677,7 @@ async fn iroh_client_reports_direct_path_on_loopback() {
         assert_eq!(reply.me["scopes"].as_str(), Some("read"));
         assert!(matches!(
             &reply.path,
-            Some(ControlPath::Direct(addr)) if *addr == expected
+            Some(ControlPath::Direct(addr)) if *addr == *expected
         ));
         assert_eq!(serde_json::to_value(&reply.path).unwrap()["kind"], "direct");
         assert_eq!(
