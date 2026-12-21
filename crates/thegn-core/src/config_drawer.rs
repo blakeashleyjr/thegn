@@ -293,7 +293,9 @@ pub fn resolve_drawer_cwd(
             if cwd == "~" {
                 Ok(home.to_path_buf())
             } else if let Some(rest) = cwd.strip_prefix("~/") {
-                Ok(home.join(rest))
+                // `Path::join` replaces the base with an absolute argument, so
+                // extra separators (`~//work`) must not discard `home`.
+                Ok(home.join(rest.trim_start_matches('/')))
             } else {
                 Ok(PathBuf::from(cwd))
             }
@@ -462,6 +464,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cwd, PathBuf::from("/home/user/.db"));
+    }
+
+    #[test]
+    fn global_home_cwd_with_repeated_separators_stays_under_home() {
+        let resolve = |cwd: &str| {
+            resolve_drawer_cwd(
+                DrawerScope::Global,
+                Some(cwd),
+                Path::new("/worktree"),
+                Path::new("/home/user"),
+            )
+            .unwrap()
+        };
+        assert_eq!(resolve("~//db"), PathBuf::from("/home/user/db"));
+        assert_eq!(resolve("~///etc/x"), PathBuf::from("/home/user/etc/x"));
+        assert_eq!(resolve("~/"), PathBuf::from("/home/user"));
+        assert_eq!(resolve("~//"), PathBuf::from("/home/user"));
     }
 
     #[test]
