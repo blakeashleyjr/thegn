@@ -110,6 +110,8 @@ budget for <provider>` and says a new sandbox is refused while `[placement.fleet
 
 ## Security model
 
+- **A paired phone's worktree and agent-pane limits are not enforced yet, and
+  its token does not expire.** See [[device-pairing-security]].
 - **`sealed-tunnel` refuses to launch when a VPN is configured.** Use `sealed`
   without the tunnel requirement, or resolve the VPN configuration before
   retrying; see [[sandboxing]].

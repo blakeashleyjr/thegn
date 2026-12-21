@@ -469,6 +469,7 @@ the peer a device token is bound to. `thegn pair revoke
 close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
+What a paired phone can and cannot do is in [[device-pairing-security]].
 
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
