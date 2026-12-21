@@ -304,15 +304,12 @@ impl MpdConn {
         if let Some(pw) = &ep.password {
             let mut auth_command = zeroize::Zeroizing::new(String::from("password "));
             quote_into(&mut auth_command, pw.expose())?;
+            // Never surface any failure text from the password exchange: an
+            // ACK, a malformed reply or a read error may all echo the
+            // credential, so every failure here is the one generic error.
             conn.command(&auth_command)
                 .await
-                .map_err(|error| match error {
-                    // Never surface an ACK that may echo the credential.
-                    MediaError::Backend(message) if message.starts_with("mpd ACK") => {
-                        MediaError::Backend("mpd authentication failed".into())
-                    }
-                    other => other,
-                })?;
+                .map_err(|_| MediaError::Backend("mpd authentication failed".into()))?;
         }
         Ok(conn)
     }
@@ -1308,6 +1305,20 @@ mod tests {
             format!("ACK [5@0] {{password}} {sentinel}\n").into_bytes(),
         )
         .await;
+        ep.password = Some(crate::MpdPassword::new(sentinel.into()));
+        let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+        assert!(err.contains("authentication failed"), "{err}");
+        assert!(!err.contains(sentinel), "{err}");
+    }
+
+    /// Not only an ACK: any failed reply to the password command (here a
+    /// malformed line echoing the credential) surfaces only the generic error.
+    #[tokio::test]
+    async fn any_authentication_failure_is_redacted_not_only_ack() {
+        let sentinel = "mpd-auth-secret-sentinel";
+        let mut reply = format!("password: {sentinel}").into_bytes();
+        reply.extend_from_slice(b"\xff\n");
+        let mut ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
         ep.password = Some(crate::MpdPassword::new(sentinel.into()));
         let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
         assert!(err.contains("authentication failed"), "{err}");
