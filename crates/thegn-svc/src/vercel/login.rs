@@ -444,14 +444,24 @@ fn is_login_dir(dir: &str) -> bool {
 
 /// A stopped or missing sandbox: its tmpfs is already gone. Only the exact
 /// shapes `run_exec` under `Wake::Never` reports for those count: a stopped
-/// session, the missing-sandbox refusal for `name`, or an HTTP 404 status. A
-/// bare `404` or `not found` elsewhere in the text (a sandbox name, a
-/// provider body snippet) says nothing about the login dir.
+/// session, the missing-sandbox refusal for `name`, the typed
+/// `client::SessionGone` (extend-timeout 404 or 410), or an actual
+/// `run command` HTTP 404 (optionally followed by a body snippet). A `404`,
+/// `not found` or other marker elsewhere (a sandbox name, a provider body
+/// snippet, a stream error message) says nothing about the login dir.
 fn already_gone(err: &anyhow::Error, name: &str) -> bool {
-    let text = format!("{err:#}");
-    text.contains(STOPPED_TEXT)
-        || text.contains(&format!("vercel: sandbox {name} not found"))
-        || text.contains("returned HTTP 404")
+    if err.downcast_ref::<super::client::SessionGone>().is_some() {
+        return true;
+    }
+    let missing = format!("vercel: sandbox {name} not found");
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        text == STOPPED_TEXT
+            || text == missing
+            || text
+                .strip_prefix("vercel: run command returned HTTP 404")
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+    })
 }
 
 async fn remove_login_with(ops: &dyn LoginOps, name: &str, handle: &LoginHandle) -> Result<()> {
@@ -515,6 +525,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::vercel::client::SessionGone;
 
     const NONCE: &str = "0123456789abcdef";
     const DIR: &str = "/dev/shm/thegn-login-0123456789abcdef";
@@ -523,14 +534,14 @@ mod tests {
     #[derive(Default)]
     struct FakeOps {
         calls: Mutex<Vec<String>>,
-        execs: Mutex<VecDeque<Result<(i32, String), String>>>,
+        execs: Mutex<VecDeque<Result<(i32, String), anyhow::Error>>>,
         policy_fails: bool,
         stopped: bool,
         written: Mutex<Vec<Vec<u8>>>,
     }
 
     impl FakeOps {
-        fn with_execs(execs: Vec<Result<(i32, String), String>>) -> Self {
+        fn with_execs(execs: Vec<Result<(i32, String), anyhow::Error>>) -> Self {
             FakeOps {
                 execs: Mutex::new(execs.into()),
                 ..FakeOps::default()
@@ -592,7 +603,7 @@ mod tests {
                 }
                 match self.execs.lock().unwrap().pop_front() {
                     Some(Ok(answer)) => Ok(answer),
-                    Some(Err(text)) => Err(anyhow!(text)),
+                    Some(Err(error)) => Err(error),
                     None => Ok((0, String::new())),
                 }
             })
@@ -958,8 +969,14 @@ mod tests {
         for text in [
             "vercel: sandbox tg-a404 did not reach running within 120s",
             "vercel: run command returned HTTP 500: upstream object not found",
+            "vercel: run command returned HTTP 500: upstream returned HTTP 404",
+            "vercel: run command returned HTTP 500: vercel sandbox stopped",
+            "vercel: run command returned HTTP 500: vercel: sandbox tg-a404 not found",
+            "vercel: run command: the command stream reported an error: \"x\": vercel: run command returned HTTP 404",
+            "vercel: run command: the command stream reported an error: \"x\": vercel sandbox stopped",
+            "vercel: run command returned HTTP 4040",
         ] {
-            let ops = FakeOps::with_execs(vec![Err(text.to_string())]);
+            let ops = FakeOps::with_execs(vec![Err(anyhow::anyhow!(text))]);
             let error = remove_login_with(&ops, "tg-a404", &handle)
                 .await
                 .expect_err(text);
@@ -970,11 +987,20 @@ mod tests {
             STOPPED_TEXT.to_string(),
             "vercel: sandbox tg-a404 not found".to_string(),
             "vercel: run command returned HTTP 404".to_string(),
+            "vercel: run command returned HTTP 404: {\"error\":\"not found\"}".to_string(),
         ] {
-            let ops = FakeOps::with_execs(vec![Err(text.clone())]);
+            let ops = FakeOps::with_execs(vec![Err(anyhow::anyhow!(text.clone()))]);
             remove_login_with(&ops, "tg-a404", &handle)
                 .await
                 .unwrap_or_else(|e| panic!("{text}: {e:#}"));
+        }
+        // A typed SessionGone (extend-timeout 404 or 410) means the session is
+        // gone even though its display text matches none of the shapes above.
+        for status in [404, 410] {
+            let ops = FakeOps::with_execs(vec![Err(SessionGone { status }.into())]);
+            remove_login_with(&ops, "tg-a404", &handle)
+                .await
+                .unwrap_or_else(|e| panic!("SessionGone {status}: {e:#}"));
         }
     }
 
