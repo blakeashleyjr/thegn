@@ -292,9 +292,13 @@ fn split_classified_unknown_keys(
     // unknown keys, and a linear probe per message is quadratic in them.
     let unknown_keys: std::collections::HashSet<&str> =
         unknown_keys.iter().map(String::as_str).collect();
+    #[cfg(test)]
+    semantic_observation::record("split_unknown_key_index");
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for message in messages {
+        #[cfg(test)]
+        semantic_observation::record("split_unknown_key_probe");
         if !unknown_keys.contains(message.as_str()) {
             errors.push(message);
             continue;
@@ -1067,9 +1071,15 @@ fn validate_normalized(body: &str) -> NormalizedValidation {
         let schema_errors = &errs[before_schema..];
         let unknown_key_set: std::collections::HashSet<&str> =
             unknown_keys.iter().map(String::as_str).collect();
+        #[cfg(test)]
+        semantic_observation::record("load_unknown_key_index");
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| unknown_key_set.contains(message.as_str()))
+            .filter(|message| {
+                #[cfg(test)]
+                semantic_observation::record("load_unknown_key_probe");
+                unknown_key_set.contains(message.as_str())
+            })
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
@@ -2630,7 +2640,8 @@ mod tests {
     /// Unknown-key classification is by set membership: a wide document keeps
     /// every message, in order, split exactly as the per-message probe did
     /// (security-relevant tables refuse, the rest are ignorable warnings, and
-    /// a non-unknown-key error is never relaxed).
+    /// a non-unknown-key error is never relaxed). One index is built and each
+    /// message probes it once instead of scanning all keys.
     #[test]
     fn wide_unknown_key_documents_classify_every_key_once() {
         const KEYS: usize = 3_000;
@@ -2643,10 +2654,18 @@ mod tests {
             messages.push(message);
         }
         messages.push("ui.theme: expected string, got integer".to_string());
-        let (errors, warnings) = split_classified_unknown_keys(
-            messages.clone(),
-            &unknown_keys,
-            UnknownKeys::RejectSecurityRelevant,
+        let ((errors, warnings), events) = semantic_observation::capture(|| {
+            split_classified_unknown_keys(
+                messages.clone(),
+                &unknown_keys,
+                UnknownKeys::RejectSecurityRelevant,
+            )
+        });
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            messages.len(),
+            "{events:?}"
         );
         assert_eq!(errors.len(), KEYS / 2 + 1);
         assert_eq!(warnings.len(), KEYS / 2);
@@ -2663,6 +2682,48 @@ mod tests {
             split_classified_unknown_keys(messages.clone(), &unknown_keys, UnknownKeys::Reject);
         assert_eq!(errors, messages);
         assert!(warnings.is_empty());
+    }
+
+    /// Perf regression: a wide unloadable document passes through the
+    /// load-error unknown-key filter in `validate_normalized` and then the
+    /// classification split, and each path builds one set and probes it once
+    /// per diagnostic instead of scanning the unknown keys per message.
+    #[test]
+    fn wide_unknown_key_load_error_filter_does_bounded_membership_work() {
+        const KEYS: usize = 3_000;
+        let mut body = String::from("branch_prefix = 7\n[ui]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_ui_{index} = {index}\n"));
+        }
+        body.push_str("[sandbox]\n");
+        for index in 0..KEYS / 2 {
+            body.push_str(&format!("extra_sandbox_{index} = {index}\n"));
+        }
+        let (diagnostics, events) = semantic_observation::capture(|| {
+            validate_diagnostics_with_policy(&body, UnknownKeys::RejectSecurityRelevant)
+        });
+        let errors = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Error)
+            .count();
+        let warnings = diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == ValidationSeverity::Warning)
+            .count();
+        assert_eq!(errors, KEYS / 2 + 1, "{diagnostics:#?}");
+        assert_eq!(warnings, KEYS / 2, "{diagnostics:#?}");
+        assert_eq!(count_events(&events, "load_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "load_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
+        assert_eq!(count_events(&events, "split_unknown_key_index"), 1, "{events:?}");
+        assert_eq!(
+            count_events(&events, "split_unknown_key_probe"),
+            KEYS + 1,
+            "{events:?}"
+        );
     }
 
     #[test]
