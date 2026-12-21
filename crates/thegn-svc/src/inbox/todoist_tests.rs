@@ -355,11 +355,19 @@ async fn fetches_share_one_client_and_its_connection_pool() {
         }
     });
 
-    let first = backend(&base).fetch("", 10).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("token");
+    let first = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
     assert_eq!(first.items.len(), 1);
     // The connection goes back to the pool once its driver task has run.
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let second = backend(&base).fetch("", 10).await.unwrap();
+    let second = backend_with_file_token(&base, &token_path)
+        .fetch("", 10)
+        .await
+        .unwrap();
     assert_eq!(second.items.len(), 1);
     assert_eq!(
         accepts.load(Ordering::SeqCst),

@@ -28,6 +28,8 @@ const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_IDLE_CONNECTIONS_PER_HOST: usize = 2;
+const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 const PAGE_LIMIT: usize = 200;
 /// A hard stop on pagination so a lying cursor cannot loop forever.
 const MAX_PAGES: usize = 20;
@@ -166,6 +168,8 @@ fn shared_client() -> Result<reqwest::Client, InboxError> {
                 .no_brotli()
                 .no_deflate()
                 .connect_timeout(CONNECT_TIMEOUT)
+                .pool_max_idle_per_host(MAX_IDLE_CONNECTIONS_PER_HOST)
+                .pool_idle_timeout(IDLE_CONNECTION_TIMEOUT)
                 .timeout(REQUEST_TIMEOUT)
                 .build()
                 .ok()

@@ -91,6 +91,21 @@ fn find_crlf(b: &[u8]) -> Option<usize> {
     b.windows(2).position(|w| w == b"\r\n")
 }
 
+#[cfg(test)]
+thread_local! {
+    static CRLF_SCAN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_crlf_scan_bytes() {
+    CRLF_SCAN_BYTES.with(|bytes| bytes.set(0));
+}
+
+#[cfg(test)]
+fn crlf_scan_bytes() -> usize {
+    CRLF_SCAN_BYTES.with(|bytes| bytes.get())
+}
+
 /// If `segment` ends with a literal announcement `{n}` (or `{n+}`), its
 /// length. `Ok(None)` when it does not end with one.
 fn trailing_literal(segment: &[u8]) -> Result<Option<usize>, ProtoError> {
@@ -160,6 +175,8 @@ pub fn parse_response_resume(
             return Ok(None);
         }
         let from = scanned.min(buf.len());
+        #[cfg(test)]
+        CRLF_SCAN_BYTES.with(|bytes| bytes.set(bytes.get() + (buf.len() - from)));
         let Some(found) = find_crlf(&buf[from..]) else {
             if buf.len() - pos > MAX_LINE {
                 return Err(ProtoError::BodyLimit("line"));
