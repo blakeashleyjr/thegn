@@ -333,7 +333,7 @@ const MAX_GUEST_PATH_BYTES: usize = 1024;
 const MAX_GUEST_COMPONENT_BYTES: usize = 255;
 
 // Lexical check only. The executor separately confines symlink resolution.
-fn check_path(path: &str, guest_home: bool) -> Result<()> {
+pub(crate) fn check_path(path: &str, guest_home: bool) -> Result<()> {
     let relative = if guest_home {
         path.strip_prefix("~/").unwrap_or(path)
     } else {

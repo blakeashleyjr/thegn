@@ -498,6 +498,52 @@ fn schemas_and_a_terminal_result_are_available_without_a_daemon() {
 }
 
 #[test]
+fn result_ingestion_rejects_unconfined_artifact_paths() {
+    use thegn_job_spec::JobResult;
+
+    let artifact = |path: &str| {
+        serde_json::json!({
+            "shard": 1,
+            "runId": "run-1",
+            "path": path,
+            "digest": {
+                "hash": "0000000000000000000000000000000000000000000000000000000000000000",
+                "sizeBytes": 0
+            }
+        })
+    };
+    let component_too_long = "a".repeat(256);
+    let total_too_long = vec!["a".repeat(255); 5].join("/");
+    for path in [
+        "../../../../home/user/.ssh/authorized_keys",
+        "/tmp/result.xml",
+        "",
+        ".",
+        "reports/./result.xml",
+        "reports//result.xml",
+        "reports\\result.xml",
+        "C:/reports/result.xml",
+        "reports/bad\nname.xml",
+        component_too_long.as_str(),
+        total_too_long.as_str(),
+    ] {
+        let mut result: serde_json::Value =
+            serde_json::from_str(include_str!("fixtures/rejected.json")).unwrap();
+        result["artifacts"] = serde_json::json!([artifact(path)]);
+        assert!(
+            serde_json::from_value::<JobResult>(result).is_err(),
+            "unsafe artifact path was accepted: {path:?}"
+        );
+    }
+
+    let mut result: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/rejected.json")).unwrap();
+    result["artifacts"] = serde_json::json!([artifact("reports/junit/result.xml")]);
+    let result: JobResult = serde_json::from_value(result).unwrap();
+    assert_eq!(result.artifacts[0].path, "reports/junit/result.xml");
+}
+
+#[test]
 fn a_structural_error_identifies_the_offending_field() {
     let invalid = format!("{MINIMAL}resources: {{arch: sparc}}");
     assert!(
