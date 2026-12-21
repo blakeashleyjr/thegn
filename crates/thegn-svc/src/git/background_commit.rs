@@ -341,7 +341,7 @@ fn run_with_deadline(
         error: error.to_string(),
     })?;
     let command = args.join(" ");
-    let is_commit = args.contains(&"commit");
+    let is_commit = is_commit_invocation(args);
     // A successful `git commit` has already advanced HEAD, and its stdout is
     // unused. Returning a capture error here makes snapshot_worktree restore
     // the old index against the new HEAD. commit-tree stdout is parsed as an
@@ -519,6 +519,14 @@ fn collect_capture(
     }
 }
 
+/// Whether `args` invoke `git commit` itself. An operand named `commit` (a
+/// parent branch in `git commit-tree <tree> -p commit`) must not select the
+/// post-commit capture exemption, and leading configuration options such as
+/// `-c core.hooksPath=...` must not hide the subcommand.
+fn is_commit_invocation(args: &[&str]) -> bool {
+    super::git_subcommand(args) == Some("commit")
+}
+
 /// The capture for one stream once Git has been reaped. A reader that never
 /// delivered (a descendant outside the killed process group still holds the
 /// pipe) fails the call, except after a `git commit` that already succeeded:
@@ -602,7 +610,10 @@ fn kill_process_tree(_pid: u32) {}
 
 #[cfg(test)]
 mod read_capped_tests {
-    use super::{Capture, read_capped, successful_stdout};
+    use super::{
+        BackgroundCommitFailure, Capture, capture_after_exit, is_commit_invocation, read_capped,
+        successful_stdout,
+    };
     use std::io::{Error, ErrorKind, Read};
 
     /// Yields each scripted step once, then EOF.
@@ -647,6 +658,33 @@ mod read_capped_tests {
         assert_eq!(capture.bytes, b"0123");
         assert!(capture.read_error.is_some());
         assert!(!capture.overflowed, "a read error is not capture overflow");
+    }
+
+    #[test]
+    fn commit_tree_parent_named_commit_does_not_excuse_capture_cleanup() {
+        let commit_tree = ["commit-tree", "deadbeef", "-p", "commit"];
+        assert!(!is_commit_invocation(&commit_tree));
+        assert!(is_commit_invocation(&[
+            "-c",
+            "core.hooksPath=.git/hooks",
+            "commit",
+            "-F",
+            "-",
+        ]));
+
+        let cleanup = BackgroundCommitFailure::CaptureCleanup {
+            stream: "stdout",
+            detail: "exceeded its cleanup grace",
+        };
+        let error = capture_after_exit(Err(cleanup.into()), is_commit_invocation(&commit_tree))
+            .expect_err("commit-tree must keep its capture cleanup failure");
+        assert!(matches!(
+            error.downcast_ref::<BackgroundCommitFailure>(),
+            Some(BackgroundCommitFailure::CaptureCleanup {
+                stream: "stdout",
+                detail: "exceeded its cleanup grace",
+            })
+        ));
     }
 
     #[test]
@@ -1149,6 +1187,7 @@ mod unix_tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(repo.dir.join("staged.txt"), "staged\n").unwrap();
         git_in(&repo.dir, &["add", "staged.txt"]);
+        let hooks_path = format!("core.hooksPath={}", repo.dir.join(".git/hooks").display());
 
         let result = run_with_timeout(
             &loc,
@@ -1167,25 +1206,29 @@ mod unix_tests {
                     exited_file.to_str().unwrap(),
                 ),
             ],
-            &["commit", "-F", "-"],
+            &["-c", &hooks_path, "commit", "-F", "-"],
             b"background commit\n",
             std::time::Duration::from_secs(20),
         );
 
         let holder_pid = std::fs::read_to_string(&ready_file)
             .expect("fixture reports readiness after entering its session");
-        let holder_alive = holder_pid
-            .trim()
-            .parse::<i32>()
-            .is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0);
+        let holder_pid = holder_pid.trim().to_owned();
+        assert!(
+            holder_pid.parse::<i32>().is_ok_and(|pid| pid > 0),
+            "fixture reports its own positive pid"
+        );
         std::fs::write(&cleanup_file, &holder_pid).unwrap();
         let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !exited_file.exists() && std::time::Instant::now() < cleanup_deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(
-            holder_alive,
-            "fixture must still hold the output pipes when the runner returns"
+        let exited_pid = std::fs::read_to_string(&exited_file)
+            .expect("fixture exits after its owner requests cleanup");
+        assert_eq!(
+            exited_pid.trim(),
+            holder_pid,
+            "the fixture acknowledged cleanup, so it still held the pipes when the runner returned"
         );
         assert_ne!(repo.head(), head, "the commit itself succeeded");
         result.expect("a commit that advanced HEAD must not be reported as failed");
