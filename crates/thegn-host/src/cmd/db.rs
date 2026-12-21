@@ -143,19 +143,16 @@ pub fn run(action: Action) -> Result<()> {
             tidy_failures_result(failed)
         }
         Action::Vacuum { dry_run, json } => {
-            let startup_pruned = if dry_run {
-                0
-            } else {
-                match open_read_only_current_or_immutable(&thegn_core::db::state_db_path())? {
-                    Some(db) => db.expired_read_notification_count(thegn_core::util::now())?,
-                    None => 0,
-                }
-            };
             let db = if dry_run {
                 Db::open_read_only_current()?
                     .ok_or_else(|| anyhow::anyhow!("state database does not exist yet"))?
             } else {
                 Db::open()?
+            };
+            let startup_pruned = if dry_run {
+                0
+            } else {
+                db.startup_pruned_notifications()
             };
             let before = db.space()?;
             if !json {

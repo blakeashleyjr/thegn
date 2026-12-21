@@ -7724,7 +7724,11 @@ fn startup_prune_does_not_wait_for_a_held_write_lock() {
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     let started = std::time::Instant::now();
-    db.startup_prune();
+    assert_eq!(
+        db.startup_prune(),
+        0,
+        "a skipped prune deletes nothing and reports no deletions"
+    );
     let waited = started.elapsed();
     assert!(
         waited < busy_timeout / 2,
@@ -7738,6 +7742,10 @@ fn startup_prune_does_not_wait_for_a_held_write_lock() {
     assert_eq!(restored, 3000, "the connection keeps its busy timeout");
 
     writer.execute_batch("ROLLBACK").unwrap();
-    db.startup_prune();
+    assert_eq!(
+        db.startup_prune(),
+        1,
+        "the prune reports each notification it commits"
+    );
     assert_eq!(count(&db), 0, "the prune runs once the lock is free");
 }

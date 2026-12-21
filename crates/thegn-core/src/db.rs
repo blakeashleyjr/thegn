@@ -1097,6 +1097,9 @@ pub struct Db {
     conn: Connection,
     /// On-disk `user_version` when newer than [`SCHEMA_VERSION`] (a newer build wrote this shared file), else `None`.
     pub(crate) schema_mismatch: Option<i64>,
+    /// Expired read notifications deleted by this handle's startup prune.
+    /// Zero unless this handle's open actually committed a prune.
+    startup_pruned_notifications: usize,
     /// Shared-cache URI of a named in-memory database, so [`Db::open_peer`]
     /// can reach it (SQLite reports an empty filename for memory databases).
     memory_uri: Option<String>,
@@ -1219,6 +1222,7 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
                 let sweep_db = Db {
                     conn,
                     schema_mismatch: None,
+                    startup_pruned_notifications: 0,
                     _live: LiveHandle::new(),
                     _slot: None,
                     memory_uri: None,
@@ -1325,6 +1329,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _slot: None,
             memory_uri: None,
             _live: LiveHandle::new(),
@@ -1921,26 +1926,29 @@ impl Db {
         let conn = Self::open_connection(&path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
         let shared = shared_db_path(&path);
-        let db = Self::init_shared(conn, &shared, &path, busy_timeout)
+        let mut db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
         let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         // The common fast-path init (user_version already current) skips the
         // startup prunes so a plain open takes NO write lock. Run them once
-        // per process here. The semantic sweep starts only in processes that
-        // opted in (the compositor and daemon), so a short CLI never leaves a
-        // second SQLite connection open at exit. (A full init also prunes
-        // inline; the overlap on the first open after a migration is an
-        // idempotent no-op.)
+        // per process here. A skip under write contention still consumes this
+        // once, so only a later process retries the prune. The semantic sweep
+        // starts only in processes that opted in (the compositor and daemon),
+        // so a short CLI never leaves a second SQLite connection open at exit.
+        // (A full init also prunes inline; the overlap on the first open after
+        // a migration is an idempotent no-op.)
         static PRUNE_ONCE: std::sync::Once = std::sync::Once::new();
         if db.schema_mismatch.is_none() {
+            let mut pruned_notifications = 0;
             PRUNE_ONCE.call_once(|| {
-                db.startup_prune();
+                pruned_notifications = db.startup_prune();
                 if SEMANTIC_SWEEP_PATH.set(path.clone()).is_err() {
                     tracing::debug!("semantic sweep database path was already recorded");
                 }
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 maybe_start_semantic_sweep();
             });
+            db.startup_pruned_notifications += pruned_notifications;
         }
         Ok(db)
     }
@@ -2077,6 +2085,7 @@ impl Db {
             db: Db {
                 conn,
                 schema_mismatch: None,
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
@@ -2109,6 +2118,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
@@ -2144,6 +2154,7 @@ impl Db {
         Ok(Some(Db {
             conn,
             schema_mismatch: crate::db_migrate::detect_newer_schema(ver, SCHEMA_VERSION),
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
@@ -2409,6 +2420,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: Some(ver),
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
@@ -2528,6 +2540,7 @@ impl Db {
             return Ok(Db {
                 conn,
                 schema_mismatch: None,
+                startup_pruned_notifications: 0,
                 _live: LiveHandle::new(),
                 _slot: None,
                 memory_uri: None,
@@ -3439,16 +3452,18 @@ impl Db {
         if let Some(guard) = migration_guard.take() {
             guard.finish(&conn)?;
         }
-        let db = Db {
+        let mut db = Db {
             conn,
             schema_mismatch,
+            startup_pruned_notifications: 0,
             _live: LiveHandle::new(),
             _slot: None,
             memory_uri: None,
         };
         // Full inits (fresh DB / migration) prune inline; the common fast-path
         // open skips this and relies on the once-per-process prune in `open()`.
-        db.startup_prune();
+        let pruned_notifications = db.startup_prune();
+        db.startup_pruned_notifications = pruned_notifications;
         Ok(db)
     }
 
@@ -3469,14 +3484,19 @@ impl Db {
     ///   session ending, so a row still up a week later belongs to a session
     ///   that went away without either — a leak, not a demand.
     ///
-    /// The whole prune is one write transaction that gives up at once when
-    /// another connection holds the write lock. Each statement used to wait
-    /// out the connection's busy timeout on its own, so the first open of a
-    /// process could stall for several timeouts in a row behind one writer.
-    /// A skipped prune is retried by the next process to open the database.
-    fn startup_prune(&self) {
+    /// The whole prune is one immediate write transaction that gives up at
+    /// once when another connection holds the write lock. Each statement used
+    /// to wait out the connection's busy timeout on its own, so the first open
+    /// of a process could stall for several timeouts in a row behind one
+    /// writer. Skipping is still best-effort: the once-per-process flag is
+    /// consumed even by a skipped attempt, so this process does not retry it;
+    /// the next process to open the database tries again.
+    ///
+    /// Returns the number of expired read notifications the commit deleted,
+    /// or zero when the prune was skipped or could not commit.
+    fn startup_prune(&self) -> usize {
         let pruned = self.transaction_immediate_nowait(|db| {
-            let _ = db.prune_notifications(30 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            let pruned_notifications = db.prune_notifications(30 * 24 * 3600).unwrap_or_default();
             {
                 use crate::store::NotificationStore as _;
                 let _ = db.prune_attention_acks(90 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
@@ -3495,13 +3515,23 @@ impl Db {
                 let cutoff_ms = (crate::util::now() - 365 * 24 * 3600) * 1000;
                 let _ = db.prune_calendar_events(cutoff_ms); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
             }
-            Ok(())
+            Ok(pruned_notifications)
         });
-        if let Err(error) = pruned {
-            // best-effort: the write lock was held, or the commit failed; the
-            // tables are disposable caches and the next process prunes them.
-            tracing::debug!(target: "thegn::db", %error, "startup prune skipped");
+        match pruned {
+            Ok(pruned_notifications) => pruned_notifications,
+            Err(error) => {
+                // best-effort: the write lock was held, or the commit failed;
+                // the tables are disposable caches and the next process prunes
+                // them.
+                tracing::debug!(target: "thegn::db", %error, "startup prune skipped");
+                0
+            }
         }
+    }
+
+    /// Expired read notifications deleted by this handle's startup prune.
+    pub fn startup_pruned_notifications(&self) -> usize {
+        self.startup_pruned_notifications
     }
 
     pub(crate) fn map_share_row(r: &rusqlite::Row) -> rusqlite::Result<ShareRow> {
