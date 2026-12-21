@@ -11,7 +11,10 @@
 //! stripped, raw bytes matching the index blob are reported clean even when a
 //! non-idempotent clean filter would change them, unlike Git. A hung routed
 //! filter can block `is_dirty` for about 30 seconds across request, respawn,
-//! and retry budgets; the read deadline cannot interrupt that wait.
+//! and retry budgets; the read deadline cannot interrupt that wait. A candidate
+//! too large to buffer is hashed by a `git hash-object` child, but only when its
+//! `filter` attribute selects one of those drivers: any other candidate is kept
+//! as gix reported it, whatever its size.
 
 use anyhow::{Context, Result};
 use gix::bstr::ByteSlice;
@@ -92,6 +95,13 @@ impl StatusRoute {
                 .options
                 .large_file_threshold_bytes,
         ) {
+            // Only a path routed to a required process driver needs its
+            // clean result checked. For any other path gix's own comparison
+            // already decided the candidate is modified, so hashing the whole
+            // file again in a `git hash-object` child would change nothing.
+            if !drivers.routes(&self.repo, rela_path.as_ref(), cache.platform_mut())? {
+                return Ok(true);
+            }
             return clean_hash_streaming(&self.workdir, path)
                 .map(|hash| hash != entry.id);
         }
