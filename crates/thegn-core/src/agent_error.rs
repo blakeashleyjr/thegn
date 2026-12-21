@@ -143,13 +143,7 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
         };
         confirmed_success |= structured_success(&harness, &value);
         if let Some((class, reset)) = classify_structured(&harness, &value) {
-            let reset = reset.or_else(|| {
-                value
-                    .get("reset_at")
-                    .or_else(|| value.get("resets_at"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
+            let reset = reset.or_else(|| structured_reset_marker(&value));
             structured.push((class, reset));
         }
     }
@@ -250,11 +244,16 @@ fn classify_structured(
     let class = code
         .and_then(classify_api_code)
         .or_else(|| classify_text(&text))?;
-    let reset = ["reset_at", "resets_at", "resetAt", "resetsAt"]
+    Some((class, structured_reset_marker(error)))
+}
+
+/// Reset timestamp on a structured record, accepting both the snake_case and
+/// camelCase spellings harnesses emit.
+fn structured_reset_marker(record: &serde_json::Value) -> Option<String> {
+    ["reset_at", "resets_at", "resetAt", "resetsAt"]
         .iter()
-        .find_map(|key| error.get(key).and_then(serde_json::Value::as_str))
-        .map(str::to_owned);
-    Some((class, reset))
+        .find_map(|key| record.get(key).and_then(serde_json::Value::as_str))
+        .map(str::to_owned)
 }
 
 fn classify_api_code(code: &str) -> Option<FailureClass> {
@@ -576,6 +575,30 @@ mod tests {
         });
         assert_eq!(result.class, FailureClass::RateLimit);
         assert_eq!(result.reset_at.as_deref(), Some("2026-12-12T15:00:00+01:00"));
+    }
+
+    #[test]
+    fn structured_limit_preserves_top_level_camel_case_reset_marker() {
+        for key in ["resetAt", "resetsAt", "reset_at", "resets_at"] {
+            let line = format!(
+                r#"{{"type":"result","subtype":"error","is_error":true,"error":{{"type":"rate_limit_exceeded","message":"slow down"}},"{key}":"2026-12-12T15:00:00Z"}}"#
+            );
+            let result = classify_attempt(AttemptEvidence {
+                harness: "claude",
+                structured_output: &line,
+                output_tail: "",
+                exit_code: Some(1),
+                timed_out: false,
+                tool_error_storm: false,
+                tail_lines: 8,
+            });
+            assert_eq!(result.class, FailureClass::RateLimit, "{key}");
+            assert_eq!(
+                result.reset_at.as_deref(),
+                Some("2026-12-12T15:00:00Z"),
+                "{key}"
+            );
+        }
     }
 
     #[test]
