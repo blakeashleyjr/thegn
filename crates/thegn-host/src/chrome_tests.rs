@@ -7755,3 +7755,89 @@ mod statusbar_fit_parity_tests {
         });
     }
 }
+
+#[test]
+fn draw_center_tabs_lays_the_tab_strip_out_once_per_frame() {
+    // The reduction pass in `layout_tab_chips` is the expensive part of the
+    // strip; painting used to run it twice per frame (origin, then row).
+    let model = FrameModel {
+        tabs: (0..12)
+            .map(|i| format!("tab-{i}-with-a-long-descriptive-title"))
+            .collect(),
+        active_tab: 3,
+        ..Default::default()
+    };
+    let strip = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 1,
+    };
+    let mut painted = Surface::new(80, 1);
+    TAB_CHIP_LAYOUTS.with(|n| n.set(0));
+    draw_center_tabs(&mut painted, strip, &model);
+    assert_eq!(TAB_CHIP_LAYOUTS.with(std::cell::Cell::get), 1);
+
+    // The single-pass painter still paints exactly the row the shared builder
+    // (and so the hit-test) describes.
+    let chips = strip_chip_layout(&model, strip);
+    let first = chips.first().expect("chips fit an 80-column strip");
+    let mut expected = Surface::new(80, 1);
+    fill(&mut expected, strip, col(S::Bg0));
+    crate::seg::draw_line(
+        &mut expected,
+        first.x,
+        strip.y,
+        strip_chip_end(&model, strip).saturating_sub(first.x),
+        &build_tab_chip_row(&model, strip).line(),
+        crate::seg::Tok::Slot(S::Bg1),
+    );
+    assert_eq!(
+        painted.screen_chars_to_string(),
+        expected.screen_chars_to_string()
+    );
+}
+
+#[test]
+fn draw_statusbar_builds_the_right_cluster_once_per_frame() {
+    let model = FrameModel {
+        bars: thegn_core::config::BarsConfig {
+            bottom_right: vec!["loc".into(), "status".into()],
+            ..Default::default()
+        },
+        loc: Some(thegn_core::loc::LocReport::total_only(1234)),
+        status: "saved".into(),
+        zoomed: true,
+        statusbar_focused: true,
+        statusbar_sel: 1,
+        ..Default::default()
+    };
+    for cols in [24usize, 60, 120] {
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols,
+            rows: 1,
+        };
+        let mut surface = Surface::new(cols, 1);
+        STATUSBAR_ITEM_BUILDS.with(|n| n.set(0));
+        draw_statusbar(&mut surface, rect, &model);
+        assert_eq!(
+            STATUSBAR_ITEM_BUILDS.with(std::cell::Cell::get),
+            1,
+            "{cols} cols"
+        );
+
+        // The budget the painter derives from its own (highlighted) cluster is
+        // the one the left cluster's hit-test computes from scratch.
+        let (right, _) = statusbar_right_layout(
+            &statusbar_items_fitted(&model, cols),
+            Some((1, col(S::Raise), col(S::Focus))),
+        );
+        assert_eq!(
+            left_budget_for_right_width(cols, crate::seg::seg_width(&right)),
+            statusbar_left_budget(&model, rect),
+            "{cols} cols"
+        );
+    }
+}
