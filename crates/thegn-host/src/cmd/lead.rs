@@ -168,6 +168,14 @@ fn pause(keep_sessions: bool) -> Result<()> {
     Ok(())
 }
 
+/// Remove terminal controls and Unicode format characters from one display
+/// field, leaving ordinary text unchanged.
+fn plain_field(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() && !thegn_core::pipeline_report::is_format_control(*c))
+        .collect()
+}
+
 /// What `pause` prints from the `automations.halt` reply.
 fn format_halt(reply: &serde_json::Value) -> Vec<String> {
     let mut out = vec!["automations paused".to_string()];
@@ -179,10 +187,15 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
         .get("lanes_unreadable")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let killed: Vec<&str> = reply
+    let killed: Vec<String> = reply
         .get("killed")
         .and_then(serde_json::Value::as_array)
-        .map(|ids| ids.iter().filter_map(serde_json::Value::as_str).collect())
+        .map(|ids| {
+            ids.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(plain_field)
+                .collect()
+        })
         .unwrap_or_default();
     if kept {
         out.push("sessions left running (--keep-sessions)".into());
@@ -214,7 +227,7 @@ fn format_halt(reply: &serde_json::Value) -> Vec<String> {
         .get("headless_lead_turn")
         .and_then(serde_json::Value::as_str)
     {
-        out.push(format!("note: {note}"));
+        out.push(format!("note: {}", plain_field(note)));
     }
     out.push("resume with `thegn lead resume` (the Lead cannot resume)".into());
     out
@@ -292,7 +305,10 @@ fn format_status(v: &StatusView) -> Vec<String> {
     out.push(match &v.paused {
         Ok(true) => "automations: PAUSED (resume with `thegn lead resume`)".into(),
         Ok(false) => "automations: running".into(),
-        Err(e) => format!("automations: unknown ({e})"),
+        Err(e) => format!(
+            "automations: unknown ({})",
+            thegn_core::msg::terminal_safe(e)
+        ),
     });
     match &v.usage {
         Ok(u) => {
@@ -306,7 +322,8 @@ fn format_status(v: &StatusView) -> Vec<String> {
             ));
         }
         Err(e) => out.push(format!(
-            "budget: unreadable ({e}); automation spawns are refused"
+            "budget: unreadable ({}); automation spawns are refused",
+            thegn_core::msg::terminal_safe(e)
         )),
     }
     match &v.pending_approvals {
@@ -314,39 +331,58 @@ fn format_status(v: &StatusView) -> Vec<String> {
         Ok(p) => {
             out.push(format!("pending approvals: {}", p.len()));
             for a in p {
-                let sha: String = a.commit_sha.chars().take(7).collect();
+                let sha: String = plain_field(&a.commit_sha).chars().take(7).collect();
                 out.push(format!(
                     "  {} {} {}  {}",
-                    a.issue_id,
-                    a.stage,
+                    plain_field(&a.issue_id),
+                    plain_field(&a.stage),
                     sha,
                     a.message
                         .chars()
-                        .filter(|c| !c.is_control())
+                        .filter(|c| {
+                            !c.is_control()
+                                && !thegn_core::pipeline_report::is_format_control(*c)
+                        })
                         .take(160)
                         .collect::<String>()
                 ));
             }
         }
-        Err(e) => out.push(format!("pending approvals: unavailable ({e})")),
+        Err(e) => out.push(format!(
+            "pending approvals: unavailable ({})",
+            thegn_core::msg::terminal_safe(e)
+        )),
     }
     match &v.lanes {
         Ok(l) if l.is_empty() => out.push("live automation lanes: none".into()),
         Ok(l) => {
             out.push(format!("live automation lanes: {}", l.len()));
             for lane in l {
+                let stage = lane
+                    .stage
+                    .as_deref()
+                    .map(plain_field)
+                    .unwrap_or_else(|| "-".to_string());
+                let autonomy = lane
+                    .autonomy
+                    .as_deref()
+                    .map(plain_field)
+                    .unwrap_or_else(|| "-".to_string());
                 out.push(format!(
                     "  #{} {} {} {} rule={} autonomy={}",
                     lane.id,
-                    lane.issue_id,
-                    lane.stage.as_deref().unwrap_or("-"),
-                    lane.status,
-                    lane.rule,
-                    lane.autonomy.as_deref().unwrap_or("-")
+                    plain_field(&lane.issue_id),
+                    stage,
+                    plain_field(&lane.status),
+                    plain_field(&lane.rule),
+                    autonomy
                 ));
             }
         }
-        Err(e) => out.push(format!("live automation lanes: unavailable ({e})")),
+        Err(e) => out.push(format!(
+            "live automation lanes: unavailable ({})",
+            thegn_core::msg::terminal_safe(e)
+        )),
     }
     out
 }
@@ -615,6 +651,48 @@ mod tests {
                 rule: "nightly".into(),
                 autonomy: Some("review".into()),
             }]),
+        }
+    }
+
+    #[test]
+    fn status_and_halt_output_neutralize_format_controls() {
+        let mut v = view();
+        v.pending_approvals = Ok(vec![PendingView {
+            issue_id: "linear:THE-1\u{202e}".into(),
+            stage: "review".into(),
+            commit_sha: "0123456789abcdef".into(),
+            message: "land\u{202e}\x1b[31mit".into(),
+        }]);
+        v.lanes = Ok(vec![LaneView {
+            id: 1,
+            issue_id: "linear:THE-\u{202e}1".into(),
+            stage: Some("code\u{202e}".into()),
+            status: "running\u{202e}".into(),
+            rule: "night\u{202e}ly".into(),
+            autonomy: Some("rev\u{202e}iew".into()),
+        }]);
+        for line in format_status(&v) {
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || thegn_core::pipeline_report::is_format_control(c)),
+                "{line:?}"
+            );
+        }
+        let halt = format_halt(&serde_json::json!({
+            "paused": true,
+            "killed": ["s1\u{202e}\x1b[31m"],
+            "validations_cancelled": 0,
+            "kept_sessions": false,
+            "headless_lead_turn": "may\u{202e}\x1b[31m finish",
+        }));
+        for line in halt {
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || thegn_core::pipeline_report::is_format_control(c)),
+                "{line:?}"
+            );
         }
     }
 

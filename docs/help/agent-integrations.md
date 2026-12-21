@@ -27,8 +27,11 @@ client; `wire` manages its lifecycle extension separately:
 - `thegn-serve` runs `thegn mcp serve`: the agent can search thegn's help
   pages, read your configuration with secrets masked, and list sessions,
   worktrees and the merge queue. Its scopes come from `[mcp.serve] scopes`
-  (read-only when unset) each time the agent starts it. With `git` scope it
-  can create worktrees; with `write` scope it can dispatch a configured agent
+  (read-only when unset), clamped-only by the active
+  `[profiles.<p>.mcp_serve]` and the startup worktree's trusted
+  `[workspace.<slug>.mcp_serve]` ceiling, each time the agent starts it. With
+  `git` scope it can create worktrees; with `write` scope it can dispatch a
+  configured agent
   to a worktree. An explicit `env` or `exec_env` is accepted only when its
   `[env.<name>]` is listed in `[mcp.serve] allowed_envs`; the default is empty.
   Searching pane output is disabled by default because it can contain private

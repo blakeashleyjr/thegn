@@ -180,9 +180,15 @@ fn read_entries(path: &std::path::Path) -> std::io::Result<Vec<LogLine>> {
 const DAEMON_LOG_FILE: &str = "thegn-daemon.log";
 
 /// Read a log file, replacing invalid UTF-8 instead of failing: a torn or
-/// partial write must not make every other line unreadable.
+/// partial write must not make every other line unreadable. Only a regular
+/// file is read: a symlink cannot redirect the log path at another file, and
+/// a device or FIFO cannot block or flood the reader.
 fn read_log_lossy(path: &std::path::Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
+    use std::io::Read as _;
+
+    let mut file = thegn_core::fsperm::open_regular_file_nofollow(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -253,7 +259,7 @@ fn parse_level(s: Option<&str>) -> anyhow::Result<Option<LogLevel>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DAEMON_LOG_FILE, count_entries, tail_entries, tail_output};
+    use super::{DAEMON_LOG_FILE, count_entries, read_entries, tail_entries, tail_output};
     use thegn_core::log_view::{LogLevel, LogLine};
 
     fn write_logs(host: &[u8], daemon: Option<&[u8]>) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -293,6 +299,27 @@ mod tests {
         let out = tail_entries(&path, None, None, None, 50).unwrap().0;
         assert_eq!(out.len(), 3);
         assert!(out.iter().all(|l| l.target == "thegn::host"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_reader_refuses_a_symlink_to_another_regular_file() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.log");
+        std::fs::write(
+            &target,
+            "2026-12-12T10:00:00  INFO  thegn::x  symlink target leaked\n",
+        )
+        .unwrap();
+        let link = dir.path().join("thegn.log");
+        symlink(&target, &link).unwrap();
+
+        let error = read_entries(&link).expect_err("symlink must be refused");
+        assert!(!error.to_string().contains("leaked"), "{error}");
+        assert!(tail_entries(&link, None, None, None, 50).is_err());
+        assert!(count_entries(&link, None, None).is_err());
     }
 
     #[test]

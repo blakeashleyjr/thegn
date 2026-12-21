@@ -25,7 +25,7 @@ use anyhow::{Result, bail};
 use base64::Engine as _;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::grants::Grants;
 use thegn_core::mcp::config::{launch_argv, settings_block};
@@ -248,10 +248,8 @@ pub fn run(cfg: &Config, action: Action, config_path: PathBuf) -> Result<()> {
 
 /// Resolve the effective MCP-serve scope set (clamp-only) from config plus the
 /// `--scopes` flag: the global `[mcp.serve]` ceiling, narrowed by the active
-/// profile overlay, then intersected by the flag. The workspace overlay is not
-/// resolved here — the stdio server has no repo context, and repo-local /
-/// workspace clamping lands with `add-config-trust-resolution`; the pure
-/// resolver already supports that level. Returns the set and the clamping level.
+/// profile overlay and the startup worktree's trusted workspace overlay, then
+/// intersected by the flag. Returns the set and the clamping level.
 fn resolve_serve_scopes(
     cfg: &Config,
     flag: Option<&[String]>,
@@ -270,13 +268,29 @@ fn resolve_serve_scopes_for_profile(
     thegn_core::control::ScopeSet,
     thegn_core::control::ScopeClamp,
 ) {
+    let workspace = if cfg.workspace.is_empty() {
+        None
+    } else {
+        workspace_serve_scope(cfg, &super::resolve_worktree(None))
+    };
+    resolve_serve_scopes_for_profile_with_workspace(cfg, flag, profile_name, workspace)
+}
+
+fn resolve_serve_scopes_for_profile_with_workspace(
+    cfg: &Config,
+    flag: Option<&[String]>,
+    profile_name: &str,
+    workspace: Option<thegn_core::control::ScopeSet>,
+) -> (
+    thegn_core::control::ScopeSet,
+    thegn_core::control::ScopeClamp,
+) {
     use thegn_core::control::{Scope, ScopeSet};
     let global = cfg.mcp.serve.scope_set();
     let profile = cfg
         .profiles
         .get(profile_name)
         .and_then(|p| p.mcp_serve.scope_set());
-    let workspace = None;
     let flag = flag.map(|v| ScopeSet::parse(&v.join(",")));
     thegn_core::control::resolve_serve_scopes(
         global,
@@ -285,6 +299,34 @@ fn resolve_serve_scopes_for_profile(
         flag,
         ScopeSet::of(&[Scope::Read]),
     )
+}
+
+/// The workspace overlay clamp for the startup worktree. A refused overlay
+/// fails closed to the empty set rather than skipping the ceiling.
+fn workspace_serve_scope(
+    cfg: &Config,
+    worktree: &Path,
+) -> Option<thegn_core::control::ScopeSet> {
+    let repo_root = thegn_core::repo::main_worktree(worktree)
+        .unwrap_or_else(|| worktree.to_path_buf());
+    workspace_serve_scope_at(cfg, &repo_root)
+}
+
+/// The pure half of `workspace_serve_scope`: select the trusted workspace
+/// overlay for `repo_root` and return its `mcp_serve` scope clamp, if any.
+fn workspace_serve_scope_at(
+    cfg: &Config,
+    repo_root: &Path,
+) -> Option<thegn_core::control::ScopeSet> {
+    match cfg.workspace_overlay(repo_root) {
+        thegn_core::workspace_overlay::WorkspaceOverlay::Selected { overlay, .. } => {
+            overlay.mcp_serve.scope_set()
+        }
+        thegn_core::workspace_overlay::WorkspaceOverlay::Refused(_) => {
+            Some(thegn_core::control::ScopeSet::empty())
+        }
+        thegn_core::workspace_overlay::WorkspaceOverlay::Unconfigured => None,
+    }
 }
 
 /// Whether MCP serve's effective grant contains only read-level scopes.
@@ -3054,6 +3096,30 @@ mod tests {
             sorted(allowed_state_caps(ScopeSet::parse("write,git,exec"), true)),
             sorted(thegn_core::mcp::state::MCP_STATE_CAPS.to_vec()),
         );
+    }
+
+    #[test]
+    fn mcp_serve_scope_respects_the_workspace_overlay_ceiling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        let mut cfg = Config::default();
+        cfg.mcp.serve.scopes = Some(vec!["read".into(), "write".into()]);
+        let mut workspace = thegn_core::config::WorkspaceConfig::default();
+        workspace.repo_path = Some(repo.to_string_lossy().into_owned());
+        workspace.mcp_serve.scopes = Some(vec!["read".into()]);
+        cfg.workspace.insert("repo".into(), workspace);
+
+        let workspace =
+            super::workspace_serve_scope_at(&cfg, repo).expect("workspace overlay applies");
+        let (scopes, clamp) = super::resolve_serve_scopes_for_profile_with_workspace(
+            &cfg,
+            None,
+            "default",
+            Some(workspace),
+        );
+        assert_eq!(clamp, thegn_core::control::ScopeClamp::Workspace);
+        assert!(scopes.contains(thegn_core::control::Scope::Read));
+        assert!(!scopes.contains(thegn_core::control::Scope::Write));
     }
 
     #[test]

@@ -240,6 +240,73 @@ pub fn run(cfg: &Config, json: bool) -> Result<()> {
     run_with_db(cfg, json, &db)
 }
 
+/// Render one human listing row with every untrusted field made terminal-safe.
+fn format_row(r: &WorktreeView, tty: bool, accent: &str) -> String {
+    use thegn_core::pipeline_report::display_cell;
+
+    let c = |on: &str, s: &str| -> String {
+        if tty {
+            format!("\x1b[38;2;{on}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    };
+    let ahead = if r.ahead > 0 {
+        c(theme::GREEN, &format!("{:>4}", r.ahead))
+    } else {
+        c(theme::GHOST, &format!("{:>4}", r.ahead))
+    };
+    let behind = if r.behind > 0 {
+        c(theme::RED, &format!("{:>4}", r.behind))
+    } else {
+        c(theme::GHOST, &format!("{:>4}", r.behind))
+    };
+    let files = if r.dirty > 0 {
+        c(theme::AMBER, &format!("{:>6}", r.dirty))
+    } else {
+        c(theme::GHOST, &format!("{:>6}", r.dirty))
+    };
+    let agent = if r.agent.is_empty() {
+        String::new()
+    } else if tty {
+        let hue = theme::agent_hue(&r.agent);
+        format!(
+            "{} {}",
+            theme::glyph_square(
+                &theme::agent_glyph(&r.agent, crate::caps::agent_glyph_style()),
+                hue,
+            ),
+            c(hue, &display_cell(&r.agent))
+        )
+    } else {
+        display_cell(&r.agent)
+    };
+    let branch_label = if r.folder_gone {
+        let prefix: String = r.branch.chars().take(10).collect();
+        let ellipsis = if r.branch.chars().count() > 10 {
+            "…"
+        } else {
+            ""
+        };
+        display_cell(&format!("{prefix}{ellipsis} [folder gone]"))
+    } else {
+        display_cell(&r.branch)
+    };
+    format!(
+        "{} {} {} {} {} {}  {}",
+        c(theme::TEXT, &format!("{:<16.16}", display_cell(&r.workspace))),
+        c(
+            if r.folder_gone { theme::GHOST } else { accent },
+            &format!("{:<26.26}", branch_label),
+        ),
+        c(theme::DIM, &format!("{:>5}", age_label(r.created_at))),
+        ahead,
+        behind,
+        files,
+        agent
+    )
+}
+
 pub(crate) fn run_with_db(cfg: &Config, json: bool, db: &Db) -> Result<()> {
     use std::io::IsTerminal;
 
@@ -273,74 +340,47 @@ pub(crate) fn run_with_db(cfg: &Config, json: bool, db: &Db) -> Result<()> {
         )
     );
     for r in rows {
-        let ahead = if r.ahead > 0 {
-            c(theme::GREEN, &format!("{:>4}", r.ahead))
-        } else {
-            c(theme::GHOST, &format!("{:>4}", r.ahead))
-        };
-        let behind = if r.behind > 0 {
-            c(theme::RED, &format!("{:>4}", r.behind))
-        } else {
-            c(theme::GHOST, &format!("{:>4}", r.behind))
-        };
-        let files = if r.dirty > 0 {
-            c(theme::AMBER, &format!("{:>6}", r.dirty))
-        } else {
-            c(theme::GHOST, &format!("{:>6}", r.dirty))
-        };
-        let agent = if r.agent.is_empty() {
-            String::new()
-        } else if tty {
-            let hue = theme::agent_hue(&r.agent);
-            format!(
-                "{} {}",
-                theme::glyph_square(
-                    &theme::agent_glyph(&r.agent, crate::caps::agent_glyph_style()),
-                    hue,
-                ),
-                c(hue, &r.agent)
-            )
-        } else {
-            r.agent.clone()
-        };
-        let branch_label = if r.folder_gone {
-            let prefix: String = r.branch.chars().take(10).collect();
-            let ellipsis = if r.branch.chars().count() > 10 {
-                "…"
-            } else {
-                ""
-            };
-            format!("{prefix}{ellipsis} [folder gone]")
-        } else {
-            r.branch.clone()
-        };
-        outln!(
-            "{} {} {} {} {} {}  {}",
-            c(theme::TEXT, &format!("{:<16.16}", r.workspace)),
-            c(
-                if r.folder_gone { theme::GHOST } else { &accent },
-                &format!("{:<26.26}", branch_label),
-            ),
-            c(theme::DIM, &format!("{:>5}", age_label(r.created_at))),
-            ahead,
-            behind,
-            files,
-            agent
-        );
+        outln!("{}", format_row(&r, tty, &accent));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{age_label, is_managed, merge_gone_listing};
+    use super::{age_label, format_row, is_managed, merge_gone_listing};
     use std::path::Path;
     use thegn_core::models::WorktreeView;
+    use thegn_core::pipeline_report::is_format_control;
 
     #[test]
     fn zero_created_at_is_rendered_as_unknown_age() {
         assert_eq!(age_label(0), "?");
         assert_eq!(age_label(-1), "?");
+    }
+
+    #[test]
+    fn human_listing_neutralizes_untrusted_row_text() {
+        let row = WorktreeView {
+            workspace: "repo\u{202e}\x1b[31m".into(),
+            repo: "/repo".into(),
+            path: "/repo/.worktrees/feature".into(),
+            branch: "tg/\u{202e}evil\x1b]0;t\x07".into(),
+            agent: "codex\u{202e}".into(),
+            dirty: 1,
+            ahead: 2,
+            behind: 3,
+            created_at: 1,
+            exists: true,
+            folder_gone: false,
+        };
+        let line = format_row(&row, false, thegn_core::theme::TEXT);
+        assert!(line.contains("repo"), "{line:?}");
+        assert!(
+            !line
+                .chars()
+                .any(|c| c.is_control() || is_format_control(c)),
+            "{line:?}"
+        );
     }
 
     #[test]

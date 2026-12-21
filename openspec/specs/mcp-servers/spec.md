@@ -212,6 +212,13 @@ SHALL return JSON-RPC `-32601`; known tools hidden by policy SHALL return
   worktree
 - **THEN** the request is denied before reading session output
 
+#### Scenario: Workspace overlay clamps the MCP serve scopes
+
+- **WHEN** the global `[mcp.serve]` ceiling grants `read` and `write`, and the
+  startup worktree's trusted `[workspace.<slug>.mcp_serve]` grants only `read`
+- **THEN** `thegn mcp serve` exposes only read-scope state tools, with the
+  workspace overlay as the reported clamp
+
 #### Scenario: State output is redacted and bounded
 
 - **WHEN** a state response contains a value under a sensitive key or exceeds
