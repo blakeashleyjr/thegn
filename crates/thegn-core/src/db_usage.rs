@@ -302,4 +302,43 @@ mod tests {
         assert_eq!(hist.len(), 2);
         assert!(db.conn().is_autocommit());
     }
+
+    #[test]
+    fn put_usage_samples_waits_for_the_write_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.sqlite");
+        let lock_owner = Db::open_at(&path).unwrap();
+        let mut waiter = Db::open_at(&path).unwrap();
+        lock_owner.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        lock_owner
+            .conn()
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        BUSY_SEEN.store(false, Ordering::Release);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        waiter.conn_mut().busy_handler(Some(note_busy)).unwrap();
+        let written =
+            std::thread::spawn(move || waiter.put_usage_samples(&[sample("a", "5h", 10.0, 100)]));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire)
+            && !written.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lock_owner.conn().execute_batch("COMMIT").unwrap();
+        written.join().unwrap().unwrap();
+        assert!(BUSY_SEEN.load(Ordering::Acquire));
+        assert_eq!(rows(&lock_owner), vec![(10.0, 100)]);
+    }
 }

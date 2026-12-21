@@ -34,11 +34,7 @@ fn parse_span(s: &str) -> (u32, u32) {
 }
 
 /// Move all incident edges from an obsolete entity ID to its replacement.
-fn remap_semantic_edges(
-    conn: &rusqlite::Connection,
-    old_id: &str,
-    new_id: &str,
-) -> Result<()> {
+fn remap_semantic_edges(conn: &rusqlite::Connection, old_id: &str, new_id: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT ?1, dst_id, kind FROM sem_edge WHERE src_id=?2",
@@ -145,10 +141,10 @@ impl SemanticStore for Db {
                 let mut stmt = conn.prepare(
                     "SELECT id FROM sem_entity WHERE file=?1 AND name=?2 AND kind=?3 AND id != ?4",
                 )?;
-                let rows = stmt.query_map(
-                    params![e.file, e.name, e.kind.as_db_str(), e.id],
-                    |row| row.get::<_, String>(0),
-                )?;
+                let rows = stmt
+                    .query_map(params![e.file, e.name, e.kind.as_db_str(), e.id], |row| {
+                        row.get::<_, String>(0)
+                    })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
             };
             if let [old_id] = old_ids.as_slice() {
@@ -384,16 +380,24 @@ impl Db {
         // separators) must still match its files and its registered owner.
         let root_identity = path_identity(Path::new(trim_root(root)));
         let files = {
-            let mut stmt = self.conn().prepare("SELECT DISTINCT file FROM sem_entity")?;
+            let mut stmt = self
+                .conn()
+                .prepare("SELECT DISTINCT file FROM sem_entity")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        let roots = {
+        let roots: Vec<(String, std::path::PathBuf)> = {
             let mut stmt = self
                 .conn()
                 .prepare("SELECT worktree FROM worktrees WHERE worktree != ''")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .map(|root| {
+                    let identity = path_identity(Path::new(trim_root(&root)));
+                    (root, identity)
+                })
+                .collect()
         };
         let listed: HashSet<std::path::PathBuf> = listed
             .iter()
@@ -408,12 +412,10 @@ impl Db {
                     && file_is_gone(Path::new(file))
             })
             .filter(|file| {
-                roots
-                    .iter()
-                    .map(|registered| path_identity(Path::new(trim_root(registered))))
-                    .filter(|registered| path_identity(Path::new(file)).starts_with(registered))
-                    .max_by_key(|registered| registered.as_os_str().len())
-                    .is_none_or(|owner| owner == root_identity)
+                let path = Path::new(file);
+                let identity = path_identity(path);
+                owning_root(&roots, path, &identity)
+                    .is_none_or(|(_, owner)| owner == &root_identity)
             })
             .collect();
         if stale.is_empty() {
@@ -455,8 +457,11 @@ impl Db {
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let root_identities: Vec<(String, std::path::PathBuf)> = roots
-            .iter()
-            .map(|root| (root.clone(), path_identity(Path::new(root))))
+            .into_iter()
+            .map(|root| {
+                let identity = path_identity(Path::new(trim_root(&root)));
+                (root, identity)
+            })
             .collect();
         let candidates = {
             let mut stmt = self.conn().prepare(
@@ -488,10 +493,7 @@ impl Db {
                     return false;
                 }
                 let identity = path_identity(path);
-                let matching_root = root_identities
-                    .iter()
-                    .filter(|(_, registered)| identity.starts_with(registered))
-                    .max_by_key(|(_, registered)| registered.as_os_str().len());
+                let matching_root = owning_root(&root_identities, path, &identity);
                 matching_root.is_none_or(|(root, _)| {
                     *root_liveness.entry(root.as_str()).or_insert_with(|| {
                         let root_path = Path::new(root.as_str());
@@ -523,6 +525,23 @@ impl Db {
         }
         Ok((scanned, next_rowid))
     }
+}
+
+/// Most-specific registered worktree owning `file`: a root matches either the
+/// canonical identity or the stored lexical spelling, so a symlink alias does
+/// not let a live outer root claim a nested worktree's file.
+fn owning_root<'a>(
+    roots: &'a [(String, std::path::PathBuf)],
+    file: &Path,
+    identity: &Path,
+) -> Option<&'a (String, std::path::PathBuf)> {
+    roots
+        .iter()
+        .filter(|entry| {
+            let (root, registered) = *entry;
+            identity.starts_with(registered) || file.starts_with(trim_root(root))
+        })
+        .max_by_key(|(_, registered)| registered.as_os_str().len())
 }
 
 /// `true` only when the file is positively absent. `Path::exists()` folds
@@ -685,13 +704,8 @@ mod tests {
         let db = Db::open_memory().unwrap();
         let file = "/wt/src/use.rs";
         let legacy_id = entity_id("/wt", file, "caller", EntityKind::Function);
-        let current_id = crate::semantic_graph::entity_id_at(
-            "/wt",
-            file,
-            "caller",
-            EntityKind::Function,
-            1,
-        );
+        let current_id =
+            crate::semantic_graph::entity_id_at("/wt", file, "caller", EntityKind::Function, 1);
         let callee_id = entity_id("/wt", "/wt/src/lib.rs", "callee", EntityKind::Function);
         db.upsert_entity(&row(
             &legacy_id,
@@ -1452,9 +1466,10 @@ mod tests {
             )
             .unwrap();
 
-        assert!(db
-            .replace_file_without_entities("/wt/src/lib.rs", "new-hash")
-            .is_err());
+        assert!(
+            db.replace_file_without_entities("/wt/src/lib.rs", "new-hash")
+                .is_err()
+        );
         assert_eq!(
             db.file_source_hash("/wt/src/lib.rs").unwrap().as_deref(),
             Some("old-hash")
@@ -1469,7 +1484,13 @@ mod tests {
         db.transaction_immediate(|db| -> Result<()> {
             db.replace_file_entities(
                 "/wt/a.rs",
-                &[row(&callee, "/wt/a.rs", "target", EntityKind::Function, "h1")],
+                &[row(
+                    &callee,
+                    "/wt/a.rs",
+                    "target",
+                    EntityKind::Function,
+                    "h1",
+                )],
             )?;
             db.upsert_entity(&row(
                 &caller,
@@ -1578,6 +1599,192 @@ mod tests {
             db.file_source_hash(&nested_gone).unwrap().as_deref(),
             Some("h1"),
             "the nested registration owns its subtree even when spelled through a symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_file_sweep_preserves_nested_lexical_owner_through_symlink() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let nested = outer.join("nested");
+        fs::create_dir_all(outer.join("src")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(outer.join(".git")).unwrap();
+        symlink(outer.join("src"), nested.join("link")).unwrap();
+        let outer_s = outer.to_string_lossy().into_owned();
+        let nested_s = nested.to_string_lossy().into_owned();
+        let gone = format!("{nested_s}/link/gone.rs");
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("outer", &outer_s, &outer_s, "main", None, None)
+            .unwrap();
+        db.put_worktree("nested", &outer_s, &nested_s, "nested", None, None)
+            .unwrap();
+        db.upsert_entity(&row("gone", &gone, "gone", EntityKind::Function, "h1"))
+            .unwrap();
+
+        let (scanned, _) = db.prune_missing_semantic_files(0, 512).unwrap();
+        assert_eq!(scanned, 1);
+        assert_eq!(
+            db.file_source_hash(&gone).unwrap().as_deref(),
+            Some("h1"),
+            "the unavailable nested owner keeps its lexically stored path despite the canonical alias"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_unlisted_preserves_nested_lexical_owner_through_symlink() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().canonicalize().unwrap().join("outer");
+        let nested = outer.join("nested");
+        fs::create_dir_all(outer.join("src")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(outer.join(".git")).unwrap();
+        symlink(outer.join("src"), nested.join("link")).unwrap();
+        let outer_s = outer.to_string_lossy().into_owned();
+        let nested_s = nested.to_string_lossy().into_owned();
+        let gone = format!("{nested_s}/link/gone.rs");
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("outer", &outer_s, &outer_s, "main", None, None)
+            .unwrap();
+        db.put_worktree("nested", &outer_s, &nested_s, "nested", None, None)
+            .unwrap();
+        db.upsert_entity(&row("gone", &gone, "gone", EntityKind::Function, "h1"))
+            .unwrap();
+
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&outer_s, &HashSet::new())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.file_source_hash(&gone).unwrap().as_deref(),
+            Some("h1"),
+            "the nested owner is not pruned by an outer crawl through the symlink alias"
+        );
+    }
+
+    #[test]
+    fn semantic_prunes_join_an_open_transaction() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let unlisted_gone = format!("{root_s}/unlisted_gone.rs");
+        let missing_gone = format!("{root_s}/missing_gone.rs");
+
+        let db = Db::open_memory().unwrap();
+        db.put_worktree("root", &root_s, &root_s, "main", None, None)
+            .unwrap();
+        db.upsert_entity(&row(
+            "unlisted",
+            &unlisted_gone,
+            "unlisted",
+            EntityKind::Function,
+            "h1",
+        ))
+        .unwrap();
+        db.upsert_entity(&row(
+            "missing",
+            &missing_gone,
+            "missing",
+            EntityKind::Function,
+            "h2",
+        ))
+        .unwrap();
+
+        db.transaction_immediate(|db| -> Result<()> {
+            assert_eq!(
+                db.prune_unlisted_semantic_files(&root_s, &HashSet::new())?,
+                2
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.file_source_hash(&unlisted_gone).unwrap().is_none());
+        assert!(db.file_source_hash(&missing_gone).unwrap().is_none());
+
+        db.upsert_entity(&row(
+            "missing",
+            &missing_gone,
+            "missing",
+            EntityKind::Function,
+            "h2",
+        ))
+        .unwrap();
+        db.transaction_immediate(|db| -> Result<()> {
+            let (scanned, _) = db.prune_missing_semantic_files(0, 512)?;
+            assert_eq!(scanned, 1);
+            Ok(())
+        })
+        .unwrap();
+        assert!(db.file_source_hash(&missing_gone).unwrap().is_none());
+    }
+
+    #[test]
+    fn semantic_read_then_write_waits_for_the_write_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("semantic.sqlite");
+        let lock_owner = Db::open_at(&path).unwrap();
+        let callee = entity_id("/wt", "/wt/a.rs", "target", EntityKind::Function);
+        let mut waiter = Db::open_at(&path).unwrap();
+        lock_owner.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        lock_owner
+            .conn()
+            .execute(
+                "INSERT INTO ui_state(scope,key,value) VALUES('panel','unrelated','1')",
+                [],
+            )
+            .unwrap();
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        BUSY_SEEN.store(false, Ordering::Release);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        waiter.conn_mut().busy_handler(Some(note_busy)).unwrap();
+        let written = std::thread::spawn(move || {
+            waiter.replace_file_entities(
+                "/wt/a.rs",
+                &[row(
+                    &callee,
+                    "/wt/a.rs",
+                    "target",
+                    EntityKind::Function,
+                    "h1",
+                )],
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire)
+            && !written.is_finished()
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lock_owner.conn().execute_batch("COMMIT").unwrap();
+        written.join().unwrap().unwrap();
+        assert!(BUSY_SEEN.load(Ordering::Acquire));
+        assert_eq!(
+            lock_owner.file_source_hash("/wt/a.rs").unwrap().as_deref(),
+            Some("h1")
         );
     }
 }
