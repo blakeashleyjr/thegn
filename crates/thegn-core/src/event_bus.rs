@@ -77,7 +77,13 @@ impl NotificationUrgency {
             Event::LogError { .. } => Self::Critical,
             Event::WorktreeCreated { .. } => Self::Low,
             Event::PrThreadUnresolved(_) => Self::Low,
-            Event::NotificationReceived { .. } => Self::Normal,
+            // Toast urgency follows the kind's attention priority
+            // (Alert→Critical, Notice→Normal, Info→Low), per the notifications
+            // spec, so an Info row such as a landed queue branch never toasts
+            // at the default threshold and an Alert clears a `critical` one.
+            Event::NotificationReceived { notification } => {
+                notification.kind.default_priority().urgency()
+            }
             // A failed non-agent process is worth a toast (Normal); a clean
             // task completion only updates the inbox/badge (Low, below the
             // default desktop threshold).
@@ -310,7 +316,7 @@ impl DesktopNotification {
             Event::NotificationReceived { notification } => Some(Self {
                 title: notification.kind.label().into(),
                 body: notification.message.clone(),
-                urgency: NotificationUrgency::Normal,
+                urgency: notification.kind.default_priority().urgency(),
                 worktree: notification.worktree_path.clone(),
             }),
             Event::ProcessExited {
@@ -959,6 +965,38 @@ mod tests {
         // Still produces a desktop notification (normal urgency).
         let notif = DesktopNotification::from_event(&event).unwrap();
         assert_eq!(notif.urgency, NotificationUrgency::Normal);
+    }
+
+    #[test]
+    fn notification_received_toast_urgency_follows_kind_priority() {
+        use crate::notification::{Notification, NotificationKind};
+        let event = |kind| Event::NotificationReceived {
+            notification: Notification {
+                id: 0,
+                kind,
+                source_ref: "wt".into(),
+                message: "m".into(),
+                created_at_ms: 0,
+                read: false,
+                worktree_path: "/wt".into(),
+            },
+        };
+        let default_threshold = NotificationUrgency::parse("normal");
+        for kind in NotificationKind::ALL.iter().copied() {
+            let ev = event(kind);
+            let expected = kind.default_priority().urgency();
+            assert_eq!(NotificationUrgency::from_event(&ev), expected, "{kind:?}");
+            let notif = DesktopNotification::from_event(&ev).unwrap();
+            assert_eq!(notif.urgency, expected, "{kind:?}");
+        }
+        // Info rows stay below the default desktop threshold; Alert rows
+        // clear a `critical` one.
+        let landed =
+            DesktopNotification::from_event(&event(NotificationKind::QueueLanded)).unwrap();
+        assert!(!landed.urgency.meets(default_threshold));
+        let held =
+            DesktopNotification::from_event(&event(NotificationKind::QueueNeedsHuman)).unwrap();
+        assert!(held.urgency.meets(NotificationUrgency::Critical));
     }
 
     #[test]

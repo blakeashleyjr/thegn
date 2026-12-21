@@ -172,12 +172,17 @@ pub trait FileManager: Probe + Send + Sync {
 ///   [`ambiguous_yazi_command`]).
 /// - `kind` unset with an empty `command` ⇒ `yazi`.
 /// - an explicit implemented kind ⇒ itself.
-/// - a reserved kind ⇒ `yazi` (the lenient config loader keeps a reserved
-///   value, with a warning, so it is resolved to the default here).
+/// - a reserved kind **with a non-empty `command`** ⇒ `custom`: the command
+///   runs as a plain contained pane, split into argv like any custom command
+///   (the yazi provider would pass the whole string as `argv[0]` and seed a
+///   yazi config for a binary that is not yazi).
+/// - a reserved kind with an empty `command` ⇒ `yazi` (the lenient config
+///   loader keeps a reserved value, with a warning, so it is resolved to the
+///   default here).
 pub fn effective_kind(cfg: &Config) -> DrawerKind {
     let kind = cfg.drawer.kind.unwrap_or_default();
     let command_set = !cfg.drawer.command.trim().is_empty();
-    if kind == DrawerKind::Yazi && command_set {
+    if command_set && (kind == DrawerKind::Yazi || <DrawerKind as Kind>::is_reserved(kind)) {
         return DrawerKind::Custom;
     }
     if <DrawerKind as Kind>::is_reserved(kind) {
@@ -288,9 +293,12 @@ fn unterminated_osc_tail(bytes: &[u8]) -> &[u8] {
                 None if tail.is_empty() => tail = &bytes[i..],
                 None => {}
                 Some(b']') => {
+                    // An interrupted OSC is abandoned: resume at the fresh ESC
+                    // and let it decide the tail on its own. Marking the tail
+                    // here would carry a sequence that may complete in this
+                    // same window, re-firing its command on the next read.
                     if let Some(offset) = interrupted_osc_offset(&bytes[i + 2..]) {
                         i += 2 + offset;
-                        tail = &bytes[i..];
                         continue;
                     }
                     match osc_seq(&bytes[i + 2..]) {
@@ -548,6 +556,24 @@ mod tests {
         );
     }
 
+    // A reserved kind beside a command must run that command as argv, not
+    // hand the whole string to the yazi provider as one program name.
+    #[test]
+    fn reserved_kind_with_command_runs_the_command_as_custom() {
+        for kind in [DrawerKind::Lf, DrawerKind::Broot] {
+            let cfg = cfg_with(Some(kind), "lf -command 'set hidden'");
+            assert_eq!(effective_kind(&cfg), DrawerKind::Custom, "{kind:?}");
+            let fm = file_manager_for(&cfg);
+            assert_eq!(fm.id(), "custom", "{kind:?}");
+            assert_eq!(fm.caps(), FileManagerCaps::default(), "{kind:?}");
+            let spawn = fm.spawn_spec(Path::new("/tmp/wt"));
+            assert_eq!(spawn.argv.first().map(String::as_str), Some("lf"));
+            assert!(spawn.env.is_empty(), "{kind:?}: {:?}", spawn.env);
+            // Without a command the reserved kind still falls back to yazi.
+            assert_eq!(effective_kind(&cfg_with(Some(kind), "")), DrawerKind::Yazi);
+        }
+    }
+
     #[test]
     fn ambiguous_yazi_command_only_for_explicit_yazi_plus_command() {
         assert!(ambiguous_yazi_command(&cfg_with(
@@ -758,6 +784,41 @@ mod tests {
             stream.feed(&cfg, b"\x07\x1b]5379;close\x07"),
             vec![DrawerCmd::Editor(path), DrawerCmd::Close]
         );
+    }
+
+    // A command completed after an interrupted OSC fires once: it must not be
+    // carried into the next read, where it would be decoded a second time.
+    #[test]
+    fn drawer_control_stream_does_not_refire_a_command_after_an_interrupted_osc() {
+        let cfg = cfg_with(None, "");
+        let mut stream = DrawerControlStream::default();
+        assert_eq!(
+            stream.feed(&cfg, b"\x1b]0;title\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert_eq!(stream.carried(), 0);
+        assert!(stream.feed(&cfg, b"plain output").is_empty());
+
+        // The same through the carry path: the interrupted OSC arrives first.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;unfinished title").is_empty());
+        assert_eq!(
+            stream.feed(&cfg, b"\x1b]5379;close\x07"),
+            vec![DrawerCmd::Close]
+        );
+        assert_eq!(stream.carried(), 0);
+        assert!(stream.feed(&cfg, b"more output").is_empty());
+
+        // An interrupting ESC that is not an OSC carries nothing either.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;title\x1b[0m").is_empty());
+        assert_eq!(stream.carried(), 0);
+
+        // An interrupting OSC that is itself unterminated is still carried.
+        let mut stream = DrawerControlStream::default();
+        assert!(stream.feed(&cfg, b"\x1b]0;title\x1b]5379;clo").is_empty());
+        assert_eq!(stream.feed(&cfg, b"se\x07"), vec![DrawerCmd::Close]);
+        assert_eq!(stream.carried(), 0);
     }
 
     #[test]
