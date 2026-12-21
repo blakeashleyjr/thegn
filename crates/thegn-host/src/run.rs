@@ -274,16 +274,6 @@ fn lookup_workspace_slug_read_only(root: &Path) -> Option<String> {
     }
 }
 
-/// The loop's "last worktree closed → quit" test. An empty session with no
-/// project (`id` cleared by removing the active project) stays up on the
-/// splash, as does one whose landing switch is still loading.
-fn session_closed_last_worktree(
-    session: &crate::session::Session,
-    pending_switch: &crate::workspace_switch_prep::PendingSwitch,
-) -> bool {
-    session.worktrees.is_empty() && !session.id.is_empty() && !pending_switch.in_flight()
-}
-
 fn delete_workspace_slug(
     session: &crate::session::Session,
     repo_path: &str,
@@ -302,14 +292,6 @@ fn delete_workspace_slug(
             format!("Cannot delete project: its identity is unavailable ({error:#})")
         }
     })
-}
-
-fn focused_sidebar_project_removal(
-    sb: &crate::handlers::sidebar_persist::SidebarState,
-    model: &FrameModel,
-) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
-    sb.focused
-        .then(|| sb.selected_project_removal(model).ok_or(()))
 }
 
 /// Rebuild the host keymap for the session's focused workspace (profile +
@@ -11110,7 +11092,10 @@ async fn event_loop<T: Terminal>(
         // that empty session is the splash (loading / no projects) while a
         // landing switch loads — or indefinitely when no project remains —
         // never a quit.
-        if session_closed_last_worktree(&session, &pending_switch) {
+        if crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ) {
             shutdown_shares(&mut share_supervisor);
             return Ok(()); // last worktree closed
         }
@@ -12554,7 +12539,10 @@ async fn event_loop<T: Terminal>(
             crate::handlers::daemon_lifecycle::mark_parked_panes_detached(&workspace_pool, &panes);
             return Ok(());
         }
-        if session_closed_last_worktree(&session, &pending_switch) {
+        if crate::handlers::workspace_remove::session_closed_last_worktree(
+            &session,
+            &pending_switch,
+        ) {
             return Ok(());
         }
 
@@ -33184,7 +33172,11 @@ async fn event_loop<T: Terminal>(
                                 // the sidebar's own remove path; the palette keeps
                                 // sidebar focus, so this is what "Remove project"
                                 // from Ctrl+Space means there.
-                                if let Some(target) = focused_sidebar_project_removal(&sb, &model) {
+                                if let Some(target) =
+                                    crate::handlers::workspace_remove::focused_sidebar_project_removal(
+                                        &sb, &model,
+                                    )
+                                {
                                     match target {
                                         Ok(out) => {
                                             let mut synth: Option<crate::keymap::Action> = None;
