@@ -246,10 +246,15 @@ impl S3SnapshotStore {
                 .map_err(reqwest::Error::without_url)
                 .with_context(|| format!("GET {object}"))?;
             let mut response = require_success(response, &format!("GET {object}"))?;
-            if response.content_length().is_some_and(|len| len > cap) {
+            let declared = response.content_length();
+            if declared.is_some_and(|len| len > cap) {
                 anyhow::bail!("GET {object}: object exceeds the {cap}-byte snapshot limit");
             }
-            let mut body = Vec::new();
+            // Size the buffer once from the admitted length: artifacts reach
+            // the cap, and doubling growth would copy them repeatedly and
+            // briefly hold up to 1.5x the body.
+            let mut body =
+                Vec::with_capacity(declared.map_or(0, |len| usize::try_from(len).unwrap_or(0)));
             let mut total = 0_u64;
             while let Some(chunk) = response
                 .chunk()
@@ -753,5 +758,16 @@ mod tests {
         let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
         assert_eq!(s.get_bytes_capped("thegn/x/bundle", 8).unwrap(), b"data");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn get_allocates_the_declared_length_once() {
+        let (address, server) = response_server(ok_response("Content-Length: 4\r\n", "data"));
+        let s = S3SnapshotStore::new(&cfg(&format!("http://{address}")), &resolver).unwrap();
+        let body = s.get_bytes_capped("thegn/x/bundle", 8).unwrap();
+        server.join().unwrap();
+        assert_eq!(body, b"data");
+        // Amortized growth from an empty Vec rounds a 4-byte body up to 8.
+        assert_eq!(body.capacity(), body.len());
     }
 }
