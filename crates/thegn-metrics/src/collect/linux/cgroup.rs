@@ -29,10 +29,10 @@ impl CgroupFs for RealFs {
     fn read(&mut self, path: &Path, buf: &mut Vec<u8>) -> io::Result<usize> {
         let mut file = File::open(path)?;
         let size = buf.capacity().max(4096);
-        buf.resize(size, 0);
-        let length = procfile::fill(&mut file, buf, &mut self.fallback)?;
-        buf.truncate(length);
-        Ok(length)
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        procfile::fill(&mut file, buf, &mut self.fallback)
     }
 }
 
@@ -68,13 +68,27 @@ fn read_bytes<F: CgroupFs>(fs: &mut F, path: &Path, buf: &mut Vec<u8>) -> Option
 
 /// Held cgroup pseudo-files are read from offset zero without reopening them on
 /// each sample. `None` entries remember files absent at discovery.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct HeldFiles {
     files: Vec<Option<File>>,
     present: Vec<bool>,
     reopen_needed: Vec<bool>,
+    scratch: [u8; 4096],
     #[cfg(test)]
     open_attempts: usize,
+}
+
+impl Default for HeldFiles {
+    fn default() -> Self {
+        Self {
+            files: Vec::new(),
+            present: Vec::new(),
+            reopen_needed: Vec::new(),
+            scratch: [0_u8; 4096],
+            #[cfg(test)]
+            open_attempts: 0,
+        }
+    }
 }
 
 impl HeldFiles {
@@ -103,14 +117,13 @@ impl HeldFiles {
         let file = self.files.get(index)?.as_ref()?;
         buf.clear();
         let mut offset = 0_u64;
-        let mut chunk = [0_u8; 4096];
         loop {
-            match file.read_at(&mut chunk, offset) {
+            match file.read_at(&mut self.scratch, offset) {
                 Ok(0) => break,
                 Ok(length) => {
-                    buf.extend_from_slice(&chunk[..length]);
+                    buf.extend_from_slice(&self.scratch[..length]);
                     offset = offset.saturating_add(length as u64);
-                    if length < chunk.len() {
+                    if length < self.scratch.len() {
                         break;
                     }
                 }
@@ -406,6 +419,46 @@ mod tests {
     }
 
     #[test]
+    fn real_fs_reuses_report_buffer_across_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory.current");
+        std::fs::write(&path, b"123\n").unwrap();
+        let mut fs = super::RealFs::default();
+        let mut buf = Vec::new();
+        for _ in 0..3 {
+            let length = fs.read(&path, &mut buf).unwrap();
+            assert_eq!(length, 4);
+            assert_eq!(&buf[..length], b"123\n");
+            assert!(buf.len() >= 4096);
+        }
+
+        let report = vec![b'x'; 5000];
+        let report_path = temp.path().join("memory.stat");
+        std::fs::write(&report_path, &report).unwrap();
+        let limit_path = temp.path().join("memory.max");
+        std::fs::write(&limit_path, b"8192\n").unwrap();
+        let mut held = HeldFiles::default();
+        held.discover([limit_path].into_iter());
+
+        let mut buf = Vec::with_capacity(8192);
+        let capacity = buf.capacity();
+        let length = fs.read(&report_path, &mut buf).unwrap();
+        assert_eq!(length, report.len());
+        assert_eq!(&buf[..length], report.as_slice());
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.len() >= 8192);
+
+        let held_length = held.read(0, &mut buf).unwrap();
+        assert_eq!(&buf[..held_length], b"8192\n");
+
+        let length = fs.read(&report_path, &mut buf).unwrap();
+        assert_eq!(length, report.len());
+        assert_eq!(&buf[..length], report.as_slice());
+        assert_eq!(buf.capacity(), capacity);
+        assert!(buf.len() >= 8192);
+    }
+
+    #[test]
     fn held_memory_limit_files_parse_values_and_do_not_reopen_steady_state() {
         use crate::collect::model::cgroup::Limit;
 
@@ -439,6 +492,31 @@ mod tests {
         }
         std::fs::rename(&max, group.join("memory.max.old")).unwrap();
         assert_eq!(held.read(0, &mut buf), Some(5));
+    }
+
+    #[test]
+    fn held_files_reuse_scratch_without_leaking_previous_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let long = temp.path().join("long");
+        let short = temp.path().join("short");
+        let long_contents = vec![b'A'; 5000];
+        std::fs::write(&long, &long_contents).unwrap();
+        std::fs::write(&short, b"max\n").unwrap();
+        let mut held = HeldFiles::default();
+        held.discover([long, short].into_iter());
+        let mut buf = Vec::new();
+
+        let long_len = held.read(0, &mut buf).unwrap();
+        assert_eq!(long_len, long_contents.len());
+        assert_eq!(buf, long_contents);
+
+        let short_len = held.read(1, &mut buf).unwrap();
+        assert_eq!(short_len, 4);
+        assert_eq!(buf, b"max\n".to_vec());
+        assert!(
+            held.scratch[short_len..].iter().all(|&byte| byte == b'A'),
+            "scratch storage was zeroed or overwritten beyond the bytes read"
+        );
     }
 
     #[test]

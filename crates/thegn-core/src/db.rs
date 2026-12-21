@@ -3287,7 +3287,9 @@ impl Db {
         crate::db_migrate::migrate_v138(&conn)?;
         crate::db_migrate::migrate_v140(&conn)?;
         crate::db_migrate::migrate_v141(&conn)?;
-        if ver < 143 {
+        // Gated on the tables, not only on `ver`: a native-client dev build
+        // stamped v143 without them (see `ledger_tables_present`).
+        if ver < 143 || !crate::db_model_proxy::ledger_tables_present(&conn)? {
             crate::db_model_proxy::migrate_v142(&conn)?;
             crate::db_model_proxy::migrate_v143(&conn)?;
         }
