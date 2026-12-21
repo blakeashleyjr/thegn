@@ -703,7 +703,7 @@ fn vouched_native_session_id(
     }
     let harness = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())?;
     if let Some(id) = launch.resume.as_deref().filter(|s| !s.is_empty()) {
-        if !thegn_core::harness::session_id_ok(id) || harness.resume_command(id).is_none() {
+        if !thegn_core::harness::fork_session_id_ok(id) || harness.resume_command(id).is_none() {
             return None;
         }
         return Some(id.to_string());
@@ -814,11 +814,18 @@ fn command_for_with(
 ) -> Result<RenderedCommand> {
     use thegn_core::agent_task::{TaskVars, effective_agent_with, substitute_command};
 
+    // Every form below hands the prompt to the vendor CLI as one argv word;
+    // keep a leading `-` from being parsed as one of its options.
+    let prompt = option_safe_prompt(prompt);
+    let prompt: &str = &prompt;
+
     // Resume takes precedence over the normal launch form: the id is untrusted
     // (it crosses MCP/HTTP/CLI), so it is shape-validated and refused rather than
-    // interpolated raw, then resolved through the harness's resume form.
+    // interpolated raw, then resolved through the harness's resume form. A
+    // leading `-` is refused too: `codex resume <id>` and similar positional
+    // forms would otherwise read the id as another flag.
     if let Some(id) = resume {
-        if !thegn_core::harness::session_id_ok(id) {
+        if !thegn_core::harness::fork_session_id_ok(id) {
             bail!("invalid resume session id `{id}`");
         }
         let harness = harness_for_agent_stage(cfg, agent, stage)
@@ -969,6 +976,21 @@ fn command_for_with(
     substitute_command(&template, prompt, &TaskVars::new())
         .map(RenderedCommand::from)
         .map_err(|e| anyhow::anyhow!("agent command template is invalid: {e}"))
+}
+
+/// The prompt as it may ride in an agent CLI's argv. A launch prompt is caller
+/// text (it crosses MCP/HTTP/CLI) and lands as one positional word — the
+/// headless template's `{prompt}` or an interactive opening message — so a
+/// prompt starting with `-` (`--dangerously-skip-permissions`) would be read
+/// by the vendor's option parser as a flag, widening the launch past its
+/// configured grant. Such a prompt gets one leading space: the same text to
+/// the model, never an option to the CLI.
+fn option_safe_prompt(prompt: &str) -> std::borrow::Cow<'_, str> {
+    if prompt.starts_with('-') {
+        std::borrow::Cow::Owned(format!(" {prompt}"))
+    } else {
+        std::borrow::Cow::Borrowed(prompt)
+    }
 }
 
 /// The command-scoped permission grant for the resume / continue / fork forms
@@ -1460,6 +1482,74 @@ mod tests {
             err.to_string().contains("invalid resume session id"),
             "got {err}"
         );
+    }
+
+    #[test]
+    fn a_resume_id_that_looks_like_a_flag_is_refused() {
+        // `session_id_ok` admits `-`, so without the leading-dash check this
+        // rendered `codex resume --dangerously-bypass-approvals-and-sandbox`.
+        for agent in ["codex", "claude"] {
+            let err = command_for(
+                &cfg(),
+                agent,
+                "",
+                false,
+                Some("--dangerously-bypass-approvals-and-sandbox"),
+                false,
+                None,
+            )
+            .expect_err("a flag-shaped resume id must be refused");
+            assert!(
+                err.to_string().contains("invalid resume session id"),
+                "{agent}: got {err}"
+            );
+        }
+        let mut launch = thegn_svc::control::AgentLaunch {
+            agent: "codex".into(),
+            backend: None,
+            prompt: String::new(),
+            headless: None,
+            bind_worktree: false,
+            resume: Some("--yolo".into()),
+            continue_last: false,
+            stage: None,
+            permissions: Vec::new(),
+            widen_permissions: false,
+            fork: false,
+            native_session_id: None,
+        };
+        assert_eq!(assign_native_session_id(&cfg(), &mut launch, || None), None);
+    }
+
+    #[test]
+    fn a_prompt_that_looks_like_a_flag_never_becomes_an_option() {
+        let flag = "--dangerously-skip-permissions";
+        let forms = [
+            command_for(&cfg(), "claude", flag, true, None, false, None),
+            command_for(&cfg(), "claude", flag, false, None, false, None),
+            command_for(&cfg(), "claude", flag, true, Some("sess-1"), false, None),
+            command_for(&cfg(), "codex", flag, false, Some("sess-1"), false, None),
+            command_for(&cfg(), "claude", flag, false, None, true, None),
+            command_for(&cfg(), "codex", flag, true, None, false, None),
+        ];
+        for cmd in forms {
+            let cmd = cmd.expect("resolves");
+            // The prompt rides as the single quoted word `' --flag'`; nothing
+            // else in the command may spell the flag.
+            let quoted = format!("' {flag}'");
+            assert!(
+                cmd.contains(&quoted),
+                "the prompt text still reaches the agent: {cmd}"
+            );
+            assert!(
+                !cmd.replace(&quoted, "").contains(flag),
+                "the prompt became a bare flag word: {cmd}"
+            );
+        }
+        // An ordinary prompt is passed through untouched.
+        let cmd = command_for(&cfg(), "codex", "write a test", true, None, false, None)
+            .expect("resolves");
+        assert!(cmd.ends_with("'write a test'"), "got {cmd}");
     }
 
     #[test]
