@@ -20,7 +20,7 @@ pub(super) struct State {
     pub active: bool,
     pub closing: Option<(CloseReason, Instant)>,
     pub hooks: Vec<CloseHook>,
-    pub response: Option<Arc<dyn Fn(RpcResponse) -> Result<(), RpcResponse> + Send + Sync>>,
+    pub response: Option<Arc<dyn Fn(RpcResponse) -> Option<RpcResponse> + Send + Sync>>,
 }
 
 pub(super) struct QueuedFrame {
@@ -125,9 +125,10 @@ impl Shared {
     }
 
     /// Hand a response to the bound provider route without copying its payload.
-    /// Returns the response unchanged when no route is bound or the route does
-    /// not claim its id, so the host callback still sees app responses and junk.
-    pub fn route_response(&self, response: RpcResponse) -> Result<(), RpcResponse> {
+    /// Returns `None` when the route claims the response, or `Some(response)`
+    /// unchanged when no route is bound or the route does not claim its id, so
+    /// the host callback still sees app responses and junk.
+    pub fn route_response(&self, response: RpcResponse) -> Option<RpcResponse> {
         let route = self
             .state
             .lock()
@@ -136,7 +137,7 @@ impl Shared {
             .clone();
         match route {
             Some(route) => route(response),
-            None => Err(response),
+            None => Some(response),
         }
     }
 
@@ -260,7 +261,7 @@ impl SessionWriter {
     pub(crate) fn bind_provider(
         &self,
         hook: CloseHook,
-        response: Arc<dyn Fn(RpcResponse) -> Result<(), RpcResponse> + Send + Sync>,
+        response: Arc<dyn Fn(RpcResponse) -> Option<RpcResponse> + Send + Sync>,
     ) -> Result<(), SessionFailure> {
         let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closing.is_some() {
@@ -551,14 +552,14 @@ mod tests {
         SessionWriter(shared.clone())
             .bind_provider(
                 Box::new(|_| {}),
-                Arc::new(move |response: RpcResponse| -> Result<(), RpcResponse> {
+                Arc::new(move |response: RpcResponse| -> Option<RpcResponse> {
                     *waiters.lock().unwrap() = response
                         .result
                         .as_ref()
                         .and_then(|value| value.get("blob"))
                         .and_then(serde_json::Value::as_str)
                         .map(|text| text.as_ptr() as usize);
-                    Ok(())
+                    None
                 }),
             )
             .unwrap();
@@ -570,7 +571,7 @@ mod tests {
             .and_then(serde_json::Value::as_str)
             .unwrap()
             .as_ptr() as usize;
-        assert!(shared.route_response(response).is_ok());
+        assert!(shared.route_response(response).is_none());
         assert_eq!(
             *seen.lock().unwrap(),
             Some(original),
@@ -582,7 +583,7 @@ mod tests {
     fn unrouted_response_returns_to_the_caller_unchanged() {
         let shared = Shared::new();
         let response = RpcResponse::ok(9, serde_json::json!({"blob": "kept"}));
-        let returned = shared.route_response(response).unwrap_err();
+        let returned = shared.route_response(response).unwrap();
         assert_eq!(returned.id, 9);
         assert_eq!(returned.result, Some(serde_json::json!({"blob": "kept"})));
     }
@@ -593,11 +594,11 @@ mod tests {
         SessionWriter(shared.clone())
             .bind_provider(
                 Box::new(|_| {}),
-                Arc::new(|response: RpcResponse| Err::<(), RpcResponse>(response)),
+                Arc::new(Some::<RpcResponse>),
             )
             .unwrap();
         let response = RpcResponse::ok(10, serde_json::json!({"kept": true}));
-        let returned = shared.route_response(response).unwrap_err();
+        let returned = shared.route_response(response).unwrap();
         assert_eq!(returned.id, 10);
         assert_eq!(returned.result, Some(serde_json::json!({"kept": true})));
     }
@@ -619,7 +620,7 @@ mod lifecycle_tests {
                 Box::new(move |_| {
                     observed.fetch_add(1, Ordering::Relaxed);
                 }),
-                Arc::new(|response: RpcResponse| Err::<(), RpcResponse>(response)),
+                Arc::new(Some::<RpcResponse>),
             )
             .unwrap();
         let deadline = Instant::now() + super::super::CLOSE_BUDGET;

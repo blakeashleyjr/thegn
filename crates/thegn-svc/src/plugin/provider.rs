@@ -141,7 +141,7 @@ impl ProviderBridge {
             }),
             Arc::new(move |response| match routing.upgrade() {
                 Some(bridge) => bridge.resolve(response),
-                None => Err(response),
+                None => Some(response),
             }),
         ) {
             bridge.close(error);
@@ -180,25 +180,26 @@ impl ProviderBridge {
     }
 
     /// Route a response from the session reader to its waiting call.
-    /// Returns the response unchanged when the id belongs to no pending call
-    /// (the drain then logs it as junk).
-    pub fn resolve(&self, resp: RpcResponse) -> Result<(), RpcResponse> {
+    /// Returns `None` when delivered to a pending call, or `Some(response)`
+    /// unchanged when the id belongs to no pending call (the drain then logs
+    /// it as junk).
+    pub fn resolve(&self, resp: RpcResponse) -> Option<RpcResponse> {
         let tx = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             pending.calls.remove(&resp.id)
         };
         match tx {
             Some(tx) => match tx.send(Ok(resp)) {
-                Ok(()) => Ok(()),
+                Ok(()) => None,
                 Err(Ok(resp)) => {
                     self.counters.late_replies.fetch_add(1, Ordering::Relaxed);
-                    Err(resp)
+                    Some(resp)
                 }
                 Err(Err(_)) => unreachable!("resolve only sends success outcomes"),
             },
             None => {
                 self.counters.late_replies.fetch_add(1, Ordering::Relaxed);
-                Err(resp)
+                Some(resp)
             }
         }
     }
@@ -1391,7 +1392,7 @@ done
         assert!(
             bridge
                 .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
-                .is_err()
+                .is_some()
         );
     }
     #[test]
@@ -1534,13 +1535,13 @@ done
             .insert(1_000_000, sender);
         assert!(
             old.route_response(RpcResponse::ok(1_000_000, serde_json::json!("stale")))
-                .is_err()
+                .is_some()
         );
         assert!(receiver.try_recv().is_err());
         assert!(
             replacement
                 .route_response(RpcResponse::ok(1_000_000, serde_json::json!("current")))
-                .is_ok()
+                .is_none()
         );
         assert_eq!(
             receiver.blocking_recv().unwrap().unwrap().result,
@@ -1587,7 +1588,7 @@ done
         assert!(
             bridge
                 .resolve(RpcResponse::ok(1_000_000, serde_json::json!("original")))
-                .is_ok()
+                .is_none()
         );
         assert!(matches!(
             receiver.try_recv(),
@@ -1813,7 +1814,7 @@ done
                             1_000_000,
                             serde_json::json!("late"),
                         ))
-                        .is_err()
+                        .is_some()
                 );
                 drop(bridge);
                 assert!(
@@ -1822,7 +1823,7 @@ done
                             1_000_001,
                             serde_json::json!("late"),
                         ))
-                        .is_err()
+                        .is_some()
                 );
             }
         });
@@ -2115,7 +2116,7 @@ done
                                         result: None,
                                         error: None,
                                     })
-                                    .is_ok()
+                                    .is_none()
                             );
                             break;
                         }
@@ -2146,7 +2147,7 @@ done
                                         result: Some(serde_json::json!(1)),
                                         error: Some(RpcError::new(RpcErrorCode::Other, "x")),
                                     })
-                                    .is_ok()
+                                    .is_none()
                             );
                             break;
                         }
@@ -2171,7 +2172,7 @@ done
             assert!(
                 bridge
                     .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
-                    .is_err()
+                    .is_some()
             );
             assert_eq!(bridge.stats().late_replies, 1);
 
@@ -2201,7 +2202,7 @@ done
             assert!(
                 bridge
                     .resolve(RpcResponse::ok(424243, serde_json::Value::Null))
-                    .is_err()
+                    .is_some()
             );
             assert_eq!(bridge.stats().late_replies, 2);
         }

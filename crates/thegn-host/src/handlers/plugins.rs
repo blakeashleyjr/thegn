@@ -3288,7 +3288,7 @@ mod tests {
         assert!(
             bridge
                 .resolve(RpcResponse::ok(424242, serde_json::Value::Null))
-                .is_err()
+                .is_some()
         );
         state.plugins.get_mut("cnt-d").unwrap().bridge = Some(bridge);
 

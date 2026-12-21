@@ -579,7 +579,7 @@ pub(super) async fn run(mut custody: Custody, callback: impl Fn(SessionEvent) + 
     let shared = custody.shared.clone();
     let routed = |event| match event {
         SessionEvent::Response(response) => {
-            if let Err(response) = shared.route_response(response) {
+            if let Some(response) = shared.route_response(response) {
                 callback(SessionEvent::Response(response));
             }
         }
