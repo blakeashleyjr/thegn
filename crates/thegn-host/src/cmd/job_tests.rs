@@ -356,19 +356,24 @@ fn a_not_started_refusal_reads_as_a_plain_failure() {
 /// runner while `job route` reported the same project as refused.
 #[test]
 fn a_refused_project_block_does_not_fall_back_to_the_global_runner() {
-    use thegn_core::config::{RunnerSource, WorkspaceConfig};
-    let bound = std::path::Path::new("/nonexistent/org-a/shared");
-    let other = std::path::Path::new("/nonexistent/org-b/shared");
+    use thegn_core::config::{JobsOverlay, RunnerSource, WorkspaceConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let bound = dir.path().join("org-a").join("shared");
+    let other = dir.path().join("org-b").join("shared");
     let mut cfg = Config::default();
     cfg.jobs.runner = "global-runner".into();
     cfg.workspace.insert(
         "shared".into(),
         WorkspaceConfig {
             repo_path: Some(bound.display().to_string()),
+            jobs: JobsOverlay {
+                runner: Some("project-runner".into()),
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
-    let choice = cfg.repo_job_runner(other);
+    let choice = cfg.repo_job_runner(&other);
     assert!(
         matches!(choice.source, RunnerSource::Refused(_)),
         "{choice:?}"
@@ -381,15 +386,28 @@ fn a_refused_project_block_does_not_fall_back_to_the_global_runner() {
     // An explicit runner is the visible override.
     assert_eq!(requested_runner(Some("ci"), &choice).unwrap(), "ci");
 
-    // The bound checkout itself still reads the global key, and a project
-    // without any runner reports that none is selected.
-    let global = cfg.repo_job_runner(bound);
+    // The bound checkout keeps its project binding, including when a blank
+    // `--runner` is passed instead of falling through to the global key.
+    let project = cfg.repo_job_runner(&bound);
+    assert_eq!(project.source, RunnerSource::Project);
+    assert_eq!(project.env, "project-runner");
+    assert_eq!(requested_runner(None, &project).unwrap(), "project-runner");
+    assert_eq!(
+        requested_runner(Some("  "), &project).unwrap(),
+        "project-runner"
+    );
+
+    // A project with no binding reads the global key, and a config with
+    // neither reports that none is selected.
+    let plain = dir.path().join("org-c").join("plain");
+    let global = cfg.repo_job_runner(&plain);
+    assert_eq!(global.source, RunnerSource::Global);
     assert_eq!(requested_runner(None, &global).unwrap(), "global-runner");
     assert_eq!(
         requested_runner(Some(""), &global).unwrap(),
         "global-runner"
     );
-    let unset = Config::default().repo_job_runner(bound);
+    let unset = Config::default().repo_job_runner(&plain);
     let error = requested_runner(None, &unset).unwrap_err().to_string();
     assert!(error.contains("no job runner is selected"), "{error}");
 }

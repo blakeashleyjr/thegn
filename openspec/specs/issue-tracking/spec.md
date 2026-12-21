@@ -340,6 +340,36 @@ closed and is never sent as a literal bearer token.
   resolver is installed
 - **THEN** the backend sends no bearer derived from the reference text
 
+### Requirement: Kaneo status reports the named instance's API key
+
+`thegn kaneo status` SHALL report whether an API key is configured for the
+instance it names. It SHALL select the first active Kaneo account whose
+`base_url` matches that instance and report that account's own `token` even
+when the token is empty (meaning the backend uses the stored device-flow
+login). It SHALL fall back to the legacy `[issues.kaneo].api_key` only when
+`[issues.kaneo].base_url` names the same instance, and SHALL NOT report a
+legacy key configured for another instance.
+
+#### Scenario: An empty named token means device-flow auth
+
+- **WHEN** the named Kaneo account for the resolved instance has an empty
+  token and the legacy `[issues.kaneo]` table carries a literal API key for a
+  different instance
+- **THEN** `kaneo status` reports `API key: not set` for the named instance
+  rather than reporting the legacy key as configured
+
+#### Scenario: An unrelated explicit base URL does not borrow a key
+
+- **WHEN** `thegn kaneo status --base-url https://other.example` names an
+  instance with no matching active account and no matching legacy base URL
+- **THEN** `kaneo status` reports `API key: not set`
+
+#### Scenario: The legacy table answers for its own instance
+
+- **WHEN** no named account matches the resolved instance and
+  `[issues.kaneo].base_url` names that instance with a usable `api_key`
+- **THEN** `kaneo status` reports the legacy key's configured state
+
 #### Scenario: An update result keeps the issue's blockers
 
 - **WHEN** a Linear issue update is verified and the issue has a `blocks`
