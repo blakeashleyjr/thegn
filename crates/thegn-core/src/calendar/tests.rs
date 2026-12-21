@@ -2895,6 +2895,35 @@ fn a_sub_daily_rule_over_its_step_cap_costs_only_its_own_row() {
 }
 
 #[test]
+fn an_unrepresentable_rdate_costs_only_its_own_row() {
+    // A +14 zone cannot hold the last representable UTC instant as local
+    // wall time. The feed admits both rows; expanding must skip only the
+    // hostile one instead of panicking inside Chrono's naive_local.
+    let input = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\n\
+UID:hostile\n\
+SUMMARY:Hostile\n\
+DTSTART;TZID=Etc/GMT-14:20260821T090000\n\
+DTEND;TZID=Etc/GMT-14:20260821T100000\n\
+RDATE:+262142 1231T235959Z\n\
+END:VEVENT\n\
+BEGIN:VEVENT\n\
+UID:good\n\
+SUMMARY:Good\n\
+DTSTART:20260821T090000Z\n\
+DTEND:20260821T100000Z\n\
+END:VEVENT\n\
+END:VCALENDAR\n";
+    let events = parse_ics(input, "UTC");
+    assert_eq!(events.len(), 2, "both rows are admitted");
+    let expanded = expand_calendar(&events, d(2026, 8, 21), d(2026, 8, 21), Tz::UTC)
+        .expect("the unrepresentable row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "good");
+}
+
+#[test]
 fn expansion_errors_render_fixed_labels() {
     assert_eq!(
         ExpansionError::Budget(ExpansionLimit::BucketEntries).to_string(),
