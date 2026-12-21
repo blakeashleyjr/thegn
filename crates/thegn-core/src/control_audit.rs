@@ -53,6 +53,22 @@ pub fn is_audited(verb: Verb) -> bool {
     required_scope(verb) != Scope::Read
 }
 
+/// Longest `target` an audit record carries, in bytes. The target is
+/// caller-supplied (a session id, a worktree path, an action id) and reaches
+/// the record before, or without, a successful authorization, so it is bounded
+/// here rather than by each adapter: one request must not be able to write a
+/// request-body-sized line into the audit log.
+pub const MAX_AUDIT_TARGET_BYTES: usize = 256;
+
+/// `target` cut to at most [`MAX_AUDIT_TARGET_BYTES`], on a char boundary.
+fn bounded_target(target: &str) -> &str {
+    let mut end = target.len().min(MAX_AUDIT_TARGET_BYTES);
+    while !target.is_char_boundary(end) {
+        end -= 1;
+    }
+    &target[..end]
+}
+
 /// One audit record. Borrows its strings — built at the handler and emitted
 /// immediately, never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +80,7 @@ pub struct AuditRecord<'a> {
     /// The capability id being invoked (`<domain>.<action>`).
     pub capability: &'static str,
     /// The target resource (session id / worktree path / pairing id); may be "".
+    /// At most [`MAX_AUDIT_TARGET_BYTES`] when built by [`AuditRecord::for_verb`].
     pub target: &'a str,
     /// The scope the capability requires — context for the outcome.
     pub scope: Scope,
@@ -72,7 +89,8 @@ pub struct AuditRecord<'a> {
 
 impl<'a> AuditRecord<'a> {
     /// Build a record for `verb`, resolving the capability id + required scope
-    /// from the catalog. `target` is the acted-on resource (or `""`).
+    /// from the catalog. `target` is the acted-on resource (or `""`),
+    /// truncated to [`MAX_AUDIT_TARGET_BYTES`].
     pub fn for_verb(
         pairing_id: &'a str,
         label: &'a str,
@@ -87,7 +105,7 @@ impl<'a> AuditRecord<'a> {
             pairing_id,
             label,
             capability,
-            target,
+            target: bounded_target(target),
             scope: required_scope(verb),
             outcome,
         }
@@ -127,6 +145,35 @@ mod tests {
         assert_eq!(r.outcome.as_str(), "ok");
         // The record only ever holds the public id half — there is no field a
         // token secret could be placed in.
+    }
+
+    /// Regression: the HTTP adapter capped only some of its audit targets, and
+    /// the in-process and Lead paths none, so an authenticated caller could
+    /// write a request-body-sized `resource` (an `actions.invoke` id it has no
+    /// scope for) into the audit log. The record now bounds every target.
+    #[test]
+    fn record_bounds_an_oversized_target() {
+        let huge = "a".repeat(2 * 1024 * 1024);
+        let r = AuditRecord::for_verb(
+            "pair_abc",
+            "phone",
+            Verb::ActionsInvoke,
+            &huge,
+            AuditOutcome::NoScope,
+        );
+        assert_eq!(r.target.len(), MAX_AUDIT_TARGET_BYTES);
+        assert!(huge.starts_with(r.target));
+
+        // A multi-byte char straddling the limit is dropped whole, never split.
+        let straddling = format!("{}{}tail", "a".repeat(MAX_AUDIT_TARGET_BYTES - 1), '\u{e9}');
+        let r = AuditRecord::for_verb("", "", Verb::FolderAssign, &straddling, AuditOutcome::Ok);
+        assert_eq!(r.target.len(), MAX_AUDIT_TARGET_BYTES - 1);
+        assert!(r.target.bytes().all(|b| b == b'a'));
+
+        // A target at or under the limit is carried unchanged.
+        let exact = "b".repeat(MAX_AUDIT_TARGET_BYTES);
+        let r = AuditRecord::for_verb("", "", Verb::GitCommit, &exact, AuditOutcome::Ok);
+        assert_eq!(r.target, exact);
     }
 
     #[test]
