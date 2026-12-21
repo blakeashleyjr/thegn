@@ -259,6 +259,11 @@ impl JobSpec {
 }
 
 // Only hash(snapshot-relative-file) is defined for v0 key interpolation.
+//
+// The grammar is exactly `${hash(` FILE `)}` where FILE holds none of
+// `$ { } ( )`. Keeping the expression delimiters out of FILE gives every
+// parser the same reading whether it scans to the first `}`, matches braces
+// or recurses into `${` (THE-3878).
 fn check_cache_key(mut key: &str) -> Result<()> {
     while let Some((_, rest)) = key.split_once("${") {
         let (expression, remaining) = rest
@@ -268,6 +273,10 @@ fn check_cache_key(mut key: &str) -> Result<()> {
             .strip_prefix("hash(")
             .and_then(|s| s.strip_suffix(')'))
             .context("expected hash(file) in cache key")?;
+        ensure!(
+            !file.contains(['$', '{', '}', '(', ')']),
+            "cache key hash(file) must not contain `$`, `{{`, `}}`, `(` or `)`"
+        );
         ensure!(
             !file.ends_with('/'),
             "cache key hash expects a snapshot-relative file"

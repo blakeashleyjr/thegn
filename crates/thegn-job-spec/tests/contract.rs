@@ -964,6 +964,34 @@ fn cache_key_interpolation_hashes_only_a_snapshot_file() {
 }
 
 #[test]
+fn cache_key_hash_argument_cannot_nest_or_reuse_expression_delimiters() {
+    // THE-3878: the validator reads up to the first `}`, so a nested `${` or
+    // a stray delimiter in the file argument would let a brace-matching or
+    // recursive parser derive a different key expression.
+    for file in [
+        "a${hash(b)",
+        "a${hash(b))",
+        "a$b",
+        "a{b",
+        "a(b",
+        "a)b",
+        "${hash(b)}",
+    ] {
+        let invalid = EXAMPLE.replace("hash(package-lock.json)", &format!("hash({file})"));
+        assert_ne!(invalid, EXAMPLE);
+        assert!(JobSpec::parse_yaml(&invalid).is_err(), "{invalid}");
+    }
+    for key in [
+        "pw-${hash(package-lock.json)}",
+        "pw-${hash(a/b.lock)}-${hash(c.lock)}-v1",
+    ] {
+        let valid = EXAMPLE.replace("playwright-${hash(package-lock.json)}", key);
+        assert_ne!(valid, EXAMPLE);
+        JobSpec::parse_yaml(&valid).unwrap();
+    }
+}
+
+#[test]
 fn an_indeterminate_receipt_with_a_blank_attempt_id_is_unproven() {
     struct BlankAttempt(&'static str);
     impl SelectedRunner for BlankAttempt {
