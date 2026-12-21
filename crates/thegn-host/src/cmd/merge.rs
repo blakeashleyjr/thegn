@@ -926,6 +926,17 @@ fn add_for_drain(cfg: &Config, quiet: bool) -> Result<()> {
     add_with(cfg, Vec::new(), true, quiet, None, true)
 }
 
+/// Worktrees whose existing queue row has no enqueue identity (legacy rows).
+/// One queue snapshot, so `add --all` does not re-query the queue per branch.
+fn legacy_queued_worktrees(db: &Db) -> Result<std::collections::HashSet<String>> {
+    Ok(db
+        .list_merge_queue_with_enqueue_identity()?
+        .into_iter()
+        .filter(|(_, identity)| identity.is_none())
+        .map(|(row, _)| row.worktree)
+        .collect())
+}
+
 fn add_with(
     cfg: &Config,
     worktrees: Vec<String>,
@@ -972,13 +983,15 @@ fn add_with(
                 );
             }
         }
+        let legacy_queued = if skip_legacy {
+            legacy_queued_worktrees(&db)?
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut refused = 0usize;
         let mut refusal_details = Vec::new();
         for (branch, wt) in &cands.worktrees {
-            if skip_legacy
-                && db.list_merge_queue()?.iter().any(|row| row.worktree == *wt)
-                && db.merge_enqueue_identity(wt)?.is_none()
-            {
+            if skip_legacy && legacy_queued.contains(wt.as_str()) {
                 continue;
             }
             match crate::merge_ops::enqueue_bound_local_with(&db, wt, branch, &target, admin_why) {
@@ -1114,6 +1127,22 @@ fn rm_claimed_message(wt: &str) -> String {
     format!("{wt} is being worked by a drain; remove it after the drain finishes")
 }
 
+fn sweep_discard_reason(
+    branch: &str,
+    discarded_build: &std::collections::HashSet<String>,
+    discarded_tool: &std::collections::HashSet<String>,
+) -> &'static str {
+    match (
+        discarded_build.contains(branch),
+        discarded_tool.contains(branch),
+    ) {
+        (true, true) => " (discarded build and seeded tool state)",
+        (true, false) => " (discarded build state)",
+        (false, true) => " (discarded seeded tool state)",
+        (false, false) => "",
+    }
+}
+
 /// `merge sweep [--force] [--json]` — collect merged worktrees past their grace period.
 fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
     let root = repo_root()?;
@@ -1142,21 +1171,12 @@ fn sweep(cfg: &Config, force: bool, json: bool) -> Result<()> {
         super::emit_json(&crate::merge_sweep::sweep_json(&report))?;
     } else {
         use crate::merge_sweep::safe_display;
+        let discarded_build: std::collections::HashSet<String> =
+            report.discarded_build_state.iter().cloned().collect();
+        let discarded_tool: std::collections::HashSet<String> =
+            report.discarded_tool_state.iter().cloned().collect();
         for b in &report.collected {
-            let discarded_build = report
-                .discarded_build_state
-                .iter()
-                .any(|discarded| discarded == b);
-            let discarded_tool = report
-                .discarded_tool_state
-                .iter()
-                .any(|discarded| discarded == b);
-            let reason = match (discarded_build, discarded_tool) {
-                (true, true) => " (discarded build and seeded tool state)",
-                (true, false) => " (discarded build state)",
-                (false, true) => " (discarded seeded tool state)",
-                (false, false) => "",
-            };
+            let reason = sweep_discard_reason(b, &discarded_build, &discarded_tool);
             outln!("  ⌫ swept {}{}", safe_display(b), reason);
         }
         for (branch, errors) in &report.collected_partial {
@@ -1639,27 +1659,47 @@ fn first_line(detail: &str) -> &str {
 }
 
 fn progress_line(status: MqStatus, branch: &str, detail: &str) -> Option<String> {
-    // `detail` is gate/agent output; keep it (and the branch) terminal-inert.
-    let branch = terminal_row_text(branch);
-    let head = terminal_row_text(first_line(detail));
-    let detail = terminal_row_text(detail);
+    // `detail` is gate/agent output; keep only the text each status prints
+    // terminal-inert. Held and in-flight statuses print just the first line,
+    // and queued/folding/verifying print nothing at all, so never sanitise the
+    // full (possibly large gate-log) detail for them.
     Some(match status {
-        MqStatus::Landed => format!("  ✓ landed {branch} ({detail})"),
-        MqStatus::Ready => format!("  ◆ ready  {branch} ({detail})"),
-        MqStatus::Deferred | MqStatus::GateFailed => {
-            format!("  ✗ {branch} deferred — {head}")
-        }
+        MqStatus::Landed => format!(
+            "  ✓ landed {} ({})",
+            terminal_row_text(branch),
+            terminal_row_text(detail)
+        ),
+        MqStatus::Ready => format!(
+            "  ◆ ready  {} ({})",
+            terminal_row_text(branch),
+            terminal_row_text(detail)
+        ),
+        MqStatus::Deferred | MqStatus::GateFailed => format!(
+            "  ✗ {} deferred — {}",
+            terminal_row_text(branch),
+            terminal_row_text(first_line(detail))
+        ),
         // Not a verdict about the branch — worded so it can't be misread.
-        MqStatus::GateError => {
-            format!("  ! {branch} was NOT gated — {head}")
-        }
-        MqStatus::AgentBlocked => {
-            format!("  ! {branch} agent dispatch blocked by environment/isolation policy — {head}")
-        }
-        MqStatus::NeedsHuman => {
-            format!("  ⚑ {branch} needs a human — {head}")
-        }
-        MqStatus::AgentRunning => format!("  … {branch} — {detail}"),
+        MqStatus::GateError => format!(
+            "  ! {} was NOT gated — {}",
+            terminal_row_text(branch),
+            terminal_row_text(first_line(detail))
+        ),
+        MqStatus::AgentBlocked => format!(
+            "  ! {} agent dispatch blocked by environment/isolation policy — {}",
+            terminal_row_text(branch),
+            terminal_row_text(first_line(detail))
+        ),
+        MqStatus::NeedsHuman => format!(
+            "  ⚑ {} needs a human — {}",
+            terminal_row_text(branch),
+            terminal_row_text(first_line(detail))
+        ),
+        MqStatus::AgentRunning => format!(
+            "  … {} — {}",
+            terminal_row_text(branch),
+            terminal_row_text(detail)
+        ),
         MqStatus::Queued | MqStatus::Folding | MqStatus::Verifying => return None,
     })
 }
@@ -2135,6 +2175,24 @@ mod progress_tests {
             };
             assert!(!line.chars().any(char::is_control), "{status:?}: {line:?}");
             assert!(line.contains("gate"), "{status:?}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn progress_keeps_full_detail_only_for_landed_ready_and_running() {
+        for status in MqStatus::ALL {
+            let Some(line) = progress_line(status, "feature", "headline\nlog tail") else {
+                continue;
+            };
+            let wants_full_detail = matches!(
+                status,
+                MqStatus::Landed | MqStatus::Ready | MqStatus::AgentRunning
+            );
+            assert_eq!(
+                line.contains("log tail"),
+                wants_full_detail,
+                "{status:?}: {line:?}"
+            );
         }
     }
 }
@@ -2842,6 +2900,69 @@ mod claim_conflict_tests {
     #[test]
     fn rm_names_the_drain() {
         assert!(rm_claimed_message("/r/a").contains("being worked by a drain"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_label_tests {
+    use super::sweep_discard_reason;
+    use std::collections::HashSet;
+
+    #[test]
+    fn discard_reason_distinguishes_build_and_tool_state() {
+        let build: HashSet<String> = ["swept-a".to_string()].into_iter().collect();
+        let tool: HashSet<String> = ["swept-b".to_string()].into_iter().collect();
+        assert_eq!(
+            sweep_discard_reason("swept-a", &build, &tool),
+            " (discarded build state)"
+        );
+        assert_eq!(
+            sweep_discard_reason("swept-b", &build, &tool),
+            " (discarded seeded tool state)"
+        );
+        assert_eq!(sweep_discard_reason("swept-c", &build, &tool), "");
+        let both: HashSet<String> = ["swept-a".to_string()].into_iter().collect();
+        assert_eq!(
+            sweep_discard_reason("swept-a", &both, &both),
+            " (discarded build and seeded tool state)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod legacy_queue_tests {
+    use super::legacy_queued_worktrees;
+    use thegn_core::db::Db;
+    use thegn_core::store::{MergeCandidate, MergeEnqueueIdentity, WorktreeAuxStore};
+
+    #[test]
+    fn legacy_snapshot_lists_only_rows_without_enqueue_identity() {
+        let db = Db::open_memory().unwrap();
+        db.enqueue_merge("/private/repo/legacy", "legacy", "main")
+            .unwrap();
+        let identity = MergeEnqueueIdentity {
+            common_dir: "/private/repo/.git".into(),
+            common_dir_identity: "repo-inode".into(),
+            admin_dir: "/private/repo/.git/worktrees/fresh".into(),
+            admin_dir_identity: "admin-inode".into(),
+            worktree_root_identity: "root-inode".into(),
+        };
+        db.enqueue_merge_candidate_with_identity(
+            "/private/repo/fresh",
+            "fresh",
+            "main",
+            &MergeCandidate {
+                branch_ref: "refs/heads/fresh".into(),
+                candidate_oid: "a".repeat(40),
+            },
+            &identity,
+        )
+        .unwrap();
+
+        let legacy = legacy_queued_worktrees(&db).unwrap();
+        assert!(legacy.contains("/private/repo/legacy"));
+        assert!(!legacy.contains("/private/repo/fresh"));
+        assert_eq!(legacy.len(), 1);
     }
 }
 

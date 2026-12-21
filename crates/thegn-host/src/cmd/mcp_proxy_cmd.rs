@@ -729,15 +729,26 @@ pub fn hook_capable(kind: &str) -> bool {
 /// Agent kinds installed for this user that thegn can wire and that are not
 /// fully wired yet (an MCP entry or a lifecycle hook is missing). The welcome
 /// tour offers exactly these; an empty answer means there is nothing to offer.
-pub fn unwired_detected_agents(cfg: &Config) -> Vec<String> {
+pub fn unwired_detected_agents(_cfg: &Config) -> Vec<String> {
     let home = thegn_core::util::home();
     let env = |k: &str| -> Option<String> { std::env::var(k).ok() };
     let command = proxy_command();
-    default_targets(cfg, &home, &env)
-        .into_iter()
+    unwired_detected_in(&home, &env, &command)
+}
+
+/// Installed hook-capable agents that are not fully wired. Configured-but-not-
+/// installed agents are never offered, so detection is the only filter on the
+/// adapter list (configured names cannot add an offer on their own).
+fn unwired_detected_in(
+    home: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    command: &str,
+) -> Vec<String> {
+    ADAPTERS
+        .iter()
         .filter(|a| hook_capable(a.kind))
-        .filter(|a| detected(a, &home, &env))
-        .filter(|a| !is_wired(a, &home, &env, &command))
+        .filter(|a| detected(a, home, env))
+        .filter(|a| !is_wired(a, home, env, command))
         .map(|a| a.kind.to_string())
         .collect()
 }
@@ -1872,6 +1883,21 @@ mod wire_tests {
         assert!(is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
         wire_target(claude, tmp.path(), &no_env, "/bin/thegn", true);
         assert!(!is_wired(claude, tmp.path(), &no_env, "/bin/thegn"));
+    }
+
+    #[test]
+    fn unwired_detection_only_lists_installed_hook_capable_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".cursor")).unwrap();
+        assert!(
+            unwired_detected_in(tmp.path(), &no_env, "/bin/thegn").is_empty(),
+            "an installed non-hook agent is never offered"
+        );
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        assert_eq!(
+            unwired_detected_in(tmp.path(), &no_env, "/bin/thegn"),
+            vec!["claude".to_string()]
+        );
     }
 
     #[test]
