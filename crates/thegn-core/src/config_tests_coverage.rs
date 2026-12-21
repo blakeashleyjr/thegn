@@ -2472,7 +2472,7 @@ fn apply_override_str_still_rejects_a_dropped_leaf_without_the_tree_copy() {
     // An intermediate typo is refused against the pre-image.
     let err = Config::apply_override_str(&mut cfg, "thme.accent", "#112233").unwrap_err();
     assert_eq!(err, "Invalid path: thme.accent");
-    // A valid struct leaf and a valid map key both survive.
+    // Valid struct leaves (including an optional one) survive.
     Config::apply_override_str(&mut cfg, "theme.accent", "#112233").unwrap();
     assert_eq!(cfg.theme.accent, "#112233");
     Config::apply_override_str(&mut cfg, "theme.colors.bg1", "#010203").unwrap();
@@ -2492,16 +2492,28 @@ fn layered_load_marks_explicit_model_credentials_only_when_env_tables_exist() {
          [env.unset.provider]\nprovider = \"sprites\"\n",
     )
     .unwrap();
+    crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(0));
     let cfg = Config::try_load_layered(&map_env(&[]), &[], Some(with_env)).unwrap();
     assert!(cfg.env["set"].provider.model_credentials_is_explicit());
     assert!(!cfg.env["unset"].provider.model_credentials_is_explicit());
+    assert_eq!(
+        crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.get()),
+        1,
+        "an `[env.*]` table needs exactly one raw re-parse for the marker"
+    );
 
     // No `[env.*]` table: the marker pass (and its re-parse) has nothing to do.
     let without_env = dir.join("without-env.toml");
     std::fs::write(&without_env, "base_branch = \"trunk\"\n").unwrap();
+    crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(0));
     let cfg = Config::try_load_layered(&map_env(&[]), &[], Some(without_env)).unwrap();
     assert!(cfg.env.is_empty());
     assert_eq!(cfg.base_branch, "trunk");
+    assert_eq!(
+        crate::config::MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.get()),
+        0,
+        "an env-free file must skip the marker's raw re-parse"
+    );
     // best-effort: test cleanup: scratch removal must never fail the test
     let _ = std::fs::remove_dir_all(&dir);
 }

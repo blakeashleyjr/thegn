@@ -7046,10 +7046,12 @@ impl Config {
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
         // The marker only ever lands on a parsed `[env.<name>]`, so a file
         // with none skips this second full parse of the body.
-        if !cfg.env.is_empty()
-            && let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body)
-        {
-            crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
+        if !cfg.env.is_empty() {
+            #[cfg(test)]
+            MODEL_CREDENTIALS_RAW_PARSES.with(|parses| parses.set(parses.get() + 1));
+            if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
+                crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
+            }
         }
         for diagnostic in crate::config_duration::errors_for_base(&cfg, &normalized.body) {
             config_warn(&format!(
@@ -7335,9 +7337,10 @@ impl Config {
         crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
         // Reject a typo'd LEAF key: serde silently drops an unknown struct field,
         // so the override would vanish without a word. Re-serialize and confirm
-        // the path survived the round-trip. A valid map/HashMap key (e.g.
-        // `theme.colors.bg1`) survives; a struct-field typo does not. Intermediate
-        // segments were already validated against the pre-image above.
+        // the path survived the round-trip. A known leaf (including an optional
+        // struct field like `theme.colors.bg1`) survives; a struct-field typo
+        // does not. Intermediate segments were already validated against the
+        // pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
         for part in &parts {
@@ -8775,6 +8778,10 @@ thread_local! {
         const { std::cell::Cell::new(0) };
     /// Filesystem probes made by the tab-slug resolver on this thread.
     pub(crate) static LIVE_CHECKOUT_PROBES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Raw TOML re-parses attempted for the explicit-credentials marker on
+    /// this thread.
+    pub(crate) static MODEL_CREDENTIALS_RAW_PARSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
 
