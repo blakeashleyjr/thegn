@@ -90,10 +90,11 @@ impl StderrCapture {
         }
         if self.logged_in_window < STDERR_LOG_LINES_PER_WINDOW {
             self.logged_in_window += 1;
-            if tracing::enabled!(target: "thegn::plugin", tracing::Level::DEBUG) {
-                let line = framed_stderr_line(&self.partial, self.truncating);
-                tracing::debug!(target: "thegn::plugin", "stderr: {line}");
-            }
+            tracing::debug!(
+                target: "thegn::plugin",
+                "stderr: {}",
+                framed_stderr_line(&self.partial, self.truncating)
+            );
         } else {
             self.dropped_lines = self.dropped_lines.saturating_add(1);
             self.dropped_in_window = self.dropped_in_window.saturating_add(1);
@@ -663,6 +664,50 @@ mod stderr_tests {
             before,
             "disabled debug logging must not render stderr lines"
         );
+    }
+
+    #[test]
+    fn field_filtered_subscriber_emits_enabled_stderr_events() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let capture = Capture::default();
+        let _keep_multi = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter("debug,thegn::plugin[{dropped}]=off")
+            .without_time()
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let mut stderr = StderrCapture::new();
+        stderr.feed(b"red\x1b[31m\n");
+
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("stderr: red\\u{1b}[31m"), "{output:?}");
+        assert!(!output.contains('\x1b'), "{output:?}");
     }
 
     #[test]
