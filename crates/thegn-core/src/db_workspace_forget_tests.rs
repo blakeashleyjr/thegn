@@ -338,6 +338,37 @@ fn slug_prefix_never_touches_a_sibling_sharing_a_leading_substring() {
 }
 
 #[test]
+fn forget_cleans_a_home_checkout_hibernation_with_a_mismatched_repo_path() {
+    let db = Db::open_memory().unwrap();
+    seed(&db, "/r/home", "home");
+    db.put_hibernation(&HibernationRow {
+        worktree_path: "/r/home".into(),
+        repo_path: "/r/elsewhere".into(),
+        env_name: "default".into(),
+        sandbox_name: "sb-home".into(),
+        snapshot_id: "snap".into(),
+        head: String::new(),
+        state: "hibernated".into(),
+        created_at: 1,
+        updated_at: 1,
+    })
+    .unwrap();
+    let mut counts = expected_counts();
+    counts.hibernations = 2;
+    assert_eq!(
+        db.workspace_forget_counts(&target("/r/home", "home"))
+            .unwrap(),
+        counts
+    );
+    assert_eq!(
+        db.forget_workspace_offline(&target("/r/home", "home"))
+            .unwrap(),
+        counts
+    );
+    assert_eq!(db.hibernation_for("/r/home").unwrap(), None);
+}
+
+#[test]
 fn a_leased_pr_row_refuses_and_leaves_the_registry_untouched() {
     let db = Db::open_memory().unwrap();
     seed(&db, "/r/app", "app");

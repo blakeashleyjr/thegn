@@ -29,6 +29,19 @@ fn row_to_zone(r: &rusqlite::Row) -> rusqlite::Result<ZoneRow> {
     })
 }
 
+/// Refuse zone names `zone assign` could never select: empty or whitespace-only
+/// names and the spellings that mean unassign. Enforced here so every store
+/// caller, not only the CLI, upholds the zone-name invariant.
+fn validate_zone_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() {
+        anyhow::bail!("zone name must not be empty");
+    }
+    if name.eq_ignore_ascii_case("none") || name == "-" {
+        anyhow::bail!("zone name {name:?} is reserved: `zone assign {name}` means unassign");
+    }
+    Ok(())
+}
+
 fn delete_zone_in_transaction(db: &Db, zone_id: i64, force: bool) -> Result<ZoneDeleteOutcome> {
     // Count → unassign → delete must be atomic: a concurrent process (a CLI
     // `thegn` subcommand shares this DB file with the live compositor by
@@ -57,6 +70,7 @@ fn delete_zone_in_transaction(db: &Db, zone_id: i64, force: bool) -> Result<Zone
 
 impl ZoneStore for Db {
     fn create_zone(&self, name: &str, now: i64) -> Result<i64> {
+        validate_zone_name(name)?;
         // `zones.zone_id` is INTEGER PRIMARY KEY *without* AUTOINCREMENT, so
         // SQLite may recycle a deleted zone's rowid. If a prior crash/race left a
         // workspace pointing at that now-freed id (a dangling `zone_id`), the new
@@ -80,6 +94,7 @@ impl ZoneStore for Db {
     }
 
     fn rename_zone(&self, zone_id: i64, new_name: &str) -> Result<()> {
+        validate_zone_name(new_name)?;
         let changed = self.conn().execute(
             "UPDATE zones SET name=?2 WHERE zone_id=?1",
             params![zone_id, new_name],
@@ -93,6 +108,7 @@ impl ZoneStore for Db {
     }
 
     fn rename_zone_by_name(&self, name: &str, new_name: &str) -> Result<()> {
+        validate_zone_name(new_name)?;
         self.transaction_immediate(|db| {
             let changed = db.conn().execute(
                 "UPDATE zones SET name=?2 WHERE name=?1",
@@ -245,6 +261,26 @@ mod tests {
         assert_eq!(zones[0].name, "client-a");
         assert_eq!(zones[0].member_count, 1);
         assert_eq!(zones[1].member_count, 0);
+    }
+
+    #[test]
+    fn invalid_zone_names_are_refused() {
+        let db = db();
+        for name in ["", "   ", "none", "None", "NONE", "-"] {
+            assert!(db.create_zone(name, 1).is_err(), "created zone {name:?}");
+        }
+        let zone = db.create_zone("keep", 1).unwrap();
+        for name in ["", "  ", "none", "NONE", "-"] {
+            assert!(
+                db.rename_zone(zone, name).is_err(),
+                "renamed zone to {name:?}"
+            );
+            assert!(
+                db.rename_zone_by_name("keep", name).is_err(),
+                "renamed zone by name to {name:?}"
+            );
+        }
+        assert_eq!(db.list_zones().unwrap()[0].name, "keep");
     }
 
     #[test]

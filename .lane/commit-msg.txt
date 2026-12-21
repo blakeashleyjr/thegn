@@ -1,1 +1,13 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): close forget, delivery, identity and zone edge cases
+
+Match offline-forget hibernation cleanup on the home checkout path as well as
+the stored repo_path, so a row whose repo_path column disagrees with its
+worktree_path is counted and removed again. Clear an existing delivery entry's
+untracked_rationale when register adds a verified owner, because the delivery
+gate rejects owners and rationale together. Run verify_worktree_instance and
+reconcile_legacy_tab_quarantine in immediate transactions so their
+read-then-write paths wait for a competing writer instead of failing with
+SQLITE_BUSY, and reject blank or reserved zone names in the zone store rather
+than only in the CLI.
+
+Refs: HUNT2-bug-core-42
