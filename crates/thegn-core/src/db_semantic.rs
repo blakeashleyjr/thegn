@@ -39,18 +39,20 @@ fn remap_semantic_edges(
     old_id: &str,
     new_id: &str,
 ) -> Result<()> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT ?1, dst_id, kind FROM sem_edge WHERE src_id=?2",
-        params![new_id, old_id],
-    )?;
-    tx.execute(
+    )?
+    .execute(params![new_id, old_id])?;
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO sem_edge (src_id, dst_id, kind) \
          SELECT src_id, ?1, kind FROM sem_edge WHERE dst_id=?2",
-        params![new_id, old_id],
-    )?;
-    tx.execute("DELETE FROM sem_edge WHERE src_id=?1", params![old_id])?;
-    tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![old_id])?;
+    )?
+    .execute(params![new_id, old_id])?;
+    tx.prepare_cached("DELETE FROM sem_edge WHERE src_id=?1")?
+        .execute(params![old_id])?;
+    tx.prepare_cached("DELETE FROM sem_edge WHERE dst_id=?1")?
+        .execute(params![old_id])?;
     Ok(())
 }
 
@@ -111,27 +113,33 @@ impl SemanticStore for Db {
             let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for id in vanished_ids {
-            if !retained_ids.contains(id.as_str()) {
-                tx.execute("DELETE FROM sem_edge WHERE src_id=?1", params![id])?;
-                tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![id])?;
+        {
+            let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
+            let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+            for id in vanished_ids {
+                if !retained_ids.contains(id.as_str()) {
+                    delete_src.execute(params![id])?;
+                    delete_dst.execute(params![id])?;
+                }
             }
         }
         tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
-        for e in entities {
-            tx.execute(
+        {
+            let mut insert = tx.prepare(
                 r#"INSERT OR REPLACE INTO sem_entity
                      (id, file, name, kind, span, source_hash)
                    VALUES(?1,?2,?3,?4,?5,?6)"#,
-                params![
+            )?;
+            for e in entities {
+                insert.execute(params![
                     e.id,
                     e.file,
                     e.name,
                     e.kind.as_db_str(),
                     span_str(e.start_line, e.end_line),
                     e.source_hash
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -177,9 +185,13 @@ impl SemanticStore for Db {
             let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        for id in vanished_ids {
-            tx.execute("DELETE FROM sem_edge WHERE src_id=?1", params![id])?;
-            tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![id])?;
+        {
+            let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
+            let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+            for id in vanished_ids {
+                delete_src.execute(params![id])?;
+                delete_dst.execute(params![id])?;
+            }
         }
         tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
         // The marker lives in `sem_entity` (no schema change): its kind is not
@@ -217,15 +229,20 @@ impl SemanticStore for Db {
 
     fn replace_edges_for_dsts(&self, dst_ids: &[String], edges: &[SemEdgeRow]) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        for dst in dst_ids {
-            tx.execute("DELETE FROM sem_edge WHERE dst_id=?1", params![dst])?;
+        {
+            let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
+            for dst in dst_ids {
+                delete_dst.execute(params![dst])?;
+            }
         }
-        for e in edges {
-            tx.execute(
+        {
+            let mut insert = tx.prepare(
                 r#"INSERT OR REPLACE INTO sem_edge (src_id, dst_id, kind)
                    VALUES(?1,?2,?3)"#,
-                params![e.src_id, e.dst_id, e.kind],
             )?;
+            for e in edges {
+                insert.execute(params![e.src_id, e.dst_id, e.kind])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -255,11 +272,12 @@ impl SemanticStore for Db {
 
     fn delete_edges(&self, edges: &[(String, String)]) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        for (src, dst) in edges {
-            tx.execute(
-                "DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2",
-                params![src, dst],
-            )?;
+        {
+            let mut delete =
+                tx.prepare("DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2")?;
+            for (src, dst) in edges {
+                delete.execute(params![src, dst])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -394,35 +412,42 @@ impl Db {
             .iter()
             .map(|path| path_identity(Path::new(path)))
             .collect();
+        let registered_roots: Vec<std::path::PathBuf> = roots
+            .iter()
+            .map(|registered| path_identity(Path::new(trim_root(registered))))
+            .collect();
         let stale: Vec<String> = files
             .into_iter()
             .filter(|file| {
                 let identity = path_identity(Path::new(file));
-                identity.starts_with(&root_identity)
-                    && !listed.contains(&identity)
-                    && file_is_gone(Path::new(file))
-            })
-            .filter(|file| {
-                roots
+                if !identity.starts_with(&root_identity)
+                    || listed.contains(&identity)
+                    || !file_is_gone(Path::new(file))
+                {
+                    return false;
+                }
+                registered_roots
                     .iter()
-                    .map(|registered| path_identity(Path::new(trim_root(registered))))
-                    .filter(|registered| path_identity(Path::new(file)).starts_with(registered))
+                    .filter(|registered| identity.starts_with(registered))
                     .max_by_key(|registered| registered.as_os_str().len())
-                    .is_none_or(|owner| owner == root_identity)
+                    .is_none_or(|owner| owner == &root_identity)
             })
             .collect();
         if stale.is_empty() {
             return Ok(0);
         }
         let tx = self.conn().unchecked_transaction()?;
-        for file in &stale {
-            tx.execute(
+        {
+            let mut delete_edges = tx.prepare(
                 r#"DELETE FROM sem_edge
                    WHERE src_id IN (SELECT id FROM sem_entity WHERE file=?1)
                       OR dst_id IN (SELECT id FROM sem_entity WHERE file=?1)"#,
-                params![file],
             )?;
-            tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
+            let mut delete_entities = tx.prepare("DELETE FROM sem_entity WHERE file=?1")?;
+            for file in &stale {
+                delete_edges.execute(params![file])?;
+                delete_entities.execute(params![file])?;
+            }
         }
         tx.commit()?;
         Ok(stale.len())
@@ -492,15 +517,18 @@ impl Db {
             let stale_file_set: std::collections::BTreeSet<&str> =
                 stale_files.into_iter().collect();
             let tx = self.conn().unchecked_transaction()?;
-            for (_, id, file) in &candidates {
-                if !stale_file_set.contains(file.as_str()) {
-                    continue;
-                }
-                tx.execute(
+            {
+                let mut delete_edges = tx.prepare(
                     "DELETE FROM sem_edge WHERE src_id=?1 OR dst_id=?1",
-                    params![id],
                 )?;
-                tx.execute("DELETE FROM sem_entity WHERE id=?1", params![id])?;
+                let mut delete_entities = tx.prepare("DELETE FROM sem_entity WHERE id=?1")?;
+                for (_, id, file) in &candidates {
+                    if !stale_file_set.contains(file.as_str()) {
+                        continue;
+                    }
+                    delete_edges.execute(params![id])?;
+                    delete_entities.execute(params![id])?;
+                }
             }
             tx.commit()?;
         }
@@ -1445,5 +1473,208 @@ mod tests {
             db.file_source_hash("/wt/src/lib.rs").unwrap().as_deref(),
             Some("old-hash")
         );
+    }
+
+    #[test]
+    fn semantic_batch_prepares_entity_insert_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let inserts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&inserts);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Insert {
+                    table_name: "sem_entity",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        db.replace_file_entities(
+            "/wt/a.rs",
+            &[
+                row("a", "/wt/a.rs", "a", EntityKind::Function, "h"),
+                row("b", "/wt/a.rs", "b", EntityKind::Function, "h"),
+                row("c", "/wt/a.rs", "c", EntityKind::Function, "h"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            inserts.load(Ordering::SeqCst),
+            1,
+            "entity insert should be prepared once per file"
+        );
+    }
+
+    #[test]
+    fn semantic_edge_rewrites_prepare_statements_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let inserts = Arc::new(AtomicUsize::new(0));
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let insert_counter = Arc::clone(&inserts);
+        let delete_counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                match ctx.action {
+                    AuthAction::Insert {
+                        table_name: "sem_edge",
+                    } => insert_counter.fetch_add(1, Ordering::SeqCst),
+                    AuthAction::Delete {
+                        table_name: "sem_edge",
+                    } => delete_counter.fetch_add(1, Ordering::SeqCst),
+                    _ => 0,
+                };
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let edge = |src: &str, dst: &str| SemEdgeRow {
+            src_id: src.to_string(),
+            dst_id: dst.to_string(),
+            kind: "ref".to_string(),
+        };
+        let dsts = vec!["d1".to_string(), "d2".to_string(), "d3".to_string()];
+        db.replace_edges_for_dsts(
+            &dsts,
+            &[edge("s", "d1"), edge("s", "d2"), edge("s", "d3")],
+        )
+        .unwrap();
+        assert_eq!(inserts.load(Ordering::SeqCst), 1);
+
+        deletes.store(0, Ordering::SeqCst);
+        db.replace_edges_for_dsts(&dsts, &[]).unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+
+        deletes.store(0, Ordering::SeqCst);
+        db.delete_edges(&[("s".into(), "d1".into()), ("s".into(), "d2".into())])
+            .unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replace_file_without_entities_prepares_edge_deletes_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a','/wt/a.rs','a','function','1-1','h'),
+                 ('b','/wt/a.rs','b','function','2-2','h')",
+                [],
+            )
+            .unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Delete {
+                    table_name: "sem_edge",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        db.replace_file_without_entities("/wt/a.rs", "h").unwrap();
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            2,
+            "both edge deletes should be prepared once, not once per row"
+        );
+    }
+
+    #[test]
+    fn prune_unlisted_prepares_delete_statements_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gone");
+        let file_a = root.join("a.rs").to_string_lossy().into_owned();
+        let file_b = root.join("b.rs").to_string_lossy().into_owned();
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a',?1,'a','function','1-1','h'),
+                 ('b',?2,'b','function','1-1','h')",
+                params![file_a, file_b],
+            )
+            .unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Delete {
+                    table_name: "sem_entity",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let root_s = root.to_string_lossy().into_owned();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            2
+        );
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn prune_missing_prepares_delete_statements_once() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone");
+        let file_a = gone.join("a.rs").to_string_lossy().into_owned();
+        let file_b = gone.join("b.rs").to_string_lossy().into_owned();
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                 ('a',?1,'a','function','1-1','h'),
+                 ('b',?2,'b','function','1-1','h')",
+                params![file_a, file_b],
+            )
+            .unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Delete {
+                    table_name: "sem_entity",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        let (scanned, _) = db.prune_missing_semantic_files(0, 10).unwrap();
+        assert_eq!(scanned, 2);
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
     }
 }
