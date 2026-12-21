@@ -340,15 +340,16 @@ fn run_with_deadline(
         operation: "reap background git commit",
         error: error.to_string(),
     })?;
-    let stdout = stdout_result?;
-    let stderr = stderr_result?;
     let command = args.join(" ");
     let is_commit = args.contains(&"commit");
     // A successful `git commit` has already advanced HEAD, and its stdout is
     // unused. Returning a capture error here makes snapshot_worktree restore
     // the old index against the new HEAD. commit-tree stdout is parsed as an
     // object id and must remain complete.
-    if status.success() && is_commit {
+    let committed = status.success() && is_commit;
+    let stdout = capture_after_exit(stdout_result, committed)?;
+    let stderr = capture_after_exit(stderr_result, committed)?;
+    if committed {
         input_result.map_err(|error| BackgroundCommitFailure::StdinWrite {
             error: error.to_string(),
         })?;
@@ -515,6 +516,24 @@ fn collect_capture(
             }
             .into())
         }
+    }
+}
+
+/// The capture for one stream once Git has been reaped. A reader that never
+/// delivered (a descendant outside the killed process group still holds the
+/// pipe) fails the call, except after a `git commit` that already succeeded:
+/// that mutation stands, so its unused output is given up instead.
+fn capture_after_exit(result: Result<Capture>, committed: bool) -> Result<Capture> {
+    match result {
+        Err(error) if committed => {
+            tracing::debug!(target: "thegn::git", %error, "background git commit succeeded without its complete output");
+            Ok(Capture {
+                bytes: Vec::new(),
+                overflowed: false,
+                read_error: None,
+            })
+        }
+        result => result,
     }
 }
 
@@ -1095,6 +1114,82 @@ mod unix_tests {
         let exited_pid = std::fs::read_to_string(&exited_file)
             .expect("fixture exits after its owner requests cleanup");
         assert_eq!(exited_pid.trim(), holder_pid_text);
+    }
+
+    #[test]
+    fn successful_commit_stands_while_escaped_descendant_holds_the_output_pipes() {
+        let repo = TestRepo::new("plumb-commit-escaped-output-holder");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "one\n", "c0");
+        let loc = repo.loc();
+        let head = repo.head();
+        let ready_file = repo.dir.join("escaped-holder-ready");
+        let cleanup_file = repo.dir.join("escaped-holder-cleanup");
+        let exited_file = repo.dir.join("escaped-holder-exited");
+        let executable = std::env::current_exe().unwrap();
+        // The post-commit hook starts the fixture with the hook's own output
+        // handles and returns once the fixture has left the process group, so
+        // Git exits successfully while both capture pipes stay open.
+        let hook = repo.dir.join(".git/hooks/post-commit");
+        std::fs::write(
+            &hook,
+            concat!(
+                "#!/bin/sh\n",
+                "\"$THEGN_TEST_STDIN_HOLDER_EXE\" --exact ",
+                "git::background_commit::unix_tests::stdin_holder_process_fixture ",
+                "--nocapture </dev/null &\n",
+                "i=0\n",
+                "while [ ! -s \"$THEGN_TEST_STDIN_HOLDER_READY\" ] && [ \"$i\" -lt 1000 ]; do\n",
+                "  sleep 0.01\n",
+                "  i=$((i + 1))\n",
+                "done\n",
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(repo.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&repo.dir, &["add", "staged.txt"]);
+
+        let result = run_with_timeout(
+            &loc,
+            &[
+                ("THEGN_TEST_STDIN_HOLDER_EXE", executable.to_str().unwrap()),
+                (
+                    "THEGN_TEST_STDIN_HOLDER_READY",
+                    ready_file.to_str().unwrap(),
+                ),
+                (
+                    "THEGN_TEST_STDIN_HOLDER_CLEANUP",
+                    cleanup_file.to_str().unwrap(),
+                ),
+                (
+                    "THEGN_TEST_STDIN_HOLDER_EXITED",
+                    exited_file.to_str().unwrap(),
+                ),
+            ],
+            &["commit", "-F", "-"],
+            b"background commit\n",
+            std::time::Duration::from_secs(20),
+        );
+
+        let holder_pid = std::fs::read_to_string(&ready_file)
+            .expect("fixture reports readiness after entering its session");
+        let holder_alive = holder_pid
+            .trim()
+            .parse::<i32>()
+            .is_ok_and(|pid| pid > 0 && unsafe { libc::kill(pid, 0) } == 0);
+        std::fs::write(&cleanup_file, &holder_pid).unwrap();
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !exited_file.exists() && std::time::Instant::now() < cleanup_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            holder_alive,
+            "fixture must still hold the output pipes when the runner returns"
+        );
+        assert_ne!(repo.head(), head, "the commit itself succeeded");
+        result.expect("a commit that advanced HEAD must not be reported as failed");
+        assert_eq!(repo.out(&["diff", "--cached", "--name-only"]), "");
     }
 
     #[test]
