@@ -5290,6 +5290,83 @@ mod tests {
         assert_eq!(params.deadline_ms, Some(1500));
     }
 
+    /// THE-3876: `exec`/`exec_batch` must not copy argv/env/batch commands into
+    /// an intermediate `Value`. The reference below runs the old pipeline
+    /// (typed params → `Value` → envelope string → frame) on the same payload;
+    /// the real client call, which also builds the typed params, must allocate at
+    /// least half a payload less. Only the calling thread is counted, so the
+    /// in-process server and reader threads do not skew either side.
+    #[test]
+    fn exec_and_exec_batch_do_not_round_trip_params_through_value() {
+        use super::test_alloc::measure;
+        fn old_pipeline(id: u64, method: &str, params: impl Serialize) -> usize {
+            let value = serde_json::to_value(&params).unwrap();
+            drop(params);
+            let request = serde_json::to_string(&Request {
+                id,
+                method: method.to_string(),
+                params: value,
+            })
+            .unwrap();
+            framing::encode(&request).len()
+        }
+
+        let c = connect();
+        let env: Vec<(String, String)> = (0..4)
+            .map(|index| (format!("K{index}"), "e".repeat(15_000)))
+            .collect();
+        let env_bytes: usize = env.iter().map(|(k, v)| k.len() + v.len()).sum();
+
+        // exec: ~190 KB of argv plus the env.
+        let args: Vec<String> = std::iter::once("true".to_string())
+            .chain((0..24).map(|_| "a".repeat(8_000)))
+            .collect();
+        let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        let payload = (args.iter().map(String::len).sum::<usize>() + env_bytes) as u64;
+        let (result, client) = measure(|| c.exec(&argv, Some("/"), &env));
+        assert_eq!(result.unwrap().exit, 0);
+        let ((), reference) = measure(|| {
+            let params = ExecParams {
+                argv: argv.iter().map(|s| s.to_string()).collect(),
+                cwd: Some("/".to_string()),
+                env: env.to_vec(),
+            };
+            old_pipeline(1, "exec", params);
+        });
+        assert!(
+            client.requested_bytes + payload / 2 < reference.requested_bytes,
+            "exec allocated {} bytes; the Value round trip allocates {} (payload {payload})",
+            client.requested_bytes,
+            reference.requested_bytes
+        );
+
+        // exec.batch: five commands of ~56 KB each plus the shared env.
+        let cmds: Vec<Vec<String>> = (0..MAX_BATCH_CMDS)
+            .map(|_| {
+                std::iter::once("true".to_string())
+                    .chain((0..8).map(|_| "b".repeat(7_000)))
+                    .collect()
+            })
+            .collect();
+        let payload = (cmds.iter().flatten().map(String::len).sum::<usize>() + env_bytes) as u64;
+        let (result, client) = measure(|| c.exec_batch(&cmds, &env));
+        assert_eq!(result.unwrap().len(), MAX_BATCH_CMDS);
+        let ((), reference) = measure(|| {
+            let params = BatchParams {
+                cmds: cmds.to_vec(),
+                env: env.to_vec(),
+                deadline_ms: Some(u64::try_from(c.read_timeout.as_millis()).unwrap_or(u64::MAX)),
+            };
+            old_pipeline(1, "exec.batch", params);
+        });
+        assert!(
+            client.requested_bytes + payload / 2 < reference.requested_bytes,
+            "exec_batch allocated {} bytes; the Value round trip allocates {} (payload {payload})",
+            client.requested_bytes,
+            reference.requested_bytes
+        );
+    }
+
     /// Params that cannot be encoded fail the call up front and leave no
     /// waiter registered, and the connection keeps serving later calls.
     #[test]
