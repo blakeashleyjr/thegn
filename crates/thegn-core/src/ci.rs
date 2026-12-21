@@ -384,14 +384,16 @@ pub fn line_is_failure(line: &str) -> bool {
         || lower.contains("panicked at")
 }
 
-/// True when `failures:` appears as a heading or with anything but an explicit
-/// zero count after it, so a passing summary (`Tests run: 3, Failures: 0`,
-/// Maven Surefire / JUnit) is not a failure marker.
+/// True when `failures:` or `errors:` appears as a heading or with anything
+/// but an explicit zero count after it, so a passing summary (`Tests run: 3,
+/// Failures: 0, Errors: 0`, Maven Surefire / JUnit) is not a failure marker.
 fn reports_failures(lower: &str) -> bool {
-    lower.match_indices("failures:").any(|(i, phrase)| {
-        let rest = lower[i + phrase.len()..].trim_start();
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        digits == 0 || rest.as_bytes()[..digits].iter().any(|b| *b != b'0')
+    ["failures:", "errors:"].into_iter().any(|marker| {
+        lower.match_indices(marker).any(|(i, _)| {
+            let rest = lower[i + marker.len()..].trim_start();
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits == 0 || rest.as_bytes()[..digits].iter().any(|b| *b != b'0')
+        })
     })
 }
 
@@ -751,6 +753,8 @@ mod tests {
             "Failures: 10",
             "failures: 0, failures: 3",
             "failures: test_a, test_b",
+            "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0",
+            "Tests run: 1, Failures: 0, Errors: 2",
         ] {
             assert!(line_is_failure(bad), "{bad:?}");
         }
@@ -759,6 +763,15 @@ mod tests {
             truncated: false,
         };
         assert_eq!(log.first_failure_line(), Some(1));
+        let error_log = CiLog {
+            text: concat!(
+                "Tests run: 1, Failures: 0, Errors: 0, Skipped: 0\n",
+                "[ERROR] Tests run: 1, Failures: 0, Errors: 1, Skipped: 0\n",
+            )
+            .into(),
+            truncated: false,
+        };
+        assert_eq!(error_log.first_failure_line(), Some(1));
     }
 
     #[test]

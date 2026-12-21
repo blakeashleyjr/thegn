@@ -172,11 +172,11 @@ pub fn bounded_tail(text: &str, max_lines: usize, max_bytes: usize) -> (String, 
 }
 
 static URL_USERINFO: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:]+(?::[^\s/@]*)?@").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)(https?://)[^\s/@:?#]+(?::[^\s/@?#]*)?@").unwrap());
 /// `scheme://[user]:password@` for any URL scheme (database, cache and broker
 /// URLs carry credentials the same way), including an empty user name.
 static URL_PASSWORD: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:]*:[^\s/@]+@").unwrap());
+    Lazy::new(|| Regex::new(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:?#]*:[^\s/@?#]+@").unwrap());
 static AUTH_HEADER: Lazy<Regex> = Lazy::new(|| {
     Regex::new(
         r"(?i)(\b(?:authorization|proxy-authorization)[^\S\r\n]*:[^\S\r\n]*)[^\s]+(?:[^\S\r\n]+[^\s]+)?",
@@ -1631,13 +1631,18 @@ mod tests {
             assert!(out.contains("example.test"), "{out:?}");
             assert_eq!(contains_known_credential(text), Some("url credentials"));
         }
-        // A port, a path `@`, or a bare user name is not a URL password.
+        // A port, a path `@`, a bare user name, or an `@` in a query or
+        // fragment is not a URL password.
         for text in [
             "GET http://localhost:8080/users/a@b\n",
             "git clone ssh://git@example.test/o/r.git\n",
             "ratio 3:4 @ 60fps, see std::fmt::Display\n",
+            "wss://socket.example.test:443?user=alice@example.test\n",
+            "https://socket.example.test:443?user=alice@example.test\n",
+            "https://socket.example.test:443#user=alice@example.test\n",
         ] {
             assert_eq!(redact(text), text);
+            assert_eq!(contains_known_credential(text), None, "{text:?}");
         }
     }
 
