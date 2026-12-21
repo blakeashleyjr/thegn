@@ -294,11 +294,8 @@ fn runs(
                 }
                 return super::emit_json(&runs);
             }
-            if runs.is_empty() {
-                outln!("no CI runs found");
-                return Ok(());
-            }
-            // Warm the cache the native panel reads.
+            // Warm the cache the native panel reads, including an empty
+            // complete fetch so a stale row is replaced.
             if result.discarded_rows == 0
                 && let Some(cache_branch) = cache_branch
                 && let Ok(db) = Db::open()
@@ -318,6 +315,10 @@ fn runs(
                 ) {
                     tracing::debug!(target: "thegn::ci", %error, "could not update cached CI runs");
                 }
+            }
+            if runs.is_empty() {
+                outln!("no CI runs found");
+                return Ok(());
             }
             for r in &runs {
                 outln!("{}", format_run_row(r));
@@ -1043,6 +1044,66 @@ mod tests {
             log_json(&entry, "cache", &[])["warnings"],
             serde_json::json!([])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: runs git init/remote in a temp repo, never on the event loop"
+    )]
+    fn runs_human_empty_result_refreshes_current_branch_cache() {
+        let gh_bin = tempfile::tempdir().unwrap();
+        let gh = gh_bin.path().join("gh");
+        std::fs::write(&gh, "#!/bin/sh\nexit 1\n").unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+        let path = format!(
+            "{}:{}",
+            gh_bin.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _state = thegn_core::testenv::IsolatedState::with_env(&[("PATH", &path)]);
+
+        let worktree = tempfile::tempdir().unwrap();
+        for args in [
+            &["init", "-q", "-b", "feature"][..],
+            &["remote", "add", "origin", "https://github.com/o/b.git"][..],
+        ] {
+            let status = thegn_core::util::git_cmd(worktree.path())
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let script = r#"#!/bin/sh
+case " $* " in
+  *" api user "*) printf '41\n' ;;
+  *) printf '[]\n' ;;
+esac
+"#;
+        std::fs::write(&gh, script).unwrap();
+        thegn_core::fsperm::make_executable_for_test(&gh).unwrap();
+
+        runs(
+            &Config::default(),
+            Some(worktree.path().display().to_string()),
+            Some("feature".into()),
+            None,
+            false,
+        )
+        .unwrap();
+
+        let key = GitLoc::worktree_cache_key(worktree.path());
+        let db = Db::open().unwrap();
+        use thegn_core::store::CacheStore;
+        let (json, branch, _) = db
+            .get_ci_cache_entry(&key)
+            .unwrap()
+            .expect("empty run list refreshes the cache");
+        assert_eq!(branch, "feature");
+        let cache: thegn_core::ci::CiRunCache = serde_json::from_str(&json).unwrap();
+        assert!(cache.runs.is_empty());
     }
 
     #[cfg(unix)]
