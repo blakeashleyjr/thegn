@@ -8,7 +8,10 @@ The state DB SHALL persist per-rule enabled override, last-fire/recent-fire
 windows, per-action fire windows, and bounded once keys, plus automation run
 rows containing event/action summaries and terminal outcome. Admission SHALL
 atomically update ledger state and create its run row; outcome completion and
-bounded per-rule retention SHALL be durable. Audit summaries MUST be bounded
+bounded per-rule retention SHALL be durable. Retention SHALL prune regardless
+of whether events match a rule, including the overflow (`__queue__`) and
+reload-superseded (`__reload__`) audit rows and finished spawn rows once they
+age past the 24-hour budget window. Audit summaries MUST be bounded
 and MUST NOT persist control credentials.
 
 An unreadable ledger SHALL fail closed for its own rule and SHALL NOT block
@@ -31,6 +34,14 @@ spawn window.
 - **WHEN** a rule exceeds its configured retained run count
 - **THEN** the oldest rows for that rule are removed while current ledger state
   remains intact
+
+#### Scenario: Retention is bounded during unmatched traffic
+
+- **WHEN** only events that match no rule arrive, including overflow or
+  superseded audit writes, or a finished spawn row ages past the 24-hour
+  budget window
+- **THEN** the retention prune still runs and removes rows past the configured
+  per-rule bound
 
 #### Scenario: A corrupt ledger is isolated
 

@@ -1,7 +1,7 @@
 //! Bounded off-loop automation evaluator and executor.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,9 +14,26 @@ static SENDER: OnceLock<Mutex<Option<mpsc::Sender<AutomationEvent>>>> = OnceLock
 static PENDING: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
 static RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_ADMISSION: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+/// Configured per-rule audit retention, kept current by `install` so the
+/// overflow and reload-superseded audit writers prune to the same bound as
+/// admitted runs even outside the runtime's event loop.
+static AUDIT_RETENTION: OnceLock<AtomicUsize> = OnceLock::new();
 /// Serialises the budget check with admission across concurrently processed
 /// events (see `process_event`).
 static BUDGET_ADMISSION: Mutex<()> = Mutex::new(());
+
+fn audit_retention_slot() -> &'static AtomicUsize {
+    AUDIT_RETENTION.get_or_init(|| {
+        AtomicUsize::new(
+            thegn_core::config_automations::AutomationsConfig::default()
+                .audit_retention_per_rule,
+        )
+    })
+}
+
+fn audit_retention() -> usize {
+    audit_retention_slot().load(Ordering::Relaxed)
+}
 
 /// Serialize budget checks and durable spawn claims across event admission and
 /// approved-proposal starts.
@@ -95,6 +112,7 @@ fn take_session_origin(session: &str) -> Option<thegn_core::automation::Automati
 pub fn install(cfg: &Config) {
     crate::automation_events::install_route_config(cfg);
     let effective = cfg.effective_automations();
+    audit_retention_slot().store(effective.audit_retention_per_rule, Ordering::Relaxed);
     let slot = SENDER.get_or_init(|| Mutex::new(None));
     // Config-only gate (THE-2181): a configured Lead may author rules later,
     // so it arms the runtime even with no config rules. No DB read here.
@@ -226,23 +244,11 @@ fn audit_dropped(
     event: AutomationEvent,
     reason: &'static str,
 ) -> Option<std::thread::JoinHandle<anyhow::Result<()>>> {
+    let retention = audit_retention();
     thegn_core::thread_name::try_spawn_named("thegn-auto-drop", move || -> anyhow::Result<()> {
         let result = (|| -> anyhow::Result<()> {
             let db = thegn_core::db::Db::open()?;
-            let now = thegn_core::util::now();
-            let id = db.start_automation_run(&NewAutomationRun {
-                rule_id: "__queue__".into(),
-                event_id: event.id,
-                event_key: event.key.0,
-                trigger_kind: event.kind.as_str().into(),
-                event_summary: bounded(event.message.as_deref().unwrap_or_default()),
-                action_cap: String::new(),
-                action_summary: String::new(),
-                started_at: now,
-                autonomy: None,
-            })?;
-            db.finish_automation_run(id, "dropped", Some(reason), None, now)?;
-            Ok(())
+            audit_dropped_row(&db, event, reason, retention)
         })();
         if let Err(error) = &result {
             tracing::warn!(
@@ -257,6 +263,43 @@ fn audit_dropped(
         result
     })
     .ok()
+}
+
+fn audit_dropped_row(
+    db: &thegn_core::db::Db,
+    event: AutomationEvent,
+    reason: &'static str,
+    retention: usize,
+) -> anyhow::Result<()> {
+    let now = thegn_core::util::now();
+    let id = db.start_automation_run(&NewAutomationRun {
+        rule_id: "__queue__".into(),
+        event_id: event.id,
+        event_key: event.key.0,
+        trigger_kind: event.kind.as_str().into(),
+        event_summary: bounded(event.message.as_deref().unwrap_or_default()),
+        action_cap: String::new(),
+        action_summary: String::new(),
+        started_at: now,
+        autonomy: None,
+    })?;
+    db.finish_automation_run(id, "dropped", Some(reason), None, now)?;
+    prune_audit_rows(db, retention);
+    Ok(())
+}
+
+/// Retention prune for audit writers that run outside event admission, so
+/// `__queue__` and `__reload__` bursts stay bounded even when no event
+/// matches a rule. Best-effort: the audit row is the record, retention will
+/// run again on the next write.
+fn prune_audit_rows(db: &thegn_core::db::Db, retention: usize) {
+    if let Err(error) = db.prune_automation_runs(retention) {
+        tracing::warn!(
+            target: "thegn::automation",
+            %error,
+            "failed to prune automation audit rows"
+        );
+    }
 }
 
 async fn run(
@@ -340,6 +383,14 @@ async fn run_bounded<F, Fut>(
 /// audit row records their terminal outcome.
 fn audit_superseded(event: AutomationEvent) -> anyhow::Result<()> {
     let db = thegn_core::db::Db::open()?;
+    audit_superseded_row(&db, event, audit_retention())
+}
+
+fn audit_superseded_row(
+    db: &thegn_core::db::Db,
+    event: AutomationEvent,
+    retention: usize,
+) -> anyhow::Result<()> {
     let now = thegn_core::util::now();
     let run_id = db.start_automation_run(&NewAutomationRun {
         rule_id: "__reload__".into(),
@@ -353,6 +404,7 @@ fn audit_superseded(event: AutomationEvent) -> anyhow::Result<()> {
         autonomy: None,
     })?;
     db.finish_automation_run(run_id, "dropped", Some("superseded"), None, now)?;
+    prune_audit_rows(db, retention);
     Ok(())
 }
 
@@ -693,10 +745,12 @@ fn admit_unless_paused(
 
 /// Budget, admit and prune one enriched event against the assembled rules.
 /// An event no rule matches writes no audit row on any path (admission,
-/// pause and budget audits all filter on `rule_matches_event`), so it returns
-/// before the process-wide budget lock, the `BEGIN IMMEDIATE` admission
-/// transaction, the per-rule ledger reads and the retention prune: most
-/// daemon facts (session exits, activity, notifications) match no rule.
+/// pause and budget audits all filter on `rule_matches_event`), so it skips
+/// the process-wide budget lock, the `BEGIN IMMEDIATE` admission transaction
+/// and the per-rule ledger reads: most daemon facts (session exits, activity,
+/// notifications) match no rule. It still runs the retention prune outside
+/// that lock so over-retention rows, aged spawn rows and lowered retention
+/// settings stay bounded during unmatched traffic.
 fn admit_matching(
     db: &thegn_core::db::Db,
     rules: Vec<thegn_core::automation::AutomationRule>,
@@ -709,6 +763,7 @@ fn admit_matching(
         .iter()
         .any(|rule| thegn_core::automation::rule_matches_event(rule, event))
     {
+        db.prune_automation_runs(retention)?;
         return Ok(Vec::new());
     }
     // One budget check per event, BEFORE admission, under a process-wide
@@ -1614,32 +1669,110 @@ mod tests {
         }
     }
 
-    /// HUNT2-perf-host-9: an event no rule matches does no admission work:
-    /// no budget call, no write transaction and no retention prune (the
-    /// over-retention rows survive). Without the early return the prune runs
-    /// for every daemon fact and deletes them.
+    /// HUNT2-perf-host-9: an event no rule matches skips the budget check and
+    /// the budget/admission lock entirely. Holding the lock while the unmatched
+    /// event runs proves the fast path never enters admission.
     #[test]
-    fn unmatched_event_skips_budget_admission_and_prune() {
+    fn unmatched_event_skips_budget_lock_and_admission() {
+        let rule = issue_rule("a", "notify.push");
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        assert!(!thegn_core::automation::rule_matches_event(&rule, &event));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let guard = budget_admission_guard();
+        let handle = std::thread::spawn(move || {
+            let db = thegn_core::db::Db::open_memory().unwrap();
+            let budget_calls = std::cell::Cell::new(0_u32);
+            let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| {
+                budget_calls.set(budget_calls.get() + 1);
+                Ok(())
+            };
+            started_tx.send(()).unwrap();
+            let admissions =
+                admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
+            result_tx
+                .send((admissions.len(), budget_calls.get()))
+                .unwrap();
+        });
+        started_rx.recv().unwrap();
+        let result = result_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("unmatched event must not wait for the budget/admission lock");
+        assert_eq!(result, (0, 0));
+        drop(guard);
+        handle.join().unwrap();
+    }
+
+    /// Unmatched traffic still prunes over-retention rows to the configured
+    /// bound, including finished spawn rows already aged past the 24 h budget
+    /// window and a lowered retention setting.
+    #[test]
+    fn unmatched_event_prunes_retention() {
         let db = thegn_core::db::Db::open_memory().unwrap();
         let rule = issue_rule("a", "notify.push");
         seed_finished_runs(&db, &rule.id);
         let mut event = autopilot_fixture();
         event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
-        assert!(!thegn_core::automation::rule_matches_event(&rule, &event));
-        let budget_calls = std::cell::Cell::new(0_u32);
-        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| {
-            budget_calls.set(budget_calls.get() + 1);
-            Ok(())
-        };
+        let admit = |_, _: &thegn_core::automation_budget::BudgetUsage| Ok(());
         let admissions =
             admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
         assert!(admissions.is_empty());
-        assert_eq!(budget_calls.get(), 0);
+        let rows = db.automation_runs(Some("a"), 10).unwrap();
+        assert_eq!(rows.len(), 1, "unmatched traffic still prunes to retention");
+        assert_eq!(rows[0].started_at, 102, "the newest row is kept");
+
+        for started_at in [100, 101, 102] {
+            let run_id = db
+                .start_automation_run(&NewAutomationRun {
+                    rule_id: "spawn".into(),
+                    event_id: format!("spawn-{started_at}"),
+                    event_key: format!("spawn-{started_at}"),
+                    trigger_kind: "issue_matched".into(),
+                    event_summary: String::new(),
+                    action_cap: "autopilot.run".into(),
+                    action_summary: String::new(),
+                    started_at,
+                    autonomy: None,
+                })
+                .unwrap();
+            db.finish_automation_run(run_id, "succeeded", None, None, started_at)
+                .unwrap();
+        }
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        let rule = issue_rule("other", "notify.push");
+        admit_matching(&db, vec![rule], &event, event.occurred_at, 1, &admit).unwrap();
         assert_eq!(
-            db.automation_runs(Some("a"), 10).unwrap().len(),
-            3,
-            "an unmatched event must not run the retention prune"
+            db.automation_runs(Some("spawn"), 10).unwrap().len(),
+            1,
+            "finished spawn rows past the 24 h window are pruned"
         );
+    }
+
+    /// Overflow (`__queue__`) and reload-superseded (`__reload__`) audit rows
+    /// are written outside event admission, so their writers prune to the
+    /// configured per-rule retention themselves.
+    #[test]
+    fn overflow_and_superseded_audits_obey_retention() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        seed_finished_runs(&db, "__queue__");
+        seed_finished_runs(&db, "__reload__");
+        let mut event = autopilot_fixture();
+        event.kind = thegn_core::automation::AutomationEventKind::AgentFinished;
+        audit_dropped_row(&db, event.clone(), QUEUE_OVERFLOW, 2).unwrap();
+        audit_superseded_row(&db, event, 2).unwrap();
+        let queue_rows = db.automation_runs(Some("__queue__"), 10).unwrap();
+        assert_eq!(queue_rows.len(), 2);
+        assert_eq!(queue_rows[0].outcome, "dropped");
+        assert_eq!(
+            queue_rows[0].skip_reason.as_deref(),
+            Some(QUEUE_OVERFLOW)
+        );
+        let reload_rows = db.automation_runs(Some("__reload__"), 10).unwrap();
+        assert_eq!(reload_rows.len(), 2);
+        assert_eq!(reload_rows[0].outcome, "dropped");
+        assert_eq!(reload_rows[0].skip_reason.as_deref(), Some("superseded"));
     }
 
     #[test]
