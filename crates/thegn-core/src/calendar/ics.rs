@@ -1338,6 +1338,18 @@ impl Builder {
         if self.rdates.iter().any(|t| reaches(day_of(t))) || reaches(start) {
             return true;
         }
+        // An override is also the only record that its ORIGINAL slot no longer
+        // holds the master's occurrence. Dropping one that was rescheduled out
+        // of the window would let the expansion put the moved (or cancelled)
+        // instance back at the time named by its RECURRENCE-ID.
+        if self
+            .recurrence_id
+            .as_ref()
+            .map(day_of)
+            .is_some_and(|slot| slot >= lo && slot <= hi)
+        {
+            return true;
+        }
         if self.rrules.is_empty() || start > hi {
             return false;
         }

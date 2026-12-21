@@ -932,3 +932,22 @@ fn epoch_last_modified_wins_over_a_nonzero_dtstamp() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].updated_at_ms, 0);
 }
+
+#[test]
+fn an_override_moved_out_of_the_window_still_suppresses_its_original_slot() {
+    // The 12 Oct instance of a weekly series was rescheduled to 20 Nov. A
+    // window over October must still admit the override: it is the only
+    // record that the 12 Oct slot no longer holds the meeting.
+    let doc = "BEGIN:VCALENDAR\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync\nDTSTART:20261005T090000Z\nDTEND:20261005T093000Z\nRRULE:FREQ=WEEKLY\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:weekly\nSUMMARY:Sync (moved)\nRECURRENCE-ID:20261012T090000Z\nDTSTART:20261120T090000Z\nDTEND:20261120T093000Z\nEND:VEVENT\n\
+END:VCALENDAR";
+    let from = NaiveDate::from_ymd_opt(2026, 10, 5).unwrap();
+    let to = NaiveDate::from_ymd_opt(2026, 10, 18).unwrap();
+    let mut meter = AdmissionMeter::isolated(AdmissionBudget::default());
+    let mut out = Vec::new();
+    parse_ics_window(doc, "UTC", Some((from, to)), &mut meter, &mut out).unwrap();
+    let expanded = crate::calendar::expand_calendar(&out, from, to, chrono_tz::UTC).unwrap();
+    let days: Vec<NaiveDate> = expanded.by_date.keys().copied().collect();
+    assert_eq!(days, vec![from], "the moved 12 Oct slot must stay empty");
+}

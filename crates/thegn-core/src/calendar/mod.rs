@@ -505,9 +505,8 @@ impl EventTime {
             // an instant, or a zone east of UTC can shift it by a day.
             EventTime::Date { date } => Some(*date),
             other => {
-                use chrono::TimeZone;
                 let at = other.instant_in(home, GapPolicy::ShiftForward)?;
-                Some(home.from_utc_datetime(&at.naive_utc()).date_naive())
+                Some(local_in(at, home)?.date())
             }
         }
     }
@@ -851,19 +850,29 @@ impl CalEvent {
     }
 }
 
+/// The wall time of `at` in `home`, or `None` when it lies outside the
+/// representable range.
+///
+/// Checked on purpose: an instant within a day of either end of the range is
+/// a valid UTC value whose local time in an offset zone is not, and chrono's
+/// own conversion panics there.
+fn local_in(at: DateTime<Utc>, home: chrono_tz::Tz) -> Option<NaiveDateTime> {
+    use chrono::{Offset, TimeZone};
+    let utc = at.naive_utc();
+    utc.checked_add_offset(home.offset_from_utc_datetime(&utc).fix())
+}
+
 /// Whether an end time is exactly local midnight in `home` (sub-seconds
 /// included: 00:00:00.500 is NOT midnight). An all-day DTEND always is.
 fn ends_at_midnight(end: &EventTime, home: chrono_tz::Tz) -> bool {
     match end {
         EventTime::Date { .. } => true,
         other => {
-            use chrono::{TimeZone, Timelike};
+            use chrono::Timelike;
             other
                 .instant_in(home, GapPolicy::ShiftForward)
-                .map(|at| {
-                    let l = home.from_utc_datetime(&at.naive_utc());
-                    l.hour() == 0 && l.minute() == 0 && l.second() == 0 && l.nanosecond() == 0
-                })
+                .and_then(|at| local_in(at, home))
+                .map(|l| l.hour() == 0 && l.minute() == 0 && l.second() == 0 && l.nanosecond() == 0)
                 .unwrap_or(false)
         }
     }
