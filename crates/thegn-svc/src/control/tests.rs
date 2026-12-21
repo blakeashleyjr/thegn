@@ -11009,6 +11009,46 @@ fn agent_hook_source_extracts_worktree_for_audit_attribution() {
     assert_eq!(super::agent_hook_worktree("api"), None);
 }
 
+/// Regression (HUNT2-bug-svc-11): an agent name may hold an `@`, so the
+/// worktree starts at the first `@/`, not at the first `@`.
+#[test]
+fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@/work/tree"),
+        Some("/work/tree")
+    );
+    // An `@` inside the worktree path stays part of the path.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@/work/a@/b"),
+        Some("/work/a@/b")
+    );
+    // No absolute path after an `@`: the legacy first-`@` split still applies.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative"),
+        Some("relative")
+    );
+    assert_eq!(super::agent_hook_worktree("agent-hook:claude@"), Some(""));
+}
+
+/// Regression (HUNT2-bug-svc-11): the observer nonce was formatted with
+/// `{:02x?}`, the byte array's Debug form (`[0a, 1b, ...]`), so the
+/// subscription id carried brackets, commas and spaces.
+#[test]
+fn observer_subscription_id_is_the_client_id_plus_a_plain_hex_nonce() {
+    let first = super::observer_subscription_id("phone");
+    let nonce = first
+        .strip_prefix("phone:observer:")
+        .unwrap_or_else(|| panic!("unexpected prefix: {first}"));
+    assert_eq!(nonce.len(), 32, "{first}");
+    assert!(
+        nonce
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+        "{first}"
+    );
+    assert_ne!(first, super::observer_subscription_id("phone"));
+}
+
 /// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
 /// HTTP adapter accepts `bearer`/`BEARER` like `Bearer`.
 #[tokio::test]

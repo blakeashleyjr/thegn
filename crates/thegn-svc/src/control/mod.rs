@@ -30,7 +30,9 @@ use thegn_core::store::LeaseRow;
 pub(super) fn observer_subscription_id(client_id: &str) -> String {
     let mut nonce = [0_u8; 16];
     getrandom::fill(&mut nonce).expect("CSPRNG for observer subscription identity");
-    format!("{client_id}:observer:{nonce:02x?}")
+    // Plain hex: the id is a map key and a log field, so it carries no
+    // brackets, commas or spaces (`{nonce:02x?}` printed the array's Debug form).
+    format!("{client_id}:observer:{:032x}", u128::from_be_bytes(nonce))
 }
 
 /// The `agent.sessions` response row — re-exported from the harness seam so the
@@ -502,12 +504,16 @@ pub struct PushedNote {
 /// Extract the worktree encoded in an agent-hook notification source.
 ///
 /// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
-/// do not provide the separate worktree field.
+/// do not provide the separate worktree field. An agent name is one path
+/// component, so it holds no `/` but may hold an `@` (`claude@work`); the
+/// worktree is an absolute path. The split is therefore the first `@/`, and
+/// only a source without one falls back to the first `@`.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
-    source
-        .strip_prefix("agent-hook:")
-        .and_then(|rest| rest.split_once('@'))
-        .map(|(_, worktree)| worktree)
+    let rest = source.strip_prefix("agent-hook:")?;
+    match rest.find("@/") {
+        Some(at) => Some(&rest[at + 1..]),
+        None => rest.split_once('@').map(|(_, worktree)| worktree),
+    }
 }
 /// One trusted automation rule projected for control clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
