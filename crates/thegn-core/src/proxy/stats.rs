@@ -262,38 +262,56 @@ pub fn ai_spend(
 
 /// Rolls a set of audit rows (any order) into the full stats view.
 pub fn rollup(rows: &[ModelProxyRequestRow]) -> Rollup {
-    use std::collections::BTreeMap;
-    let mut totals = Acc::default();
-    let mut backends: BTreeMap<String, Acc> = BTreeMap::new();
-    let mut routes: BTreeMap<String, Acc> = BTreeMap::new();
-    let mut scopes: BTreeMap<String, Acc> = BTreeMap::new();
+    let mut b = RollupBuilder::default();
     for r in rows {
-        totals.push(r);
-        backends.entry(r.backend.clone()).or_default().push(r);
-        routes.entry(r.route.clone()).or_default().push(r);
-        scopes.entry(scope_of(r)).or_default().push(r);
+        b.push(r);
     }
-    let finish = |m: BTreeMap<String, Acc>| -> Vec<NamedAgg> {
-        let mut v: Vec<NamedAgg> = m
-            .into_iter()
-            .map(|(name, acc)| NamedAgg {
-                name,
-                agg: acc.finish(),
-            })
-            .collect();
-        v.sort_by(|a, b| {
-            b.agg
-                .requests
-                .cmp(&a.agg.requests)
-                .then(a.name.cmp(&b.name))
-        });
-        v
-    };
-    Rollup {
-        totals: totals.finish(),
-        by_backend: finish(backends),
-        by_route: finish(routes),
-        by_scope: finish(scopes),
+    b.finish()
+}
+
+/// Incremental [`rollup`]: feed rows one at a time (any order) so a caller can
+/// stream a whole window from the store without materialising it.
+#[derive(Default)]
+pub struct RollupBuilder {
+    totals: Acc,
+    backends: std::collections::BTreeMap<String, Acc>,
+    routes: std::collections::BTreeMap<String, Acc>,
+    scopes: std::collections::BTreeMap<String, Acc>,
+}
+
+impl RollupBuilder {
+    /// Adds one audit row.
+    pub fn push(&mut self, r: &ModelProxyRequestRow) {
+        self.totals.push(r);
+        self.backends.entry(r.backend.clone()).or_default().push(r);
+        self.routes.entry(r.route.clone()).or_default().push(r);
+        self.scopes.entry(scope_of(r)).or_default().push(r);
+    }
+
+    /// Finalises the accumulated rows into a [`Rollup`].
+    pub fn finish(self) -> Rollup {
+        fn finish(m: std::collections::BTreeMap<String, Acc>) -> Vec<NamedAgg> {
+            let mut v: Vec<NamedAgg> = m
+                .into_iter()
+                .map(|(name, acc)| NamedAgg {
+                    name,
+                    agg: acc.finish(),
+                })
+                .collect();
+            v.sort_by(|a, b| {
+                b.agg
+                    .requests
+                    .cmp(&a.agg.requests)
+                    .then(a.name.cmp(&b.name))
+            });
+            v
+        }
+        Rollup {
+            totals: self.totals.finish(),
+            by_backend: finish(self.backends),
+            by_route: finish(self.routes),
+            by_scope: finish(self.scopes),
+        }
     }
 }
 

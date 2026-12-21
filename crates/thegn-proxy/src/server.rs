@@ -379,21 +379,24 @@ struct StatsQuery {
 async fn stats(State(state): State<SharedState>, Query(q): Query<StatsQuery>) -> Response {
     let now = now_ms();
     let since_ms = now.saturating_sub(q.since_secs.unwrap_or(86_400).max(0).saturating_mul(1000));
+    // Fold every row in the window: a fixed row cap would silently drop the
+    // oldest requests from the totals once a busy window outgrew it.
     let loaded = match state.db.lock() {
-        Ok(g) => g
-            .model_proxy_requests_since(since_ms, 10_000)
-            .and_then(|rows| g.model_proxy_budget_states().map(|b| (rows, b))),
+        Ok(g) => {
+            let mut builder = thegn_core::proxy::stats::RollupBuilder::default();
+            g.for_each_model_proxy_request_since(since_ms, &mut |r| builder.push(r))
+                .and_then(|()| g.model_proxy_budget_states().map(|b| (builder.finish(), b)))
+        }
         Err(_) => Err(anyhow::anyhow!("db lock poisoned")),
     };
     // A failed read must not masquerade as "no spend": report it.
-    let (rows, budgets) = match loaded {
+    let (rollup, budgets) = match loaded {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(target: "thegn::proxy", error = %e, "/stats read failed");
             return error_json(500, "stats unavailable", "proxy_error");
         }
     };
-    let rollup = thegn_core::proxy::stats::rollup(&rows);
     let health: Vec<Value> = state
         .health
         .status(now)
@@ -566,6 +569,43 @@ mod tests {
         let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
 
         assert_eq!(r.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn stats_rolls_up_every_row_in_a_window_larger_than_ten_thousand() {
+        let db = Db::open_memory().unwrap();
+        let now = crate::shared::now_ms();
+        let rows = 10_050_i64;
+        for i in 0..rows {
+            db.put_model_proxy_request(&thegn_core::store::ModelProxyRequestRow {
+                ts_ms: now - 1_000 - i,
+                route: "standard".into(),
+                backend: "openrouter".into(),
+                outcome: "ok".into(),
+                output_tokens: 2,
+                cost_usd: 0.5,
+                duration_ms: 10,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        let config = crate::config::build(&ModelProxyConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let state = crate::state::AppState::new(config, Arc::new(Mutex::new(db)), now);
+
+        let r = stats(State(state), Query(StatsQuery { since_secs: None })).await;
+
+        assert_eq!(r.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let totals = &body["stats"]["totals"];
+        assert_eq!(totals["requests"], json!(rows));
+        assert_eq!(totals["output_tokens"], json!(rows * 2));
     }
 
     #[derive(Clone, Copy, Debug)]

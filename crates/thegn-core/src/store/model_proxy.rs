@@ -79,6 +79,16 @@ pub trait ModelProxyStore {
         limit: i64,
     ) -> Result<Vec<ModelProxyRequestRow>>;
 
+    /// Streams every audit row at or after `since_ms` (no cap, no order
+    /// guarantee) into `visit`. Aggregations use this instead of
+    /// [`Self::model_proxy_requests_since`] so a busy window is never silently
+    /// truncated to the newest `limit` rows.
+    fn for_each_model_proxy_request_since(
+        &self,
+        since_ms: i64,
+        visit: &mut dyn FnMut(&ModelProxyRequestRow),
+    ) -> Result<()>;
+
     /// The budget accumulator for `scope`, if any.
     fn model_proxy_budget_state(&self, scope: &str) -> Result<Option<ModelProxyBudgetStateRow>>;
 
