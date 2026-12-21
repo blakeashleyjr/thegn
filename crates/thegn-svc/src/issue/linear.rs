@@ -898,8 +898,24 @@ fn ensure_list_filter_inputs(filter: &IssueFilter) -> Result<(), IssueError> {
     Ok(())
 }
 
+fn team_pins_equivalent(left: &str, right: &str) -> bool {
+    left == right || (!is_uuid(left) && !is_uuid(right) && left.eq_ignore_ascii_case(right))
+}
+
 fn team_pin_requires_lookup(requested: Option<&str>, configured: Option<&str>) -> bool {
-    matches!((requested, configured), (Some(requested), Some(configured)) if requested != configured)
+    matches!((requested, configured), (Some(requested), Some(configured))
+        if !team_pins_equivalent(requested, configured))
+}
+
+/// A resolved team satisfies the configured pin when its id matches a UUID
+/// pin, or when its key matches a key pin ignoring case (id equality is kept
+/// for id-shaped pins that do not look like UUIDs).
+fn team_matches_pin(team_id: &str, team_key: &str, pin: Option<&str>) -> bool {
+    match pin {
+        None => true,
+        Some(pin) if is_uuid(pin) => team_id == pin,
+        Some(pin) => team_id == pin || team_key.eq_ignore_ascii_case(pin),
+    }
 }
 
 #[cfg(test)]
@@ -1127,6 +1143,20 @@ async fn complete_attachment_pages(
         page_info: Some(info),
     });
     Ok(())
+}
+
+/// A paged listing that already completed earlier rows reports a static
+/// reason for an attachment follow-up failure, never a provider message.
+fn attachment_incomplete_reason(error: IssueError) -> &'static str {
+    match error {
+        IssueError::Timeout(_) => LIST_REASONS.deadline,
+        IssueError::BodyLimit(why) if why.contains("request") || why.contains("input") => {
+            "Linear attachment request exceeds tracker input limit"
+        }
+        IssueError::BodyLimit(_) => LIST_REASONS.byte_cap,
+        IssueError::Parse(_) => "Linear attachment pagination incomplete",
+        _ => "Linear attachment follow-up failed",
+    }
 }
 
 /// One follow-up page of an issue's labels, after `after` (escaped like the
@@ -1471,12 +1501,10 @@ impl IssueBackend for LinearBackend {
                     if issues.is_empty() {
                         return Err(error);
                     }
-                    let reason = match &error {
-                        IssueError::BodyLimit(_) => LIST_REASONS.byte_cap,
-                        IssueError::Parse(_) => "Linear attachment pagination incomplete",
-                        _ => return Err(error),
-                    };
-                    return Err(IssueError::PartialList { issues, reason });
+                    return Err(IssueError::PartialList {
+                        issues,
+                        reason: attachment_incomplete_reason(error),
+                    });
                 }
                 match linear_issue_to_domain(issue) {
                     Ok(issue) => issues.push(issue),
@@ -2039,10 +2067,7 @@ impl IssueBackend for LinearBackend {
             let data: Data = Self::gql(&mut op, TEAM_KEY_QUERY, Vars { key }).await?;
             Ok(data.teams.nodes.iter().any(|team| {
                 team.key.eq_ignore_ascii_case(key)
-                    && self
-                        .team_id
-                        .as_deref()
-                        .is_none_or(|team_id| team.id == team_id)
+                    && team_matches_pin(&team.id, &team.key, self.team_id.as_deref())
             }))
         })
     }
@@ -2265,6 +2290,112 @@ mod tests {
 
         assert!(matches!(result, Err(IssueError::Unsupported(_))));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn team_pin_matching_is_case_insensitive_for_keys_and_by_id_for_uuids() {
+        assert!(!team_pin_requires_lookup(Some("the"), Some("THE")));
+        assert!(!team_pin_requires_lookup(Some("THE"), Some("THE")));
+        assert!(team_pin_requires_lookup(Some("AGE"), Some("THE")));
+        let uuid = "00000000-0000-0000-0000-000000000001";
+        let other = "00000000-0000-0000-0000-000000000002";
+        assert!(!team_pin_requires_lookup(Some(uuid), Some(uuid)));
+        assert!(team_pin_requires_lookup(Some(other), Some(uuid)));
+        assert!(team_matches_pin("team-uuid", "THE", None));
+        assert!(team_matches_pin("team-uuid", "THE", Some("THE")));
+        assert!(team_matches_pin("team-uuid", "THE", Some("the")));
+        assert!(!team_matches_pin("team-uuid", "THE", Some("AGE")));
+        assert!(team_matches_pin(uuid, "THE", Some(uuid)));
+        assert!(!team_matches_pin(other, "THE", Some(uuid)));
+        assert!(!team_matches_pin(other, uuid, Some(uuid)));
+    }
+
+    #[tokio::test]
+    async fn team_key_lookup_accepts_configured_key_pin_with_different_case() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |_request: Request| async move {
+                let payload = json!({"data":{"teams":{"nodes":[{"id":"team-uuid","key":"THE"}]}}});
+                let mut response =
+                    (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                response.headers_mut().insert(
+                    reqwest::header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+                response
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("THE".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        assert!(backend.has_team_key("the").await.unwrap());
+        assert!(!backend.has_team_key("age").await.unwrap());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn listing_team_key_pin_accepts_a_differently_cased_team_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let query = request["query"].as_str().unwrap().to_string();
+                    let is_team_lookup = query.contains("teams(");
+                    route_queries.lock().unwrap().push(query);
+                    let payload = if is_team_lookup {
+                        json!({"data":{"teams":{"nodes":[{"id":"team-uuid","key":"THE"}]}}})
+                    } else {
+                        json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}})
+                    };
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("THE".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter {
+            team: Some("the".into()),
+            ..Default::default()
+        };
+        let listed = backend.list_issues(&filter).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        let page = backend.list_issues_page(&filter, None).await.unwrap();
+        assert_eq!(page.issues.len(), 1);
+        let queries = queries.lock().unwrap().clone();
+        assert_eq!(queries.len(), 2);
+        for query in &queries {
+            assert!(
+                query.contains(r#"team: { key: { eqIgnoreCase: "the" } }"#),
+                "{query}"
+            );
+        }
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
@@ -3134,6 +3265,112 @@ mod tests {
                 if issues.len() == 1
                     && issues[0].number == "ABC-1"
                     && reason == "Linear attachment pagination incomplete"
+        ));
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_attachment_deadline_after_completed_row_keeps_partial() {
+        let mut second = list_item(2);
+        second["attachments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(1);
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),second.clone()],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response],
+            budget,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == LIST_REASONS.deadline
+        ));
+        assert_eq!(queries.len(), 1);
+
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(1);
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![json!({"data":{"issues":{"nodes":[second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}})],
+            budget,
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::Timeout(_))));
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_attachment_graphql_error_after_completed_row_keeps_partial() {
+        let mut second = list_item(2);
+        second["attachments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let first = json!({"data":{"issues":{"nodes":[list_item(1),second.clone()],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let gql_error = json!({"errors":[{"message":"boom"}]});
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![first, gql_error.clone()],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear attachment follow-up failed"
+        ));
+        assert_eq!(queries.len(), 2);
+
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![
+                json!({"data":{"issues":{"nodes":[second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+                gql_error,
+            ],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::Api(_))));
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_attachment_oversized_cursor_reports_request_limit() {
+        let mut second = list_item(2);
+        second["attachments"] = json!({
+            "nodes": [],
+            "pageInfo": {
+                "hasNextPage": true,
+                "endCursor": "x".repeat(crate::issue::http::MAX_REQUEST_BYTES)
+            }
+        });
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear attachment request exceeds tracker input limit"
         ));
         assert_eq!(queries.len(), 1);
     }
