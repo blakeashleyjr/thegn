@@ -1,6 +1,6 @@
 ---
 thegn_managed: true
-thegn_version: 0.1.0-alpha.183
+thegn_version: 0.1.0-alpha.180
 thegn_hash: sha256:a68bbc6afb9cd53682a09bd986d72a48a326143783438d6b8d00b8b292ab7222
 name: pipeline
 description: Run a configured multi-stage agent pipeline (architect → coders → reviewer → land) over one tracker issue from inside thegn — you are the Lead, thegn is the hands. Read the stage chart from config, dispatch a stage worker per slot with one call, wait on it, verify the committed artifact, and advance. Resume a failed row with the finisher pattern instead of re-dispatching, and respect chunk file scopes. Use when asked to take an issue through a design/implement/review/land pipeline, fan chunks out to several coding agents, or resume a pipeline after a restart.

@@ -744,7 +744,7 @@ impl IssueRouter {
             }
         };
         let token_ref = SecretRef::parse(&account.token, BareAs::Literal);
-        if !matches!(token_ref, SecretRef::Keyring { .. }) {
+        if !token_ref.is_configured() || token_ref.backend_kind() != "keyring" {
             return Err(IssueError::Policy(
                 "issue creation requires a keyring credential reference",
             ));
@@ -913,6 +913,13 @@ impl IssueRouter {
                     || !filter.statuses.is_empty() =>
             {
                 Some("query, project, and status filters for GitHub providers")
+            }
+            "kaneo"
+                if filter.query.is_some()
+                    || filter.project_id.is_some()
+                    || filter.repo.is_some() =>
+            {
+                Some("query, project, and repository filters for Kaneo providers")
             }
             _ => None,
         };
@@ -1635,16 +1642,19 @@ impl IssueRouter {
         project_id: &str,
         draft: &IssueDraft,
     ) -> Result<Issue, IssueError> {
+        let mut prepared = prepare_issue_draft(draft)?;
         let backend = self.kaneo_for_account(account)?;
+        if prepared.parent_id.is_some() || !prepared.labels.is_empty() {
+            return Err(IssueError::unsupported("parent or label issue creation"));
+        }
         let projects = backend.list_projects().await?;
         if !projects.iter().any(|project| project.id == project_id) {
             return Err(IssueError::Policy(
                 "Kaneo project is not in the selected account",
             ));
         }
-        let mut draft = draft.clone();
-        draft.project_id = Some(project_id.to_owned());
-        let issue = backend.create_issue(&draft).await?;
+        prepared.project_id = Some(project_id.to_owned());
+        let issue = backend.create_issue(&prepared).await?;
         validate_issue_identity(&issue)?;
         if issue.provider != "kaneo" || issue.project_ids.iter().all(|id| id != project_id) {
             return Err(IssueError::Policy(
@@ -1679,6 +1689,9 @@ impl IssueRouter {
         label: &str,
         remove: bool,
     ) -> Result<(), IssueError> {
+        if label.trim().is_empty() {
+            return Err(IssueError::Parse("label is empty".into()));
+        }
         self.verify_kaneo_task(account, project_id, task_id).await?;
         let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
             .map_err(|error| IssueError::Parse(error.to_string()))?;
@@ -1888,12 +1901,24 @@ fn validate_issues(issues: Vec<Issue>, account: &str, provider: &str) -> (Vec<Is
     let mut dropped = false;
     let valid = issues
         .into_iter()
-        .filter(|issue| match validate_issue_identity(issue) {
-            Ok(()) => true,
-            Err(error) => {
+        .filter(|issue| {
+            if issue.provider != provider {
                 dropped = true;
-                tracing::warn!(account, provider, error = %error, "issue identity rejected");
-                false
+                tracing::warn!(
+                    account,
+                    provider,
+                    returned_provider = %issue.provider,
+                    "issue provider identity rejected"
+                );
+                return false;
+            }
+            match validate_issue_identity(issue) {
+                Ok(()) => true,
+                Err(error) => {
+                    dropped = true;
+                    tracing::warn!(account, provider, error = %error, "issue identity rejected");
+                    false
+                }
             }
         })
         .collect();
@@ -2214,6 +2239,27 @@ mod tests {
     }
 
     #[test]
+    fn create_rejects_an_unconfigured_keyring_reference() {
+        let cfg = IssuesConfig {
+            providers: vec![IssueProviderKind::Linear],
+            issue_accounts: vec![thegn_core::config::IssueAccount {
+                name: "blank-keyring".into(),
+                provider: IssueProviderKind::Linear,
+                enabled: true,
+                token: "keyring:   ".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            IssueRouter::for_create(&cfg, None, "linear", Some("blank-keyring")),
+            Err(IssueError::Policy(
+                "issue creation requires a keyring credential reference"
+            ))
+        ));
+    }
+
+    #[test]
     fn non_linear_parent_and_label_creation_is_unsupported_before_write() {
         let runtime = create_runtime();
         let mut router = IssueRouter::from_config(&IssuesConfig::default());
@@ -2442,6 +2488,74 @@ mod tests {
             router.kaneo_for_account("missing"),
             Err(IssueError::UnknownAccount { account, .. }) if account == "missing"
         ));
+    }
+
+    fn kaneo_account_router(account: &str) -> IssueRouter {
+        IssueRouter::from_config(&IssuesConfig {
+            issue_accounts: vec![thegn_core::config::IssueAccount {
+                name: account.into(),
+                provider: IssueProviderKind::Kaneo,
+                enabled: true,
+                token: "test-token".into(),
+                base_url: "https://kaneo.example".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn kaneo_create_validates_draft_before_provider_calls() {
+        let router = kaneo_account_router("work");
+        let runtime = create_runtime();
+        let empty = IssueDraft {
+            title: "  ".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            runtime.block_on(router.kaneo_create_for_account("work", "project-1", &empty)),
+            Err(IssueError::Parse(_))
+        ));
+        for draft in [
+            IssueDraft {
+                title: "title".into(),
+                parent_id: Some("kaneo:abc".into()),
+                ..Default::default()
+            },
+            IssueDraft {
+                title: "title".into(),
+                labels: vec!["bug".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                runtime.block_on(router.kaneo_create_for_account(
+                    "work",
+                    "project-1",
+                    &draft,
+                )),
+                Err(IssueError::Unsupported("parent or label issue creation"))
+            ));
+        }
+    }
+
+    #[test]
+    fn kaneo_label_rejects_empty_label_before_provider_calls() {
+        let router = kaneo_account_router("work");
+        let runtime = create_runtime();
+        for label in ["", "   "] {
+            let result = runtime.block_on(router.kaneo_label_for_account(
+                "work",
+                "project-1",
+                "task-1",
+                label,
+                true,
+            ));
+            assert!(matches!(
+                result,
+                Err(IssueError::Parse(message)) if message == "label is empty"
+            ));
+        }
     }
 
     #[test]
@@ -3234,6 +3348,44 @@ mod tests {
             )),
             Err(IssueError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn account_pages_reject_kaneo_filters_the_provider_cannot_apply() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        router
+            .push_backend(
+                "kaneo-account".into(),
+                Box::new(FixedBackend {
+                    id: "kaneo".into(),
+                    issues: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let identity = router.list_accounts().remove(0);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for filter in [
+            IssueFilter {
+                query: Some("sandbox".into()),
+                ..Default::default()
+            },
+            IssueFilter {
+                project_id: Some("project-1".into()),
+                ..Default::default()
+            },
+            IssueFilter {
+                repo: Some("owner/repo".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                runtime.block_on(router.list_account_page(&identity, &filter, 1, None)),
+                Err(IssueError::Unsupported(_))
+            ));
+        }
     }
 
     #[test]
@@ -4914,6 +5066,47 @@ mod tests {
         let empty_router = fixed_router(vec![("work", Vec::new())]);
         let empty = runtime.block_on(empty_router.list_per_provider(&IssueFilter::default()));
         assert!(matches!(&empty[0].2, Ok(issues) if issues.is_empty()));
+    }
+
+    #[test]
+    fn rows_from_another_provider_are_dropped_from_router_listings() {
+        let mut foreign = fixed_issue("FOREIGN-1");
+        foreign.id = "jira:PROJ-1".into();
+        foreign.number = "PROJ-1".into();
+        foreign.provider = "jira".into();
+        foreign.url = "https://example.com/browse/PROJ-1".into();
+        let router = fixed_router(vec![("work", vec![fixed_issue("THE-1"), foreign])]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = |issues: &[Issue]| issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let listed = runtime
+            .block_on(router.list_issues(&IssueFilter::default()))
+            .unwrap();
+        assert_eq!(ids(&listed), ["linear:THE-1"]);
+        let searched = runtime.block_on(router.search("q", 10)).unwrap();
+        assert_eq!(ids(&searched), ["linear:THE-1"]);
+        let per_provider = runtime.block_on(router.list_per_provider(&IssueFilter::default()));
+        let Err(IssueError::PartialList { issues, reason }) = &per_provider[0].2 else {
+            panic!("expected a partial listing, got {:?}", per_provider[0].2);
+        };
+        assert_eq!(ids(issues), ["linear:THE-1"]);
+        assert_eq!(*reason, "tracker rows failed identity validation");
+
+        let mut foreign = fixed_issue("FOREIGN-1");
+        foreign.id = "jira:PROJ-1".into();
+        foreign.number = "PROJ-1".into();
+        foreign.provider = "jira".into();
+        foreign.url = "https://example.com/browse/PROJ-1".into();
+        let only_foreign = fixed_router(vec![("work", vec![foreign])]);
+        let result = runtime.block_on(only_foreign.list_per_provider(&IssueFilter::default()));
+        assert!(matches!(
+            &result[0].2,
+            Err(IssueError::Policy(
+                "tracker returned no issues with valid identity"
+            ))
+        ));
     }
 
     #[tokio::test]

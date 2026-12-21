@@ -276,8 +276,9 @@ SHALL be resolved to the provider's issue id before the create mutation.
 ### Requirement: Router reads validate tracker identity per row and per request
 
 The issue router SHALL validate each returned row's provider/id identity
-individually. A row that fails validation SHALL be dropped with a warning and
-SHALL NOT remove the account's other rows from merged listings or search
+individually, and each row's provider SHALL match the provider of the account
+that returned it. A row that fails validation SHALL be dropped with a warning
+and SHALL NOT remove the account's other rows from merged listings or search
 results. A per-account listing used for caching that dropped a row SHALL be
 reported as a partial listing carrying the remaining rows, never as complete.
 If a complete nonempty listing has no rows left after identity validation, the
@@ -295,6 +296,13 @@ refuse a response from a provider other than the one the id routed to.
   match its provider
 - **THEN** `list` and `search` return the account's other rows
 - **AND** the per-account listing is partial with those rows
+
+#### Scenario: An account returns a row from another provider
+
+- **WHEN** an account's listing contains a well-formed row whose provider is
+  not that account's provider
+- **THEN** the router drops the row
+- **AND** the per-account listing is partial with the remaining rows
 
 #### Scenario: A complete listing contains only invalid rows
 
