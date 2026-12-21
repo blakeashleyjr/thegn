@@ -260,6 +260,57 @@ remote-tracking and tag rows.
 - **THEN** Git's configured destination mapping is preserved and the reported
   upstream names that mapped destination
 
+### Requirement: Branch operations resolve operands exactly
+
+Branch checkout, named branch push, and remote branch deletion SHALL validate
+the exact ref they act on before mutation. Checkout SHALL separate the branch
+revision from pathspecs so a stale name cannot restore a same-named tracked
+path. A named branch push SHALL require an exact local source ref and SHALL
+check every configured push URL, including multiple push URLs, for an advertised
+remote ref whose name is a suffix alias of the intended destination; on an
+observed ambiguity it SHALL refuse before any push destination is updated. The
+preflight does not cover an alias hidden from `ls-remote` by remote
+configuration such as `uploadpack.hideRefs`, or one introduced after the check.
+
+#### Scenario: Checkout names a stale branch that is also a tracked path
+
+- **WHEN** checkout names a branch that no longer exists and a tracked path has
+  the same name
+- **THEN** the checkout fails without restoring or modifying the path
+
+#### Scenario: Named branch push destination has a suffix alias
+
+- **WHEN** any configured push URL advertises a ref such as
+  `refs/tags/refs/heads/<branch>` that can match the intended branch
+  destination
+- **THEN** the push is refused before any push destination is updated and the
+  aliased ref retains its original tip
+
+#### Scenario: Named branch push source is missing but a prefixed tag survives
+
+- **WHEN** a named branch push's local `refs/heads/<branch>` is missing while a
+  tag such as `refs/tags/refs/heads/<branch>` remains
+- **THEN** the push is refused without creating or updating the remote branch
+
+#### Scenario: Remote name matches a Git subcommand
+
+- **WHEN** the remote operand of a branch push is named `diff` or `status`
+- **THEN** the preflight treats it as a remote name rather than a Git
+  subcommand and the push proceeds normally
+
+### Requirement: CLI branch metadata ignores an option-shaped base
+
+CLI branch metadata SHALL validate the optional base as a revision operand
+before passing it to Git. A base rejected by that validation SHALL be treated
+as absent: the metadata still returns the last commit, while ahead/behind
+counts are omitted and no option-shaped value reaches Git.
+
+#### Scenario: Option-shaped base is rejected
+
+- **WHEN** the base is an option-shaped value such as `--output=pwned`
+- **THEN** no file is created, ahead/behind counts are absent, and commit
+  metadata is still returned
+
 ### Requirement: Git panel offers a keep-index stash
 
 The Git panel SHALL offer a named keep-index stash choice that invokes
