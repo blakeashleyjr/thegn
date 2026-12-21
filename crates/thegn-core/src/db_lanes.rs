@@ -129,11 +129,21 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
     })
 }
 
-/// Keep only compiler diagnostics, strip terminal controls, and cap output lines.
+/// Keep only compiler diagnostics, strip terminal controls, redact credentials,
+/// and cap output lines.
 pub fn filter_verification_diagnostic(input: &str, max_lines: usize) -> Option<String> {
     if max_lines == 0 {
         return None;
     }
+    // Redact a bounded prefix of the whole input before selecting or truncating
+    // lines: a credential cut at the byte ceiling would otherwise slip past the
+    // token patterns, and a multi-line PEM block must stay redacted as a block.
+    // The prefix leaves headroom beyond the processing ceiling so a token
+    // straddling that ceiling is still seen whole.
+    let redaction_window = MAX_VERIFICATION_DIAGNOSTIC_BYTES.saturating_mul(4);
+    let redaction_end = char_boundary_at_or_before(input, redaction_window);
+    let redacted = crate::ci_log::redact(&input[..redaction_end]);
+    let input = redacted.as_str();
     let mut kept = Vec::new();
     let mut kept_bytes: usize = 0;
     let mut processed_bytes = 0_usize;
@@ -1068,6 +1078,24 @@ mod tests {
             super::filter_verification_diagnostic("plain output", 60),
             None
         );
+    }
+
+    #[test]
+    fn verification_diagnostic_redacts_credentials() {
+        let token = format!("ghp_{}", "A1b2C3d4".repeat(5));
+        let output = format!(
+            "error: assertion failed for {token}\nerror: -----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n--> src/lib.rs:1:1"
+        );
+        let diagnostic = super::filter_verification_diagnostic(&output, 60).unwrap();
+        assert!(diagnostic.contains("assertion failed"), "{diagnostic}");
+        assert!(diagnostic.contains(crate::ci_log::REDACTION_MARKER), "{diagnostic}");
+        assert!(!diagnostic.contains(&token), "token stored verbatim: {diagnostic}");
+        assert!(!diagnostic.contains("ghp_"), "token prefix survived: {diagnostic}");
+        assert!(
+            !diagnostic.contains("b3BlbnNzaC1rZXktdjEAAAAA"),
+            "PEM body survived: {diagnostic}"
+        );
+        assert!(diagnostic.ends_with("--> src/lib.rs:1:1"), "{diagnostic}");
     }
 
     #[test]
