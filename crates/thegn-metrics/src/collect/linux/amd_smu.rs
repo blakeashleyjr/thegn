@@ -66,14 +66,11 @@ impl AmdSmuCollector {
         if card.metrics.as_ref().is_none_or(ProcFile::needs_reopen) {
             Self::reopen_metrics(card).map_err(|error| error.kind())?;
         }
-        let metrics_file = card.metrics.as_mut().expect("opened above");
+        let Some(metrics_file) = card.metrics.as_mut() else {
+            return Err(io::ErrorKind::NotFound);
+        };
         let bytes = metrics_file.read_all().map_err(|error| error.kind())?;
         let (decoded, metrics) = decode(bytes);
-        if let Some(header) = metrics.header
-            && matches!(header.format, 2 | 3)
-        {
-            card.gate = None;
-        }
         Ok(AmdSmuCard {
             card: card.index,
             suspended: false,
@@ -296,7 +293,7 @@ mod tests {
     }
 
     #[test]
-    fn apu_drops_runtime_gate_and_no_hardware_is_absent() {
+    fn format_three_card_keeps_runtime_gate_and_no_hardware_is_absent() {
         let dir = tempfile::tempdir().unwrap();
         card(dir.path(), 1, b"active\n", &v3());
         let mut collector = AmdSmuCollector::with_root(PathBuf::from(dir.path()));
@@ -304,10 +301,14 @@ mod tests {
         let gate = dir.path().join("card1/device/power/runtime_status");
         let mut frame = MonitorFrame::default();
         assert!(collector.sample(&TickCtx::default(), &mut frame).is_ok());
-        assert!(collector.cards[0].gate.is_none());
+        assert!(collector.cards[0].gate.is_some());
         put(&gate, b"suspended\n");
         assert!(collector.sample(&TickCtx::default(), &mut frame).is_ok());
-        assert!(!frame.parts.amd_smu.cards[0].suspended);
+        assert!(frame.parts.amd_smu.cards[0].suspended);
+        assert_eq!(
+            frame.parts.amd_smu.cards[0].decoded,
+            AmdSmuStatus::Suspended
+        );
         let empty = tempfile::tempdir().unwrap();
         let mut none = AmdSmuCollector::with_root(PathBuf::from(empty.path()));
         assert_eq!(

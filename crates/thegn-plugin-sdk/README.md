@@ -27,7 +27,8 @@ while let Some(frame) = input.read()? {
 ```
 
 Use `SessionContext::activate` with the host's activation parameters and validate
-all typed app events against that session. `handle_app_request` validates the
+all typed app events against that session. Activation rejects control characters
+in the session identity. `handle_app_request` validates the
 callback envelope and gives the handler its ordinary RPC request ID. A stopped
 session receives a distinct denial from a session identity mismatch. Reliable
 actions require an ID; raw input and lifecycle notifications do not receive a
@@ -50,8 +51,8 @@ cross-platform filesystem helpers. Keep
 `PrivateState::lease("plugin.lock")` alive for the process lifetime when state
 requires one writer. Lock files remain in place so another process cannot lock
 a different inode while the first lease is held. Names beginning with
-`.secret.tmp-`, Windows-invalid filename characters, and reserved device names
-are rejected.
+`.secret.tmp-` or `.thegn-tmp-`, Windows-invalid filename characters, and
+reserved device names are rejected.
 
 `CredentialStore` and `Browser` are injectable interfaces. `OsCredentialStore`
 accepts the plugin's stable service namespace and an account key per operation.
