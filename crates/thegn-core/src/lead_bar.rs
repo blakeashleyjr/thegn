@@ -307,6 +307,7 @@ mod tests {
             started_at: started,
             finished_at: finished,
             autonomy: None,
+            headless_capability_code: None,
         }
     }
 

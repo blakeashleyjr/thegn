@@ -1640,16 +1640,52 @@ fn untar_into_script(dest: &str) -> String {
 
 /// sha256 of a local FILE via `sha256sum` (streaming; archives are GBs).
 fn sha256_file_local(path: &std::path::Path) -> Result<Digest, String> {
+    use std::process::{Command, Stdio};
+
     let label = format!("sha256sum {}", path.display());
-    let out = exec_argv(
-        &["sha256sum".to_string(), path.to_string_lossy().into_owned()],
-        Duration::from_secs(600),
-    )
-    .map_err(|f| f.msg(&label))?;
-    if !out.ok {
-        return Err(out.msg(&label));
+    let mut command = Command::new("sha256sum");
+    command
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::plugin::proc::set_process_group(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("{label}: spawn: {error}"))?;
+    let stdout = PipeDrain::spawn("thegn-sha-out", child.stdout.take());
+    let stderr = PipeDrain::spawn("thegn-sha-err", child.stderr.take());
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                kill_exec_tree(&mut child, true);
+                let until = Instant::now() + READER_GRACE;
+                let _captured_stdout = stdout.finish_by(until);
+                let _captured_stderr = stderr.finish_by(until);
+                return Err(format!("{label}: timed out after 600s"));
+            }
+            Err(error) => {
+                kill_exec_tree(&mut child, true);
+                let until = Instant::now() + READER_GRACE;
+                let _captured_stdout = stdout.finish_by(until);
+                let _captured_stderr = stderr.finish_by(until);
+                return Err(format!("{label}: wait: {error}"));
+            }
+        }
+    };
+    let until = Instant::now() + READER_GRACE;
+    let stdout = stdout.finish_by(until);
+    let stderr = stderr.finish_by(until);
+    if !status.success() {
+        return Err(format!("{label}: {}", stderr.trim()));
     }
-    let checksum = out.stdout.split_whitespace().next().unwrap_or("");
+    let checksum = stdout.split_whitespace().next().unwrap_or("");
     // GNU sha256sum prefixes the digest with a backslash when it escapes a
     // filename containing a backslash or newline.
     Digest::from_hex(checksum.strip_prefix('\\').unwrap_or(checksum))

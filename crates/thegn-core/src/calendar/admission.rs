@@ -187,6 +187,8 @@ impl std::fmt::Display for AdmissionConfigError {
     }
 }
 
+impl std::error::Error for AdmissionConfigError {}
+
 /// The typed per-account budget every backend is constructed with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdmissionBudget {
@@ -525,6 +527,11 @@ impl AdmissionMeter {
         Ok(())
     }
 
+    fn release_record(&mut self) {
+        self.records = self.records.saturating_sub(1);
+        self.lease.release(1, 0);
+    }
+
     /// Start accounting a new event, abandoning any unfinished one.
     pub fn begin_event(&mut self) {
         self.abandon_event();
@@ -590,7 +597,11 @@ impl AdmissionMeter {
             .checked_add(ENTRY_OVERHEAD)
             .ok_or(AdmissionError::new(AdmissionLimit::Arithmetic))?;
         self.reserve_record()?;
-        self.reserve_retained(bytes)
+        if let Err(error) = self.reserve_retained(bytes) {
+            self.release_record();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Charge retained bytes that belong to the page rather than an event (a
@@ -620,7 +631,11 @@ impl AdmissionMeter {
     /// Admit an already-materialized event (record + footprint).
     pub fn admit_materialized(&mut self, e: &CalEvent) -> Result<(), AdmissionError> {
         self.reserve_decoded()?;
-        self.charge_decoded(e)
+        if let Err(error) = self.charge_decoded(e) {
+            self.release_record();
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Where the meter stands now, to [`Self::rollback`] to if a unit of input
@@ -646,8 +661,7 @@ impl AdmissionMeter {
     /// Any other in-progress event began after `cp` and is abandoned whole.
     pub fn rollback(&mut self, cp: AdmissionCheckpoint) {
         let checkpoint_event = cp.event.as_ref();
-        let event_state = checkpoint_event
-            .map(|(_, state)| state.load(Ordering::Acquire));
+        let event_state = checkpoint_event.map(|(_, state)| state.load(Ordering::Acquire));
         let checkpoint_event_is_open = checkpoint_event.is_some_and(|(_, checkpoint_state)| {
             event_state == Some(EVENT_OPEN)
                 && self

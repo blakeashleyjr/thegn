@@ -250,10 +250,7 @@ pub fn file_identity(path: &std::path::Path) -> Option<String> {
 #[cfg(windows)]
 fn windows_file_identity(path: &std::path::Path) -> Option<String> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
-    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
     // Metadata-only access (no read/write rights) with backup semantics so
     // directories open too; std's default share mode never blocks others.
     let file = std::fs::OpenOptions::new()
@@ -261,6 +258,16 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .ok()?;
+    windows_handle_file_identity(&file).ok()
+}
+
+/// Volume serial number plus full file ID from a live Windows handle.
+#[cfg(windows)]
+fn windows_handle_file_identity(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
     let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: `file` owns a live kernel handle and `info` is valid output
     // storage for the fixed-size Win32 structure.
@@ -273,11 +280,11 @@ fn windows_file_identity(path: &std::path::Path) -> Option<String> {
         )
     } == 0
     {
-        return None;
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: the call above initialized all fields on success.
     let info = unsafe { info.assume_init() };
-    Some(format!(
+    Ok(format!(
         "{:x}:{:02x?}",
         info.VolumeSerialNumber, info.FileId.Identifier
     ))
@@ -1598,11 +1605,17 @@ pub struct WorktreeEntry {
 
 /// Parse `git worktree list --porcelain -z` into detailed records.
 ///
-/// The NUL framing is strict: a missing final record separator or a field
-/// outside a record is malformed input; unknown fields inside a record are
-/// ignored. `locked` and `prunable` are retained so callers that resurrect
-/// sidebar rows can refuse those records without guessing from their paths.
+/// The NUL framing and field grammar are strict: incomplete, duplicate,
+/// unknown, or out-of-record fields are malformed input. `locked` and
+/// `prunable` are retained so callers can classify those records explicitly.
 pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 10_000;
+    const MAX_RECORD_BYTES: usize = 64 * 1024;
+    const MAX_PATH_BYTES: usize = 32 * 1024;
+    if porcelain.len() > MAX_OUTPUT_BYTES {
+        return None;
+    }
     if porcelain.is_empty() {
         return Some(Vec::new());
     }
@@ -1613,14 +1626,32 @@ pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
     let mut out = Vec::new();
     let mut record: Option<WorktreeEntry> = None;
     let mut has_head = false;
-    for field in porcelain.split('\0') {
-        if field.is_empty() {
-            if let Some(entry) = record.take() {
-                out.push(entry);
-                has_head = false;
+    let mut record_bytes = 0usize;
+    let mut seen_paths = std::collections::HashSet::new();
+    for field in porcelain[..porcelain.len() - 1].split('\0') {
+        if !field.is_empty() {
+            record_bytes = record_bytes.checked_add(field.len() + 1)?;
+            if record_bytes > MAX_RECORD_BYTES {
+                return None;
             }
+        }
+        if field.is_empty() {
+            let entry = record.take()?;
+            if (has_head && entry.bare) || (!has_head && !entry.bare) {
+                return None;
+            }
+            if out.len() >= MAX_RECORDS {
+                return None;
+            }
+            out.push(entry);
+            has_head = false;
+            record_bytes = 0;
         } else if let Some(path) = field.strip_prefix("worktree ") {
-            if record.is_some() || path.is_empty() {
+            if record.is_some()
+                || path.is_empty()
+                || path.len() > MAX_PATH_BYTES
+                || !seen_paths.insert(path.to_owned())
+            {
                 return None;
             }
             record = Some(WorktreeEntry {
@@ -1632,46 +1663,54 @@ pub fn parse_worktree_entries(porcelain: &str) -> Option<Vec<WorktreeEntry>> {
                 detached: false,
             });
         } else if let Some(head) = field.strip_prefix("HEAD ") {
-            if record.is_none() || head.is_empty() || has_head {
+            if record.is_none()
+                || !matches!(head.len(), 40 | 64)
+                || !head.bytes().all(|byte| byte.is_ascii_hexdigit())
+                || has_head
+            {
                 return None;
             }
             has_head = true;
         } else if let Some(branch) = field.strip_prefix("branch ") {
             let entry = record.as_mut()?;
-            if !has_head || entry.branch.is_some() || entry.detached || branch.is_empty() {
+            if !has_head
+                || entry.bare
+                || entry.branch.is_some()
+                || entry.detached
+                || branch.is_empty()
+            {
                 return None;
             }
-            entry.branch = Some(
-                branch
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(branch)
-                    .to_string(),
-            );
+            let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+            if branch.is_empty() {
+                return None;
+            }
+            entry.branch = Some(branch.to_string());
         } else if field == "detached" {
             let entry = record.as_mut()?;
-            if !has_head || entry.detached || entry.branch.is_some() {
+            if !has_head || entry.bare || entry.detached || entry.branch.is_some() {
                 return None;
             }
             entry.detached = true;
         } else if field == "bare" {
             let entry = record.as_mut()?;
-            if entry.bare {
+            if entry.bare || has_head {
                 return None;
             }
             entry.bare = true;
         } else if field == "locked" || field.starts_with("locked ") {
             let entry = record.as_mut()?;
-            if entry.locked {
+            if entry.locked || (!has_head && !entry.bare) {
                 return None;
             }
             entry.locked = true;
         } else if field == "prunable" || field.starts_with("prunable ") {
             let entry = record.as_mut()?;
-            if entry.prunable {
+            if entry.prunable || (!has_head && !entry.bare) {
                 return None;
             }
             entry.prunable = true;
-        } else if record.is_none() {
+        } else {
             return None;
         }
     }
@@ -2027,6 +2066,125 @@ pub struct GitLock {
     // Retains the local FIFO position until the OS lock has been released.
     #[allow(dead_code)]
     queue: Option<GitLockQueueTicket>,
+    // The acquired lock path and the identity captured from its held handle.
+    held_file: Option<GitLockFile>,
+}
+
+struct GitLockFile {
+    path: PathBuf,
+    identity: String,
+}
+
+impl GitLock {
+    fn reentrant() -> Self {
+        Self {
+            file: None,
+            queue: None,
+            held_file: None,
+        }
+    }
+
+    fn acquired(
+        file: std::fs::File,
+        queue: Option<GitLockQueueTicket>,
+        path: PathBuf,
+    ) -> std::io::Result<Self> {
+        let identity = lock_file_identity_from_handle(&file)?;
+        Ok(Self {
+            file: Some(file),
+            queue,
+            held_file: Some(GitLockFile { path, identity }),
+        })
+    }
+
+    /// Verify the lock path still names the regular file held by this guard,
+    /// without following symlinks. Fails if the path is missing, replaced,
+    /// substituted with a symlink, or its identity cannot be established.
+    pub fn verify_current(&self) -> std::io::Result<()> {
+        let held = self.held_file.as_ref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "git-mutation lock does not retain a lock file",
+            )
+        })?;
+        let current = current_lock_file_identity(&held.path)?;
+        if current != held.identity {
+            return Err(std::io::Error::other(format!(
+                "git-mutation lock {} was replaced",
+                held.path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_identity_from_handle(file: &std::fs::File) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "git-mutation lock is not a regular file",
+        ));
+    }
+    Ok(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(unix)]
+fn current_lock_file_identity(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    Ok(format!("{:x}:{:x}", metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn lock_file_identity_from_handle(file: &std::fs::File) -> std::io::Result<String> {
+    windows_handle_file_identity(file)
+}
+
+#[cfg(windows)]
+fn current_lock_file_identity(path: &Path) -> std::io::Result<String> {
+    use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    windows_handle_file_identity(&file)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn lock_file_identity_from_handle(_file: &std::fs::File) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "git-mutation lock identity is unavailable on this platform",
+    ))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn current_lock_file_identity(_path: &Path) -> std::io::Result<String> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "git-mutation lock identity is unavailable on this platform",
+    ))
 }
 
 struct GitLockQueue {
@@ -2140,17 +2298,11 @@ fn mutation_txn_is_active(key: &Path) -> bool {
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
-    let (_, file) = open_git_mutation_lock_file(&key)?;
+    let (path, file) = open_git_mutation_lock_file(&key)?;
     file.lock()?;
-    Ok(GitLock {
-        file: Some(file),
-        queue: None,
-    })
+    GitLock::acquired(file, None, path)
 }
 
 #[cfg(not(windows))]
@@ -2178,10 +2330,7 @@ fn open_git_mutation_lock_file(key: &Path) -> std::io::Result<(PathBuf, std::fs:
 pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let path = key.join("thegn-git.lock");
     // On Windows, opening a file with `share_read=false` and `share_write=false`
@@ -2198,10 +2347,7 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
         .truncate(false)
         .share_mode(0) // 0 = exclusive lock
         .open(&path)?;
-    Ok(GitLock {
-        file: Some(file),
-        queue: None,
-    })
+    GitLock::acquired(file, None, path)
 }
 
 /// Acquire the git-mutation lock, waiting at most `wait` for another thegn
@@ -2212,10 +2358,7 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
 pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
     let (path, file) = open_git_mutation_lock_file(&key)?;
@@ -2229,10 +2372,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
     loop {
         match file.try_lock() {
             Ok(()) => {
-                return Ok(GitLock {
-                    file: Some(file),
-                    queue: Some(queue),
-                });
+                return GitLock::acquired(file, Some(queue), path);
             }
             Err(std::fs::TryLockError::Error(error)) => return Err(error),
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -2260,10 +2400,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
 
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
-        return Ok(GitLock {
-            file: None,
-            queue: None,
-        });
+        return Ok(GitLock::reentrant());
     }
     let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
     let path = key.join("thegn-git.lock");
@@ -2284,10 +2421,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
             .open(&path);
         match result {
             Ok(file) => {
-                return Ok(GitLock {
-                    file: Some(file),
-                    queue: Some(queue),
-                });
+                return GitLock::acquired(file, Some(queue), path);
             }
             Err(error) if error.raw_os_error() == Some(32) => {
                 let now = Instant::now();
@@ -4798,7 +4932,7 @@ mod tests {
     fn parse_worktree_branches_pairs_paths_with_their_branch() {
         // Deliberately use Git's NUL-framed `-z` form, including empty record
         // separators; `branch` is absent on a detached or bare entry.
-        let porc = "worktree /repo\0HEAD aaaa\0branch refs/heads/main\0\0worktree /wt/feature\0HEAD bbbb\0branch refs/heads/ba/rearch\0\0worktree /wt/detached\0HEAD cccc\0detached\0\0worktree /repo/bare\0bare\0\0";
+        let porc = "worktree /repo\0HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0branch refs/heads/main\0\0worktree /wt/feature\0HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0branch refs/heads/ba/rearch\0\0worktree /wt/detached\0HEAD cccccccccccccccccccccccccccccccccccccccc\0detached\0\0worktree /repo/bare\0bare\0\0";
         let pairs = parse_worktree_branches(porc).unwrap();
         assert_eq!(
             pairs,
@@ -4810,18 +4944,20 @@ mod tests {
             ]
         );
         assert!(parse_worktree_branches("").unwrap().is_empty());
+        // THE-376: the -z grammar is strict, so a field this parser does not
+        // know is malformed input (fail closed) rather than silently skipped.
         assert_eq!(
             parse_worktree_branches(
-                "worktree /a\0HEAD aa\0branch refs/heads/x\0future-field v\0\0"
+                "worktree /a\0HEAD eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\0branch refs/heads/x\0future-field v\0\0"
             ),
-            Some(vec![("/a".to_string(), Some("x".to_string()))])
+            None
         );
     }
 
     #[test]
     fn checkouts_of_branch_finds_linked_worktrees_not_just_the_main_one() {
         let pairs = parse_worktree_branches(
-            "worktree /repo\0HEAD aaaa\0branch refs/heads/main\0\0worktree /wt/x\0HEAD bbbb\0branch refs/heads/ba/rearch\0\0",
+            "worktree /repo\0HEAD aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\0branch refs/heads/main\0\0worktree /wt/x\0HEAD bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\0branch refs/heads/ba/rearch\0\0",
         )
         .unwrap();
         // The regression this exists for: the target branch is checked out in a
@@ -4836,7 +4972,7 @@ mod tests {
     #[test]
     fn parse_worktree_branches_keeps_exact_paths() {
         let pairs = parse_worktree_branches(
-            "worktree /wt/a\nb \0HEAD deadbeef\0branch refs/heads/feat\0\0",
+            "worktree /wt/a\nb \0HEAD dddddddddddddddddddddddddddddddddddddddd\0branch refs/heads/feat\0\0",
         )
         .unwrap();
         assert_eq!(
@@ -4863,12 +4999,43 @@ mod tests {
 
     #[test]
     fn parse_worktree_entries_retains_discovery_exclusions() {
-        let porcelain = "worktree /wt/locked\0HEAD aaaa\0branch refs/heads/locked\0locked reason\0\0worktree /wt/prunable\0HEAD bbbb\0branch refs/heads/prunable\0prunable missing\0\0worktree /wt/detached\0HEAD cccc\0detached\0\0worktree /repo/bare\0bare\0\0";
-        let entries = parse_worktree_entries(porcelain).unwrap();
+        let oid = "a".repeat(40);
+        let porcelain = format!(
+            "worktree /wt/locked\0HEAD {oid}\0branch refs/heads/locked\0locked reason\0\0\
+             worktree /wt/prunable\0HEAD {oid}\0branch refs/heads/prunable\0prunable missing\0\0\
+             worktree /wt/detached\0HEAD {oid}\0detached\0\0worktree /repo/bare\0bare\0\0"
+        );
+        let entries = parse_worktree_entries(&porcelain).unwrap();
         assert!(entries[0].locked);
         assert!(entries[1].prunable);
         assert!(entries[2].detached && entries[2].branch.is_none());
         assert!(entries[3].bare);
+    }
+
+    #[test]
+    fn parse_worktree_entries_rejects_incomplete_duplicate_and_oversized_records() {
+        let oid = "a".repeat(40);
+        for malformed in [
+            "worktree /incomplete\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0bare\0\0"),
+            "worktree /r\0bare\0bare\0\0".to_string(),
+            "worktree /r\0bare\0unknown field\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
+            "worktree /r\0bare\0\0worktree /r\0bare\0\0".to_string(),
+        ] {
+            assert!(
+                parse_worktree_entries(&malformed).is_none(),
+                "{malformed:?}"
+            );
+        }
+
+        let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));
+        assert!(parse_worktree_entries(&long_path).is_none());
+        let too_many: String = (0..10_001)
+            .map(|index| format!("worktree /w{index}\0bare\0\0"))
+            .collect();
+        assert!(parse_worktree_entries(&too_many).is_none());
     }
 
     #[test]

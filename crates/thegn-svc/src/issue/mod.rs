@@ -58,6 +58,7 @@ pub enum IssueError {
     EmptyPatch,
     Network(reqwest::Error),
     Auth(String),
+    PermissionDenied(String),
     Api(String),
     PartialUpdate {
         applied: Vec<&'static str>,
@@ -104,6 +105,10 @@ impl std::fmt::Debug for IssueError {
             Self::EmptyPatch => f.write_str("IssueError::EmptyPatch"),
             Self::Network(_) => f.write_str("IssueError::Network(<redacted>)"),
             Self::Auth(message) => f.debug_tuple("IssueError::Auth").field(message).finish(),
+            Self::PermissionDenied(message) => f
+                .debug_tuple("IssueError::PermissionDenied")
+                .field(message)
+                .finish(),
             Self::Api(message) => f.debug_tuple("IssueError::Api").field(message).finish(),
             Self::PartialUpdate {
                 applied,
@@ -167,6 +172,7 @@ impl std::fmt::Display for IssueError {
             // material. Keep tracker diagnostics static and redacted.
             IssueError::Network(_) => write!(f, "network: tracker request failed"),
             IssueError::Auth(s) => write!(f, "auth: {s}"),
+            IssueError::PermissionDenied(s) => write!(f, "permission denied: {s}"),
             IssueError::Api(s) => write!(f, "api: {s}"),
             IssueError::PartialUpdate {
                 applied,
@@ -250,6 +256,7 @@ impl SeamError for IssueError {
             IssueError::AmbiguousAccount { .. } => ErrorClass::Other,
             IssueError::UnknownAccount { .. } => ErrorClass::Other,
             IssueError::Auth(_) => ErrorClass::Auth,
+            IssueError::PermissionDenied(_) => ErrorClass::Auth,
             IssueError::Network(e) if e.is_connect() || e.is_timeout() => ErrorClass::Transient,
             IssueError::Timeout(_) => ErrorClass::Transient,
             IssueError::Network(_) => ErrorClass::Other,
@@ -467,6 +474,11 @@ pub trait IssueBackend: Send + Sync {
     /// without team-key lookup fail closed rather than implying absence.
     fn has_team_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
         Box::pin(async { Err(IssueError::unsupported("team key lookup")) })
+    }
+
+    /// Check credentials with a bounded, read-only provider request.
+    fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+        Box::pin(async { Err(IssueError::unsupported("credential verification")) })
     }
 
     // ---- optional project-management extras (default: unsupported) ----------
@@ -1021,6 +1033,31 @@ impl IssueRouter {
         })
     }
 
+    /// Verify one exact configured account. Provider and account identity are
+    /// both part of the lookup so credentials can never fall through to a
+    /// sibling account.
+    pub async fn verify_account(&self, provider: &str, account: &str) -> Result<(), IssueError> {
+        let matches: Vec<&AccountBackend> = self
+            .inner
+            .iter()
+            .filter(|backend| backend.inner.provider_id() == provider && backend.account == account)
+            .collect();
+        match matches.as_slice() {
+            [backend] => backend.inner.verify_credentials().await,
+            [] => Err(IssueError::UnknownAccount {
+                provider: provider.to_owned(),
+                account: account.to_owned(),
+            }),
+            backends => Err(IssueError::AmbiguousAccount {
+                provider: provider.to_owned(),
+                accounts: backends
+                    .iter()
+                    .map(|backend| backend.account.clone())
+                    .collect(),
+            }),
+        }
+    }
+
     /// Locate the backend owning an id. Provider namespaces are matched by
     /// longest registered prefix so `plugin:demo:key` reaches `plugin:demo`.
     /// A bare legacy id is accepted only when there is exactly one backend;
@@ -1541,7 +1578,8 @@ impl IssueRouter {
         }
     }
 
-    /// The first configured Kaneo backend, for board/project browsing.
+    /// The first configured Kaneo backend, retained for legacy single-account
+    /// callers. New account-aware surfaces must use the `*_for_account` methods.
     pub fn kaneo(&self) -> Option<&kaneo::KaneoBackend> {
         self.inner.iter().find_map(|b| b.inner.as_kaneo())
     }
@@ -1564,6 +1602,140 @@ impl IssueRouter {
                 accounts: matches.iter().map(|b| b.account.clone()).collect(),
             }),
         }
+    }
+
+    /// List Kaneo projects from exactly the named configured account.
+    pub async fn kaneo_projects_for_account(
+        &self,
+        account: &str,
+    ) -> Result<Vec<kaneo::KaneoProjectInfo>, IssueError> {
+        self.kaneo_for_account(account)?.list_projects().await
+    }
+
+    /// Read a board only when the selected account owns the selected project.
+    pub async fn kaneo_board_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+    ) -> Result<Vec<kaneo::KaneoColumnInfo>, IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == project_id) {
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
+        }
+        backend.board(project_id).await
+    }
+
+    /// Create a task against an explicitly selected Kaneo account and project.
+    pub async fn kaneo_create_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        draft: &IssueDraft,
+    ) -> Result<Issue, IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == project_id) {
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
+        }
+        let mut draft = draft.clone();
+        draft.project_id = Some(project_id.to_owned());
+        let issue = backend.create_issue(&draft).await?;
+        validate_issue_identity(&issue)?;
+        if issue.provider != "kaneo" || issue.project_ids.iter().all(|id| id != project_id) {
+            return Err(IssueError::Policy(
+                "Kaneo created a task outside the selected project",
+            ));
+        }
+        Ok(stamp_issue(issue, account))
+    }
+
+    /// Add a comment after proving the task belongs to the selected account
+    /// and project. The account-qualified issue ref prevents cross-account
+    /// fallback when task ids overlap.
+    pub async fn kaneo_comment_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+        body: &str,
+    ) -> Result<(), IssueError> {
+        self.verify_kaneo_task(account, project_id, task_id).await?;
+        let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
+            .map_err(|error| IssueError::Parse(error.to_string()))?;
+        self.add_comment_ref(&issue_ref, body).await
+    }
+
+    /// Attach or remove a label from a task in the selected account/project.
+    pub async fn kaneo_label_for_account(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+        label: &str,
+        remove: bool,
+    ) -> Result<(), IssueError> {
+        self.verify_kaneo_task(account, project_id, task_id).await?;
+        let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
+            .map_err(|error| IssueError::Parse(error.to_string()))?;
+        if remove {
+            self.detach_label_ref(&issue_ref, label).await
+        } else {
+            self.attach_label_ref(&issue_ref, label).await
+        }
+    }
+
+    async fn verify_kaneo_task(
+        &self,
+        account: &str,
+        project_id: &str,
+        task_id: &str,
+    ) -> Result<(), IssueError> {
+        let board = self.kaneo_board_for_account(account, project_id).await?;
+        let task_id = format!("kaneo:{task_id}");
+        if board
+            .iter()
+            .flat_map(|column| &column.issues)
+            .any(|issue| issue.id == task_id)
+        {
+            Ok(())
+        } else {
+            Err(IssueError::Policy(
+                "Kaneo task is not in the selected project",
+            ))
+        }
+    }
+
+    /// Move a task only after resolving it inside the selected account and
+    /// verifying the destination project belongs to that same account.
+    pub async fn kaneo_move_for_account(
+        &self,
+        account: &str,
+        source_project: &str,
+        task_id: &str,
+        destination_project: &str,
+        destination_status: Option<&str>,
+    ) -> Result<(), IssueError> {
+        let backend = self.kaneo_for_account(account)?;
+        let projects = backend.list_projects().await?;
+        if !projects.iter().any(|project| project.id == source_project)
+            || !projects
+                .iter()
+                .any(|project| project.id == destination_project)
+        {
+            return Err(IssueError::Policy(
+                "Kaneo project is not in the selected account",
+            ));
+        }
+        self.verify_kaneo_task(account, source_project, task_id)
+            .await?;
+        backend
+            .move_task(task_id, destination_project, destination_status)
+            .await
     }
 
     /// Search across all accounts concurrently with bounded reads, then
@@ -1799,6 +1971,7 @@ mod tests {
         provider: String,
         issue: Issue,
         calls: Arc<std::sync::atomic::AtomicUsize>,
+        verification_status: Option<u16>,
     }
 
     impl IssueBackend for CreateBackend {
@@ -1848,6 +2021,16 @@ mod tests {
         ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+
+        fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+            Box::pin(async move {
+                match self.verification_status {
+                    Some(401) => Err(IssueError::Auth("fixture 401".into())),
+                    Some(403) => Err(IssueError::PermissionDenied("fixture 403".into())),
+                    _ => Ok(()),
+                }
+            })
+        }
     }
 
     fn create_backend(
@@ -1870,6 +2053,7 @@ mod tests {
                 provider: provider.into(),
                 issue,
                 calls: Arc::clone(&calls),
+                verification_status: None,
             }),
             calls,
         )
@@ -1894,6 +2078,38 @@ mod tests {
             title: "follow up".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn verification_routes_to_the_exact_linear_account_and_keeps_401_403_distinct() {
+        let runtime = create_runtime();
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for (account, status) in [("work-linear", 401), ("personal-linear", 403)] {
+            router
+                .push_backend(
+                    account.into(),
+                    Box::new(CreateBackend {
+                        provider: "linear".into(),
+                        issue: Issue::default(),
+                        calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                        verification_status: Some(status),
+                    }),
+                )
+                .unwrap();
+        }
+
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "work-linear")),
+            Err(IssueError::Auth(_))
+        ));
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "personal-linear")),
+            Err(IssueError::PermissionDenied(_))
+        ));
+        assert!(matches!(
+            runtime.block_on(router.verify_account("linear", "unknown-linear")),
+            Err(IssueError::UnknownAccount { .. })
+        ));
     }
 
     #[test]
@@ -2091,6 +2307,7 @@ mod tests {
                     provider: "kaneo".into(),
                     issue: wrong_origin,
                     calls,
+                    verification_status: None,
                 }),
             )
             .unwrap();
@@ -2200,6 +2417,31 @@ mod tests {
             providers,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn kaneo_account_lookup_never_falls_back_to_the_first_account() {
+        let config = IssuesConfig {
+            issue_accounts: ["first", "second"]
+                .into_iter()
+                .map(|name| thegn_core::config::IssueAccount {
+                    name: name.into(),
+                    provider: IssueProviderKind::Kaneo,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let router = IssueRouter::from_config(&config);
+        let selected = router.kaneo_for_account("second").unwrap() as *const _;
+        let expected = router.inner[1].inner.as_kaneo().unwrap() as *const _;
+        let first = router.inner[0].inner.as_kaneo().unwrap() as *const _;
+        assert_eq!(selected, expected);
+        assert_ne!(selected, first);
+        assert!(matches!(
+            router.kaneo_for_account("missing"),
+            Err(IssueError::UnknownAccount { account, .. }) if account == "missing"
+        ));
     }
 
     #[test]

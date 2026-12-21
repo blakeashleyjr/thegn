@@ -1,5 +1,6 @@
 //! Held `/proc/net/dev` reader for the base-tier network rates.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -98,10 +99,13 @@ fn rates(
     dt_secs: f64,
 ) -> Vec<(String, u64, u64)> {
     let dt_secs = dt_secs.max(0.001);
+    let mut previous: HashMap<&str, (u64, u64)> = HashMap::with_capacity(prev.len());
+    for (name, rx, tx) in prev {
+        previous.entry(name.as_str()).or_insert((*rx, *tx));
+    }
     cur.iter()
         .map(|(name, rx, tx)| {
-            let previous = prev.iter().find(|(previous, _, _)| previous == name);
-            let (old_rx, old_tx) = previous.map_or((*rx, *tx), |(_, rx, tx)| (*rx, *tx));
+            let (old_rx, old_tx) = previous.get(name.as_str()).copied().unwrap_or((*rx, *tx));
             (
                 name.clone(),
                 (rx.saturating_sub(old_rx) as f64 / dt_secs) as u64,
@@ -191,6 +195,42 @@ mod tests {
         assert_eq!(
             rates(&current, &[("gone".to_owned(), 500, 600)], 1.0),
             [("gone".to_owned(), 0, 0)]
+        );
+    }
+
+    #[test]
+    fn rates_keep_first_previous_row_when_names_collide() {
+        let previous = vec![("dup".to_owned(), 10, 20), ("dup".to_owned(), 100, 200)];
+        let current = vec![("dup".to_owned(), 15, 25)];
+        assert_eq!(
+            rates(&previous, &current, 1.0),
+            [("dup".to_owned(), 5, 5)]
+        );
+    }
+
+    #[test]
+    fn rates_lookup_stays_linear_for_large_interface_tables() {
+        let count = 50_000;
+        let previous: Vec<_> = (0..count)
+            .map(|index| (format!("iface{index:05}"), index as u64, index as u64))
+            .collect();
+        let mut current = previous.clone();
+        for row in &mut current {
+            row.1 += 10;
+            row.2 += 20;
+        }
+        let started = std::time::Instant::now();
+        let result = rates(&previous, &current, 1.0);
+        let elapsed = started.elapsed();
+        assert_eq!(result.len(), count);
+        assert_eq!(result[0], ("iface00000".to_owned(), 10, 20));
+        assert_eq!(
+            result[count - 1],
+            (format!("iface{:05}", count - 1), 10, 20)
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "rates lookup took {elapsed:?} for {count} interfaces"
         );
     }
 

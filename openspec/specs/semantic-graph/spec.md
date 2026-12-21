@@ -244,6 +244,14 @@ tree-sitter, and edges remain LSP-sourced and optional.
 - **THEN** a background crawl parses its git-listed files and writes entity
   rows for all of them, without blocking the event loop
 
+#### Scenario: Git file-list paths are parsed without lossy decoding
+
+- **WHEN** `git ls-files -z` returns a bounded, complete listing with paths
+  containing line delimiters
+- **THEN** the crawl treats each NUL-delimited path as one file identity
+- **AND** a malformed listing or a path that the UTF-8 semantic index cannot
+  represent makes the listing unavailable without pruning cached entities
+
 #### Scenario: An oversized worktree degrades to a partial index
 
 - **WHEN** a worktree's file count exceeds `index_max_files`
@@ -316,6 +324,18 @@ the shared machine-readable emitter. When the index is empty and no
 compositor owns the worktree, the verb MUST build a capped index inline;
 when the worktree has no tree-sitter-served files it MUST say so clearly
 rather than printing an empty map.
+
+The map reader SHALL distinguish an unavailable or unsupported tracked-file
+listing from a valid empty listing. CLI JSON and MCP consumers MUST receive an
+explicit diagnostic, and a failed listing MUST NOT prune previously indexed
+rows.
+
+#### Scenario: A native filename cannot be represented by the index
+
+- **WHEN** the tracked-file listing contains a path the UTF-8 semantic index
+  cannot represent or the listing is malformed
+- **THEN** map consumers receive an unavailable result with the reason and
+  previously cached rows remain available without being pruned
 
 #### Scenario: A ranked map for the current worktree
 

@@ -18,9 +18,10 @@ pub fn spawns_unnamed_thread(code: &str) -> bool {
 
 /// Return whether production code constructs a thread with `thread::Builder`.
 ///
-/// Production threads go through `thegn_core::thread_name::spawn_named` or
+/// Production threads go through `thegn_proto::thread_name::spawn_named` or
 /// `try_spawn_named`; a direct Builder is debt because those helpers are the
-/// naming chokepoint (and `thread_name.rs` is excluded from this ratchet).
+/// naming chokepoint (which lives in `thegn-proto/src/thread_name.rs`, outside
+/// every crate this ratchet scans).
 pub fn builds_thread_directly(code: &str) -> bool {
     let code = production_code_without_literals(code);
 

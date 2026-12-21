@@ -11,6 +11,18 @@
     # independent of the user's system and of the main `nixpkgs`. Bump it
     # deliberately with `nix flake update nixpkgs-yazi`.
     nixpkgs-yazi.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # The nixpkgs the native GUI (`.#thegn-gui`, nix/thegn-gui.nix) is built from,
+    # pinned to the revision of the desktop's NixOS system (ws-3:
+    # 26.11.20261106.4fe25e1) and NOT to the `nixpkgs` above. wgpu loads the GPU
+    # driver from /run/opengl-driver INTO the GUI process, so that driver
+    # (built against the system's glibc) must be loadable by the GUI's glibc;
+    # a GUI on this flake's older `nixpkgs` (glibc 2.42) dies loading a system
+    # Mesa built against 2.44 ("GLIBC_2.44 not found"). Also means the GUI's
+    # wayland/libxkbcommon/vulkan-loader closure is already in his store.
+    # Move it with the system: `nix flake update nixpkgs-gui --override-input
+    # nixpkgs-gui github:NixOS/nixpkgs/<system rev>`. Independent of every
+    # other input, so it never rebuilds the TUI.
+    nixpkgs-gui.url = "github:NixOS/nixpkgs/4fe25e12eb9f4c744966dd3de5a05246cf098601";
     # Splits dependency compilation into its own derivation, so a change to our
     # own crates reuses the ~600 already-compiled dependencies instead of
     # rebuilding them. With plain `buildRustPackage` everything lives in one
@@ -49,6 +61,7 @@
     flake-utils,
     rust-overlay,
     nixpkgs-yazi,
+    nixpkgs-gui,
     crane,
     muse,
     git-hooks,
@@ -217,6 +230,21 @@
           else null;
       };
 
+      # The native GPU client (gui/, see nix/thegn-gui.nix). Its own nixpkgs
+      # (`nixpkgs-gui`, see the input) and its own source filter
+      # (nix/gui-source.nix), so a GUI edit never rebuilds `thegn` and a TUI-only
+      # edit never rebuilds the GUI. Deliberately NOT in `checks` or any devShell.
+      guiPkgs = import nixpkgs-gui {
+        inherit system;
+        overlays = [(import rust-overlay)];
+      };
+      guiCraneLib = (crane.mkLib guiPkgs).overrideToolchain guiPkgs.rust-bin.stable.latest.minimal;
+      thegnGui = guiPkgs.callPackage ./nix/thegn-gui.nix {
+        craneLib = guiCraneLib;
+        src = import ./nix/gui-source.nix {inherit (pkgs) lib;} ./.;
+        version = (builtins.fromTOML (builtins.readFile ./gui/Cargo.toml)).workspace.package.version;
+      };
+
       # The OpenSpec CLI thegn uses for spec-driven development of itself.
       # A hermetic, pinned build (see nix/openspec.nix) — no global npm install,
       # telemetry off — shared by the dev shell and `just openspec*`.
@@ -342,6 +370,13 @@
           runHook postInstall
         '';
         meta.license = with pkgs.lib.licenses; [mit asl20];
+      };
+
+      # Host-neutral Linux server image. The server image is x86_64 because its
+      # bundled static worker (`thegn-musl`) targets x86_64 Linux.
+      thegnServerImage = import ./nix/thegn-server-image.nix {
+        inherit pkgs thegn thegnMusl;
+        version = cargoVersion;
       };
 
       # `nix build .#default` / `nix profile install .#default` ships the host
@@ -741,12 +776,24 @@
           # Static musl bridge binary (`nix build .#thegn-musl`) — pushed into
           # provider microVMs as the resident agent (8-B.3).
           thegn-musl = thegnMusl;
+          # The native GPU client (`nix build .#thegn-gui`, `nix run .#thegn-gui
+          # -- --demo`). Linux only: nix/thegn-gui.nix wires the dlopened
+          # Wayland/X11/Vulkan libraries and the NixOS driver path.
+          thegn-gui = thegnGui;
           # The multi-arch base sandbox image (per-arch; `just image-build` loads
           # it locally, CI pushes both arches + a manifest list).
           sandbox-image = import ./nix/sandbox-image.nix {pkgs = imagePkgs;};
           # Fly.io boot image: sshd entrypoint + baked toolchain, so a Fly machine
           # boots straight into a reachable shell (`template = "image:<ref>"`).
           fly-sandbox-image = import ./nix/fly-sandbox-image.nix {inherit pkgs rustToolchain;};
+        }
+        // pkgs.lib.optionalAttrs (system == "x86_64-linux") {
+          thegn-server-image = thegnServerImage;
+        }
+        // pkgs.lib.optionalAttrs (system == "aarch64-darwin") {
+          # The derivation is a Linux OCI archive, built by a configured remote
+          # x86_64-linux builder and loaded by native Podman on macOS.
+          thegn-server-image = self.packages.x86_64-linux.thegn-server-image;
         }
         # Wine for `just test-windows-wine` (test/wine-runner.sh), which RUNS the
         # x86_64-pc-windows-gnu test binaries rather than only typechecking them.
@@ -773,13 +820,21 @@
       # stable binary explicitly — README and docs/help document this command as
       # the zero-install try, and `test/nix_metadata_test.py` pins the path so a
       # rename cannot silently document a program that does not exist.
-      apps = {
-        default = {
-          type = "app";
-          # The stable host: same wrapper `nix profile install` would put on PATH.
-          program = "${defaultPkg}/bin/thegn";
+      apps =
+        {
+          default = {
+            type = "app";
+            # The stable host: same wrapper `nix profile install` would put on PATH.
+            program = "${defaultPkg}/bin/thegn";
+          };
+        }
+        # The native GPU client (the `gui/` workspace), Linux only.
+        // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          thegn-gui = {
+            type = "app";
+            program = "${thegnGui}/bin/thegn-gui";
+          };
         };
-      };
 
       # `nix fmt` formats every tracked file via treefmt.toml.
       formatter = treefmtWrapper;

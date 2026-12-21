@@ -225,6 +225,45 @@ pub(crate) fn migrate_tab_layout_v6(conn: &Connection) {
 /// already applied), so upgrades never reset user data. Called from
 /// `Db::init` after the base CREATEs.
 pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
+    // v144: value-free credential inventory, lease metadata, and audit history.
+    // Secret material has no column in any of these tables.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS credentials (
+           id TEXT PRIMARY KEY,
+           kind TEXT NOT NULL,
+           label TEXT NOT NULL,
+           secret_ref TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           expires_at INTEGER,
+           verified_at INTEGER,
+           health TEXT NOT NULL DEFAULT 'unknown',
+           origin TEXT NOT NULL DEFAULT 'projection'
+         );
+         CREATE TABLE IF NOT EXISTS credential_leases (
+           id TEXT PRIMARY KEY,
+           credential_id TEXT NOT NULL,
+           worktree TEXT,
+           sandbox TEXT,
+           scope_json TEXT NOT NULL DEFAULT '{}',
+           issued_at INTEGER NOT NULL,
+           expires_at INTEGER,
+           revoked_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_leases_live
+           ON credential_leases(credential_id, expires_at) WHERE revoked_at IS NULL;
+         CREATE TABLE IF NOT EXISTS credential_audit (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           at INTEGER NOT NULL,
+           actor TEXT NOT NULL,
+           action TEXT NOT NULL,
+           credential_id TEXT,
+           worktree TEXT,
+           sandbox TEXT,
+           outcome TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_credential_audit_time
+           ON credential_audit(at DESC, id DESC);",
+    )?;
     // v131: `has_notification` checks this exact pair when deduplicating a
     // source notification. The base schema only runs on full initialization;
     // keep this in the additive migration for existing state databases.
@@ -4029,6 +4068,25 @@ pub(crate) fn verify_v140_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn verify_v144_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT id, kind, label, secret_ref, scope_json, expires_at, verified_at, health, origin
+         FROM credentials LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credentials is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, credential_id, worktree, sandbox, scope_json, issued_at, expires_at, revoked_at
+         FROM credential_leases LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_leases is unusable ({error})"))?;
+    conn.prepare(
+        "SELECT id, at, actor, action, credential_id, worktree, sandbox, outcome
+         FROM credential_audit LIMIT 0",
+    )
+    .map_err(|error| anyhow::anyhow!("schema v144 credential_audit is unusable ({error})"))?;
+    Ok(())
+}
+
 fn normalized_issue_parts(issue_id: &str) -> Option<(Option<String>, String)> {
     let canonical = crate::pipeline_identity::canonical_issue_id(issue_id).ok()?;
     let (provider, key) = crate::pipeline_identity::split_issue_id(&canonical);
@@ -6374,7 +6432,7 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, crate::db::SCHEMA_VERSION);
-        assert!(version >= 110);
+        assert!(version >= 110, "v110 is part of every current schema");
         let conn = Connection::open_in_memory().unwrap();
         assert!(super::verify_v110_schema(&conn).is_err());
         conn.execute_batch(

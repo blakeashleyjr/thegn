@@ -177,6 +177,58 @@ fn torn_generation_counter_fails_closed_or_still_advances_the_row() {
     }
 }
 
+// --- directory fsync failure ---------------------------------------------------
+
+/// A failed counter sync can leave its claimed generation visible. A retry
+/// must preserve readable custody and advance beyond that claim.
+#[cfg(unix)]
+#[test]
+fn a_directory_fsync_failure_never_tears_the_ledger_and_a_retry_advances() {
+    use crate::fsperm::{PrivateWriteFault, with_private_write_fault};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let first = record_authorized_at(dir, &row()).unwrap();
+    let counter = |dir: &Path| -> u64 {
+        std::fs::read_to_string(dir.join(GENERATION_FILE))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(counter(dir), first.generation);
+
+    let failed = with_private_write_fault(PrivateWriteFault::DirSync, || {
+        record_authorized_at(dir, &row())
+    });
+    let error = failed.expect_err("the injected directory sync fault must surface");
+    assert!(
+        format!("{error:#}").contains("injected directory sync fault"),
+        "{error:#}"
+    );
+
+    let after = read_at(dir, "fly", "env:FLY_WORK", "tg-project-feature")
+        .expect("the row stays readable after a failed directory sync")
+        .expect("the row stays present");
+    assert!(
+        after.generation >= first.generation,
+        "a failed directory sync must not regress the row"
+    );
+    let claimed = counter(dir);
+    assert!(
+        claimed > first.generation,
+        "the renamed counter is visible even though its directory sync failed"
+    );
+
+    let retried = record_authorized_at(dir, &row()).unwrap();
+    assert!(
+        retried.generation > claimed.max(after.generation),
+        "the retry must not reuse a claimed generation: {} vs claimed {} / row {}",
+        retried.generation,
+        claimed,
+        after.generation
+    );
+}
+
 // --- two-process races -------------------------------------------------------
 
 const RACE_ROLE: &str = "THEGN_TEST_MANAGED_SSH_RACE_ROLE";

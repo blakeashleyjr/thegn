@@ -86,7 +86,13 @@ impl Attr {
             *held = (*held).saturating_sub(1);
         }
     }
-    fn read(&mut self, held: &mut usize, cap: usize, reopen: bool) -> Option<Vec<u8>> {
+    fn read_with<R>(
+        &mut self,
+        held: &mut usize,
+        cap: usize,
+        reopen: bool,
+        parse: impl FnOnce(&[u8]) -> Option<R>,
+    ) -> Option<R> {
         if reopen
             && self
                 .reader
@@ -97,7 +103,8 @@ impl Attr {
             *held = (*held).saturating_sub(1);
         }
         if let Some(reader) = self.reader.as_mut() {
-            return reader.read().ok().map(|bytes| bytes.to_vec());
+            let bytes = reader.read().ok()?;
+            return parse(bytes);
         }
         let path = self.path.as_ref()?;
         let mut file = match ProcFile::open(path) {
@@ -111,13 +118,12 @@ impl Attr {
         if *held < cap {
             self.reader = Some(Box::new(file));
             *held += 1;
-            return self
-                .reader
-                .as_mut()
-                .and_then(|reader| reader.read().ok())
-                .map(|bytes| bytes.to_vec());
+            let reader = self.reader.as_mut()?;
+            let bytes = reader.read().ok()?;
+            return parse(bytes);
         }
-        file.read_all().ok().map(|bytes| bytes.to_vec())
+        let bytes = file.read_all().ok()?;
+        parse(bytes)
     }
 }
 struct PolicyFiles {
@@ -386,6 +392,13 @@ impl Collector for CpuFreqCollector {
         }
     }
     fn sample(&mut self, ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
+        // Policy directories can be added after CPU hotplug, and some drivers
+        // create their frequency files after the online CPU list stabilizes.
+        // Periodic discovery catches both without relying on an online-list
+        // change event.
+        if ctx.tick != 0 && ctx.tick.is_multiple_of(5) {
+            self.discover(&Env::default());
+        }
         let slow = slow_due(self.last_slow, ctx.tick);
         if slow {
             self.last_slow = Some(ctx.tick);
@@ -401,10 +414,7 @@ impl Collector for CpuFreqCollector {
                     files.cur_avg = None;
                 }
             }
-            let mut cur = files
-                .cur
-                .read(&mut self.held, self.cap, slow)
-                .and_then(|bytes| parse_khz(&bytes));
+            let mut cur = files.cur.read_with(&mut self.held, self.cap, slow, parse_khz);
             if files.cur.open_failed
                 && let Some(scaling_cur) = files.cur_fallback.take()
             {
@@ -413,8 +423,7 @@ impl Collector for CpuFreqCollector {
                 files.cur = Attr::open_recoverable(scaling_cur, &mut self.held, self.cap);
                 cur = files
                     .cur
-                    .read(&mut self.held, self.cap, slow)
-                    .and_then(|bytes| parse_khz(&bytes));
+                    .read_with(&mut self.held, self.cap, slow, parse_khz);
             }
             let mut cur_source = cur.map(|_| {
                 if files.cur_fallback.is_some() {
@@ -437,49 +446,37 @@ impl Collector for CpuFreqCollector {
             files.policy.cur_khz = cur;
             files.policy.cur_source = cur_source;
             if slow {
-                files.policy.scaling_min_khz = files
-                    .scaling_min
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_khz(&bytes));
-                files.policy.scaling_max_khz = files
-                    .scaling_max
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_khz(&bytes));
-                files.policy.governor = files
-                    .governor
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_token(&bytes));
+                files.policy.scaling_min_khz =
+                    files.scaling_min.read_with(&mut self.held, self.cap, true, parse_khz);
+                files.policy.scaling_max_khz =
+                    files.scaling_max.read_with(&mut self.held, self.cap, true, parse_khz);
+                files.policy.governor =
+                    files.governor.read_with(&mut self.held, self.cap, true, parse_token);
                 files.policy.epp = files
                     .epp
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_token(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_token);
                 files.policy.boost = files
                     .boost
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_flag(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_flag);
                 files.policy.prefcore_rank = files
                     .rank
-                    .read(&mut self.held, self.cap, true)
-                    .and_then(|bytes| parse_u32(&bytes));
+                    .read_with(&mut self.held, self.cap, true, parse_u32);
             }
         }
         if slow && let Some(power) = &mut self.power_files {
             let boost = power
                 .boost
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_flag(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_flag));
             let no_turbo = power
                 .no_turbo
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_flag(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_flag));
             self.power.boost = boost.or_else(|| no_turbo.map(|disabled| !disabled));
             self.power.platform_profile = power
                 .profile
                 .as_mut()
-                .and_then(|attr| attr.read(&mut self.held, self.cap, true))
-                .and_then(|bytes| parse_token(&bytes));
+                .and_then(|attr| attr.read_with(&mut self.held, self.cap, true, parse_token));
         }
         let part = &mut frame.parts.cpu_freq;
         part.policies.clear();
@@ -517,7 +514,6 @@ mod tests {
     };
     use std::fs;
     use std::io;
-    use tempfile::tempdir;
     fn policy(root: &std::path::Path, n: u16, cpus: &str, max: &str) {
         let dir = root
             .join("sys/devices/system/cpu/cpufreq")
@@ -545,7 +541,7 @@ mod tests {
     }
     #[test]
     fn synthetic_policies_are_discovered_and_sampled() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..24_u16 {
             let high = (0..4).contains(&number) || (12..16).contains(&number);
             policy(
@@ -624,7 +620,7 @@ mod tests {
     }
     #[test]
     fn no_hardware_is_absent_and_platform_profile_alone_is_supported() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
         assert_eq!(
             collector.discover(&Env::default()),
@@ -659,7 +655,7 @@ mod tests {
 
     #[test]
     fn intel_hybrid_uses_policy_classes_and_inverts_no_turbo() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..16_u16 {
             policy(
                 root.path(),
@@ -727,7 +723,7 @@ mod tests {
             (None, None),
             (Some("zzz"), None),
         ] {
-            let root = tempdir().unwrap();
+            let root = crate::collect::linux::private_tempdir();
             policy(root.path(), 0, "0-3", "3000000");
             if let Some(text) = text {
                 itmt_file(root.path(), text);
@@ -739,7 +735,7 @@ mod tests {
 
     #[test]
     fn cppc_highest_perf_is_fallback_behind_amd_file() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "2-3", "3000000");
         let cppc = root.path().join("sys/devices/system/cpu/cpu2/acpi_cppc");
         fs::create_dir_all(&cppc).unwrap();
@@ -754,7 +750,7 @@ mod tests {
 
     #[test]
     fn scaling_frequency_is_used_when_average_is_unavailable() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -784,7 +780,7 @@ mod tests {
 
     #[test]
     fn scaling_frequency_fallback_is_used_when_average_read_fails() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::write(dir.join("scaling_cur_freq"), "1800000").unwrap();
@@ -805,10 +801,7 @@ mod tests {
     fn unopenable_average_switches_to_a_held_scaling_reader() {
         // A socket exists but cannot be opened, even by root, like a 0400
         // `cpuinfo_avg_freq` for an unprivileged user.
-        let root = tempfile::Builder::new()
-            .prefix("cpufreq-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = crate::collect::linux::private_tempdir_in("/tmp");
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -851,10 +844,7 @@ mod tests {
 
     #[test]
     fn missing_scaling_fallback_recovers_after_average_open_failure() {
-        let root = tempfile::Builder::new()
-            .prefix("cpufreq-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let root = crate::collect::linux::private_tempdir_in("/tmp");
         policy(root.path(), 0, "0-3", "3000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         fs::remove_file(dir.join("cpuinfo_avg_freq")).unwrap();
@@ -887,8 +877,63 @@ mod tests {
     }
 
     #[test]
+    fn cpu_onlined_after_discovery_joins_the_mean() {
+        let root = crate::collect::linux::private_tempdir();
+        policy(root.path(), 0, "0-1", "3000000");
+        let online = root.path().join("sys/devices/system/cpu/online");
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&online, "0-1").unwrap();
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 0, now_ms: 0 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.mean_cur_mhz(), Some(1200));
+
+        policy(root.path(), 1, "2-3", "3000000");
+        fs::write(&online, "0-3").unwrap();
+        fs::write(
+            root.path()
+                .join("sys/devices/system/cpu/cpufreq/policy1/cpuinfo_avg_freq"),
+            "2400000",
+        )
+        .unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies.len(), 2);
+        assert_eq!(frame.parts.cpu_freq.mean_cur_mhz(), Some(1800));
+    }
+
+    #[test]
+    fn incomplete_scan_retries_when_frequency_file_appears_for_same_online_set() {
+        let root = crate::collect::linux::private_tempdir();
+        let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
+        let online = root.path().join("sys/devices/system/cpu/online");
+        fs::create_dir_all(online.parent().unwrap()).unwrap();
+        fs::write(&online, "0-3").unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("related_cpus"), "0-3").unwrap();
+        fs::write(dir.join("scaling_cur_freq"), "1600000").unwrap();
+        let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
+        assert_eq!(collector.discover(&Env::default()), Health::Ok);
+        let mut frame = crate::collect::frame::MonitorFrame::default();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 0, now_ms: 0 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(1_600_000));
+
+        fs::write(dir.join("cpuinfo_avg_freq"), "2200000").unwrap();
+        collector
+            .sample(&crate::collect::TickCtx { tick: 5, now_ms: 5 }, &mut frame)
+            .unwrap();
+        assert_eq!(frame.parts.cpu_freq.policies[0].cur_khz, Some(2_200_000));
+    }
+
+    #[test]
     fn held_files_reread_and_slow_fields_wait_for_the_slow_pass() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "5000000");
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -920,7 +965,7 @@ mod tests {
 
     #[test]
     fn arm_cluster_policies_keep_related_cpu_ranges_and_detect_caps() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         policy(root.path(), 4, "4-7", "3000000");
         let second = root.path().join("sys/devices/system/cpu/cpufreq/policy4");
@@ -961,7 +1006,7 @@ mod tests {
 
     #[test]
     fn intel_hybrid_cpu_lists_classify_core_and_atom_policies() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..16_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
             // Inverted capacities prove the Intel lists win over cpu_capacity.
@@ -988,7 +1033,7 @@ mod tests {
 
     #[test]
     fn big_little_capacities_classify_using_each_policy_first_cpu() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "2000000");
         policy(root.path(), 4, "4-7", "3000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -1016,7 +1061,7 @@ mod tests {
 
     #[test]
     fn homogeneous_capacities_stay_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..4_u16 {
             policy(root.path(), number, &number.to_string(), "3000000");
             capacity(
@@ -1042,7 +1087,7 @@ mod tests {
 
     #[test]
     fn missing_capacity_and_cpu_lists_stay_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-3", "3000000");
         policy(root.path(), 4, "4-7", "2000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
@@ -1061,7 +1106,7 @@ mod tests {
 
     #[test]
     fn garbage_capacity_leaves_only_that_policy_unknown() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..7_u16 {
             policy(root.path(), number, &number.to_string(), "3000000");
         }
@@ -1116,9 +1161,49 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct StaticRead(&'static [u8]);
+    impl AttrRead for StaticRead {
+        fn read(&mut self) -> io::Result<&[u8]> {
+            Ok(self.0)
+        }
+    }
+
+    #[test]
+    fn attr_read_with_parses_directly_and_keeps_the_descriptor_budget() {
+        let parse_khz = crate::collect::parse::cpufreq::parse_khz;
+        let input: &'static [u8] = b"2400000\n";
+        let mut attr = super::Attr {
+            path: None,
+            reader: Some(Box::new(StaticRead(input))),
+            open_failed: false,
+        };
+        let mut held = 1;
+        let mut parse_calls = 0;
+        let value = attr.read_with(&mut held, 1, false, |bytes| {
+            parse_calls += 1;
+            assert_eq!(
+                bytes.as_ptr(),
+                input.as_ptr(),
+                "read_with must pass the reader slice through without copying it"
+            );
+            parse_khz(bytes)
+        });
+        assert_eq!(value, Some(2_400_000));
+        assert_eq!(parse_calls, 1);
+        assert_eq!(held, 1);
+
+        let root = crate::collect::linux::private_tempdir();
+        let path = root.path().join("scaling_cur_freq");
+        fs::write(&path, "1800000\n").unwrap();
+        let mut unheld = super::Attr::open(path, &mut held, 1);
+        assert_eq!(unheld.read_with(&mut held, 1, false, parse_khz), Some(1_800_000));
+        assert_eq!(held, 1);
+    }
+
     #[test]
     fn enodev_degrades_only_the_failed_attribute() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0", "5000000");
         let mut collector = CpuFreqCollector::new(root.path().to_path_buf());
         collector.discover(&Env::default());
@@ -1144,7 +1229,7 @@ mod tests {
 
     #[test]
     fn dynamic_fd_cap_is_respected() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..3_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
         }
@@ -1177,7 +1262,7 @@ mod tests {
 
     #[test]
     fn frequency_descriptors_are_reserved_for_every_policy() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for number in 0..3_u16 {
             policy(root.path(), number, &number.to_string(), "5000000");
         }

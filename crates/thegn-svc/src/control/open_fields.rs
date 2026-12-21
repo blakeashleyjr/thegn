@@ -15,7 +15,7 @@
 //! 2. **Refusal.** Every client path that opens a session goes through
 //!    [`ControlClient::open`](super::client::ControlClient::open), which runs
 //!    [`check_honoured`] over
-//!    [`OpenSpec::security_fields`](super::OpenSpec::security_fields). On a miss it kills
+//!    [`OpenSpecSecurity::security_fields`]. On a miss it kills
 //!    the session it just opened and returns the [`DaemonSkew`] refusal
 //!    (id `daemon-skew`): "the running pane daemon predates `<fields>`; restart
 //!    it". A doctor line or a docs note is not an alternative to the refusal.
@@ -32,7 +32,7 @@
 //!    [`NON_SECURITY_FIELDS`] with a reason; a test enforces it.
 //!
 //! Owners after WS00: each field's owner item adds the `OpenSpec` field, maps it
-//! in `OpenSpec::security_fields`, echoes its name from the daemon's open
+//! in `OpenSpecSecurity::security_fields`, echoes its name from the daemon's open
 //! handler, and adds the test `older_daemon_<field>_refused`: `env_scrub`
 //! (WS02-P4-15), `egress_lease` (WS04-P2-09), `shell` (WS09-P5-05).
 //!
@@ -87,6 +87,29 @@ impl OpenField {
     }
 }
 
+/// The security-relevant fields an [`OpenSpec`](super::OpenSpec) sets, which the
+/// daemon must echo in the open reply's `honoured`. Always empty until the
+/// first such field lands; its owner (WS02-P4-15, WS04-P2-09, WS09-P5-05) adds
+/// the mapping in the impl below.
+///
+/// An extension trait rather than an inherent `impl OpenSpec`: `OpenSpec` now
+/// lives in `thegn-proto` and `OpenField` here, so an inherent impl would break
+/// the orphan rule. Bring the trait into scope to call `spec.security_fields()`.
+pub trait OpenSpecSecurity {
+    /// The security-relevant fields this spec sets.
+    fn security_fields(&self) -> Vec<OpenField>;
+}
+
+impl OpenSpecSecurity for super::OpenSpec {
+    fn security_fields(&self) -> Vec<OpenField> {
+        if self.secret_env_file_path.is_some() {
+            vec![OpenField::SecretEnvFile]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// The `OpenSpec` properties that existed before the sandbox + remote
 /// programme (main at `cbf36fe3a`). None carries a programme security property.
 pub const PRE_PROGRAMME_FIELDS: &[&str] = &[
@@ -105,10 +128,23 @@ pub const PRE_PROGRAMME_FIELDS: &[&str] = &[
 /// `OpenSpec` properties added since the programme began that carry no
 /// security property, each with the reason. A new property must be listed
 /// here or in [`OpenField::ALL`].
-pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[(
-    "pane_request_id",
-    "compositor launch-telemetry correlation token; never gates or alters the session",
-)];
+pub const NON_SECURITY_FIELDS: &[(&str, &str)] = &[
+    (
+        "pane_request_id",
+        "compositor launch-telemetry correlation token; never gates or alters the session",
+    ),
+    (
+        "program",
+        "names a daemon-resolved program (e.g. the TUI) with no caller argv; scope is that of a \
+         raw sessions.open, env is limited to SESSION_PROGRAM_ENV_ALLOWLIST, and the Lead \
+         confinement refuses it",
+    ),
+    (
+        "parent_session",
+        "lineage and kill-cascade hint only; the daemon ignores it unless it names a live \
+         session, and an older daemon that drops it opens a normal, unlinked session",
+    ),
+];
 
 /// The refusal returned when the daemon did not echo a security-relevant field
 /// the client sent: the running daemon predates it.

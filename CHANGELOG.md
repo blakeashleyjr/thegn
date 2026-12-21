@@ -7,6 +7,12 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.183] — 2026-12-19
+
+### Fixed
+
+- Fast mouse-wheel or trackpad scrolling no longer types stray characters such as `[<65;40;12M` into a pane. A mouse report split across a full terminal read is now held until it completes.
+
 ## [0.1.0-alpha.182] — 2026-12-18
 
 ### Fixed

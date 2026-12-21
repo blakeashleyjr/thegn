@@ -935,6 +935,7 @@ mod sprites {
                     .iter()
                     .filter(|r| {
                         r.provider == LEDGER_PROVIDER
+                            && r.state != "disowned"
                             && r.owner == scope.owner
                             && r.account == scope.account
                     })
@@ -945,6 +946,12 @@ mod sprites {
                 rows.iter().map(|row| (row.id.as_str(), row)).collect();
             let recorded_names: BTreeSet<&str> = mine.iter().map(|r| r.name.as_str()).collect();
             let any_record: BTreeSet<&str> = view.records.iter().map(|r| r.name.as_str()).collect();
+            let disowned_names: BTreeSet<&str> = view
+                .records
+                .iter()
+                .filter(|record| record.provider == LEDGER_PROVIDER && record.state == "disowned")
+                .map(|record| record.name.as_str())
+                .collect();
             let index = accounts.len();
             let mut entries = Vec::new();
 
@@ -1033,7 +1040,10 @@ mod sprites {
             // Sprites in the account with no record of ours.
             let mut seen = BTreeSet::new();
             for row in &rows {
-                if recorded_names.contains(row.id.as_str()) || !seen.insert(row.id.clone()) {
+                if recorded_names.contains(row.id.as_str())
+                    || disowned_names.contains(row.id.as_str())
+                    || !seen.insert(row.id.clone())
+                {
                     continue;
                 }
                 let status = row.state.clone().unwrap_or_else(|| "?".into());
@@ -1598,6 +1608,42 @@ mod sprites {
             assert!(text.contains("dry run: nothing deleted"), "{text}");
             assert!(text.contains("never deleted by thegn"), "{text}");
             assert_eq!(report.accounts[0].recorded, 5);
+        }
+
+        #[test]
+        fn sprites_reap_hides_disowned_ready_sprite_but_reports_other_unrecorded_rows() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            write("sx-handed-over", "ready", now_s - 60, "ctl-a");
+            thegn_svc::sprites::ledger::disown("sx-handed-over", "ctl-a").unwrap();
+            let fake = fake(Listing::Complete(vec![
+                row("sx-handed-over", Some(NOW_MS - 60_000)),
+                row("sx-legacy", Some(NOW_MS - 60_000)),
+            ]));
+
+            let report = reap(
+                &envs(&fake, 3600),
+                DRY,
+                &mut no_tty,
+                &crate::sprites_reaper::BoundSet::default(),
+                NOW_MS,
+            )
+            .unwrap();
+
+            assert_eq!(classes(&report), [("sx-legacy".to_string(), Class::Unrecorded)]);
+            assert!(fake.destroys.lock().unwrap().is_empty());
+            assert!(
+                thegn_svc::sprites::ledger::scoped_record(&scope(), "sx-handed-over")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                registry::read_checked("sx-handed-over")
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                "disowned"
+            );
         }
 
         #[test]

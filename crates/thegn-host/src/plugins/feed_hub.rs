@@ -522,7 +522,10 @@ mod tests {
         frame_tx
             .blocking_send(EventFrame::Hello(thegn_core::control_wire::Hello {
                 proto: 1,
+                proto_min: 0,
+                proto_max: 0,
                 server: "test".into(),
+                features: Vec::new(),
                 scopes: Vec::new(),
             }))
             .unwrap();

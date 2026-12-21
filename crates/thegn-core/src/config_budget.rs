@@ -65,6 +65,8 @@ impl fmt::Display for BudgetError {
     }
 }
 
+impl std::error::Error for BudgetError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringKind {
     Basic,

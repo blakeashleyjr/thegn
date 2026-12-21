@@ -205,6 +205,7 @@ mod tests {
 
     fn ctx<'a>(model: &'a FrameModel, ui: &'a PanelUi, width: usize) -> SectionCtx<'a> {
         SectionCtx {
+            pipeline_lane: None,
             model,
             ui,
             cols: width,

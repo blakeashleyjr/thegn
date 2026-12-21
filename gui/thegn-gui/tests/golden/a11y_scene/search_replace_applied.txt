@@ -1,0 +1,8 @@
+window "thegn"
+  dialog "Search and replace" [modal]
+    button "Close" (actionable)
+    textfield "Search file contents" (actionable) -- "Regex off; case-sensitive off; whole-word off; scope selected worktree; include all files; exclude none" = "main"
+    text "Applied 1 replacement; 1 of 2 files could not be written"
+    listbox "Global search results"
+      listboxoption "src/main.rs, 1 replaced" [focused, selected] (actionable)
+      listboxoption "src/lib.rs, not written: the final rename failed: permission denied" (actionable)

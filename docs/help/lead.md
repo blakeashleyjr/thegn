@@ -11,8 +11,8 @@ actions: [jump-lead]
 For the configured stage chart, transition requirements, and current workflow
 limits, see [[workflows-engine]]. The [[pipeline-board]] and the embedded
 `pipeline` skill describe the Lead's dispatch and review loop. The skill is
-available as `/pipeline` in supported agents and points back to this guide as
-`thegn help lead`.
+available as `/pipeline` in supported agents and points back to this guide in
+the in-app help corpus. Operators can open help with `F1` and search with `/`.
 
 The Lead is a configured agent CLI running in a sandbox that cannot write
 code. It watches the whole fleet and drives thegn through a scoped tool
@@ -76,11 +76,15 @@ the Lead's agent. Without `[lead]` there is no Lead section in the sidebar and
 On stable, `[lead]` is clamped off unless it carries `preview = true`. Not yet
 verified live.
 
-1. Install bubblewrap; the Lead refuses to launch without it.
+1. Install the platform sandbox prerequisite: bubblewrap on Linux, or use
+   macOS's built-in `/usr/bin/sandbox-exec`. The Lead refuses to launch if its
+   platform sandbox is unavailable. The in-app setup flow shows install hints
+   on Linux and checks the prerequisite on either platform.
 2. Set `[daemon] enabled = true`, `[lead] agent = "claude"` and, on stable,
    `[lead] preview = true`.
-3. Run `thegn daemon stop`, then open thegn. Lead tabs end when the daemon
-   restarts, so reopen them.
+3. Restart the daemon after changing `[daemon] enabled` or other startup-only
+   settings: run `thegn daemon stop`, then open thegn. Lead tabs end when the
+   daemon restarts, so reopen them.
 4. Run `thegn lead login` once (see below).
 5. Run `thegn doctor` and read its Lead checks.
 6. Press `Alt i`.
@@ -90,6 +94,23 @@ For command syntax, run `THEGN_CHANNEL=dev thegn lead --help` and
 
 For rules to fire with no window open, also set `[daemon] headless_producers =
 true` (see [[automations]]).
+
+The merge gate has a separate prerequisite: it requires local bwrap for sealed
+gate execution on every platform. Installing or using the Lead's platform
+sandbox does not satisfy this gate requirement; see [[sandboxing]].
+
+## Acceptance handoff (THE-2367)
+
+Behavior commits: [Lead login](https://github.com/blakeashleyjr/thegn/commit/670dd7ba7b),
+[headless producers](https://github.com/blakeashleyjr/thegn/commit/d47aa86303),
+[sealed merge gate](https://github.com/blakeashleyjr/thegn/commit/05c69ef651),
+and [gate review fixes](https://github.com/blakeashleyjr/thegn/commit/2efccce4fa).
+These checks have not run live. Before closing THE-2367, use a disposable
+profile to record the first-run setup and login result, the exact working help
+lookup, a headless producer wake and UI yield, and the gate's sealed pass plus
+deny/hold outcome. Include the actual user-visible failure messages for login
+and gate refusal or hold. The OpenSpec live-verification tasks below remain
+open until that evidence is recorded.
 
 ## Log in
 
@@ -234,9 +255,10 @@ lead pause` also stops daemon-driven PR queue work.
 
 ## The sandbox
 
-The Lead runs in a bubblewrap sandbox: approved repositories are read-only;
+The Lead runs in a platform sandbox: bubblewrap on Linux and macOS's built-in
+`/usr/bin/sandbox-exec`. Approved repositories are read-only;
 the active thegn state and the separate dev instance state and home are masked.
 Only the Lead's own notes, private agent home and MCP files are re-exposed under
 those masks. Config and credentials are masked, and the Lead uses an isolated network namespace.
 Outbound proxy and control traffic use per-Lead bridges. It refuses to open
-without bwrap. See [[sandboxing]] for the full list.
+without its platform sandbox. See [[sandboxing]] for the full list.

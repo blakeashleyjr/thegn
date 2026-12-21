@@ -143,12 +143,21 @@ launch fields together are limited to 64 KiB, and plugin ids differing only by
 letter case are duplicates, because plugin IDs name private state directories.
 An alert source over 128 B is refused; a message longer than 1 KiB is truncated
 for display.
-A plugin may subscribe to 64 event kinds; a 65th subscription is refused.
-State, views, and retained events share an 8 MiB per-plugin limit. When state or a view needs
-room, the oldest retained events are evicted first; a new item is refused if
-state and views alone would exceed the limit. A new event is refused if it
-cannot fit alongside state and views, otherwise older events are evicted as
-needed. The 256-event queue also drops the oldest 64 events when full.
+Resident plugins with an accepted `WorktreeField` contribution and valid caps
+may subscribe to `thegn.worktree_scanned`. This host-to-plugin event carries the
+changed worktree path and branch. Subscriptions last only for that resident
+session and must be re-established after a restart. Pending notifications
+coalesce by plugin and worktree; if the bounded writer queue is full or closed,
+the notification is dropped and a later changed scan can deliver fresh state.
+Other event names are refused as unsupported, and plugins cannot send events to
+the host: `emit` is reserved. `io` and `host.value` are also reserved and are
+refused before their request payloads or grants are evaluated; an id-bearing
+resident request receives a typed `unsupported` response. One-shot output and
+notifications have no reply channel. The support table's permitted modes are
+empty for all reserved verbs.
+
+Plugin state and views share an 8 MiB per-plugin limit; new state or views are
+refused when they cannot fit. No incoming-event retention is promised.
 
 Resident plugin messages use a bounded queue of 1024 messages and 8 MiB per
 plugin, and 8192 messages and 32 MiB total. Repeated `update` and `invalidate`
@@ -195,8 +204,10 @@ is refused as unsupported). `x-thegn-host-call-capabilities` is the exact set
 of dispatchable catalog ids; `merge.add` is intentionally absent because the
 daemon cannot bind a plugin session to a canonical worktree and branch at the
 queue mutation.
-The `io` host verb is reserved and not implemented; an `io` request is refused
-with an `unsupported` error naming it as reserved.
+The `subscribe` verb requires an accepted resident `WorktreeField` contribution
+with valid caps. `io`, `emit`, and `host.value` are reserved; each receives a
+typed `unsupported` response only for an id-bearing resident request. A
+one-shot process and a notification have no reply channel.
 `StatusBarSegment`, `NotificationSource`, and `PaletteAction` accept one-shot
 or resident plugins. `IssueProvider` is resident-only because provider calls
 need a reply channel. Palette actions and providers are on-demand; status and
@@ -214,7 +225,9 @@ third-party code.
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
 Text widgets stop scrolling when their content ends, and table sort direction
-restarts when you change the selected column.
+restarts when you change the selected column. Plugin app content and
+diagnostics rendered by the shared UI engine have terminal controls and bidi or
+invisible formatting characters neutralized.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
 unknown. Both actions are rebindable. These chords remain available when focus

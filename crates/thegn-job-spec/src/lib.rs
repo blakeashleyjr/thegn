@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
+use std::sync::OnceLock;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -67,13 +68,15 @@ pub struct JobSpec {
     pub timeout: String,
 }
 
-/// Build/test commands admitted for explicit project-runner dispatch. These
-/// values never contain command text or shell fragments.
+/// Build, test and lint commands admitted for explicit project-runner dispatch.
+/// These values never contain command text or shell fragments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Recipe {
     CargoBuild,
     CargoTest,
+    CargoClippy,
+    CargoNextest,
 }
 
 impl Recipe {
@@ -82,20 +85,36 @@ impl Recipe {
         match self {
             Self::CargoBuild => &["cargo", "build"],
             Self::CargoTest => &["cargo", "test"],
+            Self::CargoClippy => &["cargo", "clippy"],
+            Self::CargoNextest => &["cargo", "nextest", "run"],
         }
     }
 }
 
 /// Structural JSON Schemas. Validate cross-field constraints with JobSpec::validate.
+///
+/// The schema is generated once per process and cloned on each call.
 pub fn job_schema() -> schemars::Schema {
-    schemars::generate::SchemaSettings::draft07()
-        .into_generator()
-        .into_root_schema_for::<JobSpec>()
+    cached_job_schema().clone()
 }
+/// Structural JSON Schema for [`JobResult`], generated once per process and
+/// cloned on each call.
 pub fn result_schema() -> schemars::Schema {
+    cached_result_schema().clone()
+}
+
+fn cached_job_schema() -> &'static schemars::Schema {
+    static SCHEMA: OnceLock<schemars::Schema> = OnceLock::new();
+    SCHEMA.get_or_init(generate_schema::<JobSpec>)
+}
+fn cached_result_schema() -> &'static schemars::Schema {
+    static SCHEMA: OnceLock<schemars::Schema> = OnceLock::new();
+    SCHEMA.get_or_init(generate_schema::<JobResult>)
+}
+fn generate_schema<T: JsonSchema>() -> schemars::Schema {
     schemars::generate::SchemaSettings::draft07()
         .into_generator()
-        .into_root_schema_for::<JobResult>()
+        .into_root_schema_for::<T>()
 }
 
 fn one() -> NonZeroU32 {
@@ -338,5 +357,21 @@ impl Feature {
             Self::Junit => "junit",
             Self::CargoJson => "cargo-json",
         }
+    }
+}
+
+#[cfg(test)]
+mod schema_cache_tests {
+    use super::*;
+
+    /// THE-3832: repeated calls reuse one generated schema instead of
+    /// rebuilding it, and the cached value matches a fresh generation.
+    #[test]
+    fn schemas_are_generated_once_and_match_fresh_generation() {
+        assert!(std::ptr::eq(cached_job_schema(), cached_job_schema()));
+        assert!(std::ptr::eq(cached_result_schema(), cached_result_schema()));
+        assert_eq!(job_schema(), generate_schema::<JobSpec>());
+        assert_eq!(result_schema(), generate_schema::<JobResult>());
+        assert_ne!(job_schema(), result_schema());
     }
 }

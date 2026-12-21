@@ -150,13 +150,19 @@ shared resource ceiling; and `host-trust` means host execution on user trust.
 
 When `[[pipeline.stages]]` are configured, the text sandbox report ends with
 a `worker` row for the current worktree (or says there is nothing to probe
-outside a Git worktree). `ready` means the resolved sandbox lets stage workers
-write the worktree and Git metadata and reach the current `thegn` binary.
+outside a Git worktree). `ready` means static readiness classification finds
+that the resolved sandbox lets stage workers write the worktree and Git
+metadata and reach the current `thegn` binary; it is not a dynamic containment
+probe.
 `NOT READY` names the first failed prerequisite, such as a missing backend,
 unwritable mount or replaced binary. `NOT PROVEN` means the platform or
-backend is unsupported by this check; it is not a pass. The row is absent
-from `--json` and describes the current worktree's sandbox composition, not
-a live agent run. The check supports bwrap, podman and docker.
+backend is unsupported by this check; it is not a pass. `doctor --json` also
+includes the row as `stage_worker`, with `state`, `ready`, `proven`, `backend`,
+`provider_home` and `unsafe_full_access` fields. A statically classified
+`Ready` state currently reports `ready=true` and `proven=true`; dynamic
+containment evidence is not collected. The report describes the current
+worktree's sandbox composition, not a live agent run. The check supports
+bwrap, podman and docker.
 A stage whose agent relocates its credential home (for example `CODEX_HOME`) is also checked: a missing home directory reports
 `provider-home-unavailable`.
 

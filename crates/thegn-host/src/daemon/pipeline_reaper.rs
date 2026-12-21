@@ -91,6 +91,8 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
+        // A pass can close or park rows; the pipeline topic follows them.
+        svc.views.poke(&thegn_core::view::TopicId::Pipeline);
     }
 }
 
