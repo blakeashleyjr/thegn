@@ -113,6 +113,9 @@ pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
     if !candidate.starts_with(&canonical_dir) {
         return Some("directory plugin cwd resolves outside its plugin directory".into());
     }
+    if !candidate.is_dir() {
+        return Some("directory plugin cwd is not a directory".into());
+    }
     None
 }
 
@@ -167,17 +170,17 @@ pub fn clamp_sub_floor_intervals(plugin: &mut LoadedPlugin) -> Vec<(String, u64)
 }
 
 impl AdmittedPluginSet {
-    /// Return negotiated plugins when set-wide validation passed. Invalid dot
-    /// IDs are refused individually; disabled and untrusted plugins remain
-    /// non-startable.
+    /// Return negotiated plugins when set-wide validation passed. Plugins with
+    /// invalid IDs are refused individually; disabled and untrusted plugins
+    /// remain non-startable.
     pub fn startable(&self) -> Result<Vec<(&LoadedPlugin, &NegotiatedManifest)>, Vec<SpecProblem>> {
         let mut problems = self.set_problems.clone();
         for admitted in &self.plugins {
             if let PluginDecision::Invalid(invalid) = &admitted.decision {
-                // Dot IDs are reported by `plugin check` and refused as
+                // Invalid IDs are reported by `plugin check` and refused as
                 // individual plugins; they must not prevent valid siblings
                 // from starting.
-                if !matches!(admitted.plugin.spec.manifest.id.as_str(), "." | "..") {
+                if valid_plugin_id(admitted.plugin.spec.manifest.id.as_str()) {
                     problems.extend(invalid.iter().cloned());
                 }
             }
@@ -654,6 +657,15 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
     out
 }
 
+fn valid_plugin_id(id: &str) -> bool {
+    (MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        && id != "."
+        && id != ".."
+}
+
 fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     let id = p.spec.manifest.id.as_str().to_string();
     let mut out = Vec::new();
@@ -670,13 +682,7 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
     // The id names the plugin's private state directory (`plugins/<id>`), so
     // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
     // here too rather than passing `plugin check` and never starting.
-    if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
-        || !id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-        || id == "."
-        || id == ".."
-    {
+    if !valid_plugin_id(&id) {
         push(format!(
             "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
@@ -1068,6 +1074,23 @@ mod tests {
     }
 
     #[test]
+    fn directory_plugin_relative_cwd_must_be_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plugin = LoadedPlugin {
+            spec: spec("dir-hello", vec!["true".into()]),
+            dir: Some(dir),
+            trusted_native_ignored: false,
+        };
+        plugin.spec.cwd = "plugin.toml".into();
+        assert_eq!(
+            directory_cwd_problem(&plugin).as_deref(),
+            Some("directory plugin cwd is not a directory")
+        );
+    }
+
+    #[test]
     fn check_flags_missing_command_bad_api_and_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
         let mut cfg = Config::default();
@@ -1124,6 +1147,31 @@ mod tests {
                 .iter()
                 .any(|problem| problem.problem.contains("plugin id must be"))
         );
+    }
+
+    #[test]
+    fn invalid_id_is_reported_without_blocking_a_valid_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            plugins: vec![
+                spec("has:delimiter", vec!["true".into()]),
+                spec("hello", vec!["true".into()]),
+            ],
+            ..Default::default()
+        };
+
+        let problems = check_specs(&cfg, tmp.path());
+        assert!(problems.iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
+
+        let admitted = admit(&cfg, tmp.path());
+        let startable = admitted.startable().unwrap();
+        assert_eq!(startable.len(), 1);
+        assert_eq!(startable[0].0.spec.manifest.id.as_str(), "hello");
+        assert!(admitted.problems().iter().any(|problem| {
+            problem.plugin == "has:delimiter" && problem.problem.contains("plugin id must be")
+        }));
     }
 
     #[test]
