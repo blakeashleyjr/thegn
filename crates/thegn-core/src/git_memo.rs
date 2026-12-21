@@ -198,8 +198,8 @@ fn include_paths(text: &str) -> Vec<String> {
     out
 }
 
-/// `haystack.to_ascii_lowercase().contains(needle)` for an ASCII `needle`,
-/// without allocating.
+/// Equivalent to `haystack.to_ascii_lowercase().contains(needle)` for a
+/// lowercase ASCII `needle`, without allocating.
 fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
     needle.is_empty()
@@ -209,8 +209,8 @@ fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
             .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
-/// `s.to_ascii_lowercase().starts_with(prefix)` for an ASCII `prefix`, without
-/// allocating.
+/// Equivalent to `s.to_ascii_lowercase().starts_with(prefix)` for a lowercase
+/// ASCII `prefix`, without allocating.
 fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
     s.as_bytes()
         .get(..prefix.len())
