@@ -4,7 +4,9 @@
 //!
 //! Compiled commands keep argument data separate from trusted shell syntax. A
 //! referenced-but-missing value is a hard error, never a silent empty string —
-//! that's how people force-push the wrong branch.
+//! that's how people force-push the wrong branch. An empty commit id, branch
+//! name, file or worktree path counts as missing; free text (a subject, an
+//! author, a stash message, a prompt answer) may be empty.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -91,42 +93,39 @@ fn resolve<'a>(path: &str, ctx: &'a TemplateCtx) -> Result<Cow<'a, str>, Templat
             .map(|value| Cow::Borrowed(value.as_str()))
             .ok_or_else(missing);
     }
-    let commit = |get: fn(&CommitVars) -> &str| {
-        ctx.selected_commit
-            .as_ref()
-            .map(|c| Cow::Borrowed(get(c)))
+    // A field that names a git object or a path. The host fills these from
+    // panel state that starts out empty (no repository, a read that has not
+    // landed), so an empty string is an absent selection, not a value: it must
+    // not reach the command as `''` or an empty argument.
+    let named = |value: Option<&'a str>| {
+        value
+            .filter(|v| !v.is_empty())
+            .map(Cow::Borrowed)
             .ok_or_else(missing)
     };
+    let commit = ctx.selected_commit.as_ref();
+    let commit_id = |get: fn(&CommitVars) -> &str| named(commit.map(get));
+    // Free text (a subject, an author) may legitimately be empty.
+    let text = |get: fn(&CommitVars) -> &str| match commit {
+        Some(c) => Ok(Cow::Borrowed(get(c))),
+        None => Err(missing()),
+    };
+    let branch = ctx.selected_branch.as_ref();
+    let head = ctx.checked_out_branch.as_ref();
     match path {
-        ".SelectedCommit.Sha" | ".SelectedLocalCommit.Sha" => commit(|c| &c.sha),
-        ".SelectedCommit.Short" | ".SelectedLocalCommit.Short" => commit(|c| &c.short),
-        ".SelectedCommit.Subject" | ".SelectedLocalCommit.Subject" => commit(|c| &c.subject),
-        ".SelectedCommit.Author" | ".SelectedLocalCommit.Author" => commit(|c| &c.author),
-        ".SelectedBranch.Name" | ".SelectedLocalBranch.Name" => ctx
-            .selected_branch
-            .as_ref()
-            .map(|b| Cow::Borrowed(b.name.as_str()))
-            .ok_or_else(missing),
-        ".SelectedBranch.Upstream" | ".SelectedLocalBranch.Upstream" => ctx
-            .selected_branch
-            .as_ref()
-            .and_then(|b| b.upstream.as_deref().map(Cow::Borrowed))
-            .ok_or_else(missing),
-        ".CheckedOutBranch.Name" => ctx
-            .checked_out_branch
-            .as_ref()
-            .map(|b| Cow::Borrowed(b.name.as_str()))
-            .ok_or_else(missing),
-        ".CheckedOutBranch.Upstream" => ctx
-            .checked_out_branch
-            .as_ref()
-            .and_then(|b| b.upstream.as_deref().map(Cow::Borrowed))
-            .ok_or_else(missing),
-        ".SelectedFile" | ".SelectedFile.Name" => ctx
-            .selected_file
-            .as_deref()
-            .map(Cow::Borrowed)
-            .ok_or_else(missing),
+        ".SelectedCommit.Sha" | ".SelectedLocalCommit.Sha" => commit_id(|c| &c.sha),
+        ".SelectedCommit.Short" | ".SelectedLocalCommit.Short" => commit_id(|c| &c.short),
+        ".SelectedCommit.Subject" | ".SelectedLocalCommit.Subject" => text(|c| &c.subject),
+        ".SelectedCommit.Author" | ".SelectedLocalCommit.Author" => text(|c| &c.author),
+        ".SelectedBranch.Name" | ".SelectedLocalBranch.Name" => {
+            named(branch.map(|b| b.name.as_str()))
+        }
+        ".SelectedBranch.Upstream" | ".SelectedLocalBranch.Upstream" => {
+            named(branch.and_then(|b| b.upstream.as_deref()))
+        }
+        ".CheckedOutBranch.Name" => named(head.map(|b| b.name.as_str())),
+        ".CheckedOutBranch.Upstream" => named(head.and_then(|b| b.upstream.as_deref())),
+        ".SelectedFile" | ".SelectedFile.Name" => named(ctx.selected_file.as_deref()),
         ".SelectedStash.Index" | ".SelectedStashEntry.Index" => ctx
             .selected_stash
             .as_ref()
@@ -137,11 +136,7 @@ fn resolve<'a>(path: &str, ctx: &'a TemplateCtx) -> Result<Cow<'a, str>, Templat
             .as_ref()
             .map(|s| Cow::Borrowed(s.message.as_str()))
             .ok_or_else(missing),
-        ".WorktreePath" => ctx
-            .worktree_path
-            .as_deref()
-            .map(Cow::Borrowed)
-            .ok_or_else(missing),
+        ".WorktreePath" => named(ctx.worktree_path.as_deref()),
         _ => Err(TemplateError::UnknownPath(path.to_string())),
     }
 }
