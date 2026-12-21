@@ -416,8 +416,9 @@ including an instance that starts before the window (the expansion looks back by
 the event's own duration). A rule without COUNT MAY be fast-forwarded to the
 window; a COUNT rule is walked from DTSTART under the shared work budget.
 
-A defect in ONE source row — a malformed span, or a payload/child-entry
-ceiling only that row exceeds — SHALL cost that row alone: it is skipped and
+A defect in ONE source row — a malformed span, a payload/child-entry
+ceiling only that row exceeds, or a sub-daily rule whose walk exceeds the
+per-rule step ceiling — SHALL cost that row alone: it is skipped and
 counted, the rest of the expansion stands, and the view reports itself
 incomplete. Only the shared budget dimensions, an invalid window, or an
 arithmetic failure MAY fail the whole call. (A bad row stays in the cache, so

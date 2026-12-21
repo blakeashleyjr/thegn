@@ -692,8 +692,10 @@ pub fn parse_ics_datetime(s: &str) -> Option<NaiveDateTime> {
 
 /// Local cap on one sub-daily walk, independent of the shared budget: a
 /// SECONDLY rule over a month is millions of instants and no UI wants them.
-/// Reaching it is a refusal ([`ExpansionError::Budget`]), never a silently
-/// truncated list.
+/// Reaching it is a refusal ([`ExpansionError::UnsupportedRecurrence`]), never
+/// a silently truncated list. It is a ceiling only this one rule exceeds, so
+/// the refusal is row-local: one hostile feed row must not blank every
+/// account's month and silence every reminder.
 const MAX_SUBDAILY_STEPS: usize = 200_000;
 
 fn work_exhausted() -> ExpansionError {
@@ -1150,7 +1152,7 @@ fn expand_subdaily(
     let mut steps = 0usize;
     loop {
         if steps >= MAX_SUBDAILY_STEPS {
-            return Err(work_exhausted());
+            return Err(ExpansionError::UnsupportedRecurrence);
         }
         steps += 1;
         budget.recurrence_work(cost.subdaily_filter)?;

@@ -2871,6 +2871,30 @@ fn multi_day_buckets_share_one_occurrence_with_one_reminder() {
 }
 
 #[test]
+fn a_sub_daily_rule_over_its_step_cap_costs_only_its_own_row() {
+    // A filter that never matches keeps the walk from materializing anything,
+    // so the per-rule step cap is reached before any shared budget dimension.
+    // That cap is a property of this one row; refusing the whole call would
+    // let one hostile feed event blank every account and stop all reminders.
+    let good = all_day(d(2026, 8, 10), d(2026, 8, 11));
+    let mut hostile = recurring(
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        EventTime::Instant {
+            at: utc(2026, 8, 1, 0, 0),
+        },
+        "FREQ=SECONDLY;BYMONTH=2",
+    );
+    hostile.source = SourceId("ics:other".into());
+    let expanded = expand_calendar(&[good, hostile], d(2026, 8, 1), d(2026, 8, 31), Tz::UTC)
+        .expect("the hostile row is skipped, not fatal");
+    assert_eq!(expanded.skipped, 1);
+    assert_eq!(expanded.occurrences.len(), 1);
+    assert_eq!(expanded.occurrences[0].uid, "span");
+}
+
+#[test]
 fn expansion_errors_render_fixed_labels() {
     assert_eq!(
         ExpansionError::Budget(ExpansionLimit::BucketEntries).to_string(),
