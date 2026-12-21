@@ -102,6 +102,10 @@ const WINDOWS_TZ_ALIASES: &[(&str, &str)] = &[
     ("China Standard Time", "Asia/Shanghai"),
 ];
 
+/// The deepest IANA zone name has three segments
+/// (`America/Argentina/Buenos_Aires`).
+const MAX_IANA_SEGMENTS: usize = 3;
+
 /// Resolve an iCalendar TZID, including a small set of CLDR Windows aliases
 /// and vendor paths that suffix an IANA zone with a provider namespace.
 pub fn resolve_tzid(name: &str) -> Option<Tz> {
@@ -117,7 +121,11 @@ pub fn resolve_tzid(name: &str) -> Option<Tz> {
     }
     if name.starts_with('/') {
         let parts: Vec<&str> = name.trim_start_matches('/').split('/').collect();
-        for start in 0..parts.len().saturating_sub(1) {
+        // No IANA name is deeper than three segments, so longer suffixes can
+        // never resolve. Bounding the search keeps a hostile slash-dense TZID
+        // linear instead of rebuilding every suffix of it.
+        let first = parts.len().saturating_sub(MAX_IANA_SEGMENTS);
+        for start in first..parts.len().saturating_sub(1) {
             let candidate = parts[start..].join("/");
             if let Some(zone) = resolve_zone(&candidate) {
                 return Some(zone);
