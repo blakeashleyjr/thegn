@@ -472,11 +472,14 @@ impl ModelProxyStore for Db {
             ],
         )?;
         let inserted = conn.changes() == 1;
-        let (id, digest): (i64, Option<String>) = conn.query_row(
-            "SELECT id, body_sha256 FROM model_proxy_ledger_requests WHERE idempotency_key = ?1",
+        let (id, digest, tenant_scope): (i64, Option<String>, String) = conn.query_row(
+            "SELECT id, body_sha256, tenant_scope FROM model_proxy_ledger_requests WHERE idempotency_key = ?1",
             params![storage_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
+        if tenant_scope != request.tenant_scope {
+            anyhow::bail!("model-proxy idempotency key was reused across tenants");
+        }
         if digest.as_deref() != Some(request.body_sha256.as_str()) {
             anyhow::bail!("model-proxy idempotency key was reused with a different request body");
         }
@@ -1612,6 +1615,29 @@ mod tests {
             })
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn reused_key_in_same_namespace_across_tenants_conflicts() {
+        let db = Db::open_memory().unwrap();
+        let ModelProxySubmission::Inserted(request_id) = db
+            .submit_model_proxy_request(&ledger_request("shared", "sha256:a"))
+            .unwrap()
+        else {
+            panic!("first submission must insert");
+        };
+        let mut other = ledger_request("shared", "sha256:a");
+        other.tenant_scope = "tenant-b".into();
+        let error = match db.submit_model_proxy_request(&other) {
+            Ok(submission) => panic!("cross-tenant replay must conflict, got {submission:?}"),
+            Err(error) => format!("{error:#}"),
+        };
+        assert!(error.contains("across tenants"), "unexpected error: {error}");
+        assert_eq!(
+            db.submit_model_proxy_request(&ledger_request("shared", "sha256:a"))
+                .unwrap(),
+            ModelProxySubmission::Replayed(request_id)
+        );
     }
 
     #[test]
