@@ -76,19 +76,18 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             outln!("created program {name}");
         }
         Action::Rename { name, new_name } => {
-            let p = find_project(&db, &name)?;
-            db.rename_project(p, &new_name)?;
+            if !db.rename_project_by_name(&name, &new_name)? {
+                bail!("no program named {name:?} (create it with `program create {name}`)");
+            }
             outln!("renamed program {name} → {new_name}");
         }
-        Action::Rm { name, force } => {
-            let p = find_project(&db, &name)?;
-            match db.delete_project(p, force)? {
-                ProjectDeleteOutcome::Deleted => outln!("deleted program {name}"),
-                ProjectDeleteOutcome::RefusedNonEmpty(n) => {
-                    bail!("program {name} still has {n} member(s); reassign them or pass --force")
-                }
+        Action::Rm { name, force } => match db.delete_project_by_name(&name, force)? {
+            Some(ProjectDeleteOutcome::Deleted) => outln!("deleted program {name}"),
+            Some(ProjectDeleteOutcome::RefusedNonEmpty(n)) => {
+                bail!("program {name} still has {n} member(s); reassign them or pass --force")
             }
-        }
+            None => bail!("no program named {name:?} (create it with `program create {name}`)"),
+        },
         Action::Assign { repo, project } => {
             if project.eq_ignore_ascii_case("none") || project == "-" {
                 // Unassigning stays lenient: a repo deleted since it was
@@ -100,26 +99,19 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
             } else {
                 let root = repo_root_arg(repo)?;
                 let root_s = root.to_string_lossy().to_string();
-                let p = find_project(&db, &project)?;
                 // Ensure a workspaces row exists (a repo not yet opened as a
                 // workspace has none, so the assignment would hit 0 rows).
                 db.put_workspace(&root_s, &repo::repo_name(&root), "repo")?;
-                db.assign_workspace_project(&root_s, Some(p))?;
+                if !db.assign_workspace_project_by_name(&root_s, &project)? {
+                    bail!(
+                        "no program named {project:?} (create it with `program create {project}`)"
+                    );
+                }
                 outln!("assigned {} → program {project}", root.display());
             }
         }
     }
     Ok(())
-}
-
-fn find_project(db: &Db, name: &str) -> Result<i64> {
-    db.list_projects()?
-        .into_iter()
-        .find(|p| p.name == name)
-        .map(|p| p.project_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("no program named {name:?} (create it with `program create {name}`)")
-        })
 }
 
 /// The main checkout of the repo at `path` (default: the current directory).

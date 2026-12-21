@@ -85,21 +85,24 @@ impl Db {
     }
 
     /// Append a journal row, then trim `key`'s journal to
-    /// [`EVENTS_PER_SANDBOX`] rows no older than [`EVENT_MAX_AGE_MS`].
+    /// [`EVENTS_PER_SANDBOX`] rows and drop rows older than [`EVENT_MAX_AGE_MS`]
+    /// for every sandbox (quiet or destroyed keys would otherwise keep stale
+    /// rows on disk until they append again).
     pub fn add_remote_event(&self, key: &str, at_ms: i64, kind: &str, detail: &str) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
         tx.execute(
             "INSERT INTO remote_events(sandbox_key, at_ms, kind, detail) VALUES(?1,?2,?3,?4)",
             params![key, at_ms, kind, detail],
         )?;
+        let cutoff = at_ms.saturating_sub(EVENT_MAX_AGE_MS);
         tx.execute(
             "DELETE FROM remote_events WHERE sandbox_key=?1 AND (at_ms < ?2 OR id NOT IN (
                SELECT id FROM remote_events WHERE sandbox_key=?1 ORDER BY id DESC LIMIT ?3))",
-            params![
-                key,
-                at_ms.saturating_sub(EVENT_MAX_AGE_MS),
-                EVENTS_PER_SANDBOX
-            ],
+            params![key, cutoff, EVENTS_PER_SANDBOX],
+        )?;
+        tx.execute(
+            "DELETE FROM remote_events WHERE at_ms < ?1",
+            params![cutoff],
         )?;
         tx.commit()?;
         Ok(())
@@ -219,6 +222,24 @@ mod tests {
             format!("{{\"n\":{}}}", EVENTS_PER_SANDBOX + 4)
         );
         assert_eq!(db.remote_events("e/quiet", now, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn appending_an_event_prunes_stale_rows_for_quiet_sandboxes_too() {
+        let db = Db::open_memory().unwrap();
+        let now = 10 * EVENT_MAX_AGE_MS;
+        db.add_remote_event("e/quiet", now - EVENT_MAX_AGE_MS - 1, "restart", "{}")
+            .unwrap();
+        db.add_remote_event("e/other", now, "oom_kill", "{}").unwrap();
+        let stored: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM remote_events WHERE sandbox_key=?1",
+                params!["e/quiet"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 0, "a quiet key's stale row is physically pruned");
     }
 
     #[test]

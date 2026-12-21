@@ -387,7 +387,11 @@ impl PlacementStore for Db {
                 observed.req.cpu_floor_milli as i64,
                 sql_u64(observed.req.mem_floor_mb),
                 observed.req.cpu_ceiling_milli.map(|v| v as i64),
-                observed.req.mem_ceiling_mb.map(sql_u64),
+                // `tenancy_reserve`/`tenancy_force` persist optional ceilings
+                // bit-exactly through the signed SQLite column; bind the same
+                // two's-complement representation so a ceiling above i64::MAX
+                // still matches its own row.
+                observed.req.mem_ceiling_mb.map(|v| v as i64),
                 now,
             ],
         )?;
@@ -508,7 +512,7 @@ impl PlacementStore for Db {
                         reason: r.get(2)?,
                         since_ms: r.get(3)?,
                         retry_at_ms: r.get(4)?,
-                        consecutive: r.get::<_, i64>(5)? as u32,
+                        consecutive: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
                     })
                 },
             )
@@ -533,7 +537,7 @@ impl PlacementStore for Db {
                 reason: r.get(2)?,
                 since_ms: r.get(3)?,
                 retry_at_ms: r.get(4)?,
-                consecutive: r.get::<_, i64>(5)? as u32,
+                consecutive: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(0),
             })
         })?;
         // A row that fails to decode (e.g. written by another build) is
@@ -867,6 +871,22 @@ mod tests {
                 .mem_ceiling_mb,
             Some(u64::MAX)
         );
+    }
+
+    #[test]
+    fn release_if_matches_releases_a_reserved_oversized_memory_ceiling() {
+        let db = db();
+        let host = HostId::named("box");
+        let mut reserved = ten("limited", &host, "", TenancyMode::Packed, 1, 1);
+        reserved.req.mem_ceiling_mb = Some(i64::MAX as u64 + 1);
+        db.tenancy_reserve(&reserved, (100, 100), 1).unwrap();
+        let observed = db.tenancy_for("limited").unwrap().unwrap();
+        assert!(db.tenancy_release_if_matches(&observed, 2).unwrap());
+        assert_eq!(
+            db.tenancy_for("limited").unwrap().unwrap().state,
+            TenancyState::Released
+        );
+        assert_eq!(db.reserved_totals(&host).unwrap().tenants, 0);
     }
 
     #[test]
@@ -1281,6 +1301,34 @@ mod tests {
         assert!(db.health_clear(&m.key).unwrap());
         assert!(!db.health_clear(&m.key).unwrap());
         assert!(db.health_cooling(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_negative_stored_cooldown_count_reads_as_zero() {
+        let db = db();
+        let m = HealthMarker {
+            key: "tpl:hetzner/cx32".into(),
+            kind: "create_failure".into(),
+            reason: "api 500".into(),
+            since_ms: 1000,
+            retry_at_ms: 5000,
+            consecutive: 3,
+        };
+        db.health_mark(&m).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE placement_health SET consecutive=-1 WHERE key=?1",
+                params![m.key.as_str()],
+            )
+            .unwrap();
+        assert_eq!(
+            db.health_get(&m.key).unwrap().unwrap().consecutive,
+            0,
+            "a corrupt negative count must not wrap to u32::MAX"
+        );
+        let cooling = db.health_cooling(4000).unwrap();
+        assert_eq!(cooling.len(), 1);
+        assert_eq!(cooling[0].consecutive, 0);
     }
 
     #[test]

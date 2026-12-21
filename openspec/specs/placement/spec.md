@@ -112,9 +112,11 @@ co-tenancy, and dedicated exclusivity, so that two concurrent spawns racing
 for the last slot resolve to exactly one winner; the loser MUST re-rank and
 retry bounded times before falling to the exhaustion policy. A reservation
 whose driver dies MUST be swept after a TTL.
-Memory floors and optional memory ceilings MUST be persisted exactly; values
-outside SQLite's signed integer range MUST be rejected before the ledger is
-modified, including for forced pinned reservations.
+Memory floors MUST be persisted exactly; values outside SQLite's signed
+integer range MUST be rejected before the ledger is modified, including for
+forced pinned reservations. Optional memory ceilings are persisted bit-exactly
+across the full `u64` range: a value above `i64::MAX` round-trips through the
+signed column unchanged.
 
 #### Scenario: Two spawns race for the last slot
 
@@ -139,10 +141,10 @@ numeric boundary and is not covered by this in-memory guarantee.
   a normal request whose floor fits, while refusing memory floors that exceed
   the representable range
 
-#### Scenario: Unrepresentable memory request leaves the ledger unchanged
+#### Scenario: Unrepresentable memory floor leaves the ledger unchanged
 
-- **WHEN** a reservation or forced pin requests a memory floor or optional
-  ceiling greater than `i64::MAX`
+- **WHEN** a reservation or forced pin requests a memory floor greater than
+  `i64::MAX`
 - **THEN** the request is rejected without inserting or replacing a tenancy
   row, and existing reserved totals remain intact
 
