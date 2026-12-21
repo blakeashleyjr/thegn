@@ -156,30 +156,36 @@ impl Db {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        if keys.is_empty() {
+            return Ok((0, 0));
+        }
         let registered = registered_roots(conn)?;
         let removed: Vec<String> = keys
             .into_iter()
             .filter(|key| is_removed_root(&registered, key))
             .take(max_keys.min(ORPHAN_CACHE_SWEEP_MAX_KEYS))
             .collect();
+        if removed.is_empty() {
+            return Ok((0, 0));
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let registered = registered_roots(&tx)?;
         let mut notifications = 0;
         let mut issue_links = 0;
-        for key in removed {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let registered = registered_roots(&tx)?;
-            if !is_removed_root(&registered, &key) {
-                continue;
+        {
+            let mut delete_notifications =
+                tx.prepare("DELETE FROM notifications WHERE worktree_path=?1 AND read=1")?;
+            let mut delete_issue_links =
+                tx.prepare("DELETE FROM issue_links WHERE worktree_path=?1")?;
+            for key in &removed {
+                if !is_removed_root(&registered, key) {
+                    continue;
+                }
+                notifications += delete_notifications.execute(params![key.as_str()])?;
+                issue_links += delete_issue_links.execute(params![key.as_str()])?;
             }
-            notifications += tx.execute(
-                "DELETE FROM notifications WHERE worktree_path=?1 AND read=1",
-                params![key],
-            )?;
-            issue_links += tx.execute(
-                "DELETE FROM issue_links WHERE worktree_path=?1",
-                params![key],
-            )?;
-            tx.commit()?;
         }
+        tx.commit()?;
         Ok((notifications, issue_links))
     }
 
@@ -199,26 +205,34 @@ impl Db {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
+        if keys.is_empty() {
+            return Ok(0);
+        }
         let registered = registered_roots(conn)?;
         let removed: Vec<String> = keys
             .into_iter()
             .filter(|key| is_removed_root(&registered, key))
             .take(max_keys.min(ORPHAN_CACHE_SWEEP_MAX_KEYS))
             .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let registered = registered_roots(&tx)?;
         let mut pruned = 0;
-        for key in removed {
-            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-            let registered = registered_roots(&tx)?;
-            if !is_removed_root(&registered, &key) {
-                continue;
-            }
-            pruned += tx.execute(
+        {
+            let mut delete_events = tx.prepare(
                 "DELETE FROM merge_queue_events WHERE worktree=?1 \
                  AND NOT EXISTS (SELECT 1 FROM merge_queue WHERE worktree=?1)",
-                params![key],
             )?;
-            tx.commit()?;
+            for key in &removed {
+                if !is_removed_root(&registered, key) {
+                    continue;
+                }
+                pruned += delete_events.execute(params![key.as_str()])?;
+            }
         }
+        tx.commit()?;
         Ok(pruned)
     }
 
@@ -232,7 +246,7 @@ impl Db {
         let cutoff = now_ms.saturating_sub(DISPATCH_TERMINAL_RETENTION_SECS.saturating_mul(1000));
         let conn = self.conn();
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let (ids, children) = {
+        let ids = {
             let query = format!(
                 "SELECT d.id FROM agent_dispatches d
                    WHERE d.status IN ({statuses}) AND d.task_kind IS NULL
@@ -243,62 +257,63 @@ impl Db {
             );
             let mut stmt = tx.prepare(&query)?;
             let rows = stmt.query_map(params![cutoff], |row| row.get::<_, i64>(0))?;
-            let ids = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut stmt = tx.prepare(
-                "SELECT parent_id, id FROM agent_dispatches WHERE parent_id IS NOT NULL",
-            )?;
-            let rows =
-                stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
-            let children = rows
-                .collect::<rusqlite::Result<Vec<_>>>()?
-                .into_iter()
-                .fold(
-                    HashMap::<i64, Vec<i64>>::new(),
-                    |mut children, (parent, child)| {
-                        children.entry(parent).or_default().push(child);
-                        children
-                    },
-                );
-            (ids, children)
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut candidates: HashSet<i64> = ids.into_iter().collect();
-        loop {
-            let retained: HashSet<i64> = candidates
-                .iter()
-                .copied()
-                .filter(|id| {
-                    children.get(id).is_none_or(|children| {
-                        children.iter().all(|child| candidates.contains(child))
+        if !candidates.is_empty() {
+            let children = {
+                let mut stmt = tx.prepare(
+                    "SELECT parent_id, id FROM agent_dispatches WHERE parent_id IS NOT NULL",
+                )?;
+                let rows =
+                    stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+                    .into_iter()
+                    .fold(
+                        HashMap::<i64, Vec<i64>>::new(),
+                        |mut children, (parent, child)| {
+                            children.entry(parent).or_default().push(child);
+                            children
+                        },
+                    )
+            };
+            loop {
+                let retained: HashSet<i64> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        children.get(id).is_none_or(|children| {
+                            children.iter().all(|child| candidates.contains(child))
+                        })
                     })
-                })
-                .collect();
-            if retained.len() == candidates.len() {
-                break;
+                    .collect();
+                if retained.len() == candidates.len() {
+                    break;
+                }
+                candidates = retained;
             }
-            candidates = retained;
         }
         let mut ids: Vec<i64> = candidates.into_iter().collect();
         ids.sort_unstable();
-        for id in &ids {
-            tx.execute(
-                "DELETE FROM agent_dispatch_notes WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM pipeline_validations WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute(
-                "DELETE FROM pipeline_gate_attestations WHERE dispatch_id=?1",
-                params![id],
-            )?;
+        if !ids.is_empty() {
+            let mut delete_notes =
+                tx.prepare("DELETE FROM agent_dispatch_notes WHERE dispatch_id=?1")?;
+            let mut delete_validations =
+                tx.prepare("DELETE FROM pipeline_validations WHERE dispatch_id=?1")?;
+            let mut delete_attestations =
+                tx.prepare("DELETE FROM pipeline_gate_attestations WHERE dispatch_id=?1")?;
             // Nothing else deletes capability rows, so they would outlive
             // their dispatch forever.
-            tx.execute(
-                "DELETE FROM dispatch_capabilities WHERE dispatch_id=?1",
-                params![id],
-            )?;
-            tx.execute("DELETE FROM agent_dispatches WHERE id=?1", params![id])?;
+            let mut delete_capabilities =
+                tx.prepare("DELETE FROM dispatch_capabilities WHERE dispatch_id=?1")?;
+            let mut delete_dispatch = tx.prepare("DELETE FROM agent_dispatches WHERE id=?1")?;
+            for id in &ids {
+                delete_notes.execute(params![*id])?;
+                delete_validations.execute(params![*id])?;
+                delete_attestations.execute(params![*id])?;
+                delete_capabilities.execute(params![*id])?;
+                delete_dispatch.execute(params![*id])?;
+            }
         }
         // Older builds and session-migration cleanup can leave capabilities
         // whose dispatch no longer exists. Reclaim a bounded number per pass.
@@ -1295,6 +1310,72 @@ mod tests {
         );
     }
 
+    #[test]
+    fn removed_root_sweeps_recheck_registry_once_in_one_transaction() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (dir, mut db) = temp_db();
+        for index in 0..3 {
+            let gone = dir
+                .path()
+                .join(format!("gone-{index}"))
+                .to_string_lossy()
+                .into_owned();
+            notification(&db, &format!("read-{index}"), &gone, 1, 1);
+            merge_events(&db, &gone, false);
+        }
+        let registry_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&registry_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read { table_name, .. } = context.action
+                    && (table_name == "worktrees" || table_name == "workspaces")
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        let commits = Arc::new(AtomicUsize::new(0));
+        let commit_count = Arc::clone(&commits);
+        db.conn_mut()
+            .commit_hook(Some(move || {
+                commit_count.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+        drop(registered_roots(db.conn()).unwrap());
+        let baseline_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(baseline_reads > 0);
+        commits.swap(0, Ordering::SeqCst);
+
+        assert_eq!(
+            db.prune_removed_worktree_rows(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            (3, 0)
+        );
+        assert_eq!(commits.swap(0, Ordering::SeqCst), 1);
+        let sweep_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(
+            sweep_reads <= baseline_reads * 2,
+            "row sweep read the worktree registry {sweep_reads} vs baseline {baseline_reads}"
+        );
+
+        assert_eq!(
+            db.prune_removed_merge_events(ORPHAN_CACHE_SWEEP_MAX_KEYS)
+                .unwrap(),
+            6
+        );
+        assert_eq!(commits.swap(0, Ordering::SeqCst), 1);
+        let merge_reads = registry_reads.swap(0, Ordering::SeqCst);
+        assert!(
+            merge_reads <= baseline_reads * 2,
+            "merge sweep read the worktree registry {merge_reads} vs baseline {baseline_reads}"
+        );
+    }
+
     fn dispatch(
         db: &Db,
         worktree: &str,
@@ -1575,6 +1656,80 @@ mod tests {
         for id in [grandparent, parent, child] {
             assert!(db.get_dispatch(id).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn terminal_dispatch_sweep_skips_child_scan_when_nothing_expired() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let parent = dispatch(&db, "/gone/recent-parent", "done", now, None, None, None);
+        dispatch(
+            &db,
+            "/gone/recent-child",
+            "done",
+            now,
+            None,
+            None,
+            Some(parent),
+        );
+        let parent_reads = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::clone(&parent_reads);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name,
+                    column_name,
+                } = context.action
+                    && table_name == "agent_dispatches"
+                    && column_name == "parent_id"
+                {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 0);
+        assert_eq!(parent_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn terminal_dispatch_sweep_prepares_row_deletes_once() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, mut db) = temp_db();
+        let now = 2_000_000_000_000_i64;
+        let old = now - 91 * 24 * 60 * 60 * 1000;
+        for index in 0..4 {
+            dispatch(
+                &db,
+                &format!("/gone/expired-{index}"),
+                "done",
+                old,
+                None,
+                None,
+                None,
+            );
+        }
+        let note_deletes = Arc::new(AtomicUsize::new(0));
+        let deletes = Arc::clone(&note_deletes);
+        db.conn_mut()
+            .authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+                if let AuthAction::Delete { table_name } = context.action
+                    && table_name == "agent_dispatch_notes"
+                {
+                    deletes.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        assert_eq!(db.prune_terminal_dispatches(now).unwrap(), 4);
+        assert!(note_deletes.load(Ordering::SeqCst) < 4);
     }
 
     #[test]
