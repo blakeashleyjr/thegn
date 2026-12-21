@@ -571,6 +571,41 @@ async fn worktree_host_selection_skips_unauthenticated_remote_and_uses_rewrite()
     assert!(!auth_calls.contains("auth status --hostname github.com"));
 }
 
+/// Regression (HUNT2-perf-svc-25): remotes that share one unauthenticated
+/// host cost one `gh auth status` probe per lookup, not one per remote.
+#[tokio::test]
+async fn worktree_host_selection_probes_a_shared_remote_host_once() {
+    let d = tempfile::tempdir().unwrap();
+    let wt = git_worktree_with_remotes(
+        d.path(),
+        &[
+            ("upstream", "https://gitlab.example/group/project.git"),
+            ("github", "https://GitLab.example/me/project.git"),
+            ("origin", "https://ghe.example/o/r.git"),
+        ],
+    );
+    let gh = fake_gh_enterprise(d.path());
+    let mut b = GitHubIssuesBackend::new(Vec::new());
+    b.program = Some(gh.into_os_string());
+    b.gh_host_override = Some(None);
+    b.set_dir(Some(wt));
+
+    // `upstream` and `github` both outrank `origin`, so the shared host is
+    // reached twice before the authenticated origin is found.
+    assert_eq!(
+        b.expected_host(None).await.unwrap().as_deref(),
+        Some("ghe.example")
+    );
+    let probes = calls(d.path())
+        .into_iter()
+        .filter(|call| {
+            call.to_ascii_lowercase()
+                .starts_with("auth status --hostname gitlab.example")
+        })
+        .count();
+    assert_eq!(probes, 1, "one probe per distinct remote host");
+}
+
 /// A github.com worktree keeps the default (unqualified ids), and a remote
 /// host is never consulted when the configured `--repo` already decides.
 #[tokio::test]

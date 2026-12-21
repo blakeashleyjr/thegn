@@ -231,11 +231,24 @@ async fn worktree_remote_host(
     let resolved_output = gh_run::run(git, LOCAL_LOOKUP_LIMITS)
         .await
         .unwrap_or_default();
+    // Remotes commonly share one host (origin, upstream and forks). A host
+    // that already failed is not probed again: its `ssh -G` and
+    // `gh auth status` answers cannot differ within one lookup. An SSH name
+    // may be an `ssh_config` alias, so it is compared exactly.
+    let mut rejected: Vec<(String, bool)> = Vec::new();
     for url in pick_gh_remote_candidates(&remote_output, &resolved_output) {
         let (mut host, ssh) = match remote_url_host(&url) {
             Some(remote) => remote,
             None => continue,
         };
+        let probe = if ssh {
+            (host.clone(), true)
+        } else {
+            (host.to_ascii_lowercase(), false)
+        };
+        if rejected.contains(&probe) {
+            continue;
+        }
         if ssh {
             let mut cmd = Command::new("ssh");
             cmd.args(["-G", "--", &host]).current_dir(dir);
@@ -262,6 +275,7 @@ async fn worktree_remote_host(
         if host_is_default || gh_run::run(cmd, LOCAL_LOOKUP_LIMITS).await.is_ok() {
             return normalize_remote_host(&host);
         }
+        rejected.push(probe);
     }
     None
 }
