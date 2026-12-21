@@ -39,8 +39,9 @@ async fn worker_post(
     body: Value,
 ) -> Response {
     let target = worker_target(&body);
-    // Granting an approval is the operator's: the admin requirement is part
-    // of the authorization itself, so a refused write token is audited as
+    // Granting an approval is the operator's: the catalog write scope and the
+    // device-policy and Lead gates run first, then the admin requirement is
+    // enforced before the `ok` audit, so a refused write token is audited as
     // `no_scope` and never as an allowed `workers.approve`.
     let shape = RequestShape::DaemonGated;
     let authorized = if verb == Verb::WorkersApprove {

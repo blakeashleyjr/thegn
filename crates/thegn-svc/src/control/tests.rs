@@ -8664,13 +8664,58 @@ async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
     };
     assert_eq!(outcomes(&captured.records()), ["no_scope"]);
 
+    // A normal Lead (read,write, no Admin) is refused by confinement, not by
+    // the operator scope check: the `lead-confined:` refusal and its
+    // `lead_confined` audit outcome are preserved.
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let (status, body) = post_json(&r, "/v1/workers/approve", &lead, id.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+        "{body}"
+    );
+    assert_eq!(outcomes(&captured.records()), ["no_scope", "lead_confined"]);
+
+    // A peer-bound Write device whose policy forbids `workers.approve` keeps
+    // its `device_policy` refusal and audit outcome.
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let device = device_token_with_scopes(&r, "phone-write", "write", Some(&policy));
+    let device_body = id.to_string();
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/workers/approve",
+        Some(&device),
+        Some(&device_body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error
+            .error
+            .starts_with(thegn_core::device_policy::REFUSAL_PREFIX),
+        "{}",
+        error.error
+    );
+    assert_eq!(
+        outcomes(&captured.records()),
+        ["no_scope", "lead_confined", "device_policy"]
+    );
+
     // An admin caller is still recorded as allowed.
     let admin = token(&r, "admin");
     assert_eq!(
         post_json(&r, "/v1/workers/approve", &admin, id).await.0,
         StatusCode::NOT_IMPLEMENTED
     );
-    assert_eq!(outcomes(&captured.records()), ["no_scope", "ok"]);
+    let seen = outcomes(&captured.records());
+    assert_eq!(seen, ["no_scope", "lead_confined", "device_policy", "ok"]);
 }
 
 /// THE-2197: pause is Write, resume is Admin, and a Lead token is refused
@@ -10040,10 +10085,10 @@ async fn lead_confined_snapshot_is_redacted() {
     assert!(snapshot_text(&body).contains(SNAPSHOT_SECRET));
 }
 
-/// A Lead-confined `sessions.search` hit is a line of the same pane history
-/// the snapshot shows, so it carries the same redaction: searching for a
-/// token prefix must not read back what the snapshot hides. An ordinary
-/// caller sees the line unchanged.
+/// A Lead-confined `sessions.search` hit line has complete credential shapes
+/// redacted as the snapshot line does, so a complete pairing code or control
+/// token within a hit line cannot be read back. An ordinary caller sees the
+/// line unchanged.
 #[tokio::test]
 async fn lead_confined_session_search_hits_are_redacted() {
     let r = rig(false);

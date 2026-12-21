@@ -861,9 +861,10 @@ pub(super) async fn authed_shaped(
 
 /// `authed_shaped` for a verb whose handler demands one scope more than its
 /// `required_scope` row (`workers.approve`: a write capability only an
-/// admin may use). Checking `also` here, not in the handler after the fact,
-/// puts the refusal in the audit trail as `no_scope` and keeps an `ok` record
-/// from being written for a call that is then refused.
+/// admin may use). The catalog scope and the device-policy and Lead gates
+/// keep their original order; `also` is enforced after them and before the
+/// `ok` audit, so an operator-scope refusal is audited as `no_scope` without
+/// replacing a policy or confinement refusal.
 #[allow(clippy::result_large_err)]
 pub(super) async fn authed_shaped_also(
     state: &ControlState,
@@ -1188,11 +1189,15 @@ async fn authed_with(
 ) -> Result<AuthCtx, Response> {
     let audit_target = audit_resource(target);
     let ctx = authenticate(state, headers, verb, target, allow_ticket).await?;
-    for need in needs {
-        if let Err(error) = ctx.require(*need) {
-            audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
-            return Err(error.into_response());
-        }
+    // `needs` is positional: the first entry is the verb's catalog (or
+    // caller-decided) scope, enforced here; any later entries are additional
+    // operator scopes enforced after the device-policy and Lead gates below,
+    // so those refusals keep precedence.
+    if let Some((first, _)) = needs.split_first()
+        && let Err(error) = ctx.require(*first)
+    {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+        return Err(error.into_response());
     }
     // THE-111: the semantic session model carries pane content, so it needs a
     // real read (or write/admin) grant; the read that git and exec scopes
@@ -1234,6 +1239,14 @@ async fn authed_with(
         ));
     }
     lead_gate(&ctx, verb, audit_target, shape)?;
+    if let Some((_, extra)) = needs.split_first() {
+        for need in extra {
+            if let Err(error) = ctx.require(*need) {
+                audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+                return Err(error.into_response());
+            }
+        }
+    }
     // A mutating call that authorized: record its attribution. (The action's
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
@@ -3868,10 +3881,11 @@ fn redact_for(ctx: &AuthCtx, bytes: Vec<u8>) -> Vec<u8> {
     redacted.map_or(bytes, String::into_bytes)
 }
 
-/// A Lead-confined `sessions.search` reply has the same credential shapes
-/// replaced in every hit line as a Lead-confined snapshot: the hits are lines
-/// of the same pane history, so an unredacted search for a token prefix would
-/// read back exactly what the snapshot hides.
+/// A Lead-confined `sessions.search` reply has complete credential shapes
+/// replaced in every hit line, as a Lead-confined snapshot does: the hits are
+/// lines of the same pane history, so an unredacted hit line could read back
+/// a credential the snapshot hides. A credential split across retained
+/// history entries is not covered here.
 pub(super) fn redact_search_for(
     ctx: &AuthCtx,
     mut reply: super::SessionSearchReply,
