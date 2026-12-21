@@ -506,10 +506,13 @@ mod tests {
     ) -> Connection {
         let conn = dialer.connect(home, ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
-        send.write_all(&encode(&Wire::Hello(Hello {
-            token: "tok".into(),
-            sandbox: sandbox.into(),
-        })))
+        send.write_all(
+            &encode(&Wire::Hello(Hello {
+                token: "tok".into(),
+                sandbox: sandbox.into(),
+            }))
+            .expect("hello fits"),
+        )
         .await
         .expect("send hello");
         send.finish().expect("finish hello");
@@ -591,10 +594,13 @@ mod tests {
 
         // `a` authenticates; its slot frees.
         a_send
-            .write_all(&encode(&Wire::Hello(Hello {
-                token: "tok".into(),
-                sandbox: "wt-a".into(),
-            })))
+            .write_all(
+                &encode(&Wire::Hello(Hello {
+                    token: "tok".into(),
+                    sandbox: "wt-a".into(),
+                }))
+                .expect("hello fits"),
+            )
             .await
             .expect("send hello a");
         a_send.finish().expect("finish hello a");
