@@ -2419,6 +2419,40 @@ async fn device_row_with_corrupt_policy_is_401() {
     }
 }
 
+/// fint-16 review (C): the device worktree fence covered only session verbs.
+/// Even with a policy that names them, `git.*` is held to the device's
+/// worktrees and the cross-worktree view/event feeds are refused.
+#[tokio::test]
+async fn device_git_verbs_are_fenced_to_policy_worktrees_and_feeds_are_refused() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    for capability in ["git.status", "git.diff", "views.get", "events"] {
+        policy.capabilities.insert(capability.into());
+    }
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    for path in [
+        "/v1/git/status?worktree=/elsewhere",
+        "/v1/git/diff?worktree=/elsewhere",
+        "/v1/views/notifications",
+    ] {
+        assert_eq!(
+            device_call(&r, "GET", path, Some(&phone)).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let calls_before = r.api.calls().len();
+    let allowed = device_call(&r, "GET", "/v1/git/status?worktree=/work", Some(&phone)).await;
+    assert!(
+        !matches!(allowed, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+        "a registered worktree passes the fence: {allowed}"
+    );
+    assert!(
+        r.api.calls().len() > calls_before,
+        "the allowed call reaches the API"
+    );
+}
+
 #[tokio::test]
 async fn device_token_allowed_verbs_pass() {
     use thegn_core::store::ControlStore;

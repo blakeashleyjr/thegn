@@ -1178,8 +1178,14 @@ async fn authed_with(
             "the session model needs read scope",
         ));
     }
+    // The capability allowlist, then the worktree fence for verbs that name a
+    // worktree (git.*) or span every worktree (views, events); session verbs
+    // are fenced later by `device_target_gate`.
     if let Some(device) = &ctx.device
         && let Err(refusal) = thegn_core::device_policy::check(&device.policy, verb, shape)
+            .and_then(|()| {
+                thegn_core::device_policy::check_worktree_fence(&device.policy, verb, target)
+            })
     {
         audit(&ctx, verb, audit_target, AuditOutcome::DevicePolicy);
         return Err(error_json(
@@ -3298,7 +3304,7 @@ pub(super) async fn git_diff(
     headers: HeaderMap,
     Query(q): Query<super::GitDiffQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::GitDiff).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitDiff, &q.worktree).await {
         return r;
     }
     match state.api.git_diff(q).await {
@@ -4043,7 +4049,7 @@ pub(super) async fn git_status(
     headers: HeaderMap,
     Query(q): Query<WorktreeQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::GitStatus).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitStatus, &q.worktree).await {
         return r;
     }
     match state.api.git_status(&q.worktree).await {
