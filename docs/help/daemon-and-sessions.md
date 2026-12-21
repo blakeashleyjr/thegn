@@ -146,7 +146,7 @@ Over the control API the same daemon also answers `GET /v1/worktrees` — the
 worktrees registered with thegn (path, branch, repo root, location) — so a
 thin client can list what it may open before calling `/v1/worktrees/open`.
 
-`thegn attach` with no argument lists sessions to pick from. It normally uses
+`thegn attach` with no argument lists live sessions to pick from. It normally uses
 the local unix socket. When both `THEGN_CONTROL_ADDR` and
 `THEGN_CONTROL_TOKEN` are set, it uses that scoped bearer-authenticated TCP
 endpoint instead.
