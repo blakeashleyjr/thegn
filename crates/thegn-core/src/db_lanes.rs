@@ -205,6 +205,9 @@ impl Db {
     /// The boolean is true only when this call created the row.
     pub fn add_lane(&self, input: NewLane<'_>) -> Result<(LaneRow, bool)> {
         let issue = normalized_issue(input.issue)?;
+        if let Some(existing) = self.first_attempt(input.queue, &issue)? {
+            return Ok((existing, false));
+        }
         self.transaction_immediate(|db| db.add_lane_inner(&input, &issue))
     }
 
@@ -235,11 +238,15 @@ impl Db {
                 "INSERT INTO lane_events (lane_id, at_ms, kind) VALUES (?1, ?2, 'queued')",
                 params![lane_id, now],
             )?;
+            let lane = self
+                .lane(lane_id)?
+                .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
+            return Ok((lane, true));
         }
         let lane = self
             .first_attempt(input.queue, issue)?
             .ok_or_else(|| anyhow::anyhow!("lane row for {issue:?} vanished after insert"))?;
-        Ok((lane, inserted))
+        Ok((lane, false))
     }
 
     /// The first attempt for a canonical issue id. Issue keys compare
@@ -247,18 +254,43 @@ impl Db {
     /// one lane while the stored spelling stays the canonical id every other
     /// roster table persists.
     fn first_attempt(&self, queue: &str, issue: &str) -> Result<Option<LaneRow>> {
-        let sql = format!(
+        let exact_sql = format!(
             "SELECT {LANE_COLUMNS} FROM lanes
-             WHERE queue=?1 AND attempt=0
-             ORDER BY id"
+             WHERE queue=?1 AND issue=?2 AND attempt=0"
         );
-        let mut statement = self.conn().prepare(&sql)?;
-        let rows = statement.query_map([queue], read_row)?;
-        let candidates = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(row) = self
+            .conn()
+            .query_row(&exact_sql, params![queue, issue], read_row)
+            .optional()?
+        {
+            return Ok(Some(row));
+        }
+        // Case-insensitive fallback for legacy or differently-cased spellings:
+        // read only the identity columns instead of materializing every row.
         let wanted = issue.to_lowercase();
-        Ok(candidates
-            .into_iter()
-            .find(|row| row.issue.to_lowercase() == wanted))
+        let matched_id = {
+            let mut statement = self.conn().prepare(
+                "SELECT id, issue FROM lanes
+                 WHERE queue=?1 AND attempt=0
+                 ORDER BY id",
+            )?;
+            let rows = statement.query_map([queue], |row| -> rusqlite::Result<(i64, String)> {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            let mut matched_id = None;
+            for row in rows {
+                let (id, candidate) = row?;
+                if candidate.to_lowercase() == wanted {
+                    matched_id = Some(id);
+                    break;
+                }
+            }
+            matched_id
+        };
+        match matched_id {
+            Some(id) => self.lane(id),
+            None => Ok(None),
+        }
     }
 
     /// Look up the first attempt for one normalized issue in a queue.
@@ -673,6 +705,20 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM lane_events", [], |row| row.get(0))
             .unwrap();
         assert_eq!(event_count, 1);
+    }
+
+    #[test]
+    fn exact_issue_lookup_does_not_read_unrelated_rows() {
+        let db = Db::open_memory().unwrap();
+        let (first, _) = db.add_lane(lane("THE-1")).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO lanes (queue, issue, state, attempt, priority, created_ms)
+                 VALUES ('default', 'BROKEN-1', 'queued', 0, X'FF', 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(db.lane_for_issue("default", "THE-1").unwrap(), Some(first));
     }
 
     #[test]
