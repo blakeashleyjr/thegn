@@ -21308,14 +21308,30 @@ async fn event_loop<T: Terminal>(
                             scroll_only = true;
                             scroll_pane = Some(id);
                         }
-                    } else if chrome.panel.is_some_and(|r| r.contains(mx, my)) {
+                    } else if let Some(rect) = chrome.panel.filter(|r| r.contains(mx, my)) {
+                        let route = crate::chrome::panel_wheel_route(
+                            &model, &panel_ui, rect, mx, my,
+                        );
+                        if let crate::chrome::PanelWheelRoute::Consume = route {
+                            let (_, leftover) = drain_wheel_ticks(up, || {
+                                pending_input.pop_front().or_else(|| {
+                                    buf.terminal()
+                                        .poll_input(Some(std::time::Duration::ZERO))
+                                        .ok()
+                                        .flatten()
+                                })
+                            });
+                            if let Some(ev) = leftover {
+                                pending_input.push_front(ev);
+                            }
+                            dirty = true;
+                            continue;
+                        }
                         // The inline file preview owns the wheel while open:
                         // scroll its viewport instead of walking the tree /
                         // accordion behind it. Coalesce the whole gesture's
                         // queued ticks into one render pass (no inertia).
-                        if panel_ui.open == crate::panel::Section::Files
-                            && panel_ui.file_preview.is_some()
-                        {
+                        if route == crate::chrome::PanelWheelRoute::Preview {
                             let (ticks, leftover) = drain_wheel_ticks(up, || {
                                 // Queue first: an event requeued earlier is OLDER than anything
                                 // still in the terminal, and coalescing past it would reorder input.
@@ -21339,22 +21355,9 @@ async fn event_loop<T: Terminal>(
                             dirty = true;
                             continue;
                         }
-                        if !model.panel_pending
-                            && panel_ui.open.is_git_family()
-                            && let Some(rect) = chrome.panel
-                        {
-                            let col =
-                                crate::chrome::panel_column_at(&model, &panel_ui, rect, mx, my);
+                        if let crate::chrome::PanelWheelRoute::Git(decision) = route {
                             let (pc, pr) = panel_geom(&chrome, &model);
-                            let has_detail_scroll = crate::panel::sections::scroll_extent(
-                                panel_ui.open,
-                                &model,
-                                &panel_ui,
-                                pc,
-                                pr,
-                            )
-                            .is_some_and(|ext| !ext.owns_nav);
-                            match panel_ui.git.wheel_route(col, has_detail_scroll) {
+                            match decision {
                                 gitui::GitWheel::DrillStep => {
                                     let (ticks, leftover) = drain_wheel_ticks(up, || {
                                         pending_input.pop_front().or_else(|| {

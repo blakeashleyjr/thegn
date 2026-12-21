@@ -361,13 +361,17 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
 /// against its invisible tab bar, section rows or columns.
 #[test]
 fn panel_hit_tests_miss_while_the_frame_is_replaced_by_an_error_or_skeleton() {
+    use crate::layout::PanelWidth;
+    use crate::panel::gitui::GitView;
+    use crate::panel::{CommitRow, PanelHit, PanelTab, PanelUi, Section};
+
     let rect = Rect {
         x: 0,
         y: 0,
         cols: 40,
         rows: 20,
     };
-    let ui = crate::panel::PanelUi::default();
+    let ui = PanelUi::default();
     let painted = FrameModel::default();
     // Control: the ordinary frame is clickable somewhere, including its tab bar.
     let any_hit = |model: &FrameModel| {
@@ -398,6 +402,125 @@ fn panel_hit_tests_miss_while_the_frame_is_replaced_by_an_error_or_skeleton() {
         ..FrameModel::default()
     };
     assert!(!any_hit(&pending), "the skeleton has no frame targets");
+
+    // Full non-Git layout: the rail is invisible to the default Normal
+    // accordion fixture, so exercise its hit guard on its own.
+    let rail_rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 80,
+        rows: 24,
+    };
+    let rail_ui = PanelUi {
+        width: PanelWidth::Full,
+        tab: PanelTab::Work,
+        open: Section::Pr,
+        ..Default::default()
+    };
+    let rail_model = panel_model();
+    let rail_frame = crate::panel::frame::build_panel(
+        &rail_model,
+        &rail_ui,
+        rail_rect.cols,
+        rail_rect.rows,
+        rail_model.panel_focused,
+    );
+    let rail = rail_frame
+        .rail
+        .first()
+        .expect("Full non-Git frame paints a clickable rail");
+    let rail_x = rail_rect.x + rail.cols.start;
+    let rail_y = rail_rect.y + rail.row;
+    assert_eq!(
+        panel_rail_hit(&rail_model, &rail_ui, rail_rect, rail_x, rail_y),
+        Some(rail.section)
+    );
+    let rail_errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..rail_model.clone()
+    };
+    let rail_pending = FrameModel {
+        panel_pending: true,
+        ..rail_model.clone()
+    };
+    for hidden in [&rail_errored, &rail_pending] {
+        assert_eq!(
+            panel_rail_hit(hidden, &rail_ui, rail_rect, rail_x, rail_y),
+            None
+        );
+    }
+
+    // Full Git layout: a drilled commit paints main-column drill rows, which
+    // the default Normal accordion fixture never has.
+    let git_rect = Rect {
+        x: 7,
+        y: 4,
+        cols: 120,
+        rows: 40,
+    };
+    let mut git_model = panel_model();
+    git_model.panel.commits = vec![CommitRow {
+        sha: "abcdef0123456789".into(),
+        short: "abcdef0".into(),
+        subject: "feat: hidden drill".into(),
+        author: "Author".into(),
+        date: 1_700_000_000,
+        refs: String::new(),
+        parents: vec![],
+    }];
+    let mut git_ui = PanelUi {
+        width: PanelWidth::Full,
+        open: Section::Commits,
+        tab: PanelTab::Git,
+        ..Default::default()
+    };
+    git_ui.git.focus = GitView::CommitFiles;
+    git_ui.git.drilled_commit = Some(git_model.panel.commits[0].sha.clone());
+    git_ui.git.commit_files_load = crate::panel::gitui::DocLoad::Ready;
+    git_ui.git.commit_files = vec![("src/a.rs".into(), 2, 1)];
+    let git_frame = crate::panel::frame::build_panel(
+        &git_model,
+        &git_ui,
+        git_rect.cols,
+        git_rect.rows,
+        git_model.panel_focused,
+    );
+    let zone = git_frame
+        .col_zone
+        .expect("Full git drill frame has a two-column zone");
+    let drill = git_frame
+        .col_hits
+        .iter()
+        .find(|span| span.hit == PanelHit::GitDrill(0))
+        .expect("drilled file row is in the main column");
+    let drill_x = git_rect.x + zone.main.start;
+    let drill_y = git_rect.y + drill.row;
+    assert_eq!(
+        panel_column_at(&git_model, &git_ui, git_rect, drill_x, drill_y),
+        Some(crate::panel::frame::PanelColumn::Main)
+    );
+    assert!(
+        panel_drill_drag_hit(&git_model, &git_ui, git_rect, drill_x, drill_y).is_some(),
+        "the ordinary drilled frame resolves a drag row"
+    );
+    let git_errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..git_model.clone()
+    };
+    let git_pending = FrameModel {
+        panel_pending: true,
+        ..git_model.clone()
+    };
+    for hidden in [&git_errored, &git_pending] {
+        assert_eq!(
+            panel_column_at(hidden, &git_ui, git_rect, drill_x, drill_y),
+            None
+        );
+        assert_eq!(
+            panel_drill_drag_hit(hidden, &git_ui, git_rect, drill_x, drill_y),
+            None
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7004,6 +7127,90 @@ fn panel_column_at_splits_the_zone() {
         None
     );
     assert_eq!(panel_column_at(&model, &ui, rect, rect.x, rect.y), None);
+}
+
+/// The event loop's panel wheel routing must swallow the gesture while the
+/// panel frame is replaced by the skeleton or an error. A hidden Full Changes
+/// main column used to resolve to no column and fall through to legacy
+/// section scrolling, walking the section behind the message.
+#[test]
+fn panel_wheel_route_consumes_hidden_frames_and_routes_visible_ones() {
+    use crate::panel::frame::PanelColumn;
+    use crate::panel::gitui::GitWheel;
+    use crate::panel::{PanelTab, PanelUi, Section};
+    use crate::layout::PanelWidth;
+
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 40,
+    };
+    let model = panel_model();
+    let ui = PanelUi {
+        width: PanelWidth::Full,
+        open: Section::Changes,
+        tab: PanelTab::Git,
+        ..Default::default()
+    };
+    let frame = crate::panel::frame::build_panel(&model, &ui, rect.cols, rect.rows, true);
+    let zone = frame
+        .col_zone
+        .expect("Full Changes frame has a two-column zone");
+    let main_x = rect.x + zone.main.start;
+    let side_x = rect.x + zone.side.start;
+    let row_y = rect.y + zone.rows.start;
+
+    assert_eq!(
+        panel_column_at(&model, &ui, rect, main_x, row_y),
+        Some(PanelColumn::Main)
+    );
+    assert_eq!(
+        panel_wheel_route(&model, &ui, rect, main_x, row_y),
+        PanelWheelRoute::Git(GitWheel::Ignore),
+        "the Changes home main column ignores the wheel on a painted frame"
+    );
+    assert_eq!(
+        panel_wheel_route(&model, &ui, rect, side_x, row_y),
+        PanelWheelRoute::Git(GitWheel::Legacy),
+        "the side column keeps its legacy wheel fallthrough on a painted frame"
+    );
+
+    let errored = FrameModel {
+        panel_error: Some("cold switch failed".into()),
+        ..model.clone()
+    };
+    let pending = FrameModel {
+        panel_pending: true,
+        ..model.clone()
+    };
+    for hidden in [&errored, &pending] {
+        assert_eq!(panel_column_at(hidden, &ui, rect, main_x, row_y), None);
+        assert_eq!(
+            panel_wheel_route(hidden, &ui, rect, main_x, row_y),
+            PanelWheelRoute::Consume,
+            "a hidden frame consumes the wheel instead of falling back to Legacy"
+        );
+    }
+
+    // The hidden-frame guard also precedes the file-preview dispatch.
+    let mut preview_ui = PanelUi {
+        open: Section::Files,
+        ..Default::default()
+    };
+    preview_ui.file_preview = Some(crate::panel::FilePreview::default());
+    assert_eq!(
+        panel_wheel_route(&model, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Preview
+    );
+    assert_eq!(
+        panel_wheel_route(&errored, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Consume
+    );
+    assert_eq!(
+        panel_wheel_route(&pending, &preview_ui, rect, main_x, row_y),
+        PanelWheelRoute::Consume
+    );
 }
 
 #[test]

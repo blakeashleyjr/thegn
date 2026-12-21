@@ -3520,8 +3520,49 @@ fn draw_panel_hints(surface: &mut Surface, rect: Rect, title: &str, pairs: &[(St
 /// Whether [`draw_panel`] painted the accordion frame (and the Lead footer)
 /// rather than the cold-switch skeleton or a panel error. The hit tests below
 /// resolve against that frame, so they must miss while it is not on screen.
-fn panel_frame_painted(model: &FrameModel) -> bool {
+pub(crate) fn panel_frame_painted(model: &FrameModel) -> bool {
     !model.panel_pending && model.panel_error.is_none()
+}
+
+/// What a wheel event over the panel should do, resolved from the painted
+/// frame. The event loop dispatches each variant: `Consume` swallows the
+/// gesture while the frame shows the skeleton or an error, `Preview` scrolls
+/// the open inline file preview, `Git` applies the git-family column route,
+/// and `Legacy` falls through to section/row scrolling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PanelWheelRoute {
+    Consume,
+    Preview,
+    Git(crate::panel::gitui::GitWheel),
+    Legacy,
+}
+
+/// Resolve a wheel event over the panel at `(x, y)`. The frame-painted guard
+/// comes first so a hidden frame swallows the wheel instead of letting a
+/// missing column fall through to legacy section scrolling.
+pub(crate) fn panel_wheel_route(
+    model: &FrameModel,
+    ui: &crate::panel::PanelUi,
+    rect: Rect,
+    x: usize,
+    y: usize,
+) -> PanelWheelRoute {
+    if !panel_frame_painted(model) {
+        return PanelWheelRoute::Consume;
+    }
+    if ui.open == crate::panel::Section::Files && ui.file_preview.is_some() {
+        return PanelWheelRoute::Preview;
+    }
+    if ui.open.is_git_family() {
+        let col = panel_column_at(model, ui, rect, x, y);
+        let body = panel_body_rect(model, rect);
+        let has_detail_scroll = crate::panel::sections::scroll_extent(
+            ui.open, model, ui, body.cols, body.rows,
+        )
+        .is_some_and(|ext| !ext.owns_nav);
+        return PanelWheelRoute::Git(ui.git.wheel_route(col, has_detail_scroll));
+    }
+    PanelWheelRoute::Legacy
 }
 
 /// The `(absolute row y, hit)` targets of the rendered panel — the exact
