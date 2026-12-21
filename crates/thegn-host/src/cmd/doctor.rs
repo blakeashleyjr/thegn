@@ -3209,19 +3209,37 @@ fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
 }
 
 fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> {
+    stale_worktree_rows_with(db, &mut |path| cleanup_path_identity(path))
+}
+
+/// `stale_worktree_rows` with the path-identity resolver injected. Every
+/// identity is a `canonicalize` walk (several syscalls), so each distinct path
+/// is resolved once per scan: the worktrees dir and each repo root are
+/// loop-invariant across rows, and a repo's git listing is resolved once
+/// rather than once per missing row of that repo.
+fn stale_worktree_rows_with(
+    db: &Db,
+    identity: &mut dyn FnMut(&str) -> std::path::PathBuf,
+) -> Result<Vec<thegn_core::models::WorktreeRow>> {
     use thegn_core::store::WorkspaceStore as _;
 
     let workspaces: std::collections::HashSet<std::path::PathBuf> = db
         .workspaces()?
         .into_iter()
-        .map(|workspace| cleanup_path_identity(&workspace.repo_path))
+        .map(|workspace| identity(&workspace.repo_path))
         .collect();
     let rows = db.worktrees()?;
-    let mut git_lists = std::collections::HashMap::new();
+    let mut git_lists: std::collections::HashMap<
+        String,
+        Option<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::collections::HashMap::new();
+    let mut registered_roots: std::collections::HashMap<String, bool> =
+        std::collections::HashMap::new();
     let mut stale = Vec::new();
 
     let mut ambient_cache = std::collections::HashMap::new();
     let config = thegn_core::config::Config::default();
+    let owned_root = identity(&config.worktrees_dir);
     for row in rows {
         // Remote worktree paths are meaningful only on their remote host.
         if crate::hydrate::row_is_remote_effective(
@@ -3236,9 +3254,16 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
         }
         let legacy_local = row.location == "local";
         let repo_registered = !row.repo_root.is_empty()
-            && workspaces.contains(&cleanup_path_identity(&row.repo_root));
-        let owned = cleanup_path_identity(&row.worktree)
-            .starts_with(cleanup_path_identity(&config.worktrees_dir));
+            && match registered_roots.get(&row.repo_root) {
+                Some(registered) => *registered,
+                None => {
+                    let registered = workspaces.contains(&identity(&row.repo_root));
+                    registered_roots.insert(row.repo_root.clone(), registered);
+                    registered
+                }
+            };
+        let path = identity(&row.worktree);
+        let owned = path.starts_with(&owned_root);
         if !repo_registered && !owned {
             stale.push(row);
             continue;
@@ -3254,18 +3279,16 @@ fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> 
         if row.repo_root.is_empty() || legacy_local {
             stale.push(row);
         } else {
-            let root = row.repo_root.clone();
-            let listed = git_lists
-                .entry(root.clone())
-                .or_insert_with(|| local_git_worktrees(std::path::Path::new(&root)).ok());
-            if let Some(listed) = listed {
-                let path = cleanup_path_identity(&row.worktree);
-                if !listed
-                    .iter()
-                    .any(|worktree| cleanup_path_identity(worktree) == path)
-                {
-                    stale.push(row);
-                }
+            if !git_lists.contains_key(&row.repo_root) {
+                let listed = local_git_worktrees(std::path::Path::new(&row.repo_root))
+                    .ok()
+                    .map(|listed| listed.iter().map(|worktree| identity(worktree)).collect());
+                git_lists.insert(row.repo_root.clone(), listed);
+            }
+            if let Some(Some(listed)) = git_lists.get(&row.repo_root)
+                && !listed.contains(&path)
+            {
+                stale.push(row);
             }
         }
     }
@@ -3392,6 +3415,57 @@ mod worktree_cleanup_tests {
 
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    /// Perf regression: path identity is a `canonicalize` walk, and the scan
+    /// used to redo it per row for the worktrees dir, the shared repo root and
+    /// every entry of that repo's git listing (rows x listed worktrees).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a bounded git init outside the event loop"
+    )]
+    #[test]
+    fn cleanup_resolves_each_path_identity_once_per_scan() {
+        const ROWS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "initialize repository fixture");
+
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        for index in 0..ROWS {
+            let missing = dir.path().join(format!("removed-{index}"));
+            db.put_worktree(
+                &format!("repo/removed-{index}"),
+                &repo_path,
+                missing.to_str().unwrap(),
+                &format!("removed-{index}"),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+
+        let mut calls = 0usize;
+        let stale = super::stale_worktree_rows_with(&db, &mut |path| {
+            calls += 1;
+            super::cleanup_path_identity(path)
+        })
+        .unwrap();
+
+        assert_eq!(stale.len(), ROWS, "every missing unlisted row is stale");
+        // One per row, plus the workspace, the worktrees dir, the repo root and
+        // the single listed (main) worktree. The old scan made 5 per row.
+        assert!(
+            calls <= ROWS + 4,
+            "path identity resolved {calls} times for {ROWS} rows"
+        );
     }
 
     #[expect(
@@ -4118,7 +4192,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "preview_renderers": preview_renderers_json(),
         "vercel": vercel_json(cfg),
         "share_teardowns": super::doctor_share::json(),
-        "remote_sandbox": remote_sandbox_json(cfg),
+        "remote_sandbox": remote_sandbox_json_with_persistence(cfg, &ssh_persistence),
         "provider_cache": provider_cache_json(cfg),
         "workers": worker_doctor_json(&worker_doctor(cfg)),
         "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
@@ -5581,21 +5655,54 @@ fn remote_sandbox_report_with_persistence(cfg: &Config, persistence: &serde_json
     let chain = shell_chain(cfg);
     for (name, placement) in hosts {
         outln!("  {name}{}", master_status(&placement));
-        for bname in &chain {
-            let Some(b) = Backend::parse(bname) else {
-                continue;
-            };
-            if b == Backend::None {
-                continue; // "host"/"none" have no runtime to probe
-            }
-            outln!(
-                "    {:<10} {}",
-                bname,
-                probe_word(placement.probe_runtime(b.binary()))
-            );
+        let unreachable = host_known_unreachable(persistence, &name);
+        for (bname, probe) in
+            host_runtime_probes(&chain, unreachable, |bin| placement.probe_runtime(bin))
+        {
+            outln!("    {:<10} {}", bname, probe_word(probe));
         }
     }
     ssh_env_report(cfg, persistence);
+}
+
+/// Whether the persistence pass (`ssh_persistence_json`) already found this ssh
+/// `[host.*]` unreachable. An absent or unverified row answers `false`, so the
+/// runtime probes still run.
+fn host_known_unreachable(persistence: &serde_json::Value, name: &str) -> bool {
+    persistence
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|row| row["source"] == "host" && row["name"] == name && row["reachable"] == false)
+}
+
+/// Runtime probe answer for each probeable backend of the chain on one ssh
+/// host ("host"/"none" have no runtime to probe). An unreachable host stops
+/// after the first failed probe, or before any when the persistence pass
+/// already failed to reach it: every further probe would only repeat the same
+/// bounded ssh timeout, once per backend. Same rule as the ssh-env rows.
+fn host_runtime_probes(
+    chain: &[String],
+    known_unreachable: bool,
+    mut probe: impl FnMut(&str) -> RuntimeProbe,
+) -> Vec<(String, RuntimeProbe)> {
+    let mut unreachable = known_unreachable;
+    chain
+        .iter()
+        .filter_map(|bname| {
+            let backend = Backend::parse(bname)?;
+            if backend == Backend::None {
+                return None;
+            }
+            let answer = if unreachable {
+                RuntimeProbe::Unreachable
+            } else {
+                probe(backend.binary())
+            };
+            unreachable |= answer == RuntimeProbe::Unreachable;
+            Some((bname.clone(), answer))
+        })
+        .collect()
 }
 
 /// Container runtimes probed on each ssh env's host.
@@ -5885,28 +5992,31 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     control_master_check_status(command).into()
 }
 
+#[cfg(test)]
 fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
+    let persistence = ssh_persistence_json(cfg);
+    remote_sandbox_json_with_persistence(cfg, &persistence)
+}
+
+fn remote_sandbox_json_with_persistence(
+    cfg: &Config,
+    persistence: &serde_json::Value,
+) -> serde_json::Value {
     let chain = shell_chain(cfg);
     let mut map = serde_json::Map::new();
     for (name, placement) in remote_ssh_placements(cfg) {
-        let mut backends = serde_json::Map::new();
-        for bname in &chain {
-            let Some(b) = Backend::parse(bname) else {
-                continue;
-            };
-            if b == Backend::None {
-                continue;
-            }
-            backends.insert(
-                bname.clone(),
-                match placement.probe_runtime(b.binary()) {
+        let unreachable = host_known_unreachable(persistence, &name);
+        let backends = host_runtime_probes(&chain, unreachable, |bin| placement.probe_runtime(bin))
+            .into_iter()
+            .map(|(bname, probe)| {
+                let word = match probe {
                     RuntimeProbe::Present => "present",
                     RuntimeProbe::Absent => "absent",
                     RuntimeProbe::Unreachable => "unreachable",
-                }
-                .into(),
-            );
-        }
+                };
+                (bname, serde_json::Value::from(word))
+            })
+            .collect::<serde_json::Map<_, _>>();
         map.insert(name, serde_json::Value::Object(backends));
     }
     serde_json::Value::Object(map)
@@ -6047,6 +6157,8 @@ fn provider_cache_report(cfg: &Config) {
         .any(|name| cfg.env[*name].provider.host_cache)
         .then(crate::nix_signing::install_key_status);
     let bridge = crate::bridge_sup::bridge_binary_path();
+    // The local VPS ledger is the same for every env: read it at most once.
+    let mut ledger: Option<Vec<thegn_svc::vps::registry::VpsRecord>> = None;
     for name in names {
         let e = &cfg.env[name];
         let p = &e.provider;
@@ -6080,13 +6192,15 @@ fn provider_cache_report(cfg: &Config) {
                 p.api_version.unwrap_or(1),
                 sprites_api_reachability(p)
             );
-            let ledger = sprites_ledger_counts(&thegn_svc::vps::registry::list());
-            for line in sprites_report_lines(p, bridge.is_some(), ledger) {
+            let counts =
+                sprites_ledger_counts(ledger.get_or_insert_with(thegn_svc::vps::registry::list));
+            for line in sprites_report_lines(p, bridge.is_some(), counts) {
                 outln!("               {line}");
             }
         }
         if is_vercel(p) {
-            let (expired, orphans) = vercel_ledger_counts(&thegn_svc::vps::registry::list());
+            let (expired, orphans) =
+                vercel_ledger_counts(ledger.get_or_insert_with(thegn_svc::vps::registry::list));
             for line in vercel_report_lines(p, vercel_token_resolves(p), expired, orphans) {
                 outln!("               {line}");
             }
@@ -6504,6 +6618,18 @@ fn provider_cache_json_with(
     cfg: &Config,
     signer: Option<&crate::nix_signing::InstallKeyStatus>,
 ) -> serde_json::Value {
+    provider_cache_json_from(cfg, signer, &mut thegn_svc::vps::registry::list)
+}
+
+/// `provider_cache_json_with` with the local VPS ledger read injected. The
+/// ledger is the same for every env, so it is read at most once per report
+/// (and not at all without a sprites or vercel env) instead of once per env.
+fn provider_cache_json_from(
+    cfg: &Config,
+    signer: Option<&crate::nix_signing::InstallKeyStatus>,
+    read_ledger: &mut dyn FnMut() -> Vec<thegn_svc::vps::registry::VpsRecord>,
+) -> serde_json::Value {
+    let mut ledger: Option<Vec<thegn_svc::vps::registry::VpsRecord>> = None;
     let bridge_present = crate::bridge_sup::bridge_binary_path().is_some();
     let missing = crate::nix_signing::InstallKeyStatus::Missing;
     let mut map = serde_json::Map::new();
@@ -6517,7 +6643,8 @@ fn provider_cache_json_with(
         );
         let mut vercel = serde_json::Value::Null;
         if is_vercel(p) {
-            let (expired, orphans) = vercel_ledger_counts(&thegn_svc::vps::registry::list());
+            let (expired, orphans) =
+                vercel_ledger_counts(ledger.get_or_insert_with(&mut *read_ledger));
             vercel = serde_json::json!({
                 "team_id_set": !p.team_id.trim().is_empty(),
                 "project_id_set": !p.project_id.trim().is_empty(),
@@ -6550,7 +6677,8 @@ fn provider_cache_json_with(
             entry["vercel"] = vercel;
         }
         if is_sprites(p) {
-            let (recorded, creating) = sprites_ledger_counts(&thegn_svc::vps::registry::list());
+            let (recorded, creating) =
+                sprites_ledger_counts(ledger.get_or_insert_with(&mut *read_ledger));
             entry["sprites_ledger"] = serde_json::json!({
                 "recorded": recorded,
                 "creating": creating,
@@ -10292,6 +10420,40 @@ mod tests {
         assert!(clean.contains("token ref resolves: yes") && !clean.contains("warning"));
     }
 
+    /// Perf regression: the provider-cache report re-read the whole VPS ledger
+    /// from disk for every sprites/vercel env, though it is the same ledger.
+    #[test]
+    fn provider_cache_json_reads_the_vps_ledger_once_for_all_envs() {
+        let _state = crate::testenv::IsolatedState::new();
+        let mut cfg = Config::default();
+        for name in ["vc-a", "vc-b", "vc-c"] {
+            let env = thegn_core::config::EnvConfig {
+                provider: vercel_pc("env:THEGN_TEST_DOCTOR_VERCEL_LEDGER_TOKEN"),
+                ..Default::default()
+            };
+            cfg.env.insert(name.into(), env);
+        }
+        let mut reads = 0;
+        let v = provider_cache_json_from(&cfg, None, &mut || {
+            reads += 1;
+            Vec::new()
+        });
+        assert_eq!(reads, 1, "one ledger read serves every provider env");
+        for name in ["vc-a", "vc-b", "vc-c"] {
+            assert_eq!(v[name]["vercel"]["expired"], 0);
+            assert_eq!(v[name]["vercel"]["orphans"], 0);
+        }
+
+        // No ledger-backed provider configured: the ledger is never read.
+        let mut reads = 0;
+        let empty = provider_cache_json_from(&Config::default(), None, &mut || {
+            reads += 1;
+            Vec::new()
+        });
+        assert_eq!(empty, serde_json::json!({}));
+        assert_eq!(reads, 0);
+    }
+
     #[test]
     fn vercel_json_reports_unresolved_then_resolved_token() {
         let _state = crate::testenv::IsolatedState::new();
@@ -11983,6 +12145,77 @@ args = ["--verbose"]
         assert_eq!(hazards.len(), 2);
         assert!(hazards[0].as_str().unwrap().contains("shared_target_dir"));
         assert!(hazards[1].as_str().unwrap().contains("gate_target_dir"));
+    }
+
+    /// Perf regression: a host the persistence pass could not reach used to be
+    /// re-probed once per backend of the chain, each waiting out the same
+    /// bounded ssh timeout.
+    #[test]
+    fn remote_sandbox_skips_runtime_probes_on_an_unreachable_host() {
+        let chain: Vec<String> = ["podman", "docker", "none", "not-a-backend"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let persistence = serde_json::json!([
+            { "source": "host", "name": "build-host-1", "reachable": false },
+            { "source": "env", "name": "build-host-2", "reachable": false },
+            { "source": "host", "name": "build-host-3", "reachable": true },
+        ]);
+        assert!(host_known_unreachable(&persistence, "build-host-1"));
+        // An env row, a reachable row and a missing row all still probe.
+        assert!(!host_known_unreachable(&persistence, "build-host-2"));
+        assert!(!host_known_unreachable(&persistence, "build-host-3"));
+        assert!(!host_known_unreachable(&persistence, "build-host-4"));
+        assert!(!host_known_unreachable(
+            &ssh_persistence_unverified_row("host", "build-host-1", false),
+            "build-host-1"
+        ));
+
+        let mut calls = Vec::new();
+        let known = host_runtime_probes(&chain, true, |bin| {
+            calls.push(bin.to_string());
+            RuntimeProbe::Present
+        });
+        assert!(
+            calls.is_empty(),
+            "probed a known-unreachable host: {calls:?}"
+        );
+        assert_eq!(
+            known,
+            vec![
+                ("podman".to_string(), RuntimeProbe::Unreachable),
+                ("docker".to_string(), RuntimeProbe::Unreachable),
+            ]
+        );
+
+        // Not known in advance: the first failed probe is the last one.
+        let mut calls = 0;
+        let failed = host_runtime_probes(&chain, false, |_| {
+            calls += 1;
+            RuntimeProbe::Unreachable
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(failed.len(), 2);
+        assert!(failed.iter().all(|(_, p)| *p == RuntimeProbe::Unreachable));
+
+        // A reachable host is still probed once per runtime, in chain order.
+        let mut calls = Vec::new();
+        let reachable = host_runtime_probes(&chain, false, |bin| {
+            calls.push(bin.to_string());
+            if bin == "podman" {
+                RuntimeProbe::Present
+            } else {
+                RuntimeProbe::Absent
+            }
+        });
+        assert_eq!(calls, ["podman", "docker"]);
+        assert_eq!(
+            reachable,
+            vec![
+                ("podman".to_string(), RuntimeProbe::Present),
+                ("docker".to_string(), RuntimeProbe::Absent),
+            ]
+        );
     }
 
     #[test]
