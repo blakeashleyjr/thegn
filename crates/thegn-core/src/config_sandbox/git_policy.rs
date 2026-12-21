@@ -313,13 +313,14 @@ pub fn shared_admin_fences(common: &Path) -> [PathBuf; 2] {
 
 /// The directory under `refs/heads/` holding `branch`'s loose ref, or an error
 /// for a branch that cannot be confined (top level, malformed).
+///
+/// The name must pass git's ref-format rules: the parent is joined onto the
+/// common dir and compared as text against the protected refs, so a `.`
+/// component (`./x` is `refs/heads/` itself, `tg/./x` is `refs/heads/tg/`
+/// under another spelling) would widen the carve-out past the conflict check.
 fn branch_parent(branch: &str) -> Result<&str, String> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    if branch.is_empty()
-        || branch.contains("..")
-        || branch.contains('*')
-        || branch.split('/').any(str::is_empty)
-    {
+    if !is_branch_ref(&format!("refs/heads/{branch}")) {
         return Err(format!("malformed lane branch {branch:?}"));
     }
     match branch.rsplit_once('/') {
@@ -386,6 +387,9 @@ fn carve_out_conflict(
 /// - `push-lane`: the same binds (pushes go through thegn, not `.git` writes).
 /// - `full`: the same binds plus `credential_wanted`.
 ///
+/// The writable modes refuse an `admin_dir` equal to `common_dir` (a main
+/// checkout has no git dir of its own to carve out).
+///
 /// Residuals (accepted, documented for the sandbox.rs caller):
 /// - lanes share the `refs/heads/tg/` directory, so commit-only protects
 ///   `main`, tags and non-`tg/` branches, not sibling lanes; a sibling ref can
@@ -438,6 +442,15 @@ pub fn plan_git_mounts(
             worktree_ro: true,
             ..GitMountPlan::default()
         });
+    }
+    // The admin dir becomes a writable carve-out: when it is the common dir
+    // itself (a main checkout) that would re-open every ref, `packed-refs`
+    // and the other worktrees' admin dirs.
+    if admin_dir == common_dir {
+        return Err(
+            "the worktree has no git dir of its own (a writable one would be the whole common dir)"
+                .to_string(),
+        );
     }
     let parent = branch_parent(branch)?;
     let carve = format!("refs/heads/{parent}");
@@ -1124,6 +1137,69 @@ mod tests {
         }
     }
 
+    /// HUNT2-bug-core-23: a `.` path component names the same directory under
+    /// another spelling, so `./x` carved out all of `refs/heads/` and
+    /// `tg/./lane` slipped past the textual merge-target conflict check.
+    #[test]
+    fn dot_component_branches_cannot_widen_the_carve_out() {
+        let cfg = mode_cfg(SandboxGitMode::CommitOnly);
+        for bad in [
+            "./x",
+            "refs/heads/./x",
+            ".git/x",
+            "tg/a.lock/x",
+            "tg/x y/z",
+            "tg/a\nb/x",
+        ] {
+            let err = plan_for(&cfg, bad, Some("main")).unwrap_err();
+            assert!(err.contains("malformed lane branch"), "{bad:?}: {err}");
+        }
+        // The plain spelling is refused for exposing the target; the dotted
+        // one must not be accepted instead.
+        assert!(plan_for(&cfg, "tg/lane", Some("tg/integration")).is_err());
+        assert!(plan_for(&cfg, "tg/./lane", Some("tg/integration")).is_err());
+        assert!(plan_for(&cfg, "tg/lane", Some("main")).is_ok());
+    }
+
+    /// HUNT2-bug-core-23: with the common dir as the admin dir (a main
+    /// checkout) the writable admin carve-out was the whole common dir, over
+    /// the read-only bind: `refs/heads/main` and `packed-refs` were writable.
+    #[test]
+    fn writable_modes_refuse_the_common_dir_as_admin_dir() {
+        let (common, _) = fixture();
+        for mode in [
+            SandboxGitMode::CommitOnly,
+            SandboxGitMode::PushLane,
+            SandboxGitMode::Full,
+        ] {
+            let err = plan_git_mounts(
+                &mode_cfg(mode),
+                &common,
+                &common,
+                Path::new("/wt"),
+                "tg/lane",
+                Some("main"),
+                None,
+                false,
+            )
+            .unwrap_err();
+            assert!(err.contains("no git dir of its own"), "{mode}: {err}");
+        }
+        // read-only makes nothing writable and keeps accepting it.
+        let plan = plan_git_mounts(
+            &mode_cfg(SandboxGitMode::ReadOnly),
+            &common,
+            &common,
+            Path::new("/wt"),
+            "",
+            None,
+            None,
+            false,
+        )
+        .expect("read-only plan");
+        assert!(plan.rw.is_empty());
+    }
+
     #[test]
     fn carve_out_refuses_merge_target_and_deny_refs() {
         let cfg = SandboxGitConfig::default();
@@ -1412,6 +1488,10 @@ mod tests {
         assert!(!default.admits_git_token());
         assert!(!default.admits_env("GH_TOKEN") && !default.admits_env("GITHUB_TOKEN"));
         assert!(default.admits_env("ANTHROPIC_API_KEY") && default.admits_env("TERM"));
+        // HUNT2-bug-core-23: `glab` takes its token from GITLAB_ACCESS_TOKEN
+        // as well as GITLAB_TOKEN, so both spellings are withheld.
+        assert!(!default.admits_env("GITLAB_TOKEN"));
+        assert!(!default.admits_env("GITLAB_ACCESS_TOKEN"));
         // A token credential outside `full`, or `full` without one, still withholds.
         for (mode, credential) in [
             (SandboxGitMode::PushLane, GitCredential::RepoToken),

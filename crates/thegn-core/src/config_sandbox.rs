@@ -122,6 +122,7 @@ pub const GIT_TOKEN_ENV: &[&str] = &[
     "GH_ENTERPRISE_TOKEN",
     "GITHUB_ENTERPRISE_TOKEN",
     "GITLAB_TOKEN",
+    "GITLAB_ACCESS_TOKEN",
     "GL_TOKEN",
 ];
 
