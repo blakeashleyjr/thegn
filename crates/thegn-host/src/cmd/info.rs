@@ -60,17 +60,11 @@ pub(crate) fn run_with_db(cfg: &Config, args: Args, config_path: PathBuf, db: &D
     }
 }
 
-pub(crate) fn gather(
-    cfg: &Config,
-    config_path: Option<PathBuf>,
-    target: &InfoTarget,
-    live: LiveFacts,
-) -> Result<InfoReport> {
-    let db = Db::open()?;
-    gather_with_db(cfg, config_path, target, live, &db)
-}
-
-fn gather_with_db(
+/// Build the report on the caller's connection. Every caller resolves its
+/// target on a `Db` first, so taking that one keeps a report to a single
+/// `Db::open` (a second open holds another slot of the bounded connection gate
+/// and can wait on SQLite's busy timeout).
+pub(crate) fn gather_with_db(
     cfg: &Config,
     config_path: Option<PathBuf>,
     target: &InfoTarget,
@@ -353,7 +347,7 @@ mod tests {
         db.put_worktree("demo/feat", &root, &root, "feat", None, None)
             .unwrap();
 
-        let report = gather(
+        let report = gather_with_db(
             &Config::default(),
             None,
             &InfoTarget {
@@ -361,6 +355,7 @@ mod tests {
                 worktree: Some(root),
             },
             LiveFacts::default(),
+            &db,
         )
         .unwrap();
         assert_eq!(report.schema, 1);
