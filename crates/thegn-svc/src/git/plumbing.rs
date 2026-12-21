@@ -646,6 +646,11 @@ pub trait PlumbingOps: GitBackend {
         // pseudo-ref path; revision parsing could instead resolve a branch or
         // tag with the same name in the shared repository.
         ensure_no_sequencer_operation(loc)?;
+        // `write-tree` omits intent-to-add entries and encodes no index flags,
+        // so restore the exact index file rather than a tree on failure.
+        let index_backup = loc
+            .read_git_path_checked("index")
+            .context("could not capture the pre-snapshot index state; refusing to stage changes")?;
         let index_tree = run_w(loc, &[], &fenced(loc, &["write-tree"])).context(
             "could not capture the index tree before snapshot; refusing to stage changes",
         )?;
@@ -660,13 +665,20 @@ pub trait PlumbingOps: GitBackend {
         })();
         match snapshot {
             Ok(tip) => Ok(tip),
-            Err(snapshot_error) => match run_w(loc, &[], &fenced(loc, &["read-tree", index_tree]))
-            {
-                Ok(_) => Err(snapshot_error),
-                Err(restore_error) => Err(snapshot_error.context(format!(
-                    "restoring pre-snapshot index tree {index_tree} also failed ({restore_error:#}); the index may still have snapshot changes staged"
-                ))),
-            },
+            Err(snapshot_error) => {
+                let restore = if let Some(bytes) = index_backup.as_deref() {
+                    loc.write_git_path("index", bytes)
+                        .map_err(anyhow::Error::from)
+                } else {
+                    run_w(loc, &[], &fenced(loc, &["read-tree", index_tree])).map(|_| ())
+                };
+                match restore {
+                    Ok(()) => Err(snapshot_error),
+                    Err(restore_error) => Err(snapshot_error.context(format!(
+                        "restoring pre-snapshot index ({index_tree}) also failed ({restore_error:#}); the index may still have snapshot changes staged"
+                    ))),
+                }
+            }
         }
     }
 }
@@ -1640,6 +1652,34 @@ mod tests {
 
         assert_eq!(repo.head(), head_before);
         assert_eq!(repo.out(&["status", "--porcelain"]), "M  f.txt\n M g.txt");
+    }
+
+    #[test]
+    fn snapshot_commit_failure_preserves_intent_to_add_entries() {
+        let repo = TestRepo::new("plumb-snap-restore-ita");
+        ident(&repo.dir);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "false"]);
+        repo.commit_file("f.txt", "seed\n", "seed");
+        let loc = repo.loc();
+
+        std::fs::write(repo.dir.join("new.txt"), "new line\n").unwrap();
+        git_in(&repo.dir, &["add", "-N", "new.txt"]);
+        git_in(&repo.dir, &["config", "commit.gpgsign", "true"]);
+        git_in(&repo.dir, &["config", "gpg.program", "false"]);
+        let head_before = repo.head();
+        let index_before = repo.out(&["ls-files", "--stage"]);
+        assert!(index_before.contains("new.txt"), "{index_before}");
+        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
+
+        assert!(
+            CliGit
+                .snapshot_worktree(&loc, "snap ita failure", false)
+                .is_err()
+        );
+
+        assert_eq!(repo.head(), head_before);
+        assert_eq!(repo.out(&["ls-files", "--stage"]), index_before);
+        assert_eq!(repo.out(&["status", "--porcelain"]), " A new.txt");
     }
 
     #[test]

@@ -1291,14 +1291,15 @@ fn probe_file(path: &Path) -> Result<bool> {
 }
 
 /// Run an in-process (gix) read under the same budget as the CLI reads
-/// ([`git_read_timeout`]). `f` gets a cooperative interrupt flag that the shared
+/// (`git_read_timeout`). `f` gets a cooperative interrupt flag that the shared
 /// watchdog raises when the deadline passes. A read that honours the flag
 /// returns promptly so the shared scan-pool slot is released and the row
-/// degrades to last-known. `None` disables the deadline.
+/// degrades to last-known. `None` disables the deadline. A read that asks for a
+/// deadline fails rather than running unbounded when the watchdog cannot be armed.
 fn with_read_deadline<T>(
     timeout: Option<std::time::Duration>,
-    f: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicBool>) -> T,
-) -> T {
+    f: impl FnOnce(&std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<T>,
+) -> Result<T> {
     read_budget::with_read_deadline(timeout, f)
 }
 
