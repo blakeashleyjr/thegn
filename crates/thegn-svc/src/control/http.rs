@@ -950,31 +950,39 @@ async fn close_revoked(socket: &mut WebSocket) {
 /// ticket was offered; `Some(Err)` when one was offered and refused (unknown,
 /// already used, expired, or its minting token has since been revoked). The
 /// ticket is consumed by this call whatever happens next.
-fn ws_ticket_auth(state: &ControlState, headers: &HeaderMap) -> Option<Result<AuthCtx, ()>> {
+///
+/// Ticket-table and control-store work runs on the blocking pool: redemption
+/// takes a std mutex and token-backed tickets query SQLite, neither of which
+/// may stall an async worker.
+async fn ws_ticket_auth(state: &ControlState, headers: &HeaderMap) -> Option<Result<AuthCtx, ()>> {
     let offered = headers
         .headers
         .get_all(header::SEC_WEBSOCKET_PROTOCOL)
         .iter()
         .filter_map(|v| v.to_str().ok());
-    let ticket = super::ws_ticket::ticket_from_subprotocols(offered)?;
+    let ticket = super::ws_ticket::ticket_from_subprotocols(offered)?.to_string();
     let now = now_ms();
-    let Some(grant) = state
-        .api
-        .ws_tickets()
-        .and_then(|tickets| tickets.redeem(ticket, now).ok())
-    else {
-        return Some(Err(()));
-    };
-    if grant.token_backed {
-        let store = state.store.lock().expect("control store lock");
-        if !matches!(
-            store.pairing_for_auth(&grant.ctx.pairing_id, now),
-            Ok(Some(_))
-        ) {
-            return Some(Err(()));
+    let api = Arc::clone(&state.api);
+    let store = Arc::clone(&state.store);
+    let redeemed = tokio::task::spawn_blocking(move || {
+        let tickets = api.ws_tickets()?;
+        let grant = tickets.redeem(&ticket, now).ok()?;
+        if grant.token_backed {
+            let store = store.lock().expect("control store lock");
+            if !matches!(
+                store.pairing_for_auth(&grant.ctx.pairing_id, now),
+                Ok(Some(_))
+            ) {
+                return None;
+            }
         }
-    }
-    Some(Ok(grant.ctx))
+        Some(grant.ctx)
+    })
+    .await;
+    Some(match redeemed {
+        Ok(Some(ctx)) => Ok(ctx),
+        Ok(None) | Err(_) => Err(()),
+    })
 }
 
 /// Authenticate the caller of `verb` without deciding its scope: the
@@ -992,7 +1000,7 @@ pub(super) async fn authenticate(
     let audit_target = audit_resource(target);
     let token = bearer(headers);
     let ticket_ctx = if allow_ticket && token.is_none() {
-        ws_ticket_auth(state, headers)
+        ws_ticket_auth(state, headers).await
     } else {
         None
     };
@@ -1677,6 +1685,25 @@ fn expiry_ms(now: i64, ttl_secs: Option<i64>) -> i64 {
     now.saturating_add(ttl_ms)
 }
 
+/// Run one control-store operation on the blocking pool. Pairing handlers
+/// share the std mutex and SQLite store with bearer auth; the lock and query
+/// must not stall an async worker.
+async fn with_store<T, F>(
+    store: &Arc<Mutex<dyn ControlStore + Send>>,
+    f: F,
+) -> Result<T, tokio::task::JoinError>
+where
+    T: Send + 'static,
+    F: FnOnce(&dyn ControlStore) -> T + Send + 'static,
+{
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || {
+        let store = store.lock().expect("control store lock");
+        f(&*store)
+    })
+    .await
+}
+
 pub(super) async fn issue_pairing(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1694,9 +1721,13 @@ pub(super) async fn issue_pairing(
         Some(expiry_ms(now, body.ttl_secs)),
         now,
     );
-    let put = {
-        let store = state.store.lock().expect("control store lock");
-        store.put_pairing(&minted.row)
+    let row = minted.row.clone();
+    let put = match with_store(&state.store, move |store| store.put_pairing(&row)).await {
+        Ok(put) => put,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing issue task failed: {join}"))
+                .into_response();
+        }
     };
     match put {
         Ok(()) => axum::Json(json!({
@@ -1717,9 +1748,12 @@ pub(super) async fn list_pairings(
     if let Err(r) = authed(&state, &headers, Verb::ListPairings).await {
         return r;
     }
-    let rows = {
-        let store = state.store.lock().expect("control store lock");
-        store.pairings()
+    let rows = match with_store(&state.store, |store| store.pairings()).await {
+        Ok(rows) => rows,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing list task failed: {join}"))
+                .into_response();
+        }
     };
     match rows {
         Ok(rows) => {
@@ -1747,14 +1781,13 @@ pub(super) async fn list_pairings(
 
 /// Broadcast a pairing lifecycle frame for `pairing_id`, best-effort filling
 /// label/scope from the store (the approve/revoke handlers only carry the id).
-fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingState) {
-    let row = {
-        let store = state.store.lock().expect("control store lock");
-        store
-            .pairings()
-            .ok()
-            .and_then(|rows| rows.into_iter().find(|p| p.pairing_id == pairing_id))
-    };
+async fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingState) {
+    let pid = pairing_id.to_string();
+    let row = with_store(&state.store, move |store| store.pairing_by_id(&pid))
+        .await
+        .ok()
+        .and_then(|result| result.ok())
+        .flatten();
     let (label, scope) = row.map(|r| (r.label, r.scope)).unwrap_or_default();
     state.api.publish_pairing(pairing_id, &label, &scope, ps);
 }
@@ -1860,12 +1893,21 @@ fn is_pairing_revocation(frame: &EventFrame, ctx: &AuthCtx) -> bool {
 /// Error for an approve/revoke whose UPDATE matched no row: 404 when the id
 /// does not exist at all, 409 when it exists but is not in a state the verb
 /// can move (`why` says which). No lifecycle frame is published either way.
-fn unchanged_pairing_error(state: &ControlState, pairing_id: &str, why: &str) -> ControlError {
-    let exists = {
-        let store = state.store.lock().expect("control store lock");
-        match store.pairings() {
-            Ok(rows) => rows.into_iter().any(|p| p.pairing_id == pairing_id),
-            Err(e) => return ControlError::Internal(e),
+async fn unchanged_pairing_error(
+    state: &ControlState,
+    pairing_id: &str,
+    why: &str,
+) -> ControlError {
+    let pid = pairing_id.to_string();
+    let exists = match with_store(&state.store, move |store| {
+        store.pairing_by_id(&pid).map(|row| row.is_some())
+    })
+    .await
+    {
+        Ok(Ok(exists)) => exists,
+        Ok(Err(e)) => return ControlError::Internal(e),
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing lookup task failed: {join}"));
         }
     };
     if exists {
@@ -1883,37 +1925,44 @@ pub(super) async fn revoke_pairing(
     if let Err(r) = authed_target(&state, &headers, Verb::RevokePairing, &id).await {
         return r;
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        let rows = match store.pairings() {
-            Ok(rows) => rows,
-            Err(error) => return ControlError::Internal(error).into_response(),
-        };
-        let mut revoked = vec![id.clone()];
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| -> anyhow::Result<Option<Vec<String>>> {
+        let rows = store.pairings()?;
+        let mut revoked = vec![pid.clone()];
         if rows
             .iter()
-            .any(|row| row.pairing_id == id && row.kind == "code")
+            .any(|row| row.pairing_id == pid && row.kind == "code")
         {
             revoked.extend(
                 rows.iter()
-                    .filter(|row| row.parent_id.as_deref() == Some(id.as_str()))
+                    .filter(|row| row.parent_id.as_deref() == Some(pid.as_str()))
                     .map(|row| row.pairing_id.clone()),
             );
         }
         // `Some(cascade)` when the row changed: the pairing and, for a code,
         // the tokens redeemed from it, each announced on the feed.
         store
-            .revoke_pairing(&id, now_ms())
+            .revoke_pairing(&pid, now_ms())
             .map(|changed| changed.then_some(revoked))
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing revoke task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(Some(revoked)) => {
             for pairing_id in revoked {
-                publish_pairing_state(&state, &pairing_id, PairingState::Revoked);
+                publish_pairing_state(&state, &pairing_id, PairingState::Revoked).await;
             }
             axum::Json(json!({ "revoked": id })).into_response()
         }
-        Ok(None) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
+        Ok(None) => unchanged_pairing_error(&state, &id, "is already revoked")
+            .await
+            .into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
 }
@@ -1932,16 +1981,26 @@ async fn revoke_pairing_local(
             "local daemon management requires a matching Unix peer",
         );
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        store.revoke_pairing(&id, now_ms())
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| {
+        store.revoke_pairing(&pid, now_ms())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing revoke task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(true) => {
-            publish_pairing_state(&state, &id, PairingState::Revoked);
+            publish_pairing_state(&state, &id, PairingState::Revoked).await;
             axum::Json(json!({ "revoked": id })).into_response()
         }
-        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked").into_response(),
+        Ok(false) => unchanged_pairing_error(&state, &id, "is already revoked")
+            .await
+            .into_response(),
         Err(error) => ControlError::Internal(error).into_response(),
     }
 }
@@ -1954,13 +2013,21 @@ pub(super) async fn approve_pairing(
     if let Err(r) = authed_target(&state, &headers, Verb::ApprovePairing, &id).await {
         return r;
     }
-    let res = {
-        let store = state.store.lock().expect("control store lock");
-        store.approve_pairing(&id, now_ms())
+    let pid = id.clone();
+    let res = match with_store(&state.store, move |store| {
+        store.approve_pairing(&pid, now_ms())
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(join) => {
+            return ControlError::Internal(anyhow::anyhow!("pairing approve task failed: {join}"))
+                .into_response();
+        }
     };
     match res {
         Ok(true) => {
-            publish_pairing_state(&state, &id, PairingState::Approved);
+            publish_pairing_state(&state, &id, PairingState::Approved).await;
             axum::Json(json!({ "approved": id })).into_response()
         }
         Ok(false) => unchanged_pairing_error(
@@ -1968,6 +2035,7 @@ pub(super) async fn approve_pairing(
             &id,
             "is not an approvable pending token (already approved, revoked, expired, or a pairing code)",
         )
+        .await
         .into_response(),
         Err(e) => ControlError::Internal(e).into_response(),
     }
