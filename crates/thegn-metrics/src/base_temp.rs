@@ -117,17 +117,23 @@ impl<F: HwmonFs> BaseTemp<F> {
     }
 
     fn refresh_gates(&mut self) {
+        let mut buf = [0; 32];
         for (chip, gate) in self.gates.iter_mut().enumerate() {
-            let mut buf = [0; 32];
             if let Some(handle) = &gate.runtime
                 && let Ok(length) = self.fs.pread(handle, &mut buf)
             {
-                gate.status = buf[..length].to_vec();
+                gate.status.clear();
+                gate.status.extend_from_slice(&buf[..length]);
             }
             if let Some(handle) = &gate.state
                 && let Ok(length) = self.fs.pread(handle, &mut buf)
             {
-                gate.scsi_state = Some(buf[..length].to_vec());
+                if let Some(state) = gate.scsi_state.as_mut() {
+                    state.clear();
+                    state.extend_from_slice(&buf[..length]);
+                } else {
+                    gate.scsi_state = Some(buf[..length].to_vec());
+                }
             }
             let gated = wake_gate(&gate.status, gate.scsi_state.as_deref());
             if gate.gated != gated {
@@ -506,6 +512,33 @@ mod tests {
                 .filter(|path| path.to_string_lossy().ends_with("_input"))
                 .count(),
             5
+        );
+    }
+
+    #[test]
+    fn steady_state_gate_reads_reuse_status_buffers() {
+        let mut reader = fixture();
+        reader.fill();
+        let gate = reader
+            .gates
+            .iter()
+            .position(|gate| gate.runtime.is_some())
+            .expect("fixture runtime gate");
+        let status_ptr = reader.gates[gate].status.as_ptr();
+        let scsi_ptr = reader.gates[gate]
+            .scsi_state
+            .as_ref()
+            .expect("fixture scsi state")
+            .as_ptr();
+        reader.fill();
+        assert_eq!(reader.gates[gate].status.as_ptr(), status_ptr);
+        assert_eq!(
+            reader.gates[gate]
+                .scsi_state
+                .as_ref()
+                .expect("fixture scsi state")
+                .as_ptr(),
+            scsi_ptr
         );
     }
 

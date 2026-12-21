@@ -2168,7 +2168,7 @@ fn collect_sidebar_status(
     }
     // Determinism freeze: leave the activity FSM alone so dots never decay
     // and the derived needs-you chip never appears mid-spec.
-    if !crate::e2e_freeze::active() {
+    let activity_entries = if !crate::e2e_freeze::active() {
         thegn_core::activity::poll_and_save_inputs(
             &managed,
             &thegn_core::activity::PollInputs {
@@ -2177,9 +2177,10 @@ fn collect_sidebar_status(
                 agents: &activity_agents,
                 cfg: Some(&app_cfg.activity),
             },
-        );
-    }
-    let activity_entries = thegn_core::activity::read_entries();
+        )
+    } else {
+        thegn_core::activity::read_entries()
+    };
     let now_unix = now_secs() as f64;
     let mut since_active = std::collections::HashMap::new();
     status.activity = activity_entries
