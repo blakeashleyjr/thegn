@@ -1068,6 +1068,13 @@
       ]
     },
     {
+      "issue": "THE-2427",
+      "project": "Runtime Security & Host Architecture",
+      "changes": [
+        "add-worktree-resource-reader"
+      ]
+    },
+    {
       "issue": "THE-2436",
       "project": "Client API & Remote Access",
       "changes": [

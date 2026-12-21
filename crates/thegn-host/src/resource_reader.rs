@@ -28,13 +28,13 @@
 //!   refused.
 //! - Only regular files are served: directories (no listing), FIFOs, sockets
 //!   and devices are refused.
-//! - Each file type is fixed by the resource set, then checked against the
-//!   file's leading magic bytes, and served with `X-Content-Type-Options:
-//!   nosniff`. SVG and HTML are not servable types.
-//! - Every chunk is read with a positional read and then re-verified: the open
-//!   descriptor's size and change times must be unchanged, and the path must
-//!   still resolve to the same inode. A write, truncation, atomic replacement or
-//!   rename during a read fails the read instead of mixing two versions.
+//! - Image, PDF and font types are checked against leading magic bytes; CSS
+//!   and approved opaque binary assets are admitted by exact resource-set
+//!   entry. Representation responses carry the fixed MIME type and nosniff;
+//!   bodyless conditional and unsatisfiable responses carry no Content-Type.
+//! - A bounded immutable byte snapshot supplies the body, and its digest forms
+//!   the strong validator. The source path and nested-root policy are checked
+//!   before metadata responses and every chunk.
 //!
 //! # Limits
 //!
@@ -400,21 +400,18 @@ fn validate_rel(rel: &str, limits: &ResourceLimits) -> Result<PathBuf, ResourceE
 pub(crate) struct Validator(String);
 
 impl Validator {
-    fn compute(root: &FileStamp, rel: &str, stamp: &FileStamp) -> Self {
+    fn compute(root: &FileStamp, rel: &str, content: &[u8]) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"thegn-resource-v1\0");
         hash.update(root.dev.to_le_bytes());
         hash.update(root.ino.to_le_bytes());
         hash.update(rel.as_bytes());
         hash.update(b"\0");
-        hash.update(stamp.dev.to_le_bytes());
-        hash.update(stamp.ino.to_le_bytes());
-        hash.update(stamp.len.to_le_bytes());
-        hash.update(stamp.mtime_ns.to_le_bytes());
-        hash.update(stamp.ctime_ns.to_le_bytes());
+        hash.update((content.len() as u64).to_le_bytes());
+        hash.update(content);
         let digest = hash.finalize();
-        let mut hex = String::with_capacity(32);
-        for byte in &digest[..16] {
+        let mut hex = String::with_capacity(64);
+        for byte in digest.iter() {
             hex.push_str(&format!("{byte:02x}"));
         }
         Self(hex)
@@ -428,10 +425,11 @@ impl Validator {
     /// Whether an `If-Match` / `If-None-Match` list names this version. Weak
     /// tags match only under weak comparison.
     fn listed_in(&self, header: &str, weak: bool) -> bool {
-        header.split(',').map(str::trim).any(|tag| {
-            if tag == "*" {
-                return true;
-            }
+        let header = header.trim();
+        if header == "*" {
+            return true;
+        }
+        split_entity_tags(header).into_iter().any(|tag| {
             let (is_weak, opaque) = match tag.strip_prefix("W/") {
                 Some(rest) => (true, rest),
                 None => (false, tag),
@@ -451,6 +449,23 @@ impl Validator {
             .and_then(|t| t.strip_suffix('"'))
             == Some(self.0.as_str())
     }
+}
+
+fn split_entity_tags(header: &str) -> Vec<&str> {
+    let mut tags = Vec::new();
+    let mut quoted = false;
+    let mut start = 0;
+    for (index, byte) in header.bytes().enumerate() {
+        if byte == b'"' {
+            quoted = !quoted;
+        }
+        if byte == b',' && !quoted {
+            tags.push(header[start..index].trim());
+            start = index + 1;
+        }
+    }
+    tags.push(header[start..].trim());
+    tags
 }
 
 /// Typed metadata of an opened resource.
@@ -500,6 +515,9 @@ impl ResourceReader {
         set: ResourceSet,
         limits: ResourceLimits,
     ) -> Result<Self, ResourceError> {
+        if !open_beneath::BENEATH_RESOLUTION_SUPPORTED {
+            return Err(ResourceError::Unsupported);
+        }
         let root_path = worktree_root.canonicalize().map_err(open_error)?;
         let root = open_beneath::open_root_dir(&root_path).map_err(open_error)?;
         let root_stamp = open_beneath::file_stamp(&root).map_err(ResourceError::Io)?;
@@ -529,10 +547,10 @@ impl ResourceReader {
             .set
             .classify(rel)
             .ok_or(ResourceError::NotAllowed)?;
-        self.refuse_nested_roots(rel)?;
         let permit = self.acquire()?;
         let file = open_beneath::open_regular_beneath_dir(&self.inner.root, &rel_path, true)
             .map_err(open_error)?;
+        self.refuse_nested_roots(rel, &rel_path)?;
         let stamp = open_beneath::file_stamp(&file).map_err(ResourceError::Io)?;
         if stamp.nlink > 1 {
             return Err(ResourceError::UnsafeLink);
@@ -546,13 +564,25 @@ impl ResourceReader {
                 max: limits.max_file_bytes,
             });
         }
-        let mut head = [0u8; 16];
-        let head_len = read_full_at(&file, &mut head, 0).map_err(ResourceError::Io)?;
-        if !resource_type.magic_ok(&head[..head_len]) {
+        let mut content = vec![
+            0;
+            usize::try_from(stamp.len)
+                .map_err(|_| ResourceError::InputTooLarge("resource"))?
+        ];
+        let content_len = read_full_at(&file, &mut content, 0).map_err(ResourceError::Io)?;
+        if content_len != content.len() {
+            return Err(ResourceError::ChangedDuringRead);
+        }
+        if !resource_type.magic_ok(&content[..content.len().min(16)]) {
             return Err(ResourceError::TypeMismatch);
         }
-        let validator = Validator::compute(&self.inner.root_stamp, rel, &stamp);
-        Ok(ResourceHandle {
+        let validator = Validator::compute(&self.inner.root_stamp, rel, &content);
+        let stamp_after = open_beneath::file_stamp(&file).map_err(ResourceError::Io)?;
+        if stamp_after != stamp {
+            return Err(ResourceError::ChangedDuringRead);
+        }
+        let snapshot: Arc<[u8]> = content.into();
+        let handle = ResourceHandle {
             meta: ResourceMeta {
                 rel: rel.to_owned(),
                 resource_type,
@@ -560,11 +590,14 @@ impl ResourceReader {
                 validator,
             },
             file,
+            snapshot,
             rel: rel_path,
             stamp,
             deadline: Instant::now() + limits.handle_lifetime,
             permit,
-        })
+        };
+        handle.verify()?;
+        Ok(handle)
     }
 
     /// Open `rel` only if it is still the version `expected` names.
@@ -594,17 +627,15 @@ impl ResourceReader {
     /// Refuse `.git` components and directories that are themselves another
     /// repository root (they hold a `.git` file or directory). The descriptor
     /// lookup that follows is what pins the bytes; this is the policy check.
-    fn refuse_nested_roots(&self, rel: &str) -> Result<(), ResourceError> {
+    fn refuse_nested_roots(&self, rel: &str, rel_path: &Path) -> Result<(), ResourceError> {
         let parts: Vec<&str> = rel.split('/').collect();
         if parts.iter().any(|part| part.eq_ignore_ascii_case(".git")) {
             return Err(ResourceError::CrossesRoot);
         }
-        let mut dir = self.inner.root_path.clone();
-        for part in &parts[..parts.len().saturating_sub(1)] {
-            dir.push(part);
-            if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
-                return Err(ResourceError::CrossesRoot);
-            }
+        if open_beneath::has_nested_git_dir(&self.inner.root, rel_path)
+            .map_err(|_| ResourceError::PathChanged)?
+        {
+            return Err(ResourceError::CrossesRoot);
         }
         Ok(())
     }
@@ -629,6 +660,7 @@ fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
 pub(crate) struct ResourceHandle {
     meta: ResourceMeta,
     file: File,
+    snapshot: Arc<[u8]>,
     rel: PathBuf,
     stamp: FileStamp,
     deadline: Instant,
@@ -760,6 +792,19 @@ impl ResourceHandle {
         // The path must still name the opened inode: a rename, removal or
         // atomic replacement is a path change even though the descriptor
         // still reads the old bytes.
+        let root_check = open_beneath::open_root_dir(&self.permit.0.root_path)
+            .map_err(|_| ResourceError::PathChanged)?;
+        let checked_root = open_beneath::file_stamp(&root_check).map_err(ResourceError::Io)?;
+        if (checked_root.dev, checked_root.ino)
+            != (self.permit.0.root_stamp.dev, self.permit.0.root_stamp.ino)
+        {
+            return Err(ResourceError::PathChanged);
+        }
+        if open_beneath::has_nested_git_dir(&self.permit.0.root, &self.rel)
+            .map_err(|_| ResourceError::PathChanged)?
+        {
+            return Err(ResourceError::CrossesRoot);
+        }
         let again = open_beneath::open_regular_beneath_dir(&self.permit.0.root, &self.rel, true)
             .map_err(|_| ResourceError::PathChanged)?;
         let resolved = open_beneath::file_stamp(&again).map_err(ResourceError::Io)?;
@@ -770,6 +815,9 @@ impl ResourceHandle {
         let now = open_beneath::file_stamp(&self.file).map_err(ResourceError::Io)?;
         if now != self.stamp {
             return Err(ResourceError::ChangedDuringRead);
+        }
+        if Instant::now() >= self.deadline {
+            return Err(ResourceError::TimedOut);
         }
         Ok(())
     }
@@ -822,6 +870,7 @@ impl ResourceHandle {
                 return Err(ResourceError::InputTooLarge("request header"));
             }
         }
+        self.verify()?;
         let validator = &self.meta.validator;
         if let Some(if_match) = request.if_match
             && !validator.listed_in(if_match, false)
@@ -931,11 +980,12 @@ impl Body {
         if want == 0 {
             return Ok(0);
         }
-        let got = read_full_at(&self.handle.file, &mut buf[..want], self.pos)
-            .map_err(ResourceError::Io)?;
         self.handle.verify()?;
-        if got < want {
-            return Err(ResourceError::ChangedDuringRead);
+        let start = usize::try_from(self.pos).map_err(|_| ResourceError::ChangedDuringRead)?;
+        buf[..want].copy_from_slice(&self.handle.snapshot[start..start + want]);
+        let got = want;
+        if Instant::now() >= self.handle.deadline {
+            return Err(ResourceError::TimedOut);
         }
         self.pos += got as u64;
         Ok(got)

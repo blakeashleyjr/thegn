@@ -357,19 +357,21 @@ fn directories_and_special_files_are_refused() {
         Err(ResourceError::NotRegular)
     ));
 
-    // A FIFO must be refused without blocking the open.
+    // The supported Linux fixture is created with the platform syscall.
     let fifo = dir.path().join("pipe.png");
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test-only fixture setup; mkfifo exits immediately"
-    )]
-    let made = std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
-        .is_ok_and(|status| status.success());
-    if made {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             reader.open("pipe.png"),
+            Err(ResourceError::NotRegular)
+        ));
+        let socket_path = dir.path().join("socket.png");
+        let _socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        assert!(matches!(
+            reader.open("socket.png"),
             Err(ResourceError::NotRegular)
         ));
     }
@@ -584,6 +586,9 @@ fn conditional_revalidation_uses_the_strong_validator() {
     assert_eq!(guarded("*"), 200);
     assert_eq!(guarded(&weak), 412, "If-Match uses strong comparison");
     assert_eq!(guarded("\"stale\""), 412);
+    assert_eq!(cached("\"a,*,b\"").status, 200);
+    assert_eq!(guarded("\"a,*,b\""), 412);
+    assert_eq!(cached(&format!("\"a,*,b\", {etag}")).status, 304);
 
     let if_range = |value: &str| {
         get(
@@ -601,6 +606,115 @@ fn conditional_revalidation_uses_the_strong_validator() {
     assert_eq!(if_range(&weak), 200);
     assert_eq!(if_range("Wed, 21 Oct 2015 07:28:00 GMT"), 200);
     assert_eq!(reader.open_handles(), 0);
+}
+
+#[test]
+fn validator_changes_for_different_bytes_with_identical_stat_identity() {
+    let stamp = FileStamp {
+        dev: 1,
+        ino: 2,
+        len: PDF_V1.len() as u64,
+        mtime_ns: 3,
+        ctime_ns: 4,
+        nlink: 1,
+    };
+    let first = Validator::compute(&stamp, "doc.pdf", PDF_V1);
+    let mut changed = PDF_V1.to_vec();
+    changed[10] ^= 1;
+    let second = Validator::compute(&stamp, "doc.pdf", &changed);
+    assert_ne!(first, second);
+}
+
+#[test]
+fn content_snapshot_validator_and_stream_are_bound_to_opened_bytes() {
+    require_beneath!();
+    let dir = tempfile::tempdir().unwrap();
+    let mut bytes = PDF_V1.to_vec();
+    write(dir.path(), "doc.pdf", &bytes);
+    let reader = reader_with(dir.path(), small_chunks());
+    let mut body = reader.open("doc.pdf").unwrap().body(None);
+    let validator = body.meta().validator.clone();
+    let mut buf = [0; 8];
+    assert_eq!(body.read_chunk(&mut buf).unwrap(), 8);
+    bytes[10] ^= 1;
+    std::fs::write(dir.path().join("doc.pdf"), &bytes).unwrap();
+    assert!(matches!(
+        body.read_chunk(&mut buf),
+        Err(ResourceError::ChangedDuringRead)
+    ));
+    assert_ne!(reader.open("doc.pdf").unwrap().meta().validator, validator);
+}
+
+#[test]
+fn nested_root_inserted_after_open_and_root_path_swap_are_refused() {
+    require_beneath!();
+    let base = tempfile::tempdir().unwrap();
+    let root = base.path().join("wt");
+    write(&root, "vendor/logo.png", PNG);
+    let reader = reader_with(&root, small_chunks());
+    let mut body = reader.open("vendor/logo.png").unwrap().body(None);
+    write(&root, "vendor/.git", b"gitdir: elsewhere");
+    let mut buf = [0; 8];
+    assert!(matches!(
+        body.read_chunk(&mut buf),
+        Err(ResourceError::CrossesRoot)
+    ));
+
+    std::fs::remove_file(root.join("vendor/.git")).unwrap();
+    let opened = reader.open("vendor/logo.png").unwrap();
+    let moved = base.path().join("moved-wt");
+    std::fs::rename(&root, &moved).unwrap();
+    write(&root, "vendor/logo.png", PNG);
+    assert!(matches!(
+        opened.respond(&RequestHeaders::default()),
+        Err(ResourceError::PathChanged)
+    ));
+}
+
+#[test]
+fn stale_conditional_response_after_replacement_is_revalidated() {
+    require_beneath!();
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "doc.pdf", PDF_V1);
+    let reader = reader(dir.path());
+    let opened = reader.open("doc.pdf").unwrap();
+    replace_atomically(dir.path(), "doc.pdf", PDF_V2);
+    assert!(matches!(
+        opened.respond(&RequestHeaders {
+            if_none_match: Some("*"),
+            ..RequestHeaders::default()
+        }),
+        Err(ResourceError::PathChanged)
+    ));
+}
+
+#[test]
+fn expired_conditional_response_is_rejected() {
+    require_beneath!();
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.png", PNG);
+    let reader = reader(dir.path());
+    let mut handle = reader.open("a.png").unwrap();
+    handle.deadline = Instant::now();
+    assert!(matches!(
+        handle.respond(&RequestHeaders {
+            if_none_match: Some("*"),
+            ..RequestHeaders::default()
+        }),
+        Err(ResourceError::TimedOut)
+    ));
+}
+
+#[test]
+fn unsupported_platform_returns_typed_error_at_construction() {
+    if BENEATH_RESOLUTION_SUPPORTED {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    assert!(matches!(
+        ResourceReader::new(dir.path(), all_set(), ResourceLimits::DEFAULT),
+        Err(ResourceError::Unsupported)
+    ));
 }
 
 #[test]

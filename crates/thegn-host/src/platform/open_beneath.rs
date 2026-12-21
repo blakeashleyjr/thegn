@@ -68,6 +68,37 @@ pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> 
 #[cfg_attr(not(test), allow(dead_code))] // tests skip unsupported platforms
 pub(crate) const BENEATH_RESOLUTION_SUPPORTED: bool = cfg!(target_os = "linux");
 
+/// Return whether a `.git` entry exists in any directory on this root-relative
+/// path. The lookup is anchored to the pinned root and refuses ambiguous
+/// resolution errors so callers can fail closed.
+pub(crate) fn has_nested_git_dir(root: &File, rel: &Path) -> io::Result<bool> {
+    validate_relative(rel)?;
+    #[cfg(target_os = "linux")]
+    {
+        let mut parent = std::path::PathBuf::new();
+        let parts = rel.components().collect::<Vec<_>>();
+        for component in parts.iter().take(parts.len().saturating_sub(1)) {
+            parent.push(component.as_os_str());
+            let marker = parent.join(".git");
+            match open_linux_with(root, &marker, 0) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(true),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _root_metadata = root.metadata()?;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "nested-root lookup unsupported",
+        ))
+    }
+}
+
 /// Open `root` as a directory handle without following a final symlink, for
 /// callers that keep the root pinned across many later opens.
 pub(crate) fn open_root_dir(root: &Path) -> io::Result<File> {
@@ -285,11 +316,7 @@ fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<Fi
     }
     let path = CString::new(rel.as_os_str().as_bytes()).map_err(io::Error::other)?;
     let how = OpenHow {
-        flags: (libc::O_RDONLY
-            | libc::O_NOFOLLOW
-            | libc::O_NONBLOCK
-            | libc::O_NOCTTY
-            | libc::O_CLOEXEC) as u64,
+        flags: (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
         mode: 0,
         // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
         resolve: 0x02 | 0x04 | 0x08 | extra_resolve,
@@ -317,7 +344,17 @@ fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<Fi
             "not a regular file",
         ));
     }
-    Ok(file)
+    let before = file_stamp(&file)?;
+    // Reopen the already verified O_PATH inode through procfs. This avoids a
+    // second pathname lookup that could race with replacement by a device.
+    let data = File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    if file_stamp(&data)? != before {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "entry changed during open",
+        ));
+    }
+    Ok(data)
 }
 
 /// A directory beneath a pinned root, held open so later reads and writes

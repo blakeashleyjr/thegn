@@ -14,12 +14,15 @@ variants (absolute, empty, `.` or `..` components, backslashes, control
 characters) SHALL be refused, not normalized. Hard-linked files, directories
 (no listing), FIFOs, sockets, devices, `.git` components and directories that
 are nested repository roots SHALL be refused. Each type SHALL be fixed by the
-resource set and checked against the file's leading magic bytes; SVG and HTML
-are not servable types.
+resource set. PNG, JPEG, GIF, WebP, PDF, WOFF and WOFF2 SHALL also be checked
+against their leading magic bytes. CSS and opaque binary assets have no magic
+signature and SHALL be admitted only by an exact approved resource-set path.
+SVG and HTML are not servable types.
 
-Every response SHALL carry the exact MIME type of its type and
-`X-Content-Type-Options: nosniff`; opaque binary assets are served as
-attachments.
+Representation-bearing 200 and 206 responses SHALL carry the exact MIME type
+fixed by the resource set and `X-Content-Type-Options: nosniff`; opaque binary
+assets are served as attachments. Bodyless 304, 412 and 416 responses SHALL
+carry no Content-Type because they contain no representation body.
 
 The documented defaults are 4 KiB paths, 255-byte components, 64 levels,
 1 KiB request header values, 64 MiB files, eight open handles per reader,
@@ -35,9 +38,9 @@ The documented defaults are 4 KiB paths, 255-byte components, 64 levels,
 #### Scenario: A version is identified and revalidated
 
 - **WHEN** a file is opened
-- **THEN** its metadata carries a strong validator that is stable while the
-  file is unchanged and changes on any write, truncation, replacement or
-  rename
+- **THEN** its metadata carries a strong validator derived from the exact
+  immutable byte snapshot returned by the reader
+- **AND** different bytes produce a different validator
 - **AND** `If-None-Match` naming it answers 304 and `If-Match` not naming it
   answers 412
 
