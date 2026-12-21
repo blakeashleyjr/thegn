@@ -76,6 +76,43 @@ fn v124_upgrade_rejects_lanes_without_attempt_uniqueness() {
     assert!(error.to_string().contains("UNIQUE(queue, issue, attempt)"));
 }
 
+/// A native-client dev build numbered its allow-topics / idempotency
+/// migrations 142 and 143, so its database is stamped v143 with no model-proxy
+/// ledger. The open must create the ledger (and so pass the v142/v143 schema
+/// verification) instead of trusting the stamp.
+#[test]
+fn v143_stamp_without_model_proxy_ledger_gets_the_ledger_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native-client-v143.db");
+    drop(Db::open_at(&path).unwrap());
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         DROP TABLE model_proxy_compat_links;
+         DROP TABLE model_proxy_receipt_adjustments;
+         DROP TABLE model_proxy_attempt_holds_v139;
+         DROP TABLE model_proxy_scope_balances_v139;
+         DROP TABLE model_proxy_scope_memberships;
+         DROP TABLE model_proxy_scope_balances;
+         DROP TABLE model_proxy_scope_allocations;
+         DROP TABLE model_proxy_holds;
+         DROP TABLE model_proxy_receipts;
+         DROP TABLE model_proxy_attempts;
+         DROP TABLE model_proxy_ledger_requests;
+         PRAGMA user_version=143;",
+    )
+    .unwrap();
+    assert!(!crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    drop(conn);
+
+    drop(Db::open_at(&path).expect("a v143-stamped DB without the ledger opens"));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert!(crate::db_model_proxy::ledger_tables_present(&conn).unwrap());
+    crate::db_model_proxy::verify_v142_schema(&conn).unwrap();
+    crate::db_model_proxy::verify_v143_schema(&conn).unwrap();
+    assert_eq!(stored_user_version(&path), SCHEMA_VERSION);
+}
+
 static BACKGROUND_WORKER_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 fn record_background_worker_name() {

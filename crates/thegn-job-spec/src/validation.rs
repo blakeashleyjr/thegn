@@ -221,10 +221,24 @@ impl JobSpec {
 
     /// Return the unmet feature names for this particular offering. The caller
     /// can include these directly in a rejection or placement trace.
+    ///
+    /// This rebuilds [`JobSpec::required_features`] on every call. A broker
+    /// comparing one spec against many offerings should compute that set once
+    /// and use [`JobSpec::unmet_features`] per offering instead.
     pub fn missing_features(&self, offered: &BTreeSet<String>) -> Vec<&'static str> {
-        self.required_features()
-            .into_iter()
-            .map(Feature::wire_name)
+        Self::unmet_features(&self.required_features(), offered)
+    }
+
+    /// Return the feature names in a precomputed `required` set (from
+    /// [`JobSpec::required_features`]) that `offered` does not provide, in the
+    /// same order as [`JobSpec::missing_features`].
+    pub fn unmet_features(
+        required: &BTreeSet<Feature>,
+        offered: &BTreeSet<String>,
+    ) -> Vec<&'static str> {
+        required
+            .iter()
+            .map(|feature| feature.wire_name())
             .filter(|name| !offered.contains(*name))
             .collect()
     }
@@ -319,7 +333,7 @@ const MAX_GUEST_PATH_BYTES: usize = 1024;
 const MAX_GUEST_COMPONENT_BYTES: usize = 255;
 
 // Lexical check only. The executor separately confines symlink resolution.
-fn check_path(path: &str, guest_home: bool) -> Result<()> {
+pub(crate) fn check_path(path: &str, guest_home: bool) -> Result<()> {
     let relative = if guest_home {
         path.strip_prefix("~/").unwrap_or(path)
     } else {

@@ -13,7 +13,7 @@
 
 use crate::automation::{AutomationEvent, AutomationEventKind, IssueFacts, MAX_ISSUE_TITLE_CHARS};
 use crate::issue::Issue;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 /// Upper bound on events one refresh may submit; the rest wait for the next.
 pub const MAX_ISSUE_EVENTS_PER_REFRESH: usize = 50;
@@ -27,14 +27,19 @@ const MAX_ITEM_BYTES: usize = 128;
 /// Tracker identities are bounded by the service's 512-byte control envelope.
 const MAX_TRACKER_ID_BYTES: usize = 512;
 
-/// Structural facts that make a changed issue "newly matching".
-fn structure(issue: &Issue) -> (&'static str, BTreeSet<&str>, BTreeSet<&str>, BTreeSet<&str>) {
-    (
-        issue.status.as_str(),
-        issue.labels.iter().map(String::as_str).collect(),
-        issue.assignees.iter().map(String::as_str).collect(),
-        issue.project_ids.iter().map(String::as_str).collect(),
-    )
+/// Structural equality that makes a changed issue "newly matching": status
+/// token, label, assignee and project sets. Set comparisons are alloc-free;
+/// the lists are small, so the pair scan is cheaper than building sets.
+fn same_structure(before: &Issue, after: &Issue) -> bool {
+    before.status.as_str() == after.status.as_str()
+        && same_set(&before.labels, &after.labels)
+        && same_set(&before.assignees, &after.assignees)
+        && same_set(&before.project_ids, &after.project_ids)
+}
+
+/// Set equality (order and duplicates ignored).
+fn same_set(a: &[String], b: &[String]) -> bool {
+    a.iter().all(|item| b.contains(item)) && b.iter().all(|item| a.contains(item))
 }
 
 /// Issues in `new` worth an `issue_matched` event: absent from `old`, or with
@@ -62,7 +67,7 @@ pub fn matched_candidates_with_overflow<'a>(
     for issue in new {
         let candidate = match prior.get(issue.id.as_str()) {
             None => true,
-            Some(before) => structure(before) != structure(issue),
+            Some(before) => !same_structure(before, issue),
         };
         if !candidate {
             continue;
@@ -74,6 +79,11 @@ pub fn matched_candidates_with_overflow<'a>(
         }
     }
     (kept, overflow)
+}
+
+/// Count of candidates beyond the per-refresh cap (for logging).
+pub fn overflow_count(old: &[Issue], new: &[Issue], had_cache: bool) -> usize {
+    matched_candidates_with_overflow(old, new, had_cache).1
 }
 
 fn bound_bytes(s: &str) -> String {
@@ -226,6 +236,24 @@ mod tests {
     }
 
     #[test]
+    fn structure_comparison_is_set_based() {
+        let mut old = iss("linear:A-1", &["a", "a", "b"]);
+        old.assignees = vec!["u1".into(), "u2".into()];
+        old.project_ids = vec!["p1".into()];
+        let mut new = iss("linear:A-1", &["b", "a"]);
+        new.assignees = vec!["u2".into(), "u1".into()];
+        new.project_ids = vec!["p1".into()];
+        assert!(
+            matched_candidates(&[old.clone()], std::slice::from_ref(&new), true).is_empty()
+        );
+        new.assignees.push("u3".into());
+        assert_eq!(
+            ids(matched_candidates(&[old], std::slice::from_ref(&new), true)),
+            ["linear:A-1"]
+        );
+    }
+
+    #[test]
     fn candidates_are_capped() {
         let new: Vec<Issue> = (0..80)
             .map(|n| iss(&format!("linear:A-{n}"), &[]))
@@ -235,6 +263,20 @@ mod tests {
             MAX_ISSUE_EVENTS_PER_REFRESH
         );
         assert_eq!(matched_candidates_with_overflow(&[], &new, true).1, 30);
+    }
+
+    #[test]
+    fn overflow_count_agrees_with_candidates_on_duplicate_old_ids() {
+        // Duplicate ids in `old`: the last occurrence wins for both functions.
+        let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
+        let mut new = vec![iss("linear:A-1", &["y"])];
+        new.extend(
+            (0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])),
+        );
+        let candidates = matched_candidates(&old, &new, true);
+        assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
+        assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
+        assert_eq!(overflow_count(&old, &new, true), 0);
     }
 
     #[test]

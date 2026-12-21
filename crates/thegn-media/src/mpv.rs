@@ -68,6 +68,32 @@ pub(crate) fn dispatch_mutation<T>(dispatch: impl FnOnce() -> T) -> Result<T, Me
 #[cfg_attr(not(unix), allow(dead_code))]
 const MAX_REASON: usize = 120;
 
+/// mpv's IPC socket must be a socket owned by this user: a predictable/symlinked
+/// path in a shared directory must not let another local user impersonate mpv.
+#[cfg(unix)]
+fn verify_socket_path(path: &std::path::Path) -> Result<(), MediaError> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|error| MediaError::Unavailable(format!("mpv socket: {error}")))?;
+    if metadata.file_type().is_symlink() {
+        return Err(MediaError::Unavailable(
+            "mpv socket path is a symlink".into(),
+        ));
+    }
+    if !metadata.file_type().is_socket() {
+        return Err(MediaError::Unavailable(
+            "mpv socket path is not a socket".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn peer_uid_allowed(peer_uid: u32, expected_uid: u32) -> bool {
+    peer_uid == expected_uid
+}
+
 /// Per-request ceiling: a wedged mpv must not hang the poller.
 #[cfg(unix)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -248,9 +274,21 @@ impl MpvIpc {
         use tokio::io::{AsyncWriteExt, BufReader};
         use tokio::net::UnixStream;
 
-        let stream = UnixStream::connect(&self.socket)
+        let socket_path = std::path::Path::new(&self.socket);
+        verify_socket_path(socket_path)?;
+        let stream = UnixStream::connect(socket_path)
             .await
             .map_err(|e| MediaError::Unavailable(format!("mpv socket: {e}")))?;
+        let peer_uid = stream
+            .peer_cred()
+            .map_err(|e| MediaError::Unavailable(format!("mpv socket peer: {e}")))?
+            .uid();
+        let expected_uid = crate::platform::effective_uid();
+        if !peer_uid_allowed(peer_uid, expected_uid) {
+            return Err(MediaError::Unavailable(format!(
+                "mpv socket peer uid {peer_uid} does not match current uid {expected_uid}"
+            )));
+        }
         let (rd, mut wr) = stream.into_split();
         let req = json!({ "command": command, "request_id": 1 });
         let mut line =
@@ -849,6 +887,30 @@ pub(super) mod socket_tests {
     }
     pub(super) fn err(reason: &str) -> String {
         json!({"request_id": 1, "error": reason}).to_string()
+    }
+
+    #[tokio::test]
+    async fn symlinked_socket_path_is_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let (_real_dir, real, seen) = serve(|_| Some(vec![ok_nodata()]));
+        let link_dir = tempfile::tempdir().unwrap();
+        let link = link_dir.path().join("mpv.sock");
+        symlink(&real.socket, &link).unwrap();
+        let mpv = MpvIpc::new(link.to_string_lossy().into_owned());
+
+        assert!(matches!(
+            mpv.play_pause().await,
+            Err(MediaError::Unavailable(_))
+        ));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn socket_peer_uid_must_match_this_user() {
+        let uid = crate::platform::effective_uid();
+        assert!(peer_uid_allowed(uid, uid));
+        assert!(!peer_uid_allowed(uid.wrapping_add(1), uid));
     }
 
     #[tokio::test]
