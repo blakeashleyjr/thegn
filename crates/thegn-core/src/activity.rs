@@ -902,30 +902,66 @@ fn attribute_sysinfo_rows<'a>(
 /// sysinfo reports milliseconds; we divide by 10 to convert to jiffy-equivalents
 /// (CLK_TCK = 100) so the shared busy threshold — which is expressed in jiffies —
 /// means the same fraction of a core here as it does on Linux.
+///
+/// The `System` is retained across scans in `SYSINFO_SCANNER` rather than built
+/// fresh per call: a fresh table makes sysinfo construct every process from
+/// scratch on each tick (the cost the macOS arm above documents), whereas a
+/// retained one only refreshes the requested fields and prunes dead pids
+/// (`remove_dead_processes = true`). The table is process-global state, so it
+/// lives behind one lock shared by the poll thread and the bridge's `proc.list`.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
-    let Ok(mut sys) = sysinfo::System::new() else {
-        return BTreeMap::new();
-    };
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cwd(UpdateKind::Always)
-            .with_cpu()
-            // sysinfo enumerates tasks only on linux/android.
-            .without_tasks(),
-    );
-    attribute_sysinfo_rows(
-        targets,
-        sys.processes().values().map(|proc| SysProcRow {
-            pid: proc.pid().as_u32(),
-            cwd: proc.cwd(),
-            is_thread: proc.thread_kind().is_some(),
-            cpu_ms: proc.accumulated_cpu_time(),
-        }),
+    static SYSINFO_SCANNER: Mutex<Option<sysinfo::System>> = Mutex::new(None);
+    with_cached_scanner(
+        &SYSINFO_SCANNER,
+        || sysinfo::System::new().ok(),
+        |sys| {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing()
+                    .with_cwd(UpdateKind::Always)
+                    .with_cpu()
+                    // sysinfo enumerates tasks only on linux/android.
+                    .without_tasks(),
+            );
+            attribute_sysinfo_rows(
+                targets,
+                sys.processes().values().map(|proc| SysProcRow {
+                    pid: proc.pid().as_u32(),
+                    cwd: proc.cwd(),
+                    is_thread: proc.thread_kind().is_some(),
+                    cpu_ms: proc.accumulated_cpu_time(),
+                }),
+            )
+        },
     )
+    .unwrap_or_default()
+}
+
+/// Run `scan` against the scanner cached in `slot`, building it with `init` on
+/// first use (or after a failed init, which is retried next call). `None` when
+/// no scanner could be built.
+///
+/// A poisoned lock means a previous scan panicked mid-refresh; its scanner may
+/// be half-updated, so it is dropped and rebuilt rather than trusted.
+#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
+fn with_cached_scanner<T, R>(
+    slot: &Mutex<Option<T>>,
+    init: impl FnOnce() -> Option<T>,
+    scan: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    let mut guard = slot.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        *guard = None;
+        guard
+    });
+    slot.clear_poison();
+    if guard.is_none() {
+        *guard = init();
+    }
+    guard.as_mut().map(scan)
 }
 
 /// utime+stime from /proc/PID/stat. comm (field 2) may contain spaces and
@@ -2791,6 +2827,46 @@ mod tests {
         assert!(matches!(read_snapshot(&path), Ok(None)));
         std::fs::write(&path, "not json").unwrap();
         assert!(read_snapshot(&path).is_err());
+    }
+
+    /// THE-3809: the non-Linux/non-macOS scan used to build a fresh sysinfo
+    /// `System` (and so the whole process table) on every tick. The cache must
+    /// build its scanner once and hand the same instance to every later scan.
+    #[test]
+    fn cached_scanner_is_built_once_and_reused_across_scans() {
+        let slot: Mutex<Option<Vec<u32>>> = Mutex::new(None);
+        let mut inits = 0;
+        for tick in 0..3u32 {
+            let seen = with_cached_scanner(
+                &slot,
+                || {
+                    inits += 1;
+                    Some(Vec::new())
+                },
+                |scanner| {
+                    scanner.push(tick);
+                    scanner.clone()
+                },
+            );
+            assert_eq!(seen, Some((0..=tick).collect::<Vec<_>>()));
+        }
+        assert_eq!(inits, 1, "scanner must be retained across scans");
+    }
+
+    #[test]
+    fn cached_scanner_retries_failed_init_and_rebuilds_after_poison() {
+        let slot: Mutex<Option<u32>> = Mutex::new(None);
+        assert_eq!(with_cached_scanner(&slot, || None, |s| *s), None);
+        assert_eq!(with_cached_scanner(&slot, || Some(7), |s| *s), Some(7));
+
+        // A scan that panics poisons the lock; the half-refreshed scanner is
+        // discarded and rebuilt on the next call.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_cached_scanner(&slot, || Some(0), |_| panic!("scan failed"))
+        }));
+        assert!(poisoned.is_err());
+        assert_eq!(with_cached_scanner(&slot, || Some(9), |s| *s), Some(9));
+        assert!(!slot.is_poisoned());
     }
 
     #[test]
