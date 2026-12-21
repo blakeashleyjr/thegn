@@ -605,6 +605,22 @@ struct Response {
     err: Option<String>,
 }
 
+/// The client's outgoing form of [`Request`]: the same wire envelope, but
+/// borrowing the method and serializing typed params in place, so a request's
+/// argv/env/batch commands are written straight into the frame instead of
+/// being copied into an intermediate `serde_json::Value` first.
+#[derive(Serialize)]
+struct RequestRef<'a, P: Serialize> {
+    id: u64,
+    method: &'a str,
+    params: &'a P,
+}
+
+/// Serialize one request envelope directly from its typed params.
+fn encode_request(id: u64, method: &str, params: &impl Serialize) -> Result<String> {
+    Ok(serde_json::to_string(&RequestRef { id, method, params })?)
+}
+
 type Pending = Arc<Mutex<HashMap<u64, Sender<std::result::Result<serde_json::Value, String>>>>>;
 /// Active `fs.watch` subscriptions: watch_id → the channel delivering its events.
 type Subs = Arc<Mutex<HashMap<u64, Sender<FsEvent>>>>;
@@ -870,7 +886,7 @@ impl BridgeClient {
         }
     }
 
-    fn call(&self, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    fn call(&self, method: &str, params: impl Serialize) -> Result<serde_json::Value> {
         self.call_within(method, params, self.timeout)
     }
 
@@ -882,11 +898,15 @@ impl BridgeClient {
     fn call_within(
         &self,
         method: &str,
-        params: serde_json::Value,
+        params: impl Serialize,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
         warn_if_on_loop_thread(method);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        // Encode before registering the waiter, so params that fail to
+        // serialize leave no pending entry behind.
+        let req = encode_request(id, method, &params)?;
+        drop(params);
         let (tx, rx) = channel();
         {
             // Register the waiter under the same lock the reader's close-teardown
@@ -899,11 +919,6 @@ impl BridgeClient {
             }
             p.insert(id, tx);
         }
-        let req = serde_json::to_string(&Request {
-            id,
-            method: method.to_string(),
-            params,
-        })?;
         {
             let mut w = self.writer.lock().unwrap();
             if let Err(e) = w.write_all(&framing::encode(&req)).and_then(|_| w.flush()) {
@@ -1000,12 +1015,12 @@ impl BridgeClient {
             return Ok(CancellableExecOutcome::TimedOut);
         }
         let stdout_cap = stdout_cap.min(MAX_CAPTURE_BYTES);
-        let params = serde_json::to_value(CancellableExecParams {
+        let params = CancellableExecParams {
             argv: argv.iter().map(|value| (*value).to_owned()).collect(),
             cwd: cwd.map(str::to_owned),
             env: env.to_vec(),
             timeout_ms: timeout.as_millis().min(u64::MAX as u128) as u64,
-        })?;
+        };
         let request_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         cancel
             .0
@@ -1020,11 +1035,14 @@ impl BridgeClient {
             }
             pending.insert(request_id, tx);
         }
-        let request = serde_json::to_string(&Request {
-            id: request_id,
-            method: "exec.read.cancellable".to_owned(),
-            params,
-        })?;
+        let request = match encode_request(request_id, "exec.read.cancellable", &params) {
+            Ok(request) => request,
+            Err(error) => {
+                self.pending.lock().unwrap().remove(&request_id);
+                return Err(error);
+            }
+        };
+        drop(params);
         let write_result = {
             let mut writer = self.writer.lock().unwrap();
             writer
@@ -1081,11 +1099,7 @@ impl BridgeClient {
 
     fn send_exec_cancel(&self, request_id: u64) -> Result<()> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let request = serde_json::to_string(&Request {
-            id,
-            method: "exec.cancel".to_owned(),
-            params: serde_json::to_value(CancelExecParams { request_id })?,
-        })?;
+        let request = encode_request(id, "exec.cancel", &CancelExecParams { request_id })?;
         let mut writer = self.writer.lock().unwrap();
         writer
             .write_all(&framing::encode(&request))
@@ -1100,11 +1114,11 @@ impl BridgeClient {
         env: &[(String, String)],
         timeout: Duration,
     ) -> Result<ExecResult> {
-        let params = serde_json::to_value(ExecParams {
+        let params = ExecParams {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: cwd.map(str::to_string),
             env: env.to_vec(),
-        })?;
+        };
         let result: ExecResult =
             serde_json::from_value(self.call_within("exec", params, timeout)?)?;
         if result.stdout_truncated || result.stderr_truncated {
@@ -1118,27 +1132,27 @@ impl BridgeClient {
     /// bridge connection. The bridge retains the mutation lock until release
     /// or connection teardown; this RPC never accepts arbitrary Git commands.
     pub fn acquire_git_owner(&self, worktree: &str) -> Result<Registration> {
-        let params = serde_json::to_value(git_owner::AcquireParams {
+        let params = git_owner::AcquireParams {
             worktree: worktree.to_owned(),
-        })?;
+        };
         Ok(serde_json::from_value(
             self.call("git.owner.acquire", params)?,
         )?)
     }
 
     pub fn verify_git_owner(&self, capability: &str) -> Result<Registration> {
-        let params = serde_json::to_value(git_owner::VerifyParams {
+        let params = git_owner::VerifyParams {
             capability: git_owner::GitOwnerCapability::from_token(capability)?,
-        })?;
+        };
         Ok(serde_json::from_value(
             self.call("git.owner.verify", params)?,
         )?)
     }
 
     pub fn release_git_owner(&self, capability: &str) -> Result<()> {
-        let params = serde_json::to_value(git_owner::VerifyParams {
+        let params = git_owner::VerifyParams {
             capability: git_owner::GitOwnerCapability::from_token(capability)?,
-        })?;
+        };
         let _: serde_json::Value = self.call("git.owner.release", params)?;
         Ok(())
     }
@@ -1153,11 +1167,11 @@ impl BridgeClient {
         cmds: &[Vec<String>],
         env: &[(String, String)],
     ) -> Result<Vec<ExecResult>> {
-        let params = serde_json::to_value(BatchParams {
+        let params = BatchParams {
             cmds: cmds.to_vec(),
             env: env.to_vec(),
             deadline_ms: Some(u64::try_from(self.read_timeout.as_millis()).unwrap_or(u64::MAX)),
-        })?;
+        };
         // Read-only glyph fan-out — bound by the shorter interactive deadline.
         let mut results: Vec<ExecResult> =
             serde_json::from_value(self.call_within("exec.batch", params, self.read_timeout)?)?;
@@ -1188,9 +1202,9 @@ impl BridgeClient {
     /// shorter `read_timeout`: a stalled remote must freeze the sidebar refresh for
     /// the read deadline, not the full 120s write deadline.
     pub fn proc_list(&self, paths: &[String]) -> Result<BTreeMap<String, u64>> {
-        let params = serde_json::to_value(ProcParams {
+        let params = ProcParams {
             paths: paths.to_vec(),
-        })?;
+        };
         let r: ProcResult =
             serde_json::from_value(self.call_within("proc.list", params, self.read_timeout)?)?;
         Ok(r.jiffies)
@@ -1276,11 +1290,11 @@ impl BridgeClient {
         if length == 0 || length > MAX_FS_READ_BYTES {
             bail!("bridge fs.read range must be between 1 and {MAX_FS_READ_BYTES} bytes");
         }
-        let params = serde_json::to_value(ReadParams {
+        let params = ReadParams {
             path: path.to_string(),
             offset,
             length,
-        })?;
+        };
         serde_json::from_value(self.call_within("fs.read", params, self.read_timeout)?)
             .context("decode bridge fs.read result")
     }
@@ -1303,12 +1317,12 @@ impl BridgeClient {
         let chan = self.next_chan.fetch_add(1, Ordering::SeqCst);
         // Register before the request so early output can't race the insert.
         self.procs.lock().unwrap().insert(chan, tx);
-        let params = serde_json::to_value(SpawnParams {
+        let params = SpawnParams {
             chan,
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: cwd.map(str::to_string),
             env: env.to_vec(),
-        })?;
+        };
         if let Err(e) = self.call("proc.spawn", params) {
             self.procs.lock().unwrap().remove(&chan);
             return Err(e);
@@ -1318,10 +1332,10 @@ impl BridgeClient {
 
     /// Write bytes to a streaming process's stdin.
     pub fn proc_stdin(&self, chan: u64, data: &[u8]) -> Result<()> {
-        let params = serde_json::to_value(ChanData {
+        let params = ChanData {
             chan,
             data: B64.encode(data),
-        })?;
+        };
         self.call("proc.stdin", params)?;
         Ok(())
     }
@@ -1331,7 +1345,7 @@ impl BridgeClient {
     /// subscriber is dropped only after the exit event was delivered (or when
     /// the request itself failed to confirm).
     pub fn proc_kill(&self, chan: u64) -> Result<ProcKillOutcome> {
-        let params = serde_json::to_value(ChanRef { chan })?;
+        let params = ChanRef { chan };
         let result = self.call("proc.kill", params)?;
         let outcome: ProcKillOutcome =
             serde_json::from_value(result).context("decode proc.kill outcome")?;
@@ -5218,6 +5232,74 @@ mod tests {
 
         let byte_limit = vec!["x".repeat(MAX_PROC_PATH_BYTES - 1)];
         assert!(check_proc_paths(&byte_limit).is_ok());
+    }
+
+    /// THE-3876: the client writes typed params straight into the request
+    /// envelope. The frame must stay byte-identical to the old
+    /// params-through-`Value` form, and still decode as a server `Request`.
+    #[test]
+    fn typed_request_envelope_matches_the_value_round_trip_on_the_wire() {
+        let exec = ExecParams {
+            argv: vec!["git".into(), "-C".into(), "/w t".into(), "status".into()],
+            cwd: Some("/work".into()),
+            env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
+        };
+        let batch = BatchParams {
+            cmds: vec![vec!["git".into(), "status".into()], vec![]],
+            env: vec![("K".into(), "v \"q\"".into())],
+            deadline_ms: Some(1500),
+        };
+        let no_deadline = BatchParams {
+            cmds: vec![],
+            env: vec![],
+            deadline_ms: None,
+        };
+        fn via_value(id: u64, method: &str, params: &impl Serialize) -> String {
+            serde_json::to_string(&Request {
+                id,
+                method: method.to_string(),
+                params: serde_json::to_value(params).unwrap(),
+            })
+            .unwrap()
+        }
+        assert_eq!(
+            encode_request(7, "exec", &exec).unwrap(),
+            via_value(7, "exec", &exec)
+        );
+        assert_eq!(
+            encode_request(8, "exec.batch", &batch).unwrap(),
+            via_value(8, "exec.batch", &batch)
+        );
+        assert_eq!(
+            encode_request(9, "exec.batch", &no_deadline).unwrap(),
+            via_value(9, "exec.batch", &no_deadline)
+        );
+        // An already-built `Value` (fs.watch, tests) passes through unchanged.
+        let value = serde_json::json!({ "path": "/p", "watch_id": 3 });
+        assert_eq!(
+            encode_request(10, "fs.watch", &value).unwrap(),
+            via_value(10, "fs.watch", &value)
+        );
+
+        let decoded: Request =
+            serde_json::from_str(&encode_request(8, "exec.batch", &batch).unwrap()).unwrap();
+        assert_eq!((decoded.id, decoded.method.as_str()), (8, "exec.batch"));
+        let params: BatchParams = serde_json::from_value(decoded.params).unwrap();
+        assert_eq!(params.cmds, batch.cmds);
+        assert_eq!(params.env, batch.env);
+        assert_eq!(params.deadline_ms, Some(1500));
+    }
+
+    /// Params that cannot be encoded fail the call up front and leave no
+    /// waiter registered, and the connection keeps serving later calls.
+    #[test]
+    fn unserializable_params_fail_without_leaking_a_pending_waiter() {
+        let c = connect();
+        let bad: BTreeMap<(u8, u8), u8> = BTreeMap::from([((1, 2), 3)]);
+        assert!(c.call("exec", bad).is_err());
+        assert!(c.pending.lock().unwrap().is_empty());
+        let out = c.exec(&["echo", "ok"], None, &[]).unwrap();
+        assert_eq!(out.stdout.trim(), "ok");
     }
 
     #[test]
