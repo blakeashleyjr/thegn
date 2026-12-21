@@ -20,10 +20,12 @@ pub enum ForceMode {
 
 pub trait BranchOps: GitBackend {
     fn checkout(&self, loc: &GitLoc, refname: &str) -> Result<()> {
-        // Fully qualify so a leading-dash short name can never be an option;
-        // `op` refuses those before spawn.
+        // `op` refuses a leading-dash name before spawn. The trailing `--`
+        // pins the operand as a revision: without it git falls back to
+        // treating a name that is no longer a ref as a pathspec, and
+        // silently discards the local changes under a same-named path.
         let refname = op::branch_name(refname)?;
-        run_w(loc, &[], &["checkout", refname]).map(|_| ())
+        run_w(loc, &[], &["checkout", refname, "--"]).map(|_| ())
     }
 
     /// Check out a remote branch as a local tracking branch.
@@ -145,7 +147,12 @@ pub trait BranchOps: GitBackend {
         force: ForceMode,
     ) -> Result<()> {
         let (remote, branch) = (op::remote_name(remote)?, op::branch_name(branch)?);
-        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        let refname = format!("refs/heads/{branch}");
+        // As in `delete_remote_branch`: the qualified destination can still
+        // match a prefixed remote alias such as refs/tags/refs/heads/<name>,
+        // which a forced push would overwrite instead of the branch.
+        ensure_no_remote_ref_alias(loc, remote, &refname)?;
+        let refspec = format!("{refname}:{refname}");
         let mut args = vec!["push"];
         match force {
             ForceMode::None => {}
@@ -911,6 +918,53 @@ mod tests {
         );
     }
 
+    /// HUNT2-sec-svc-16: a remote tag named `refs/heads/<branch>` matches the
+    /// qualified push destination, so a forced branch push overwrote the tag.
+    #[test]
+    fn push_branch_refuses_a_prefixed_remote_tag_alias() {
+        let repo = TestRepo::new("br-push-branch-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&remote, &["tag", "refs/heads/feature", "main"]);
+        let tag_tip = out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]);
+        git_in(&clone, &["branch", "feature", "main"]);
+        commit_empty(&clone, "ahead");
+        git_in(&clone, &["branch", "-f", "feature", "HEAD"]);
+
+        assert!(
+            CliGit
+                .push_branch(&loc, "origin", "feature", ForceMode::Force)
+                .is_err()
+        );
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/tags/refs/heads/feature"]),
+            tag_tip,
+            "the forced branch push must not move the prefixed tag"
+        );
+    }
+
+    /// HUNT2-sec-svc-16: a stale branch name that is also a path made
+    /// `git checkout <name>` restore that path, discarding local changes.
+    #[test]
+    fn checkout_of_a_missing_branch_never_restores_a_same_named_path() {
+        let repo = TestRepo::new("br-checkout-path");
+        ident(&repo.dir);
+        std::fs::create_dir(repo.dir.join("docs")).unwrap();
+        repo.commit_file("docs/f.txt", "committed\n", "c0");
+        std::fs::write(repo.dir.join("docs/f.txt"), "local edit\n").unwrap();
+        let loc = repo.loc();
+
+        assert!(CliGit.checkout(&loc, "docs").is_err());
+        assert_eq!(
+            std::fs::read_to_string(repo.dir.join("docs/f.txt")).unwrap(),
+            "local edit\n",
+            "a checkout of a branch that does not exist must not touch the worktree"
+        );
+    }
+
     /// A tag and a branch sharing one name made the bare-name refspecs
     /// ambiguous: git refused with "refspec ... matches more than one".
     #[test]
@@ -990,11 +1044,13 @@ mod tests {
         git_in(&clone, &["branch", "v1", "main"]);
         git_in(&clone, &["tag", "refs/heads/v1", "main"]);
         assert!(CliGit.push_set_upstream(&loc, "origin", "v1").is_err());
-        assert!(out_in(
-            &remote,
-            &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
-        )
-        .is_empty());
+        assert!(
+            out_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
+            )
+            .is_empty()
+        );
 
         git_in(&clone, &["tag", "release", "main"]);
         git_in(&remote, &["tag", "refs/tags/release", "main"]);
@@ -1066,11 +1122,13 @@ mod tests {
             out_in(&remote, &["rev-parse", "refs/tags/published-topic"]),
             out_in(&clone, &["rev-parse", "refs/heads/topic"])
         );
-        assert!(out_in(
-            &remote,
-            &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
-        )
-        .is_empty());
+        assert!(
+            out_in(
+                &remote,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
+            )
+            .is_empty()
+        );
     }
 
     #[test]
