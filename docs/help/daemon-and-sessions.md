@@ -470,6 +470,11 @@ close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 
+A phone whose device policy lists `events.subscribe` may follow the WebSocket
+event feed. It sees only frames about sessions in its own worktrees, plus the
+greeting, lag notices and the session-list hint; it never receives pane bytes,
+pairing or notice frames. The SSE feed is not open to phones.
+
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
 > use `[serve] topology = "tls-terminated"` with a same-host TLS proxy, or

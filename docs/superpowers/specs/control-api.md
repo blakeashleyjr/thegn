@@ -86,6 +86,11 @@ diagnostics `thegn doctor` reports.
   ordinary replies omit both device fields. A phone token is always parked
   (`approved: false`) until `thegn pair approve <id>` / an in-app approval;
   ordinary tokens follow `[serve] require_approval`.
+- Device event feed: a phone policy that lists `events.subscribe` may open
+  the WebSocket `GET /v1/events` only. The feed is filtered to sessions in the
+  policy's worktrees plus `Hello`, `Lagged` and `Sessions`; pane bytes,
+  layout, pairing and notice frames are never sent. `GET /v1/events/sse`
+  answers 403 to device bearers.
 - Revoke: `DELETE /v1/pairings/{id}` (admin) or `thegn pair revoke <id>`.
 - Approve/revoke answer `404` for an unknown id and `409` when the pairing
   exists but cannot move (approve: already approved, revoked, expired, or a

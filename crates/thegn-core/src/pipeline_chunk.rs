@@ -631,10 +631,9 @@ pub fn after_index(candidates: &[AfterCandidate]) -> AfterIndex {
             continue;
         }
         if let Some(governing) = attempts.first() {
-            index.governing.insert(
-                name.clone(),
-                (governing.row, governing.status),
-            );
+            index
+                .governing
+                .insert(name.clone(), (governing.row, governing.status));
             if matches!(
                 governing.status,
                 crate::issue::AgentDispatchStatus::Done

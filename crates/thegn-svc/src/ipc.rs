@@ -246,11 +246,11 @@ fn pipe_bind_access_denied(error: &io::Error) -> bool {
 mod windows_pipe {
     use std::io;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         GetLengthSid, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION, TOKEN_QUERY,
         TOKEN_USER, TokenUser,
     };
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
@@ -1929,7 +1929,10 @@ async fn send_pipe_connection_after_first_read(
                 server,
                 first_byte: prefix,
             }),
-            IpcConnectInfo { endpoint, peer: identity },
+            IpcConnectInfo {
+                endpoint,
+                peer: identity,
+            },
         )))
         .await
     {
@@ -2195,7 +2198,8 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("cleanup reaches its locked identity check");
 
-        let mut successor_bind = tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
+        let mut successor_bind =
+            tokio::spawn(async move { IpcListener::bind_exclusive(&ep).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut successor_bind)
                 .await
@@ -2405,7 +2409,10 @@ mod tests {
         assert!(pipe_server_allowed(Ok(sid(1001)), Ok(sid(1001))).is_ok());
         for (server, own) in [
             (Ok(sid(1002)), Ok(sid(1001))),
-            (Err(io::Error::other("cannot query pipe owner")), Ok(sid(1001))),
+            (
+                Err(io::Error::other("cannot query pipe owner")),
+                Ok(sid(1001)),
+            ),
             (Ok(sid(1001)), Err(io::Error::other("no own token"))),
             (Ok(vec![1, 0]), Ok(vec![1, 0])),
         ] {
@@ -2465,11 +2472,13 @@ mod tests {
             classify_pipe_first_read(Some(Ok(2)), 0),
             PipeFirstRead::Drop(_)
         ));
-        assert!(classify_pipe_first_read_for_worker(
-            Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
-            0
-        )
-        .is_none());
+        assert!(
+            classify_pipe_first_read_for_worker(
+                Some(Err(io::Error::from(io::ErrorKind::ConnectionReset))),
+                0
+            )
+            .is_none()
+        );
     }
 
     #[cfg(windows)]

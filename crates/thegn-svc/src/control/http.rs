@@ -3146,10 +3146,108 @@ pub(super) async fn events_ws(
             );
         }
     };
-    ws.on_upgrade(move |socket| pump_events(socket, state, ctx, filter))
+    // `authed` already refused a device whose policy lacks `events.subscribe`.
+    let gate = DeviceFeedGate::for_ctx(&ctx);
+    ws.on_upgrade(move |socket| pump_events(socket, state, ctx, filter, gate))
 }
 
-async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, filter: FeedFilter) {
+/// Per-connection worktree gate for a device event stream (THE-3187).
+///
+/// Holds a session → allowed cache fed from `list_sessions` at subscribe time,
+/// re-listed lazily after a `Sessions` frame and (throttled) when a frame names
+/// a session the cache does not know. It lives in the pump, not the daemon.
+struct DeviceFeedGate {
+    policy: thegn_core::device_policy::DevicePolicy,
+    allowed: std::collections::HashMap<String, bool>,
+    stale: bool,
+    last_miss_relist: Option<std::time::Instant>,
+}
+
+impl DeviceFeedGate {
+    /// Minimum gap between re-lists triggered by an unknown session id.
+    const MISS_RELIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+    fn for_ctx(ctx: &AuthCtx) -> Option<Self> {
+        ctx.device.as_ref().map(|device| Self {
+            policy: device.policy.clone(),
+            allowed: std::collections::HashMap::new(),
+            stale: true,
+            last_miss_relist: None,
+        })
+    }
+
+    async fn relist(&mut self, api: &dyn ControlApi) {
+        match api.list_sessions().await {
+            Ok(sessions) => {
+                self.allowed = sessions
+                    .into_iter()
+                    .map(|info| {
+                        let allowed = info.worktree.as_deref().is_some_and(|worktree| {
+                            thegn_core::device_policy::allows_worktree(&self.policy, worktree)
+                        });
+                        (info.id, allowed)
+                    })
+                    .collect();
+                self.stale = false;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "thegn::control::events",
+                    %error,
+                    "device event stream could not re-list sessions; keeping the previous worktree map"
+                );
+            }
+        }
+    }
+
+    async fn session_allowed(&mut self, session: &str, api: &dyn ControlApi) -> bool {
+        if self.stale {
+            self.relist(api).await;
+        }
+        if let Some(allowed) = self.allowed.get(session) {
+            return *allowed;
+        }
+        let now = std::time::Instant::now();
+        if self
+            .last_miss_relist
+            .is_some_and(|last| now.duration_since(last) < Self::MISS_RELIST_INTERVAL)
+        {
+            return false;
+        }
+        self.last_miss_relist = Some(now);
+        self.relist(api).await;
+        self.allowed.get(session).copied().unwrap_or(false)
+    }
+
+    /// Whether a device may receive `frame`. Unknown sessions fail closed.
+    async fn admit(&mut self, frame: &EventFrame, api: &dyn ControlApi) -> bool {
+        use thegn_core::device_policy::{DeviceFrameVerdict, device_frame_verdict};
+        match device_frame_verdict(frame) {
+            DeviceFrameVerdict::Pass => {
+                if matches!(frame, EventFrame::Sessions) {
+                    self.stale = true;
+                }
+                true
+            }
+            DeviceFrameVerdict::Drop => false,
+            DeviceFrameVerdict::IfSessionAllowed(session) => {
+                let allowed = self.session_allowed(&session, api).await;
+                if matches!(frame, EventFrame::SessionExit { .. }) {
+                    self.allowed.remove(session.as_ref());
+                }
+                allowed
+            }
+        }
+    }
+}
+
+async fn pump_events(
+    mut socket: WebSocket,
+    state: ControlState,
+    ctx: AuthCtx,
+    filter: FeedFilter,
+    mut gate: Option<DeviceFeedGate>,
+) {
     let Some(_connection) = state.event_streams.try_admit() else {
         tracing::warn!(
             target: "thegn::control::events",
@@ -3177,6 +3275,11 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
     // before the receiver exists. Hello still goes out first; any intervening
     // broadcast frames remain queued behind it.
     let mut rx = state.api.subscribe();
+    // List sessions after subscribing, so no frame published in between is
+    // classified against a map older than the subscription.
+    if let Some(gate) = gate.as_mut() {
+        gate.relist(state.api.as_ref()).await;
+    }
     let mut expiry_check = tokio::time::interval(std::time::Duration::from_secs(1));
     expiry_check.tick().await;
     let hello = hello_frame(&state, &ctx);
@@ -3222,7 +3325,12 @@ async fn pump_events(mut socket: WebSocket, state: ControlState, ctx: AuthCtx, f
                         close_revoked_socket(&mut socket).await;
                         return;
                     }
-                    if filter.matches(&frame)
+                    let admitted = filter.matches(&frame)
+                        && match gate.as_mut() {
+                            Some(gate) => gate.admit(&frame, state.api.as_ref()).await,
+                            None => true,
+                        };
+                    if admitted
                         && let Some(message) = wire_message(&frame)
                         && !send_stream_frame(&mut socket, message).await
                     {
@@ -3279,6 +3387,18 @@ pub(super) async fn events_sse(
         Ok(c) => c,
         Err(r) => return r,
     };
+    // THE-3187: the worktree-filtered device feed is WebSocket-only.
+    if ctx.device.is_some() {
+        audit(&ctx, Verb::Events, "", AuditOutcome::DevicePolicy);
+        return error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            &format!(
+                "{}events.subscribe: the SSE feed is not open to devices; use the WebSocket feed",
+                thegn_core::device_policy::REFUSAL_PREFIX
+            ),
+        );
+    }
     let filter = match q.into_filter() {
         Ok(filter) => filter,
         Err(message) => {

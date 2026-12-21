@@ -422,18 +422,16 @@ fn mount_plan_with_plugin_dir_and_config(
     let plugin_root = config_dir.as_ref().and_then(|config| {
         existing(&config.join("plugins")).filter(|root| {
             root.parent() == Some(config.as_path())
-                && root.file_name().is_some_and(|name| {
-                    name == std::ffi::OsStr::new("plugins")
-                })
+                && root
+                    .file_name()
+                    .is_some_and(|name| name == std::ffi::OsStr::new("plugins"))
         })
     });
-    let plugin_dir = plugin_dir
-        .and_then(existing)
-        .filter(|dir| {
-            plugin_root
-                .as_ref()
-                .is_some_and(|root| dir.parent() == Some(root.as_path()))
-        });
+    let plugin_dir = plugin_dir.and_then(existing).filter(|dir| {
+        plugin_root
+            .as_ref()
+            .is_some_and(|root| dir.parent() == Some(root.as_path()))
+    });
 
     let mut readable: Vec<PathBuf> = Vec::new();
     for given in own {
@@ -447,9 +445,7 @@ fn mount_plan_with_plugin_dir_and_config(
                 private.iter().find(|c| {
                     overlaps(&path, c)
                         && !(Some(*c) == config_dir.as_ref()
-                            && plugin_dir
-                                .as_ref()
-                                .is_some_and(|dir| path.starts_with(dir)))
+                            && plugin_dir.as_ref().is_some_and(|dir| path.starts_with(dir)))
                 })
             })
             .or_else(|| masked_files.iter().find(|m| overlaps(&path, m)))

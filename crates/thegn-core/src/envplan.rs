@@ -2139,10 +2139,12 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert!(!remote
-            .toolchain_files
-            .config_files()
-            .contains(&"mise.other.toml".to_string()));
+        assert!(
+            !remote
+                .toolchain_files
+                .config_files()
+                .contains(&"mise.other.toml".to_string())
+        );
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);

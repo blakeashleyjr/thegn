@@ -471,20 +471,34 @@ fn truth_container_exe_not_apple_on_windows() {
 #[test]
 fn passthrough_option_values_do_not_hide_the_runtime() {
     for (argv, expected) in [
-        (vec!["sudo", "-u", "root", "podman", "run"], Backend::PodmanRootful),
-        (vec!["sudo", "-g", "wheel", "podman", "run"], Backend::PodmanRootful),
-        (vec!["nice", "-n", "5", "bwrap", "--ro-bind"], Backend::Bwrap),
+        (
+            vec!["sudo", "-u", "root", "podman", "run"],
+            Backend::PodmanRootful,
+        ),
+        (
+            vec!["sudo", "-g", "wheel", "podman", "run"],
+            Backend::PodmanRootful,
+        ),
+        (
+            vec!["nice", "-n", "5", "bwrap", "--ro-bind"],
+            Backend::Bwrap,
+        ),
         (vec!["env", "-u", "HOME", "docker", "run"], Backend::Docker),
-        (vec!["env", "-C", "/tmp", "bwrap", "--ro-bind"], Backend::Bwrap),
+        (
+            vec!["env", "-C", "/tmp", "bwrap", "--ro-bind"],
+            Backend::Bwrap,
+        ),
     ] {
         let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
         assert_eq!(observed(&argv), expected, "{argv:?}");
     }
     assert_eq!(
-        observed(&["sh", "-lc", "sudo -u root podman run"]
-            .into_iter()
-            .map(str::to_string)
-            .collect::<Vec<_>>()),
+        observed(
+            &["sh", "-lc", "sudo -u root podman run"]
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        ),
         Backend::PodmanRootful
     );
 }

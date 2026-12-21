@@ -328,30 +328,39 @@ impl WorkerRuntime {
                 return None;
             }
             let started = std::time::Instant::now();
-            Some(match tokio::time::timeout(timeout, async {
-                self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
-                let inventory = self.call(
-                    super::observe::NO_WORKER,
-                    verb::INVENTORY,
-                    0,
-                    self.provider.inventory(),
-                ).await?;
-                let rows = self.ledger.list(Some(self.provider.provider())).await?;
-                Ok::<_, super::WorkerOpError>((self.unrecorded_in(&rows, &inventory).len(), inventory.complete))
-            }).await {
-                Ok(Ok((count, complete))) => (Ok(count), Some(complete)),
-                Ok(Err(error)) => (Err(error.safe_summary().to_string()), None),
-                Err(_) => {
-                    super::observe::timed_out(
-                        self.provider.provider(),
-                        super::observe::NO_WORKER,
-                        verb::INVENTORY,
-                        0,
-                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                    );
-                    (Err(timeout_reason(timeout)), None)
-                }
-            })
+            Some(
+                match tokio::time::timeout(timeout, async {
+                    self.require(WorkerCaps::INVENTORY, verb::INVENTORY)?;
+                    let inventory = self
+                        .call(
+                            super::observe::NO_WORKER,
+                            verb::INVENTORY,
+                            0,
+                            self.provider.inventory(),
+                        )
+                        .await?;
+                    let rows = self.ledger.list(Some(self.provider.provider())).await?;
+                    Ok::<_, super::WorkerOpError>((
+                        self.unrecorded_in(&rows, &inventory).len(),
+                        inventory.complete,
+                    ))
+                })
+                .await
+                {
+                    Ok(Ok((count, complete))) => (Ok(count), Some(complete)),
+                    Ok(Err(error)) => (Err(error.safe_summary().to_string()), None),
+                    Err(_) => {
+                        super::observe::timed_out(
+                            self.provider.provider(),
+                            super::observe::NO_WORKER,
+                            verb::INVENTORY,
+                            0,
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        );
+                        (Err(timeout_reason(timeout)), None)
+                    }
+                },
+            )
         };
         let hook = async {
             let started = std::time::Instant::now();

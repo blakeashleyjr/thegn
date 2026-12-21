@@ -174,7 +174,9 @@ fn memoized_status_after_guard(
     let generation_at_start = generation.load(Ordering::Acquire);
     before_cache_read();
     {
-        let slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slot = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(cached) = slot.as_ref()
             && cache_fresh(&cached.status, cached.at.elapsed())
         {
@@ -182,7 +184,9 @@ fn memoized_status_after_guard(
         }
     }
     let (result, path) = probe();
-    let mut slot = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slot = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if generation.load(Ordering::Acquire) == generation_at_start {
         *slot = Some(Cached {
             status: result.clone(),
@@ -320,9 +324,9 @@ fn is_setuid(_path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use std::sync::Arc;
 
     #[test]
     fn launch_probe_includes_network_namespace_only_when_requested() {
@@ -456,7 +460,12 @@ mod tests {
             memoized_status_after_guard(
                 &worker_cache,
                 &worker_generation,
-                || (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap"))),
+                || {
+                    (
+                        UsernsStatus::Available,
+                        Some(PathBuf::from("/usr/bin/bwrap")),
+                    )
+                },
                 || attempted_tx.send(()).unwrap(),
             )
         });
@@ -509,7 +518,10 @@ mod tests {
                 first_probes.fetch_add(1, Ordering::Relaxed);
                 started_tx.send(()).unwrap();
                 release_rx.recv().unwrap();
-                (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap")))
+                (
+                    UsernsStatus::Available,
+                    Some(PathBuf::from("/usr/bin/bwrap")),
+                )
             })
         });
         started_rx.recv().unwrap();
@@ -520,7 +532,10 @@ mod tests {
         let second = std::thread::spawn(move || {
             memoized_status(&second_cache, &second_guard, &second_generation, || {
                 second_probes.fetch_add(1, Ordering::Relaxed);
-                (UsernsStatus::Available, Some(PathBuf::from("/usr/bin/bwrap")))
+                (
+                    UsernsStatus::Available,
+                    Some(PathBuf::from("/usr/bin/bwrap")),
+                )
             })
         });
         release_tx.send(()).unwrap();

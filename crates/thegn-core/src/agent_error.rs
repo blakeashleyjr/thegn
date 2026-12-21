@@ -156,10 +156,7 @@ pub fn classify_attempt(evidence: AttemptEvidence<'_>) -> FailureClassification 
     // A terminal limit signal must not be hidden by an earlier transport
     // event. Limit/auth/model evidence is more actionable than transport.
     if let Some((class, reset_at)) = strongest_class(structured.into_iter()) {
-        return FailureClassification {
-            class,
-            reset_at,
-        };
+        return FailureClassification { class, reset_at };
     }
     if confirmed_success {
         return FailureClassification {
@@ -221,7 +218,8 @@ fn classify_structured(
         "claude"
             if kind == "result"
                 && (value.get("subtype").and_then(serde_json::Value::as_str) == Some("error")
-                    || value.get("is_error").and_then(serde_json::Value::as_bool) == Some(true)) =>
+                    || value.get("is_error").and_then(serde_json::Value::as_bool)
+                        == Some(true)) =>
         {
             value.get("error").unwrap_or(value)
         }
@@ -343,18 +341,17 @@ fn find_reset_marker(text: &str) -> Option<String> {
         .map(|i| i + 10)
         .or_else(|| lower.find("resets ").map(|i| i + 7))?;
     let marker = text.get(start..)?.lines().next()?.trim();
-    (!marker.is_empty()).then(|| {
-        marker
-            .trim_end_matches(['.', ',', ';'])
-            .to_string()
-    })
+    (!marker.is_empty()).then(|| marker.trim_end_matches(['.', ',', ';']).to_string())
 }
 
 /// Recognize a quota response emitted by a supported coding-agent harness.
 /// This deliberately matches only provider quota/limit language: connection,
 /// authentication, and ordinary tool errors must not trigger another paid run.
 pub fn is_quota_error(harness: &str, output: &str) -> bool {
-    if !matches!(harness.trim().to_ascii_lowercase().as_str(), "claude" | "codex" | "pi") {
+    if !matches!(
+        harness.trim().to_ascii_lowercase().as_str(),
+        "claude" | "codex" | "pi"
+    ) {
         return false;
     }
     matches!(
@@ -503,11 +500,7 @@ mod tests {
                 "You've hit your weekly limit",
                 "insufficient_quota",
             ),
-            (
-                "codex",
-                "insufficient_quota",
-                "out of extra usage",
-            ),
+            ("codex", "insufficient_quota", "out of extra usage"),
             (
                 "pi",
                 "provider error: out of credits",
@@ -575,7 +568,10 @@ mod tests {
             tail_lines: 8,
         });
         assert_eq!(result.class, FailureClass::RateLimit);
-        assert_eq!(result.reset_at.as_deref(), Some("2026-12-12T15:00:00+01:00"));
+        assert_eq!(
+            result.reset_at.as_deref(),
+            Some("2026-12-12T15:00:00+01:00")
+        );
     }
 
     #[test]

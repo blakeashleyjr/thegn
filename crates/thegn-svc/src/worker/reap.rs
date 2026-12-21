@@ -211,18 +211,17 @@ impl WorkerRuntime {
             {
                 continue;
             }
-            let (archived, error) = match
-                tokio::time::timeout(REAP_PROVIDER_TIMEOUT, self.archive(&row.id)).await
-            {
-                Ok(result) => {
-                    let archived = result.is_ok();
-                    let error = result
-                        .err()
-                        .map(|error| format!("{}: {}", error.stable_code(), error.safe_summary()));
-                    (archived, error)
-                }
-                Err(_) => (false, Some("timeout: provider call timed out".into())),
-            };
+            let (archived, error) =
+                match tokio::time::timeout(REAP_PROVIDER_TIMEOUT, self.archive(&row.id)).await {
+                    Ok(result) => {
+                        let archived = result.is_ok();
+                        let error = result.err().map(|error| {
+                            format!("{}: {}", error.stable_code(), error.safe_summary())
+                        });
+                        (archived, error)
+                    }
+                    Err(_) => (false, Some("timeout: provider call timed out".into())),
+                };
             out.push(ReapOutcome {
                 id: row.id.clone(),
                 archived,

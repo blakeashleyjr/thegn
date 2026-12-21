@@ -155,9 +155,9 @@ fn complete_inventory_rows(
 ) -> Result<Vec<crate::provider::SandboxInfo>, String> {
     match inventory {
         InventoryReport::Complete(rows) => Ok(rows),
-        InventoryReport::Partial { reason, .. } => {
-            Err(format!("inventory is partial; absence is not established: {reason}"))
-        }
+        InventoryReport::Partial { reason, .. } => Err(format!(
+            "inventory is partial; absence is not established: {reason}"
+        )),
     }
 }
 
@@ -208,10 +208,11 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
             let first = p.destroy(&fx.missing).await;
             let second = p.destroy(&fx.missing).await;
             let observed = arm(false);
-            first
-                .map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))?;
+            first.map_err(|e| format!("destroying a missing sandbox failed: {e:#}"))?;
             second.map_err(|e| format!("repeated missing destroy failed: {e:#}"))?;
-            ensure(observed, || "the fake did not serve its missing-delete response".into())
+            ensure(observed, || {
+                "the fake did not serve its missing-delete response".into()
+            })
         }),
     )
     .await;
@@ -259,9 +260,12 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
                 arm(true);
                 let result = p.create().await;
                 arm(false);
-                ensure(fx.create_refusal_fired.as_ref().is_some_and(|probe| probe()), || {
-                    "the fake did not fire its create refusal".into()
-                })?;
+                ensure(
+                    fx.create_refusal_fired
+                        .as_ref()
+                        .is_some_and(|probe| probe()),
+                    || "the fake did not fire its create refusal".into(),
+                )?;
                 ensure(result.is_err(), || "a refused create succeeded".into())?;
                 let inventory = p
                     .inventory()
@@ -299,12 +303,18 @@ pub async fn suite(p: &Provider, fx: &Fixture) -> Report {
                 arm(true);
                 let result = p.create().await;
                 arm(false);
-                ensure(fx.partial_create_fired.as_ref().is_some_and(|probe| probe()), || {
-                    "the fake did not fire its partial-create fault".into()
-                })?;
-                ensure(fx.partial_create_materialized.as_ref().is_some_and(|probe| probe()), || {
-                    "the fake did not materialize the resource before failing".into()
-                })?;
+                ensure(
+                    fx.partial_create_fired
+                        .as_ref()
+                        .is_some_and(|probe| probe()),
+                    || "the fake did not fire its partial-create fault".into(),
+                )?;
+                ensure(
+                    fx.partial_create_materialized
+                        .as_ref()
+                        .is_some_and(|probe| probe()),
+                    || "the fake did not materialize the resource before failing".into(),
+                )?;
                 ensure(result.is_err(), || "a partial create succeeded".into())?;
                 let inventory = p
                     .inventory()

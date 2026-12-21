@@ -4,6 +4,7 @@
 //! of the scopes on the token. The daemon resolves session worktree and pane
 //! facts before asking this module to check a session-targeted request.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::capability::for_verb;
 use crate::control::Verb;
+use crate::control_wire::EventFrame;
 use crate::lead_confine::RequestShape;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +387,49 @@ fn norm(path: &str) -> &str {
     }
 }
 
+/// What a device event stream does with one broadcast frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceFrameVerdict<'a> {
+    /// Deliver the frame: it carries nothing worktree-specific.
+    Pass,
+    /// Never deliver the frame to a device.
+    Drop,
+    /// Deliver only when this session belongs to an allowed worktree.
+    IfSessionAllowed(Cow<'a, str>),
+}
+
+/// Decide how a device event stream treats `frame`, before any worktree lookup.
+///
+/// The match has no catch-all arm, so a new [`EventFrame`] variant does not
+/// compile until someone decides whether devices may see it. Pane bytes,
+/// layout and focus frames, pairing lifecycle frames and Lead notices are
+/// always dropped. Session-keyed frames pass only for allowed sessions; an
+/// activity frame whose JSON names no session is dropped.
+pub fn device_frame_verdict(frame: &EventFrame) -> DeviceFrameVerdict<'_> {
+    match frame {
+        EventFrame::Hello(_) | EventFrame::Lagged { .. } | EventFrame::Sessions => {
+            DeviceFrameVerdict::Pass
+        }
+        EventFrame::PaneSnapshot { .. }
+        | EventFrame::PaneDelta { .. }
+        | EventFrame::SessionModel(_)
+        | EventFrame::LayoutDelta(_)
+        | EventFrame::FocusChanged(_)
+        | EventFrame::Pairing { .. }
+        | EventFrame::Notice { .. } => DeviceFrameVerdict::Drop,
+        EventFrame::Lease { session, .. } | EventFrame::SessionExit { session, .. } => {
+            DeviceFrameVerdict::IfSessionAllowed(Cow::Borrowed(session))
+        }
+        EventFrame::Activity { json } => serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|value| value.get("session")?.as_str().map(str::to_owned))
+            .filter(|session| !session.is_empty())
+            .map_or(DeviceFrameVerdict::Drop, |session| {
+                DeviceFrameVerdict::IfSessionAllowed(Cow::Owned(session))
+            }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,6 +600,147 @@ mod tests {
         );
         facts.wait_uses_regex = false;
         assert_eq!(check_target(&phone(), &facts), Ok(()));
+    }
+
+    /// One sample per [`EventFrame`] variant. The inner match has no
+    /// catch-all, so a new variant breaks this test's build until it is added
+    /// here with an expected verdict.
+    fn frame_samples() -> Vec<(EventFrame, DeviceFrameVerdict<'static>)> {
+        use crate::control_wire::{
+            FocusChanged, Hello, LayoutDelta, LeaseEventKind, NoticeKind, PairingState,
+            SessionModel,
+        };
+        let samples = vec![
+            (
+                EventFrame::Hello(Hello {
+                    proto: 1,
+                    server: "build-host-1".into(),
+                    scopes: Vec::new(),
+                }),
+                DeviceFrameVerdict::Pass,
+            ),
+            (
+                EventFrame::SessionModel(SessionModel {
+                    session_id: "s1".into(),
+                    revision: 1,
+                    model: serde_json::json!({}),
+                }),
+                DeviceFrameVerdict::Drop,
+            ),
+            (
+                EventFrame::LayoutDelta(LayoutDelta {
+                    session_id: "s1".into(),
+                    base_revision: 1,
+                    revision: 2,
+                    operations: Vec::new(),
+                }),
+                DeviceFrameVerdict::Drop,
+            ),
+            (
+                EventFrame::FocusChanged(FocusChanged {
+                    session_id: "s1".into(),
+                    pane: Some(1),
+                }),
+                DeviceFrameVerdict::Drop,
+            ),
+            (
+                EventFrame::PaneSnapshot {
+                    session: "s1".into(),
+                    seq: 1,
+                    cols: 80,
+                    rows: 24,
+                    bytes: b"screen".to_vec(),
+                },
+                DeviceFrameVerdict::Drop,
+            ),
+            (
+                EventFrame::PaneDelta {
+                    session: "s1".into(),
+                    seq: 2,
+                    bytes: b"out".to_vec(),
+                },
+                DeviceFrameVerdict::Drop,
+            ),
+            (
+                EventFrame::Activity {
+                    json: r#"{"session":"s1","kind":"idle"}"#.into(),
+                },
+                DeviceFrameVerdict::IfSessionAllowed(Cow::Borrowed("s1")),
+            ),
+            (
+                EventFrame::Lease {
+                    session: "s1".into(),
+                    kind: LeaseEventKind::Opened,
+                    expires_at: None,
+                },
+                DeviceFrameVerdict::IfSessionAllowed(Cow::Borrowed("s1")),
+            ),
+            (
+                EventFrame::Pairing {
+                    pairing_id: "p1".into(),
+                    label: "phone".into(),
+                    scope: "read".into(),
+                    state: PairingState::Approved,
+                },
+                DeviceFrameVerdict::Drop,
+            ),
+            (EventFrame::Sessions, DeviceFrameVerdict::Pass),
+            (
+                EventFrame::SessionExit {
+                    session: "s1".into(),
+                    code: Some(0),
+                },
+                DeviceFrameVerdict::IfSessionAllowed(Cow::Borrowed("s1")),
+            ),
+            (EventFrame::Lagged { missed: 3 }, DeviceFrameVerdict::Pass),
+            (
+                EventFrame::Notice {
+                    kind: NoticeKind::Notification,
+                    json: r#"{"session":"s1"}"#.into(),
+                },
+                DeviceFrameVerdict::Drop,
+            ),
+        ];
+        let mut seen = BTreeSet::new();
+        for (frame, _) in &samples {
+            let variant = match frame {
+                EventFrame::Hello(_) => 0,
+                EventFrame::SessionModel(_) => 1,
+                EventFrame::LayoutDelta(_) => 2,
+                EventFrame::FocusChanged(_) => 3,
+                EventFrame::PaneSnapshot { .. } => 4,
+                EventFrame::PaneDelta { .. } => 5,
+                EventFrame::Activity { .. } => 6,
+                EventFrame::Lease { .. } => 7,
+                EventFrame::Pairing { .. } => 8,
+                EventFrame::Sessions => 9,
+                EventFrame::SessionExit { .. } => 10,
+                EventFrame::Lagged { .. } => 11,
+                EventFrame::Notice { .. } => 12,
+            };
+            seen.insert(variant);
+        }
+        assert_eq!(seen.len(), 13, "every EventFrame variant needs a sample");
+        samples
+    }
+
+    #[test]
+    fn device_frame_verdict_table_covers_every_variant() {
+        for (frame, expected) in frame_samples() {
+            assert_eq!(device_frame_verdict(&frame), expected, "{}", frame.kind());
+        }
+    }
+
+    #[test]
+    fn device_frame_verdict_activity_without_session_drops() {
+        for json in ["not json{", "{}", r#"{"session":7}"#, r#"{"session":""}"#] {
+            let frame = EventFrame::Activity { json: json.into() };
+            assert_eq!(
+                device_frame_verdict(&frame),
+                DeviceFrameVerdict::Drop,
+                "{json}"
+            );
+        }
     }
 
     #[test]

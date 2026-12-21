@@ -497,10 +497,7 @@ mod tests {
             overcommit_mem_pct: 200,
             ..exact_i64_max
         };
-        assert_eq!(
-            half_max_at_200.ceilings(),
-            Some((1, (u64::MAX / 2) * 2))
-        );
+        assert_eq!(half_max_at_200.ceilings(), Some((1, (u64::MAX / 2) * 2)));
     }
 
     #[test]

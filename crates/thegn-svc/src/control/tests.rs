@@ -2110,6 +2110,268 @@ async fn device_refusal_is_audited_with_device_policy_outcome() {
     assert_eq!(r.db.lock().unwrap().pairings().unwrap(), pairings_before);
 }
 
+type EventSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Mint a phone device token whose policy allows `worktrees` and, when
+/// `events` is set, `events.subscribe`. Returns `(token, pairing_id)`.
+fn device_events_token(rig: &Rig, worktrees: &[&str], events: bool) -> (String, String) {
+    use thegn_core::store::ControlStore;
+
+    let mut policy =
+        thegn_core::device_policy::DevicePolicy::phone_default(worktrees.iter().copied());
+    if events {
+        policy.capabilities.insert("events.subscribe".into());
+    }
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        None,
+        1_000,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some("device-peer".into());
+    rig.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    (minted.token, minted.row.pairing_id)
+}
+
+fn session_in(id: &str, worktree: &str) -> SessionInfo {
+    SessionInfo {
+        id: id.into(),
+        worktree: Some(worktree.into()),
+        ..SessionInfo::default()
+    }
+}
+
+/// The next decoded data frame, or `None` when nothing arrives within `wait`.
+async fn next_feed_frame(
+    stream: &mut EventSocket,
+    wait: std::time::Duration,
+) -> Option<EventFrame> {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let message = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Err(_) => return None,
+            Ok(None) => panic!("event stream ended unexpectedly"),
+            Ok(Some(message)) => message.unwrap(),
+        };
+        match message {
+            Message::Binary(bytes) => {
+                return Some(
+                    thegn_core::control_wire::EventDecoder::decode_message(&bytes)
+                        .expect("decodable feed frame"),
+                );
+            }
+            Message::Ping(_) | Message::Pong(_) => {}
+            other => panic!("unexpected event stream message {other:?}"),
+        }
+    }
+}
+
+async fn expect_feed_frame(stream: &mut EventSocket) -> EventFrame {
+    next_feed_frame(stream, std::time::Duration::from_secs(2))
+        .await
+        .expect("feed frame deadline")
+}
+
+async fn expect_no_feed_frame(stream: &mut EventSocket) {
+    if let Some(frame) = next_feed_frame(stream, std::time::Duration::from_millis(300)).await {
+        panic!(
+            "device stream delivered an unexpected {} frame: {frame:?}",
+            frame.kind()
+        );
+    }
+}
+
+fn lease(session: &str) -> EventFrame {
+    EventFrame::Lease {
+        session: session.into(),
+        kind: thegn_core::control_wire::LeaseEventKind::Opened,
+        expires_at: None,
+    }
+}
+
+fn activity(session: &str) -> EventFrame {
+    EventFrame::Activity {
+        json: serde_json::json!({"session": session, "kind": "idle"}).to_string(),
+    }
+}
+
+fn exit(session: &str) -> EventFrame {
+    EventFrame::SessionExit {
+        session: session.into(),
+        code: Some(0),
+    }
+}
+
+#[tokio::test]
+async fn device_event_stream_only_sees_allowed_worktrees() {
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![session_in("s-a", "/wt/a"), session_in("s-b", "/wt/b")];
+    let (token, _) = device_events_token(&r, &["/wt/a", "/wt/c"], true);
+    let (url, server) = event_server(&r).await;
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+
+    for frame in [
+        lease("s-b"),
+        lease("s-a"),
+        activity("s-b"),
+        activity("s-a"),
+        exit("s-b"),
+        exit("s-a"),
+        EventFrame::Sessions,
+    ] {
+        r.api.publish(frame);
+    }
+    assert_eq!(expect_feed_frame(&mut stream).await, lease("s-a"));
+    assert_eq!(expect_feed_frame(&mut stream).await, activity("s-a"));
+    assert_eq!(expect_feed_frame(&mut stream).await, exit("s-a"));
+    assert_eq!(expect_feed_frame(&mut stream).await, EventFrame::Sessions);
+    expect_no_feed_frame(&mut stream).await;
+
+    // A session the daemon has not listed yet is dropped (fail closed)...
+    r.api.publish(lease("s-c"));
+    r.api.publish(EventFrame::Sessions);
+    assert_eq!(expect_feed_frame(&mut stream).await, EventFrame::Sessions);
+    // ...and once it is listed in an allowed worktree, the `Sessions` frame
+    // refreshes the pump's map so its frames are delivered.
+    r.api
+        .sessions
+        .lock()
+        .unwrap()
+        .push(session_in("s-c", "/wt/c"));
+    r.api.publish(EventFrame::Sessions);
+    r.api.publish(lease("s-c"));
+    assert_eq!(expect_feed_frame(&mut stream).await, EventFrame::Sessions);
+    assert_eq!(expect_feed_frame(&mut stream).await, lease("s-c"));
+    expect_no_feed_frame(&mut stream).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_event_stream_never_carries_pane_bytes() {
+    use thegn_core::control_wire::{NoticeKind, PairingState};
+
+    let r = rig(false);
+    *r.api.sessions.lock().unwrap() = vec![session_in("s-a", "/wt/a")];
+    let (token, _) = device_events_token(&r, &["/wt/a"], true);
+    let (url, server) = event_server(&r).await;
+    let notice = || EventFrame::Notice {
+        kind: NoticeKind::Notification,
+        json: serde_json::json!({"session": "s-a"}).to_string(),
+    };
+
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+    for frame in [
+        EventFrame::PaneSnapshot {
+            session: "s-a".into(),
+            seq: 1,
+            cols: 80,
+            rows: 24,
+            bytes: b"secret screen".to_vec(),
+        },
+        EventFrame::PaneDelta {
+            session: "s-a".into(),
+            seq: 2,
+            bytes: b"secret output".to_vec(),
+        },
+        EventFrame::Pairing {
+            pairing_id: "other-pairing".into(),
+            label: "laptop".into(),
+            scope: "admin".into(),
+            state: PairingState::Approved,
+        },
+        notice(),
+        lease("s-a"),
+    ] {
+        r.api.publish(frame);
+    }
+    assert_eq!(expect_feed_frame(&mut stream).await, lease("s-a"));
+    expect_no_feed_frame(&mut stream).await;
+
+    // Naming the notice kind explicitly still cannot opt a device into it.
+    let narrowed = format!("{url}?kinds=notification,lease");
+    let mut narrowed = connect_event_stream(&narrowed, &token).await;
+    receive_hello(&mut narrowed).await;
+    r.api.publish(notice());
+    r.api.publish(lease("s-a"));
+    assert_eq!(expect_feed_frame(&mut narrowed).await, lease("s-a"));
+    expect_no_feed_frame(&mut narrowed).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_event_stream_closes_on_revoke() {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+
+    let r = rig(true);
+    // No lifecycle frame: the close must come from the liveness recheck, the
+    // path that also covers expiry.
+    r.api
+        .suppress_pairing_frames
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (token, pairing_id) = device_events_token(&r, &["/wt/a"], true);
+    let (url, server) = event_server(&r).await;
+    let mut stream = connect_event_stream(&url, &token).await;
+    receive_hello(&mut stream).await;
+
+    assert_eq!(
+        call(&r, "DELETE", &format!("/v1/pairings/{pairing_id}"), None).await,
+        StatusCode::OK
+    );
+    let close = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Close(frame))) => break frame,
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => break None,
+            }
+        }
+    })
+    .await
+    .expect("revoked device stream must close within 5 seconds");
+    if let Some(close) = close {
+        assert_eq!(close.code, CloseCode::Policy);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_sse_is_403() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let r = rig(true);
+    let (with_events, _) = device_events_token(&r, &["/wt/a"], true);
+    assert_eq!(
+        call(&r, "GET", "/v1/events/sse", Some(&with_events)).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // Without `events.subscribe` the WebSocket feed refuses the device too.
+    let (without_events, _) = device_events_token(&r, &["/wt/a"], false);
+    let (url, server) = event_server(&r).await;
+    let mut request = url.as_str().into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {without_events}").parse().unwrap(),
+    );
+    match tokio_tungstenite::connect_async(request).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected a 403 handshake refusal, got {other:?}"),
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn ordinary_token_is_untouched_by_device_policy() {
     let r = rig(false);

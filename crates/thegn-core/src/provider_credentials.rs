@@ -296,7 +296,10 @@ mod tests {
                 step("exec", StepKind::Exec("true".into())),
                 step("dotfiles", StepKind::Dotfiles(vec![".gitconfig".into()])),
                 step("agents", StepKind::AgentConfigs(vec!["claude".into()])),
-                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
+                step(
+                    "integrations",
+                    StepKind::AgentIntegrations(vec!["pi".into()]),
+                ),
                 step("checkpoint", StepKind::Checkpoint),
                 step(
                     "closure",
@@ -365,7 +368,10 @@ mod tests {
         let mut plan = EnvPlan {
             steps: vec![
                 step("agents", StepKind::AgentConfigs(vec!["pi".into()])),
-                step("integrations", StepKind::AgentIntegrations(vec!["pi".into()])),
+                step(
+                    "integrations",
+                    StepKind::AgentIntegrations(vec!["pi".into()]),
+                ),
             ],
             tier: Tier::Bare,
         };

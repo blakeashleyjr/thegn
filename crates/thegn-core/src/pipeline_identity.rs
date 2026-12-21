@@ -9,13 +9,18 @@ const PIPELINE_LEASE_DOMAIN: &[u8] = b"thegn/pipeline-lease/v1\0";
 
 /// Whether a persisted key uses the repository and scope digest format.
 pub fn is_canonical_pipeline_lease_name(name: &str) -> bool {
-    let Some((prefix, digest)) = name.strip_prefix("pl1:").and_then(|rest| rest.split_once(':'))
+    let Some((prefix, digest)) = name
+        .strip_prefix("pl1:")
+        .and_then(|rest| rest.split_once(':'))
     else {
         return false;
     };
     prefix.len() == 64
         && digest.len() == 40
-        && prefix.bytes().chain(digest.bytes()).all(|byte| byte.is_ascii_hexdigit())
+        && prefix
+            .bytes()
+            .chain(digest.bytes())
+            .all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Issue or run identity protected by a pipeline lease.
@@ -228,18 +233,21 @@ pub fn pipeline_lease_issue_id(
         None if accounts.len() > 1 => return Err(IssueIdentityError::Invalid),
         None => accounts.iter().next().map(String::as_str),
     };
-    if wanted_account.is_none() && matching.iter().any(|(_, _, found)| found.is_none())
+    if wanted_account.is_none()
+        && matching.iter().any(|(_, _, found)| found.is_none())
         && !accounts.is_empty()
     {
         return Err(IssueIdentityError::Invalid);
     }
-    if let Some((candidate, _, _)) = matching.iter().find(|(_, _, found_account)| {
-        match (account, found_account.as_deref()) {
-            (Some(wanted), Some(found)) => wanted.eq_ignore_ascii_case(found),
-            (None, None) => true,
-            _ => false,
-        }
-    }) {
+    if let Some((candidate, _, _)) =
+        matching.iter().find(
+            |(_, _, found_account)| match (account, found_account.as_deref()) {
+                (Some(wanted), Some(found)) => wanted.eq_ignore_ascii_case(found),
+                (None, None) => true,
+                _ => false,
+            },
+        )
+    {
         return Ok(candidate.clone());
     }
     Ok(canonical)
@@ -273,7 +281,7 @@ fn split_account_identity(key: &str) -> (&str, Option<&str>) {
 mod tests {
     use super::{
         PipelineLeaseScope, admission_issue_id, canonical_issue_id, canonical_pipeline_lease_name,
-        same_issue, split_issue_id, pipeline_lease_issue_id,
+        pipeline_lease_issue_id, same_issue, split_issue_id,
     };
     use crate::identity::RepositoryId;
 
@@ -349,25 +357,22 @@ mod tests {
             pipeline_lease_issue_id("THE-74", &["linear:THE-74".into()]).unwrap(),
             "linear:THE-74"
         );
-        assert!(pipeline_lease_issue_id(
-            "THE-74",
-            &["linear:THE-74".into(), "jira:THE-74".into()]
-        )
-        .is_err());
-        assert!(pipeline_lease_issue_id(
-            "linear:THE-74",
-            &[
-                "linear:THE-74|account=one".into(),
-                "linear:THE-74|account=two".into()
-            ]
-        )
-        .is_err());
-        assert_eq!(
+        assert!(
+            pipeline_lease_issue_id("THE-74", &["linear:THE-74".into(), "jira:THE-74".into()])
+                .is_err()
+        );
+        assert!(
             pipeline_lease_issue_id(
-                "THE-74",
-                &["linear:THE-74|account=one".into()]
+                "linear:THE-74",
+                &[
+                    "linear:THE-74|account=one".into(),
+                    "linear:THE-74|account=two".into()
+                ]
             )
-            .unwrap(),
+            .is_err()
+        );
+        assert_eq!(
+            pipeline_lease_issue_id("THE-74", &["linear:THE-74|account=one".into()]).unwrap(),
             "linear:THE-74|account=one"
         );
     }

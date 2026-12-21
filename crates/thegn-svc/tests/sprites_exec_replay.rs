@@ -638,7 +638,10 @@ async fn missing_exec_websocket_route_returns_permanent_404() {
         out: Vec::new(),
     }]);
     let started = Instant::now();
-    let error = match provider(&mock).run_exec("tgtest1", &["sh".into()], None, &[]).await {
+    let error = match provider(&mock)
+        .run_exec("tgtest1", &["sh".into()], None, &[])
+        .await
+    {
         Ok(_) => panic!("missing exec route unexpectedly succeeded"),
         Err(error) => error,
     };

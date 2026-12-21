@@ -703,9 +703,10 @@ mod tests {
         db.begin_pool_spare_claim("/repo", "sprites", "ready-fence")
             .unwrap();
 
-        assert!(db
-            .set_pool_spare_ready("ready-fence", Some("cp-2"), "lock-b")
-            .is_err());
+        assert!(
+            db.set_pool_spare_ready("ready-fence", Some("cp-2"), "lock-b")
+                .is_err()
+        );
         let row = db.pool_spare_by_name("ready-fence").unwrap().unwrap();
         assert_eq!(row.state, "claiming");
         assert_eq!(row.checkpoint_id.as_deref(), Some("cp-1"));

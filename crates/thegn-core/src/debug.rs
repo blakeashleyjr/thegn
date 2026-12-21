@@ -62,12 +62,7 @@ pub fn unsupported_reason() -> Option<&'static str> {
 /// refuse an option-looking `program` first ([`program_refusal`]): `bs` would
 /// parse it as its own flag, and a `--` in front of it would make it a debugee
 /// argument instead.
-pub fn launch_argv(
-    bin: &str,
-    bin_args: &[String],
-    program: &str,
-    args: &[String],
-) -> Vec<String> {
+pub fn launch_argv(bin: &str, bin_args: &[String], program: &str, args: &[String]) -> Vec<String> {
     let mut argv = vec![bin.to_string()];
     argv.extend(bin_args.iter().cloned());
     argv.push(program.to_string());

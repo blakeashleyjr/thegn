@@ -1568,6 +1568,45 @@ and worktree target restrictions are specified by M-POL-6.
 - **THEN** existing implicit local Admin and local-only management behavior
   remain available
 
+### Requirement: Device event feed is worktree-filtered
+
+A device policy MAY list `events.subscribe`. A device bearer without it SHALL be
+refused the event feed. With it, the WebSocket feed SHALL deliver to the device
+only `Hello`, `Lagged`, the unkeyed `Sessions` re-list hint, and `Lease`,
+`SessionExit` and `Activity` frames whose session belongs to a worktree in the
+device policy. Pane bytes (`PaneSnapshot`, `PaneDelta`), layout, focus and
+session-model frames, `Pairing` frames and Lead `Notice` frames SHALL never be
+delivered to a device, whatever its `kinds` filter names. A frame whose session
+the server cannot map to an allowed worktree SHALL be dropped. The SSE feed
+SHALL refuse device bearers with 403, and gRPC Events refuses device credentials
+as for every gRPC verb. A device event stream closes on revocation or expiry
+like any other authenticated stream.
+
+#### Scenario: Device sees only its own worktrees
+
+- **WHEN** a device allowed worktree A subscribes and frames are published for a
+  session in worktree A and a session in worktree B
+- **THEN** the device receives the worktree A frames and the `Sessions` hint,
+  and nothing about the worktree B session
+
+#### Scenario: Pane bytes, pairing and notice frames never reach a device
+
+- **WHEN** pane snapshot or delta, pairing or Lead notice frames are published,
+  including for a session in an allowed worktree or with the notice kind named
+  in `kinds`
+- **THEN** the device stream does not deliver them
+
+#### Scenario: Device SSE is refused
+
+- **WHEN** a device bearer requests `GET /v1/events/sse`, even with
+  `events.subscribe` in its policy
+- **THEN** the server answers 403 and opens no stream
+
+#### Scenario: Revoking a device closes its event stream
+
+- **WHEN** an operator revokes a device pairing with its event stream open
+- **THEN** the WebSocket closes within five seconds
+
 ### Requirement: Local Admin requires secure socket ownership and modes
 
 With implicit local Admin enabled, startup SHALL verify owner-controlled run

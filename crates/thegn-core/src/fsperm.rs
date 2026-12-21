@@ -267,10 +267,7 @@ fn rotate_log_if_over_checked(
             Err(nix::errno::Errno::EACCES) => openat(
                 &parent_fd,
                 name,
-                OFlag::O_RDONLY
-                    | OFlag::O_NONBLOCK
-                    | OFlag::O_NOFOLLOW
-                    | OFlag::O_CLOEXEC,
+                OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
                 Mode::empty(),
             )
             .map_err(nix_io_error)?,
@@ -363,7 +360,10 @@ fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::Fi
             if nofollow && error == nix::errno::Errno::ELOOP {
                 std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
-                    format!("could not resolve {} without following symlinks", path.display()),
+                    format!(
+                        "could not resolve {} without following symlinks",
+                        path.display()
+                    ),
                 )
             } else {
                 std::io::Error::from_raw_os_error(error as i32)
@@ -5608,9 +5608,7 @@ mod tests {
         );
         // The no-follow open still names the leaf symlink.
         let error = open_regular_file_nofollow(&a).unwrap_err();
-        assert!(
-            error.to_string().contains("could not resolve")
-        );
+        assert!(error.to_string().contains("could not resolve"));
     }
 
     #[test]
@@ -5624,7 +5622,11 @@ mod tests {
 
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert!(error.to_string().contains("could not resolve"), "{error}");
-        assert!(!error.to_string().contains("is a symlink, not a regular file"));
+        assert!(
+            !error
+                .to_string()
+                .contains("is a symlink, not a regular file")
+        );
     }
 
     #[test]

@@ -441,8 +441,7 @@ mod tests {
         let db = crate::db::Db::open_memory().unwrap();
         db.upsert_share("/wt/a", 3000, 7, "bore", None, "up")
             .unwrap();
-        let stale_reservation =
-            db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting");
+        let stale_reservation = db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting");
         assert!(
             stale_reservation.is_err(),
             "another generation cannot claim a live key"
