@@ -2968,10 +2968,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         Command::Ci { action } => cmd::ci::run(&cfg, action),
         Command::Search(args) => cmd::search::run(&cfg, args),
         Command::Scrub(args) => cmd::scrub::run(&cfg, args),
-        Command::Theme { action } => {
-            let p = thegn_core::config::Config::path();
-            cmd::theme::run(&cfg, action, p)
-        }
+        Command::Theme { action } => cmd::theme::run(&cfg, action, config_path),
         Command::Share { action } => cmd::share::run(&cfg, action),
         Command::Forward { action } => cmd::forward::run(action),
         Command::Release { action } => cmd::release::run(action),

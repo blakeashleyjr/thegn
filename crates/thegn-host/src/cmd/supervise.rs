@@ -331,7 +331,7 @@ fn gather_rows(
         AgentDispatchStatus::PrOpen,
     ];
     let (mut active_rows, active_truncated) =
-        db.list_dispatches_with_status(&ACTIVE, active_limit)?;
+        db.newest_dispatches_with_status(&ACTIVE, active_limit)?;
     let (mut history_rows, history_truncated) =
         db.newest_dispatches_with_status(&[AgentDispatchStatus::Done], history_limit)?;
     active_rows.append(&mut history_rows);
@@ -393,8 +393,30 @@ fn worktree_git_facts(cfg: &Config, worktree: &Path) -> WorktreeGit {
             };
         }
     };
-    let target = crate::integrate::resolve_target(&cfg.merge_queue, Path::new(&root));
-    let merged_into_target = match GitLoc::Local(Path::new(&root).to_path_buf()).git_run(
+    // Resolve and compare from the main checkout: `resolve_target` falls back
+    // to `HEAD` when no default branch is discoverable, and `HEAD` of the
+    // lane's own worktree is the lane's branch, which would mark every lane
+    // already merged.
+    let repo_root = crate::integrate::main_checkout(Path::new(&root))
+        .unwrap_or_else(|| std::path::PathBuf::from(&root));
+    let target = match crate::integrate::resolve_target_checked(
+        &cfg.repo_merge_queue(&repo_root),
+        &repo_root,
+    ) {
+        Ok(target) => target,
+        Err(error) => {
+            tracing::warn!(
+                worktree = %worktree.display(),
+                %error,
+                "could not resolve the merge target; holding the lane"
+            );
+            return WorktreeGit {
+                head_sha,
+                merged_into_target: false,
+            };
+        }
+    };
+    let merged_into_target = match GitLoc::Local(repo_root).git_run(
         &["merge-base", "--is-ancestor", &head_sha, &target],
         &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
         &std::sync::atomic::AtomicBool::new(false),
@@ -882,6 +904,38 @@ mod tests {
     }
 
     #[test]
+    fn worktree_git_facts_compares_against_the_main_checkout_target() {
+        let dir = tempfile::tempdir().unwrap();
+        fixture_git(dir.path(), &["init", "-q", "-b", "trunk"]);
+        fixture_git(dir.path(), &["config", "user.name", "fixture"]);
+        fixture_git(
+            dir.path(),
+            &["config", "user.email", "fixture@example.invalid"],
+        );
+        fixture_git(dir.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let worktree = dir.path().join("lane");
+        let lane = worktree.to_str().unwrap();
+        fixture_git(
+            dir.path(),
+            &["worktree", "add", "-q", "-b", "feature", lane],
+        );
+        std::fs::write(worktree.join("change"), "change\n").unwrap();
+        fixture_git(&worktree, &["add", "change"]);
+        fixture_git(&worktree, &["commit", "-q", "-m", "feature"]);
+
+        let unmerged = worktree_git_facts(&Config::default(), &worktree);
+        assert!(!unmerged.head_sha.is_empty());
+        assert!(
+            !unmerged.merged_into_target,
+            "a feature commit in a linked worktree is not merged into trunk"
+        );
+
+        fixture_git(dir.path(), &["merge", "-q", "--no-edit", "feature"]);
+        let merged = worktree_git_facts(&Config::default(), &worktree);
+        assert!(merged.merged_into_target);
+    }
+
+    #[test]
     fn issue_filter_matches_every_spelling_of_one_issue() {
         assert!(issue_selected("linear:THE-407", Some("THE-407")));
         assert!(issue_selected("linear:THE-407", Some("LINEAR:the-407")));
@@ -1178,6 +1232,25 @@ mod tests {
         assert!(got.contains(&running_second));
         assert!(got.contains(&done_first));
         assert!(!got.contains(&failed));
+    }
+
+    #[test]
+    fn gather_rows_default_keeps_the_newest_active_rows_when_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
+        let oldest = insert_row(&db, "oldest", None, AgentDispatchStatus::Running);
+        let middle = insert_row(&db, "middle", None, AgentDispatchStatus::Running);
+        let newest = insert_row(&db, "newest", None, AgentDispatchStatus::Running);
+
+        let (rows, children, truncated) =
+            gather_rows(&db, false, 2, 2, RosterPage::default()).unwrap();
+        assert!(truncated);
+        assert!(children.is_empty());
+        assert_eq!(
+            rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+            vec![newest, middle]
+        );
+        assert!(!rows.iter().any(|row| row.id == oldest));
     }
 
     #[test]

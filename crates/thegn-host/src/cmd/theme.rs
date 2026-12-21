@@ -98,18 +98,31 @@ fn selection_from_catalog(
     users: &[UserTheme],
     warnings: &[String],
 ) -> Result<String, String> {
+    let quoted_name = format!("`{name}`");
     let ambiguous_in_scan = if thegn_core::theme_identity::ThemeId::parse(name).is_some() {
-        warnings
-            .iter()
-            .any(|warning| warning.contains("ambiguous user theme ID") && warning.contains(name))
+        warnings.iter().any(|warning| {
+            warning.starts_with("ambiguous user theme ID") && warning.contains(&quoted_name)
+        })
     } else {
         let identity = thegn_core::theme_identity::identity(name);
         let filename = format!("{identity}.toml");
+        let quoted_identity = format!("`{identity}`");
+        // Paths in the warnings are raw, so match the whole file name segment
+        // rather than any substring that happens to end in it.
+        let selects_file = |warning: &str| {
+            warning.match_indices(&filename).any(|(index, _)| {
+                index == 0
+                    || matches!(
+                        warning.as_bytes()[index - 1],
+                        b'/' | b'\\' | b' ' | b',' | b'\t'
+                    )
+            })
+        };
         warnings.iter().any(|warning| {
             warning.starts_with("ambiguous")
-                && (warning.contains(name)
-                    || warning.contains(&identity)
-                    || (warning.contains("ambiguous user theme ID") && warning.contains(&filename)))
+                && (warning.contains(&quoted_name)
+                    || warning.contains(&quoted_identity)
+                    || (warning.starts_with("ambiguous user theme ID") && selects_file(warning)))
         })
     };
     if ambiguous_in_scan {
@@ -208,5 +221,31 @@ mod tests {
         let id = first.id().to_string();
         let error = selection_from_catalog(&id, &users, &warnings).unwrap_err();
         assert!(error.contains("ambiguous"));
+    }
+
+    #[test]
+    fn cli_selection_ignores_an_unrelated_ambiguous_id_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let palette = thegn_core::theme::Palette::default();
+        let user = UserTheme::from_palette("user", &palette);
+        let first = UserTheme::from_palette("First", &palette);
+        let mut second = UserTheme::from_palette("Second", &palette);
+        second.meta.id = first.meta.id.clone();
+        std::fs::write(dir.path().join("user.toml"), user.to_toml().unwrap()).unwrap();
+        std::fs::write(dir.path().join("first.toml"), first.to_toml().unwrap()).unwrap();
+        std::fs::write(dir.path().join("second.toml"), second.to_toml().unwrap()).unwrap();
+
+        let (users, warnings) = crate::theme_store::scan_dir(dir.path(), Some("user"));
+        assert_eq!(users.len(), 1);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with("ambiguous user theme ID")),
+            "expected the duplicate ID to be reported: {warnings:?}"
+        );
+        assert_eq!(
+            selection_from_catalog("user", &users, &warnings).unwrap(),
+            user.id().to_string()
+        );
     }
 }
