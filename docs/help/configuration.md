@@ -837,8 +837,11 @@ Managed bundle HOME paths use a versioned identity derived from the exact bundle
 name, owning zone, effective inherited bundle generation, and referenced
 identity policy, beneath a reserved
 namespace that cannot overlap legacy slug homes. If an existing legacy slug
-tree occupies the candidate identity, the launch is refused and the tree is
-preserved until its owner is resolved. Bundle names and inheritance references
+tree occupies the candidate identity of a bundle that applies to the worktree,
+the launch is refused and the tree is preserved until its owner is resolved. A
+zone-owned bundle the worktree may not compose is skipped and recorded as
+denied before its managed HOME is checked, so a foreign bundle's legacy tree
+never blocks the launch. Bundle names and inheritance references
 are validated before secret resolvers or HOME preparation; aliases, cycles,
 unknown parents, and cross-zone inheritance are rejected.
 

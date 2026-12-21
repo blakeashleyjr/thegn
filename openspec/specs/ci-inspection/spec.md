@@ -198,6 +198,21 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Provider response diagnostics are value-free
+
+CI provider error diagnostics SHALL NOT interpolate raw provider response
+values. When a provider detail response has a missing, non-numeric, or otherwise
+invalid identifier or required field, the provider SHALL return a value-free
+malformed-response diagnostic so configured token material cannot appear in
+error text or logs.
+
+#### Scenario: Malformed provider detail identifier
+
+- **WHEN** a GitHub or GitLab detail response carries a non-numeric identifier
+  value
+- **THEN** the provider returns a malformed-response error without the raw
+  identifier value
+
 ### Requirement: Daemon CI run reads keep the shared run cache whole
 
 The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`

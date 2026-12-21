@@ -632,6 +632,22 @@ wait; completion of other piped streams continues to determine the wait.
 - **THEN** that stream stops contributing to the reader-grace wait and its
   capture does not report EOF
 
+### Requirement: Fallback subprocess stdin writers have bounded shutdown
+
+The fallback subprocess supervisor SHALL stop and join its stdin feeder before
+returning, even when a descendant survives and retains the stdin pipe. Shutdown
+SHALL cancel a pending synchronous pipe write, preserve the number of bytes
+accepted and the terminal feed status observed before cancellation, and release
+the caller's input before return. Deliberate detach SHALL leave descendants
+running while closing only the supervisor's stdin writer.
+
+#### Scenario: A detached descendant retains stdin without reading
+
+- **WHEN** the leader exits and a surviving descendant retains stdin without
+  reading it
+- **THEN** the supervisor returns within the bounded shutdown interval, the
+  feeder has stopped and released its input, and the descendant remains alive
+
 ### Requirement: Projection transports have bounded process ownership
 
 SSHFS mount and unmount commands and remote sync transports SHALL run through
@@ -2357,6 +2373,39 @@ the clamped repo base.
   CPU `500m` and memory `32b`
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
+
+### Requirement: The sandbox shell override is a literal program behind a containing boundary
+
+A configured `[sandbox] shell` or `[env.<name>.sandbox] shell` SHALL be treated
+as a literal shell program name or absolute path, never as shell syntax or a
+snippet. Whenever the override is honored, the launcher SHALL shell-quote it as
+a single program token in the login-shell command (`exec <quoted> -l`) so
+metacharacters, quotes, spaces, and operators cannot become syntax or extra
+arguments. The override SHALL be honored only when the effective launch
+confinement boundary genuinely contains the pane: a containing local backend, a
+selected devcontainer provider session, or a managed placement that owns its
+own isolation (including a provider pane such as Sprites with `exec = "cli"`
+and a Kubernetes pod) even when that placement's nested sandbox backend is
+`none`. Host-process launches — including the bare host fallback, local
+`backend = "none"`, a Windows Job Object or AppContainer launch, and an
+uncontained SSH spec — MUST ignore the override and use the normal login-shell
+or in-sandbox probe chain without it, so a repository overlay cannot inject
+shell operators into a host command interpreter.
+
+#### Scenario: A host-process launch ignores a hostile shell override
+
+- **WHEN** a repository `.thegn.toml` sets `[sandbox] shell = "x&whoami&rem"`
+  and the launch settles on a bare host fallback, Windows Job Object, or an
+  uncontained SSH spec
+- **THEN** the composed argv contains neither the override nor its shell
+  operators and runs the normal login shell instead
+
+#### Scenario: A managed placement preserves its shell preference
+
+- **WHEN** a Sprites env with `exec = "cli"`, a Kubernetes pod with no nested
+  backend, or a selected devcontainer session sets `shell = "/bin/bash"`
+- **THEN** the composed command honors `exec /bin/bash -l` as one quoted
+  program token
 
 ### Requirement: Zone egress ceilings preserve only fully covered member rules
 

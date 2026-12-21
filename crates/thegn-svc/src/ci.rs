@@ -1788,7 +1788,9 @@ impl CiProvider for GithubCi {
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
         let run = gh_run_from_value(&value).ok_or_else(|| {
-            CiError::Other("invalid or missing provider run identifier".into())
+            CiError::Malformed(
+                "malformed GitHub run response: missing or invalid run identifier".into(),
+            )
         })?;
         let jobs = value
             .get("jobs")
@@ -2334,7 +2336,10 @@ impl CiProvider for GitlabCi {
         let mut run = gitlab_pipeline_from_value(&value)
             .filter(|_| nonempty(&value, "status").is_some())
             .ok_or_else(|| {
-                CiError::Other("invalid or missing provider pipeline identifier".into())
+                CiError::Malformed(
+                    "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+                        .into(),
+                )
             })?;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
@@ -5657,6 +5662,93 @@ esac
     }
 
     #[test]
+    fn github_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' '{"databaseId":"ghp_fakefixturetoken1234567890"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(GithubRemote {
+                host: "github.com".into(),
+                repository: "owner/repo".into(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitHub run response"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ghp_fakefixturetoken1234567890"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+printf '%s\n' '{"id":"fixture-secret-token"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            binding: GitlabBinding::Bound(GitlabRemote {
+                host: "gitlab.example.test".into(),
+                project: "group/repo".into(),
+            }),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitLab pipeline response"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fixture-secret-token"), "{rendered}");
+    }
+
+    #[test]
     fn gitlab_config_token_is_in_child_environment_never_argv() {
         let mut cfg = CiConfig::default();
         cfg.gitlab.token = "fixture-secret-token".into();
@@ -6235,7 +6327,10 @@ esac
         };
         let loc = GitLoc::Local(temp.path().to_path_buf());
         let error = client.run_detail(&loc, "123").unwrap_err().to_string();
-        assert_eq!(error, "invalid or missing provider run identifier");
+        assert_eq!(
+            error,
+            "malformed GitHub run response: missing or invalid run identifier"
+        );
         assert!(!error.contains(token));
     }
 
@@ -6271,7 +6366,10 @@ esac
         };
         let loc = GitLoc::Local(temp.path().to_path_buf());
         let error = client.run_detail(&loc, "123").unwrap_err().to_string();
-        assert_eq!(error, "invalid or missing provider pipeline identifier");
+        assert_eq!(
+            error,
+            "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+        );
         assert!(!error.contains(token));
     }
 

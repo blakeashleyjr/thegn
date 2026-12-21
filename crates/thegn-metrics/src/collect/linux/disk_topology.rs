@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn scans_partitions_slaves_physical_rule_and_degraded_dev() {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         for (disk, dev) in [
             ("nvme0n1", "259:0\n"),
             ("sda", "8:0\n"),
