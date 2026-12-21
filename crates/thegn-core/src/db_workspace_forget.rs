@@ -454,8 +454,8 @@ impl Db {
             anyhow::bail!("backup destination {} already exists", dest.display());
         }
         if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("create backup directory {}", dir.display()))?;
+            crate::fsperm::ensure_private_dir(dir)
+                .with_context(|| format!("create private backup directory {}", dir.display()))?;
         }
         let dest_text = dest
             .to_str()
@@ -463,6 +463,8 @@ impl Db {
         self.conn()
             .execute("VACUUM INTO ?1", params![dest_text])
             .with_context(|| format!("write backup {}", dest.display()))?;
+        crate::fsperm::restrict_to_owner(dest)
+            .with_context(|| format!("restrict backup {} to its owner", dest.display()))?;
         let expected = self.user_version()?;
         let copy =
             rusqlite::Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

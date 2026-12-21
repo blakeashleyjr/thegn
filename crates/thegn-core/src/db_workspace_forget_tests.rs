@@ -411,6 +411,26 @@ fn backup_copies_a_verified_database_and_refuses_an_existing_target() {
     assert!(error.to_string().contains("already exists"), "{error:#}");
 }
 
+#[cfg(unix)]
+#[test]
+fn backup_directory_and_copy_are_owner_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+    let dest_dir = dir.path().join("forget-backup-1");
+    let dest = dest_dir.join("thegn.db");
+    db.backup_to(&dest).unwrap();
+    assert_eq!(
+        std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(&dest_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
 #[test]
 fn nested_transaction_joins_the_outer_one() {
     let db = Db::open_memory().unwrap();

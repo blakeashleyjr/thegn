@@ -525,7 +525,7 @@ fn host_execute(
     };
     let removed = |cmd: String| matches!(exec(&cmd), Ok((true, _, _)));
     for c in &plan.containers {
-        if removed(format!("{bin} rm -f {}", sh_quote(c))) {
+        if removed(format!("{bin} rm {}", sh_quote(c))) {
             done.containers.push(c.clone());
         } else {
             done.failed.push(format!("container {c}"));
@@ -722,11 +722,26 @@ mod tests {
         assert_eq!(
             removals.into_inner(),
             vec![
-                String::from("docker rm -f 'thegn-stopped'"),
+                String::from("docker rm 'thegn-stopped'"),
                 String::from("docker image rm 'localhost/thegn/base:a'"),
                 String::from("docker image rm 'localhost/thegn/base:b'"),
             ]
         );
+    }
+
+    #[test]
+    fn host_prune_does_not_force_remove_a_container_that_started() {
+        let plan = PruneReport {
+            containers: vec!["thegn-wt".into()],
+            ..Default::default()
+        };
+        let execute = |cmd: &str| -> HostExecResult {
+            assert_eq!(cmd, "podman rm 'thegn-wt'");
+            Ok((false, String::new(), "container is running".into()))
+        };
+        let done = host_execute(&execute, Backend::Podman, &plan);
+        assert!(done.containers.is_empty());
+        assert_eq!(done.failed, vec!["container thegn-wt"]);
     }
 
     #[test]

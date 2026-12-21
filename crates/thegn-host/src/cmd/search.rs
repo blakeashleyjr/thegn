@@ -12,6 +12,7 @@ use thegn_core::outln;
 use thegn_core::search_replace::{
     Edit, SearchMode, SearchSpec, SpanEdit, StructuralSpec, WalkFilter, render_after_line,
 };
+use thegn_core::terminal_text::display_text;
 
 use crate::search_apply::{self, FileEdits};
 
@@ -142,7 +143,7 @@ fn run_textual(
     print_skipped_errors(skipped_errors);
     for f in &report.files {
         if let Some(err) = &f.error {
-            outln!("  ! {}: {err}", f.path);
+            outln!("  ! {}: {}", display_text(&f.path), display_text(err));
         }
     }
     Ok(())
@@ -206,7 +207,8 @@ fn run_structural_results(
             }
         } else {
             for m in &matches {
-                outln!("{}:{}: {}", m.path, m.line, m.text.replace('\n', "⏎"));
+                let text = m.text.replace('\n', "⏎");
+                outln!("{}:{}: {}", display_text(&m.path), m.line, display_text(&text));
             }
             outln!(
                 "{} match(es){}",
@@ -250,12 +252,14 @@ fn run_structural_results(
     if !args.apply {
         for m in &matches {
             if let Some(rep) = &m.replacement {
+                let text = m.text.replace('\n', "⏎");
+                let replacement = rep.replace('\n', "⏎");
                 outln!(
                     "{}:{}: {} → {}",
-                    m.path,
+                    display_text(&m.path),
                     m.line,
-                    m.text.replace('\n', "⏎"),
-                    rep.replace('\n', "⏎")
+                    display_text(&text),
+                    display_text(&replacement)
                 );
             }
         }
@@ -278,7 +282,7 @@ fn run_structural_results(
     outln!("{}", report.summary_line());
     for f in &report.files {
         if let Some(err) = &f.error {
-            outln!("  ! {}: {err}", f.path);
+            outln!("  ! {}: {}", display_text(&f.path), display_text(err));
         }
     }
     Ok(())
@@ -339,6 +343,33 @@ fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
 
 // ── Printing ────────────────────────────────────────────────────────────────
 
+/// One human-readable textual match row, with untrusted path/line made inert.
+fn query_match_line(m: &thegn_core::search_replace::Match) -> String {
+    format!(
+        "{}:{}: {}",
+        display_text(&m.path),
+        m.line,
+        display_text(m.line_text.trim_end()),
+    )
+}
+
+/// One human-readable textual replace preview, with untrusted text made inert.
+fn plan_match_preview(
+    m: &thegn_core::search_replace::Match,
+    tpl: &str,
+    mode: SearchMode,
+) -> String {
+    let before = m.line_text.trim_end();
+    let after = render_after_line(m, tpl, mode);
+    format!(
+        "{}:{}\n  - {}\n  + {}",
+        display_text(&m.path),
+        m.line,
+        display_text(before),
+        display_text(after.trim_end()),
+    )
+}
+
 fn print_query(
     matches: &[thegn_core::search_replace::Match],
     truncated: bool,
@@ -370,7 +401,7 @@ fn print_query(
         return Ok(());
     }
     for m in matches {
-        outln!("{}:{}: {}", m.path, m.line, m.line_text.trim_end());
+        outln!("{}", query_match_line(m));
     }
     outln!(
         "{} match(es){}{}",
@@ -406,13 +437,7 @@ fn print_plan_textual(
     let mut files = std::collections::BTreeSet::new();
     for m in matches {
         files.insert(m.path.clone());
-        outln!(
-            "{}:{}\n  - {}\n  + {}",
-            m.path,
-            m.line,
-            m.line_text.trim_end(),
-            render_after_line(m, tpl, mode).trim_end()
-        );
+        outln!("{}", plan_match_preview(m, tpl, mode));
     }
     outln!(
         "plan: {} replacement(s) across {} file(s){} — dry run, pass --apply to write",
@@ -460,6 +485,29 @@ mod tests {
         assert_eq!(cap_matches(vec![1, 2, 3], 2), (vec![1, 2], true));
         assert_eq!(cap_matches(vec![1, 2], 2), (vec![1, 2], false));
         assert_eq!(cap_matches(vec![1, 2, 3], 0), (vec![1, 2, 3], false));
+    }
+
+    #[test]
+    fn human_match_output_neutralizes_terminal_controls() {
+        let m = thegn_core::search_replace::Match {
+            path: "src/\u{1b}]52;c;cHduZWQ=\u{7}.rs".into(),
+            line: 1,
+            byte_start: 0,
+            byte_end: 3,
+            line_text: "foo\u{1b}[31m\u{202e}".into(),
+            content_hash: 0,
+            captures: vec![],
+        };
+        let line = query_match_line(&m);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("foo"), "{line:?}");
+
+        let preview = plan_match_preview(&m, "bar", SearchMode::Literal);
+        assert!(!preview.contains('\u{1b}'), "{preview:?}");
+        assert!(!preview.contains('\u{7}'), "{preview:?}");
+        assert!(!preview.contains('\u{202e}'), "{preview:?}");
     }
 
     #[test]

@@ -1102,8 +1102,12 @@ Exit codes:
 Thegn's info, warning and error lines, including the final error printed when a
 command fails, replace control characters other than newline and tab, DEL and
 invisible format characters (such as bidirectional overrides) with `�`
-(U+FFFD). This prevents a branch name, path or remote message from injecting
-terminal escape sequences.
+(U+FFFD). Human-readable output that quotes untrusted repository or container
+text (`thegn search` matches and replace previews, `thegn repo trust` pending
+requests and decisions, and `thegn sandbox logs`) neutralizes those characters
+as well; single-row fields collapse line breaks, while log output keeps line
+breaks and tabs. This prevents a branch name, path or remote message from
+injecting terminal escape sequences.
 
 ## Headless agent runs
 
