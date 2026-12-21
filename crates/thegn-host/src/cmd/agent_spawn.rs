@@ -528,7 +528,7 @@ pub(crate) fn sandbox_launch_warning(harness: &str, tail: &str) -> Option<&'stat
         }
         let item = &event["item"];
         if item["type"] != "command_execution"
-            || !item["exit_code"].as_i64().is_some_and(|code| code != 0)
+            || item["exit_code"].as_i64().is_none_or(|code| code == 0)
             || !item["aggregated_output"]
                 .as_str()
                 .is_some_and(|output| output.contains(CODEX_BWRAP_BOOTSTRAP_DIAGNOSTIC))
