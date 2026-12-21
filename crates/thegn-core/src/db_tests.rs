@@ -7695,3 +7695,49 @@ fn live_handles_count_until_dropped() {
     assert!(live_db_handles() >= 1);
     drop(db);
 }
+
+/// The startup prune runs inside the first open of a process, so it must not
+/// wait out the busy timeout behind another connection's write lock. Before
+/// it was one non-waiting transaction, each of its statements waited the full
+/// timeout in turn.
+#[test]
+fn startup_prune_does_not_wait_for_a_held_write_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prune.db");
+    let busy_timeout = std::time::Duration::from_millis(3000);
+    let db = Db::open_at_with_busy_timeout(&path, busy_timeout).unwrap();
+    let stale = db
+        .put_notification("status_changed", "THE-1", "old", "/wt")
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE notifications SET read=1, created_at_ms=1 WHERE id=?1",
+            params![stale],
+        )
+        .unwrap();
+    let count = |db: &Db| -> i64 {
+        db.conn()
+            .query_row("SELECT COUNT(*) FROM notifications", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    db.startup_prune();
+    let waited = started.elapsed();
+    assert!(
+        waited < busy_timeout / 2,
+        "startup prune waited {waited:?} behind another writer"
+    );
+    assert_eq!(count(&db), 1, "a skipped prune must not delete anything");
+    let restored: i64 = db
+        .conn()
+        .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(restored, 3000, "the connection keeps its busy timeout");
+
+    writer.execute_batch("ROLLBACK").unwrap();
+    db.startup_prune();
+    assert_eq!(count(&db), 0, "the prune runs once the lock is free");
+}

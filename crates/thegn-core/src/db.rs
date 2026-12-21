@@ -3468,25 +3468,39 @@ impl Db {
     /// - Session attention: a raised hand is lowered by an answer or by the
     ///   session ending, so a row still up a week later belongs to a session
     ///   that went away without either — a leak, not a demand.
+    ///
+    /// The whole prune is one write transaction that gives up at once when
+    /// another connection holds the write lock. Each statement used to wait
+    /// out the connection's busy timeout on its own, so the first open of a
+    /// process could stall for several timeouts in a row behind one writer.
+    /// A skipped prune is retried by the next process to open the database.
     fn startup_prune(&self) {
-        let _ = self.prune_notifications(30 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
-        {
-            use crate::store::NotificationStore as _;
-            let _ = self.prune_attention_acks(90 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
-        }
-        // A raised hand outliving its session by a week is a leak, not a demand.
-        {
-            use crate::store::NotificationStore as _;
-            // best-effort: a growth bound on a disposable cache table, never a
-            // reason to fail an open.
-            let _ = self.prune_session_attention(7 * 24 * 3600);
-        }
-        // One-shot events that ended over a year ago go; recurrence masters
-        // never do, since an old DTSTART still generates today's occurrences.
-        {
-            use crate::store::CalendarStore as _;
-            let cutoff_ms = (crate::util::now() - 365 * 24 * 3600) * 1000;
-            let _ = self.prune_calendar_events(cutoff_ms); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+        let pruned = self.transaction_immediate_nowait(|db| {
+            let _ = db.prune_notifications(30 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            {
+                use crate::store::NotificationStore as _;
+                let _ = db.prune_attention_acks(90 * 24 * 3600); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            }
+            // A raised hand outliving its session by a week is a leak, not a demand.
+            {
+                use crate::store::NotificationStore as _;
+                // best-effort: a growth bound on a disposable cache table, never a
+                // reason to fail an open.
+                let _ = db.prune_session_attention(7 * 24 * 3600);
+            }
+            // One-shot events that ended over a year ago go; recurrence masters
+            // never do, since an old DTSTART still generates today's occurrences.
+            {
+                use crate::store::CalendarStore as _;
+                let cutoff_ms = (crate::util::now() - 365 * 24 * 3600) * 1000;
+                let _ = db.prune_calendar_events(cutoff_ms); // best-effort: startup prune: growth bound on a disposable table; failure never fails an open
+            }
+            Ok(())
+        });
+        if let Err(error) = pruned {
+            // best-effort: the write lock was held, or the commit failed; the
+            // tables are disposable caches and the next process prunes them.
+            tracing::debug!(target: "thegn::db", %error, "startup prune skipped");
         }
     }
 
