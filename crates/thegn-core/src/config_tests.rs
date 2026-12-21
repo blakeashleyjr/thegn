@@ -3644,6 +3644,36 @@ sound = "off"
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repo_notification_overlay_invalid_rule_priority_is_inert() {
+    let dir = tmpdir("notification-rule-priority");
+    std::fs::write(
+        dir.join(".thegn.toml"),
+        r#"[[notifications.rules]]
+min_priority = "allert"
+drop = true
+"#,
+    )
+    .unwrap();
+
+    let effective = Config::default().effective_notifications(Some(&dir));
+    assert_eq!(effective.rules.len(), 1);
+    let decision = crate::notification_route::decide(
+        crate::notification::NotificationKind::AgentDone,
+        "",
+        "",
+        "",
+        &effective,
+        &crate::notification_route::RouteCtx::default(),
+    );
+    assert!(
+        decision.record,
+        "an unparseable min_priority must not widen the repo rule"
+    );
+    assert!(decision.desktop);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// THE-68: an OSC raised hand is live state, so it is NOT recorded in the inbox
 /// unless the user opts in — the default that stops one row per agent turn.
 #[test]

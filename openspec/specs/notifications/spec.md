@@ -133,8 +133,12 @@ ephemeral channels, drop the notification entirely, or set a sound. Rules with
 no matching selector are wildcards; evaluation MUST stop after a rule marked
 `stop`.
 A rule's `min_priority` and `set_priority` SHALL each be `info`, `notice`, or
-`alert`; any other value MUST fail config validation, because an unparsed
-`min_priority` selector would otherwise match every priority.
+`alert`, matched case-insensitively with surrounding whitespace trimmed (the
+`Priority::parse` contract); any other value MUST fail config validation for
+global, profile, and repo-overlay rules, because an unparsed `min_priority`
+selector would otherwise match every priority. A tolerant loader SHALL treat a
+present but unparseable `min_priority` as a non-match rather than a wildcard,
+so an invalid rule never silently widens to every priority.
 
 #### Scenario: Mute by worktree
 

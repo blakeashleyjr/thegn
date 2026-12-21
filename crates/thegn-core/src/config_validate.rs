@@ -1342,6 +1342,11 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
                 .notifications
                 .validate_sound(&format!("profiles.{profile}.notifications.sound")),
         );
+        batch!(
+            profile_cfg
+                .notifications
+                .validate_rules(&format!("profiles.{profile}.notifications.rules")),
+        );
     }
     // `[model_proxy]` — SecretRef-only keys, routes referencing declared
     // providers, aliases naming real routes. Only when enabled.
@@ -4092,6 +4097,33 @@ template = "image:registry.example/dev:1"
                         .contains("profiles.work.notifications.dnd.windows[0]")
             }),
             "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn profile_rule_priority_typos_fail_strict_validation() {
+        let errors = validate_str(
+            r#"[[profiles.work.notifications.rules]]
+min_priority = "allert"
+drop = true
+[[profiles.work.notifications.rules]]
+set_priority = "urgent"
+"#,
+        );
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("profiles.work.notifications.rules[0].min_priority")
+                    && error.contains("\"allert\"")
+            }),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("profiles.work.notifications.rules[1].set_priority")
+                    && error.contains("\"urgent\"")
+            }),
+            "{errors:?}"
         );
     }
 

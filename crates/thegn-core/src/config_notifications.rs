@@ -93,20 +93,7 @@ impl NotificationsConfig {
         // Routing skips a priority word it cannot parse. For the
         // `min_priority` selector that widens the rule to every priority
         // (a `drop` rule would then discard everything), so refuse it here.
-        for (index, rule) in self.rules.iter().enumerate() {
-            for (name, value) in [
-                ("min_priority", &rule.min_priority),
-                ("set_priority", &rule.set_priority),
-            ] {
-                if let Some(word) = value
-                    && Priority::parse(word).is_none()
-                {
-                    errors.push(format!(
-                        "notifications.rules[{index}].{name} = {word:?} is not one of info, notice, alert"
-                    ));
-                }
-            }
-        }
+        errors.extend(validate_rule_priorities(&self.rules, "notifications.rules"));
         errors
     }
 
@@ -185,6 +172,28 @@ pub struct NotificationRule {
     pub sound: Option<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub stop: bool,
+}
+
+/// Validate `min_priority`/`set_priority` selectors on rules, reporting
+/// errors under the qualified rules-array path `field` (for example
+/// `notifications.rules` or `profiles.work.notifications.rules`).
+pub(crate) fn validate_rule_priorities(rules: &[NotificationRule], field: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (index, rule) in rules.iter().enumerate() {
+        for (name, value) in [
+            ("min_priority", &rule.min_priority),
+            ("set_priority", &rule.set_priority),
+        ] {
+            if let Some(word) = value
+                && Priority::parse(word).is_none()
+            {
+                errors.push(format!(
+                    "{field}[{index}].{name} = {word:?} is not one of info, notice, alert"
+                ));
+            }
+        }
+    }
+    errors
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -406,6 +415,13 @@ impl NotificationsOverlay {
             .unwrap_or_default()
     }
 
+    /// Validate the overlay's rule priority selectors under the qualified
+    /// rules-array path `field` (for example
+    /// `profiles.work.notifications.rules`).
+    pub(crate) fn validate_rules(&self, field: &str) -> Vec<String> {
+        validate_rule_priorities(self.rules.as_deref().unwrap_or(&[]), field)
+    }
+
     pub fn apply(self, base: &mut NotificationsConfig) {
         if let Some(value) = self.desktop {
             base.desktop = value;
@@ -534,6 +550,10 @@ mod tests {
             },
             &crate::notification_route::RouteCtx::default(),
         );
-        assert!(!decision.record, "the unparsed selector matches everything");
+        assert!(
+            decision.record,
+            "the unparsed selector must be inert, not match every priority"
+        );
+        assert!(decision.desktop);
     }
 }

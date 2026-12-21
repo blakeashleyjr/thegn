@@ -353,28 +353,46 @@ pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverl
                 message: diagnostic.message,
             })
             .collect();
-    if let Ok(overlay) = parse_repo_config(body, format)
-        && let Some(dnd) = overlay.notifications.dnd
-    {
+    if let Ok(overlay) = parse_repo_config(body, format) {
         diagnostics.extend(
-            crate::config_validate::invalid_dnd_window_warnings(
-                "notifications.dnd.windows",
-                &dnd.windows,
-            )
-            .into_iter()
-            .map(|message| {
-                let (path, message) = message
-                    .split_once(" = ")
-                    .map_or((String::new(), message.clone()), |(path, detail)| {
-                        (path.to_string(), detail.to_string())
-                    });
-                RepoOverlayDiagnostic {
-                    format,
-                    path,
-                    message,
-                }
-            }),
+            overlay
+                .notifications
+                .validate_rules("notifications.rules")
+                .into_iter()
+                .map(|message| {
+                    let (path, message) = message
+                        .split_once(" = ")
+                        .map_or((String::new(), message.clone()), |(path, detail)| {
+                            (path.to_string(), detail.to_string())
+                        });
+                    RepoOverlayDiagnostic {
+                        format,
+                        path,
+                        message,
+                    }
+                }),
         );
+        if let Some(dnd) = overlay.notifications.dnd {
+            diagnostics.extend(
+                crate::config_validate::invalid_dnd_window_warnings(
+                    "notifications.dnd.windows",
+                    &dnd.windows,
+                )
+                .into_iter()
+                .map(|message| {
+                    let (path, message) = message
+                        .split_once(" = ")
+                        .map_or((String::new(), message.clone()), |(path, detail)| {
+                            (path.to_string(), detail.to_string())
+                        });
+                    RepoOverlayDiagnostic {
+                        format,
+                        path,
+                        message,
+                    }
+                }),
+            );
+        }
     }
     diagnostics
 }
@@ -1215,5 +1233,33 @@ mod tests {
                     .all(|warning| !warning.contains("/data:/data:ro"))
             );
         }
+    }
+
+    #[test]
+    fn repo_overlay_rule_priority_typos_are_reported() {
+        let diagnostics = validate_repo_overlay(
+            r#"[[notifications.rules]]
+min_priority = "allert"
+drop = true
+[[notifications.rules]]
+set_priority = "urgent"
+"#,
+            OverlayFormat::Toml,
+        );
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.rules[0].min_priority"
+                    && diagnostic.message.contains("\"allert\"")
+            }),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.path == "notifications.rules[1].set_priority"
+                    && diagnostic.message.contains("\"urgent\"")
+            }),
+            "{diagnostics:?}"
+        );
     }
 }
