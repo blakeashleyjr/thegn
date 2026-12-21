@@ -133,8 +133,21 @@ impl DbSource {
                  WHERE expires_at IS NULL OR expires_at > strftime('%s', 'now') * 1000 \
                  ORDER BY session_id"
             }
+            // The `host <verb> <name>` slots resolve their argument as a
+            // `[host.<name>]` alias (`HostId::named(name)` /
+            // `Config::host_binding(name)`), while the stored ids
+            // (`host:gpu`, `anon-ssh:…`, `local`, `cloud:…`) do not encode an
+            // alias: an accepted `host:gpu` became `host:host:gpu`. Only
+            // `host:` rows are offered, with the prefix stripped in Rust so
+            // SQLite's NUL-terminated `substr` cannot turn `host:gpu\0other`
+            // into the different alias `gpu`. Configured cloud hosts resolve
+            // to `HostId::cloud` (and `host drain <alias>` can persist the
+            // alias only as `hosts.name`), so their alias remains a gap that
+            // needs config context; follow-up.
             SourceKind::Host => {
-                "SELECT host_id, COALESCE(name, '') FROM hosts ORDER BY last_used DESC"
+                "SELECT host_id, COALESCE(reach_kind, '') FROM hosts \
+                 WHERE substr(host_id, 1, 5) = 'host:' AND length(host_id) > 5 \
+                 ORDER BY last_used DESC"
             }
             // Unreachable via `new`/`at` (debug-asserted); an empty query is
             // the fail-open answer rather than a panic on a <TAB>.
@@ -230,6 +243,19 @@ fn collect_db_candidates(
                     candidates.push(Candidate::described(path, &row.value));
                 }
                 candidates
+            }
+            SourceKind::Host => {
+                let Some(alias) = row.value.strip_prefix("host:") else {
+                    continue;
+                };
+                if alias.is_empty() {
+                    continue;
+                }
+                let alias = alias.to_owned();
+                vec![Candidate::described(
+                    alias,
+                    row.description.unwrap_or_default(),
+                )]
             }
             _ => vec![row],
         };
@@ -709,10 +735,25 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO hosts (host_id, name, last_used) VALUES ('h-1', 'builder', 5)",
+                "INSERT INTO hosts (host_id, name, last_used) \
+                 VALUES ('host:build-host-1', 'build-host-1', 5)",
                 [],
             )
             .unwrap();
+            // Host rows no `host <verb>` can address: the local host, an inline
+            // `[env.*.ssh]` target and a cloud template have no config alias.
+            for id in [
+                "local",
+                "anon-ssh:me@build-host-2:22",
+                "cloud:sprites/base",
+                "host:",
+            ] {
+                conn.execute(
+                    "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 9)",
+                    [id],
+                )
+                .unwrap();
+            }
             conn.execute(
                 "INSERT INTO session_leases (session_id, daemon_id, kind, created_at, expires_at) \
                  VALUES ('live-1', 'd', 'relay', 1, NULL)",
@@ -823,10 +864,55 @@ mod tests {
         let (_d, path) = seeded();
         assert!(
             DbSource::at(SourceKind::Host, &path)
-                .candidates("bui", &budget())
+                .candidates("ssh", &budget())
                 .is_empty()
         );
-        assert_eq!(values(SourceKind::Host, &path, "h-"), ["h-1"]);
+        assert_eq!(values(SourceKind::Host, &path, "build-"), ["build-host-1"]);
+    }
+
+    #[test]
+    fn hosts_complete_the_alias_the_host_verbs_take_not_the_stored_id() {
+        // Regression: the source offered `hosts.host_id` verbatim. Every
+        // `host <verb> <name>` slot resolves its argument as a `[host.<name>]`
+        // alias (`HostId::named(name)` / `Config::host_binding(name)`), so an
+        // accepted `host:build-host-1` became `host:host:build-host-1` and the
+        // verb failed. The stored id does not encode an alias: `local`,
+        // `anon-ssh:…` and `cloud:…` rows have none, and a configured cloud
+        // host resolves to `HostId::cloud`, so its alias is a remaining gap
+        // needing config context.
+        let (_d, path) = seeded();
+        let hosts = values(SourceKind::Host, &path, "");
+        assert_eq!(hosts, ["build-host-1"]);
+        for alias in &hosts {
+            let reconstructed = crate::host::HostId::named(alias);
+            assert_eq!(
+                reconstructed.as_str(),
+                "host:build-host-1",
+                "{alias} must reconstruct the seeded host id"
+            );
+            let parsed = crate::host::HostId::parse(reconstructed.as_str());
+            assert_eq!(parsed, Some(reconstructed));
+        }
+        // The stored id spelling completes nothing.
+        assert!(values(SourceKind::Host, &path, "host:").is_empty());
+        assert!(values(SourceKind::Host, &path, "anon-").is_empty());
+    }
+
+    #[test]
+    fn host_ids_with_embedded_nul_do_not_alias_another_host() {
+        let (_d, path) = seeded();
+        {
+            let db = Db::open_at(&path).expect("open");
+            let conn = db.conn();
+            let poisoned = "host:gpu\0other";
+            conn.execute(
+                "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 100)",
+                [poisoned],
+            )
+            .unwrap();
+        }
+        assert!(values(SourceKind::Host, &path, "gpu").is_empty());
+        assert_eq!(values(SourceKind::Host, &path, ""), ["build-host-1"]);
     }
 
     #[test]
@@ -850,9 +936,9 @@ mod tests {
         let (_d, path) = seeded();
         assert_eq!(values(SourceKind::Session, &path, ""), ["live-1"]);
         let hosts = values(SourceKind::Host, &path, "");
-        assert_eq!(hosts, ["h-1"]);
+        assert_eq!(hosts, ["build-host-1"]);
         let described = DbSource::at(SourceKind::Host, &path).candidates("", &budget());
-        assert_eq!(described[0].description.as_deref(), Some("builder"));
+        assert_eq!(described[0].description.as_deref(), Some("ssh"));
     }
 
     #[test]
