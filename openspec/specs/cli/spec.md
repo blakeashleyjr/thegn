@@ -894,7 +894,12 @@ A completion request:
   scanning; on expiry it emits what it has gathered and stops. Database
   sources SHALL apply the candidate cap after value-prefix filtering,
   sanitization, alias expansion and de-duplication; descriptions are metadata,
-  not selectable values.
+  not selectable values;
+- SHALL check the same deadline between local theme directory entries, file
+  reads and theme processing: an already-expired request skips the theme
+  source entirely, and a local theme scan whose deadline expires partway SHALL
+  yield the built-in presets alone rather than a partial local list, so
+  colliding themes are never offered from an incomplete catalog.
 
 #### Scenario: Completing on a machine that has never run thegn
 
