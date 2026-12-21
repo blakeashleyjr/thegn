@@ -207,6 +207,11 @@ impl UiEngine {
     pub fn recovery_count(&self) -> usize {
         self.recoveries().len()
     }
+    /// The inspector's record index clamped to `len` records, so a shrunken
+    /// recovery list never leaves the cursor past its last entry.
+    fn recovery_cursor(&self, len: usize) -> usize {
+        self.recovery_index.min(len.saturating_sub(1))
+    }
     pub fn recoveries(&self) -> Vec<(String, String, String)> {
         let current = self.current_form_fields();
         self.forms
@@ -443,6 +448,8 @@ impl UiEngine {
             );
         }
         self.trim_history();
+        // A refresh can make a removed draft current again, shrinking the list.
+        self.recovery_index = self.recovery_cursor(self.recovery_count());
         Ok(())
     }
     /// Acknowledge only the original form instance/scope and submitted version.
@@ -691,6 +698,7 @@ impl UiEngine {
         }
         if self.recovery_open {
             let entries = self.recoveries();
+            self.recovery_index = self.recovery_cursor(entries.len());
             if let InputEvent::Key { key, modifiers } = event {
                 match key {
                     Key::Escape => self.recovery_open = false,
