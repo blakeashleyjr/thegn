@@ -34,6 +34,7 @@ pub const MAX_STDERR: usize = 8 << 10;
 enum TestRunFault {
     ObserveExit,
     PipeReceive,
+    LeaderExitInterrupted,
 }
 
 #[cfg(all(test, unix))]
@@ -1108,6 +1109,11 @@ fn spawn_with_background_reaper(command: &mut Command) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether `line` would be ignored as blank by `deliver_line`.
+fn line_is_blank(line: &[u8]) -> bool {
+    std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
+}
+
 fn deliver_line<S: NdjsonSink>(sink: &mut S, line: &[u8], accepting: &mut bool, lines: &mut usize) {
     if !*accepting || *lines >= MAX_LINES {
         return;
@@ -1428,7 +1434,9 @@ impl<S: NdjsonSink> OutputFramer<S> {
             self.oversized = false;
             self.line.clear();
         } else if self.lines >= MAX_LINES {
-            self.truncated = true;
+            if !line_is_blank(&self.line) {
+                self.truncated = true;
+            }
             self.line.clear();
         } else {
             deliver_line(
@@ -1460,7 +1468,9 @@ impl<S: NdjsonSink> OutputFramer<S> {
                 &mut self.lines,
             );
             self.truncated |= !self.accepting;
-        } else if eof && (!self.line.is_empty() || self.oversized) {
+        } else if eof
+            && (self.oversized || (!self.line.is_empty() && !line_is_blank(&self.line)))
+        {
             self.truncated = true;
         }
         (self.sink, self.truncated)
@@ -1490,7 +1500,12 @@ pub(crate) const fn bounded_group_termination_supported() -> bool {
 /// `/proc` and ignore exited-but-unreaped entries when settling bridge reads.
 #[cfg(target_os = "linux")]
 pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool> {
-    let entries = std::fs::read_dir("/proc")?;
+    process_group_has_live_members_in(Path::new("/proc"), pgid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_group_has_live_members_in(proc_root: &Path, pgid: u32) -> std::io::Result<bool> {
+    let entries = std::fs::read_dir(proc_root)?;
     for entry in entries {
         let entry = entry?;
         let Some(_pid) = entry
@@ -1500,23 +1515,30 @@ pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool>
         else {
             continue;
         };
-        let stat = match std::fs::read_to_string(entry.path().join("stat")) {
+        // Read bytes: a process name in `/proc/<pid>/stat` need not be UTF-8.
+        let stat = match std::fs::read(entry.path().join("stat")) {
             Ok(stat) => stat,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let Some((_, fields)) = stat.rsplit_once(')') else {
+        let Some(fields) = stat.rsplit(|byte| *byte == b')').next() else {
             continue;
         };
-        let mut fields = fields.split_whitespace();
-        let Some(state) = fields.next() else {
+        let mut fields = fields
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let Some(state) = fields.next().and_then(|field| field.first()).copied() else {
             continue;
         };
         let _parent = fields.next();
-        let Some(group) = fields.next().and_then(|value| value.parse::<u32>().ok()) else {
+        let Some(group) = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<u32>().ok())
+        else {
             continue;
         };
-        if group == pgid && !matches!(state, "Z" | "X") {
+        if group == pgid && state != b'Z' && state != b'X' {
             return Ok(true);
         }
     }
@@ -1536,22 +1558,32 @@ pub(crate) fn process_group_has_live_members(_pgid: u32) -> std::io::Result<bool
 /// kill issued before the reap can never hit a recycled, unrelated group.
 #[cfg(unix)]
 pub(crate) fn leader_exited_nowait(pid: u32) -> std::io::Result<bool> {
-    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-    // SAFETY: waitid initializes siginfo on success; WNOWAIT leaves the child
-    // waitable.
-    let rc = unsafe {
-        libc::waitid(
-            libc::P_PID,
-            pid as libc::id_t,
-            info.as_mut_ptr(),
-            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
+    loop {
+        #[cfg(test)]
+        if consume_test_run_fault(TestRunFault::LeaderExitInterrupted) {
+            continue;
+        }
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        // SAFETY: waitid initializes siginfo on success; WNOWAIT leaves the child
+        // waitable.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                info.as_mut_ptr(),
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // SAFETY: successful waitid initialized the siginfo structure.
+        return Ok(unsafe { info.assume_init().si_pid() } != 0);
     }
-    // SAFETY: successful waitid initialized the siginfo structure.
-    Ok(unsafe { info.assume_init().si_pid() } != 0)
 }
 
 #[cfg(not(unix))]
