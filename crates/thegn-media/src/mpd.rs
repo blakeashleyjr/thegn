@@ -476,7 +476,10 @@ fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
             let key_end = bytes.iter().position(|byte| *byte == b':');
             let is_display_tag = key_end.is_some_and(|end| {
                 let key = &bytes[..end];
-                key == b"Title" || key == b"Artist" || key == b"Album" || key == b"AlbumArtist"
+                key == b"Title"
+                    || key == b"Artist"
+                    || key == b"Album"
+                    || key == b"AlbumArtist"
             });
             if is_display_tag {
                 Ok(String::from_utf8_lossy(bytes).into_owned())
