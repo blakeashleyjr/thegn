@@ -2317,7 +2317,7 @@ fn run_main(error_policy: &mut StartupErrorPolicy) -> anyhow::Result<()> {
         })
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &CliProfileEnv {
                 cli_profile: cli.profile.as_deref(),
             },
@@ -2730,7 +2730,7 @@ fn run_subcommand(cli: &Cli, command: Command) -> anyhow::Result<()> {
         }
     )
     .then(|| {
-        thegn_core::config::Config::load_layered(
+        cmd::mcp::load_scope_config(
             &thegn_core::config::ProcessEnv,
             &cli.overrides,
             cli.config.clone(),

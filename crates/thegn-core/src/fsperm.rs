@@ -336,6 +336,36 @@ pub(crate) fn open_regular_file_following(path: &Path) -> std::io::Result<std::f
     open_regular_file(path, false)
 }
 
+/// Read a small UTF-8 metadata file (for example a Git `.git` pointer or
+/// `commondir`) when it is a regular file. Follows a final-component symlink,
+/// rejects FIFOs, devices and directories before reading, and refuses content
+/// above `max_bytes`.
+pub fn read_regular_text_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let file = open_regular_file_following(path)?;
+    if file.metadata()?.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the metadata size limit", path.display()),
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds the metadata size limit", path.display()),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8", path.display()),
+        )
+    })
+}
+
 /// The returned descriptor is checked after opening, so callers can safely read from it without
 /// a race changing a regular file into a FIFO or device. Unix opens are nonblocking as well.
 fn open_regular_file(path: &Path, nofollow: bool) -> std::io::Result<std::fs::File> {

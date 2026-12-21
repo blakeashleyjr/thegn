@@ -2914,41 +2914,64 @@ fn harness_json() -> serde_json::Value {
 
 /// The config-resolved `thegn mcp serve` scope ceiling (without the
 /// per-invocation `--scopes` flag): global `[mcp.serve]` narrowed by the active
-/// profile overlay, defaulting to `read`. Reported so an operator can see what
-/// an MCP server would grant before `--scopes` narrows it further.
-fn resolved_serve_ceiling(
+/// profile overlay and the startup worktree's trusted workspace overlay,
+/// defaulting to `read` only when every level is absent. Reported so an
+/// operator can see what an MCP server would grant before `--scopes` narrows
+/// it further.
+fn resolved_serve_ceiling_with_worktree(
     cfg: &Config,
+    worktree: &std::path::Path,
 ) -> (
     thegn_core::control::ScopeSet,
     thegn_core::control::ScopeClamp,
 ) {
-    use thegn_core::control::{Scope, ScopeSet, resolve_serve_scopes};
-    let global = cfg.mcp.serve.scope_set();
-    let profile = cfg
-        .profiles
-        .get(&thegn_core::profile::name())
-        .and_then(|p| p.mcp_serve.scope_set());
-    resolve_serve_scopes(global, profile, None, None, ScopeSet::of(&[Scope::Read]))
+    super::mcp::resolve_serve_scopes_for_profile_with_worktree(
+        cfg,
+        None,
+        &thegn_core::profile::name(),
+        worktree,
+    )
+}
+
+fn mcp_serve_scopes_lines_with_worktree(
+    cfg: &Config,
+    worktree: &std::path::Path,
+) -> Vec<String> {
+    let (eff, clamp) = resolved_serve_ceiling_with_worktree(cfg, worktree);
+    let csv = eff.to_csv();
+    vec![
+        "MCP serve scopes ([mcp.serve])".to_string(),
+        format!(
+            "  ceiling       [{}] (clamped by: {})",
+            if csv.is_empty() { "none" } else { &csv },
+            clamp.as_str()
+        ),
+        "  note          `--scopes` at invocation intersects this (clamp-only, never widens)"
+            .to_string(),
+    ]
 }
 
 fn mcp_serve_scopes_report(cfg: &Config) {
-    let (eff, clamp) = resolved_serve_ceiling(cfg);
-    outln!("MCP serve scopes ([mcp.serve])");
-    let csv = eff.to_csv();
-    outln!(
-        "  ceiling       [{}] (clamped by: {})",
-        if csv.is_empty() { "none" } else { &csv },
-        clamp.as_str()
-    );
-    outln!("  note          `--scopes` at invocation intersects this (clamp-only, never widens)");
+    let worktree = super::resolve_worktree(None);
+    for line in mcp_serve_scopes_lines_with_worktree(cfg, &worktree) {
+        outln!("{line}");
+    }
 }
 
-fn mcp_serve_scopes_json(cfg: &Config) -> serde_json::Value {
-    let (eff, clamp) = resolved_serve_ceiling(cfg);
+fn mcp_serve_scopes_json_with_worktree(
+    cfg: &Config,
+    worktree: &std::path::Path,
+) -> serde_json::Value {
+    let (eff, clamp) = resolved_serve_ceiling_with_worktree(cfg, worktree);
     serde_json::json!({
         "ceiling": eff.to_csv(),
         "clamped_by": clamp.as_str(),
     })
+}
+
+fn mcp_serve_scopes_json(cfg: &Config) -> serde_json::Value {
+    let worktree = super::resolve_worktree(None);
+    mcp_serve_scopes_json_with_worktree(cfg, &worktree)
 }
 
 /// One log sink's identity for the identification block: display name, path,
@@ -14416,5 +14439,40 @@ printf '\nmerge.after.driver cat\n'"#,
                 incomplete: true,
             }
         );
+    }
+
+    #[test]
+    fn mcp_serve_scope_diagnostics_report_the_workspace_clamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        std::fs::create_dir_all(repo.join(".git/refs")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let repo = std::fs::canonicalize(&repo).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.mcp.serve.scopes = Some(vec!["read".into(), "write".into()]);
+        cfg.workspace.insert(
+            "app".into(),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: Some(repo.to_string_lossy().into_owned()),
+                mcp_serve: thegn_core::config::McpServeConfig {
+                    scopes: Some(vec!["read".into()]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        let lines = mcp_serve_scopes_lines_with_worktree(&cfg, &repo);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("[read] (clamped by: workspace overlay)")),
+            "{lines:?}"
+        );
+        let json = mcp_serve_scopes_json_with_worktree(&cfg, &repo);
+        assert_eq!(json["ceiling"], "read");
+        assert_eq!(json["clamped_by"], "workspace overlay");
     }
 }

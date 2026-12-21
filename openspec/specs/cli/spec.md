@@ -205,10 +205,12 @@ emit a single compact JSON document on stdout with no ANSI sequences. The CLI
 SHALL honor a documented exit-code contract: 0 success, 1 error, 2
 transient/retryable, 3 target not found.
 
-Human-readable output from `thegn automations runs` and `thegn autopilot status`
-SHALL neutralize terminal control characters in provider- or tracker-sourced
-fields before displaying them. Their `--json` output SHALL preserve the
-machine-readable field values without applying display escaping.
+Human-readable output from `thegn automations runs`, `thegn autopilot status`,
+`thegn list`, and `thegn lead status`/`thegn lead pause` SHALL neutralize
+terminal control characters and Unicode format controls in provider-,
+tracker-, repository-, daemon-, or reply-sourced fields before displaying them.
+Embedded error fields SHALL remain on one line. Their `--json` output SHALL
+preserve the machine-readable field values without applying display escaping.
 
 #### Scenario: Untrusted human output cannot control the terminal
 
@@ -216,6 +218,14 @@ machine-readable field values without applying display escaping.
   characters
 - **THEN** human output displays escaped, inert text without executing controls
 - **AND** JSON output retains the original field value
+
+#### Scenario: Repository and daemon text cannot forge list or lead rows
+
+- **WHEN** a worktree/agent field, daemon reply field, or lead error contains
+  terminal controls, Unicode format controls, newlines or tabs
+- **THEN** human `thegn list` and `thegn lead status`/`pause` output displays
+  inert single-line text without executing controls or forging another row
+- **AND** intentional TTY styling emitted by the CLI itself may remain
 
 #### Scenario: JSON is parseable
 
