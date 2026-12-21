@@ -14,6 +14,7 @@ struct Active {
     handle: Handle,
     offset: u64,
     partial: Vec<u8>,
+    scratch: Vec<u8>,
     truncated: bool,
     discard_prefix: bool,
 }
@@ -37,6 +38,7 @@ impl Active {
             handle,
             offset,
             partial: Vec::new(),
+            scratch: Vec::new(),
             truncated: false,
             discard_prefix,
         })
@@ -50,14 +52,25 @@ impl Active {
             self.truncated = false;
             self.discard_prefix = false;
         }
-        let mut bytes = Vec::new();
-        let n = self
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        if scratch.capacity() < budget {
+            scratch.reserve_exact(budget);
+        }
+        let read = self
             .handle
             .as_file_mut()
             .take(budget as u64)
-            .read_to_end(&mut bytes)?;
+            .read_to_end(&mut scratch);
+        let n = match read {
+            Ok(n) => n,
+            Err(error) => {
+                self.scratch = scratch;
+                return Err(error);
+            }
+        };
         self.offset += n as u64;
-        for byte in bytes {
+        for &byte in &scratch {
             if self.discard_prefix {
                 if byte == b'\n' {
                     self.discard_prefix = false;
@@ -81,6 +94,8 @@ impl Active {
                 self.truncated = true;
             }
         }
+        scratch.clear();
+        self.scratch = scratch;
         Ok(n)
     }
 }
@@ -281,6 +296,26 @@ mod tests {
         assert!(reader.poll().is_empty()); // at most one budget spent on retired
         append(&retired, &vec![b'y'; READ_BUDGET]);
         assert_eq!(reader.poll(), ["replacement"]);
+    }
+
+    #[test]
+    fn repeated_poll_reuses_its_read_buffer() {
+        let (_dir, path, mut reader) = fixture();
+        let line = vec![b'x'; 50 * 1024];
+        append(&path, &line);
+        append(&path, b"\n");
+        assert_eq!(reader.poll().len(), 1);
+
+        append(&path, &line);
+        append(&path, b"\n");
+        let (lines, counts) = crate::bridge::test_alloc::measure(|| reader.poll());
+        assert_eq!(lines.len(), 1);
+        assert!(
+            counts.requested_bytes < 80 * 1024,
+            "a steady poll allocated {} bytes for a {} byte line",
+            counts.requested_bytes,
+            line.len()
+        );
     }
 
     #[test]
