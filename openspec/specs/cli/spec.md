@@ -760,6 +760,29 @@ active), printed verbatim.
 - **THEN** the verb exits non-zero with the nothing-active message rather than
   waiting forever or returning instantly against a parked row
 
+### Requirement: Dispatch commit concludes a pending merge and does not retry a plain hook rejection
+
+`thegn dispatch commit` SHALL conclude a pending merge even when staging leaves
+its result tree equal to `HEAD`, creating a merge commit with the pending
+merge's parents and clearing `MERGE_HEAD`. When the first commit attempt is
+rejected by a pre-commit hook that rewrites no files and leaves the tree
+unchanged, the verb SHALL report that first failure, run the hook once, and
+SHALL NOT re-stage or retry.
+
+#### Scenario: A clean pending merge is concluded
+
+- **WHEN** `dispatch commit` runs in a worktree with a pending merge whose
+  result tree matches `HEAD`
+- **THEN** it creates a merge commit with both parents, clears `MERGE_HEAD`, and
+  reports `committed: true` with `retried: false`
+
+#### Scenario: A hook that rejects a clean pending merge is not retried
+
+- **WHEN** a pre-commit hook rejects the commit of a clean pending merge
+  without rewriting files or staging anything
+- **THEN** the verb reports the original `git commit failed` error, runs the
+  hook once, and does not re-stage or retry
+
 ### Requirement: Session liveness is visible and closable by name
 
 `thegn session list` SHALL surface each session's liveness — including exited
