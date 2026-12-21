@@ -272,14 +272,24 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
     }
     // Newest first, so the cap keeps the most relevant files.
     files.sort_by_key(|f| std::cmp::Reverse(f.0));
-    let mut skipped = files.len().saturating_sub(MAX_TRANSCRIPTS);
+    let omitted_by_cap = files.len().saturating_sub(MAX_TRANSCRIPTS);
     files.truncate(MAX_TRANSCRIPTS);
 
+    let mut result = rollup_transcripts(&files);
+    result.skipped += omitted_by_cap;
+    Some(result)
+}
+
+/// Fold the supplied transcripts into one rollup. A transcript that cannot be
+/// opened or read is counted in `skipped` while its valid neighbors and its
+/// already-folded records still contribute.
+fn rollup_transcripts(files: &[(std::time::SystemTime, PathBuf)]) -> RollupResult {
+    let mut skipped = 0usize;
     let mut rollup = thegn_core::usage_tokens::TokenRollup::default();
     // One `seen` set across every file: a resumed session re-writes earlier
     // responses into a new transcript, and per-file dedup would count them twice.
     let mut seen = std::collections::HashSet::new();
-    for (_, path) in &files {
+    for (_, path) in files {
         let default_project = path
             .parent()
             .and_then(|p| p.file_name())
@@ -327,7 +337,7 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
         seen = file_seen;
         rollup.merge(&file_rollup);
     }
-    Some(RollupResult { rollup, skipped })
+    RollupResult { rollup, skipped }
 }
 
 /// Longest transcript line the token rollup reads. Lines carrying inline
@@ -2534,6 +2544,31 @@ mod tests {
     }
 
     #[test]
+    fn token_rollup_counts_unopenable_transcript_and_keeps_readable_neighbor() {
+        let temp = tempfile::tempdir().unwrap();
+        let readable = temp.path().join("readable.jsonl");
+        let missing = temp.path().join("missing.jsonl");
+        std::fs::write(
+            &readable,
+            br#"{"requestId":"r1","timestamp":"2026-08-22T10:00:00.000Z","cwd":"/work/project","message":{"id":"m1","model":"claude-opus-4-8","usage":{"input_tokens":10,"output_tokens":2}}}"#,
+        )
+        .unwrap();
+        let files = vec![
+            (std::time::SystemTime::now(), missing),
+            (std::time::SystemTime::now(), readable),
+        ];
+
+        let result = rollup_transcripts(&files);
+        assert_eq!(
+            result.skipped, 1,
+            "a transcript that cannot be opened makes the totals a floor"
+        );
+        assert_eq!(result.rollup.records, 1);
+        assert_eq!(result.rollup.total.input, 10);
+        assert_eq!(result.rollup.total.output, 2);
+    }
+
+    #[test]
     fn antigravity_gather_keeps_configured_home_rows_distinct() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2889,7 +2924,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cfg = UsageConfig {
+        let mut cfg = UsageConfig {
             poll_interval_secs: 0,
             accounts: vec![thegn_core::usage::UsageAccount {
                 name: "codex-fixture".into(),
@@ -2907,6 +2942,29 @@ mod tests {
             "a 30 s old snapshot is fresh at a 60 s cadence"
         );
         assert_eq!(stale_after_secs(&cfg), 120);
+
+        // The threshold still has a stale side: older than two 60 s polls.
+        std::fs::write(
+            sessions.join("rollout-1.jsonl"),
+            format!(
+                r#"{{"timestamp":{},"payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":12.5,"window_minutes":300,"resets_at":{}}}}}}}}}"#,
+                now - 121,
+                now + 3600
+            ),
+        )
+        .unwrap();
+        let rows = gather_enabled_at(&cfg, &[], "http://127.0.0.1:9/");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].state, thegn_core::usage::UsageState::Ok, "{rows:?}");
+        assert!(
+            rows[0].stale,
+            "a snapshot older than 2 effective polls is stale"
+        );
+
+        // An extreme configured interval saturates rather than wrapping or
+        // panicking when converted to the staleness threshold.
+        cfg.poll_interval_secs = u64::MAX;
+        assert_eq!(stale_after_secs(&cfg), i64::MAX);
     }
 
     #[test]
