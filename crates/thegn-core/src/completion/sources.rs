@@ -475,29 +475,41 @@ pub fn theme_candidates_within(deadline: &Deadline) -> Vec<Candidate> {
     theme_candidates_from_dir(&crate::util::thegn_config_dir().join("themes"), deadline)
 }
 
-/// The local theme files are up to `MAX_THEME_FILES` reads and TOML parses, so
-/// `deadline` is checked between them. An expired deadline yields the built-in
-/// presets alone rather than a partial local list: which local themes are
-/// selectable depends on all of them (colliding names and ids hide each other),
-/// so a prefix of the scan could offer a theme the full scan would hide.
+/// The local theme files are up to `MAX_THEME_FILES` reads and TOML parses.
+/// `expired` is checked between operations: before the scan, per directory
+/// entry, before each file open, after each read before parsing, and after the
+/// file loop before collision counting. Expiry yields the built-in presets
+/// alone rather than a partial local list: which local themes are selectable
+/// depends on all of them (colliding names and ids hide each other), so a
+/// prefix of the scan could offer a theme the full scan would hide.
 fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> {
+    let mut expired = || deadline.expired();
+    let mut normalize: fn(&str) -> String = crate::theme_identity::identity;
+    theme_candidates_from_dir_with(dir, &mut expired, &mut normalize)
+}
+
+fn theme_candidates_from_dir_with(
+    dir: &Path,
+    expired: &mut impl FnMut() -> bool,
+    normalize: &mut impl FnMut(&str) -> String,
+) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = crate::theme::PRESETS
         .iter()
         .map(|p| Candidate::new(*p))
         .collect();
-    if deadline.expired() {
+    if expired() {
         return out;
     }
     let mut identities: std::collections::HashSet<String> = crate::theme::PRESETS
         .iter()
-        .map(|name| crate::theme_identity::identity(name))
+        .map(|name| normalize(name))
         .collect();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return out;
     };
     let mut paths = BinaryHeap::with_capacity(MAX_THEME_FILES + 1);
     for entry in entries.flatten() {
-        if deadline.expired() {
+        if expired() {
             return out;
         }
         let path = entry.path();
@@ -520,7 +532,7 @@ fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> 
     paths.sort();
     let mut users = Vec::new();
     for path in paths {
-        if deadline.expired() {
+        if expired() {
             return out;
         }
         let Ok(mut file) = std::fs::File::open(&path) else {
@@ -546,13 +558,16 @@ fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> 
         {
             continue;
         }
+        if expired() {
+            return out;
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
             continue;
         };
         let Ok(theme) = crate::theme_user::UserTheme::from_toml(text) else {
             continue;
         };
-        let identity = crate::theme_identity::identity(&theme.meta.name);
+        let identity = normalize(&theme.meta.name);
         let expected = format!("{identity}.toml");
         if !identity.is_empty()
             && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
@@ -563,6 +578,9 @@ fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> 
         {
             users.push((identity, theme));
         }
+    }
+    if expired() {
+        return out;
     }
     let mut identity_counts = std::collections::HashMap::<String, usize>::new();
     let mut id_counts = std::collections::HashMap::<crate::theme_identity::ThemeId, usize>::new();
@@ -636,8 +654,8 @@ pub fn in_process_candidates_within(kind: SourceKind, deadline: &Deadline) -> Ve
     }
 }
 
-/// A [`CompletionSource`] over a fixed list — the in-process kinds, and a
-/// convenient shape for tests.
+/// A [`CompletionSource`] for the in-process kinds: values produced on demand
+/// under the request's deadline, or an explicit fixed list in tests.
 pub struct StaticSource {
     kind: SourceKind,
     /// `None` for an in-process kind: its values are produced when asked for,
@@ -693,6 +711,16 @@ mod tests {
             std::time::Instant::now() - std::time::Duration::from_secs(1),
             1,
         )
+    }
+
+    /// A deadline predicate that turns true on its `at`th check (1-based), so
+    /// scan expiry is deterministic rather than timing-dependent.
+    fn expires_on_check(at: usize) -> impl FnMut() -> bool {
+        let mut checks = 0;
+        move || {
+            checks += 1;
+            checks >= at
+        }
     }
 
     #[test]
@@ -995,6 +1023,14 @@ mod tests {
         std::fs::write(dir.join(format!("{name}.toml")), theme.to_toml().unwrap()).unwrap();
     }
 
+    fn scan_theme_dir_with_expiry(
+        dir: &Path,
+        mut expired: impl FnMut() -> bool,
+    ) -> Vec<Candidate> {
+        let mut normalize: fn(&str) -> String = crate::theme_identity::identity;
+        theme_candidates_from_dir_with(dir, &mut expired, &mut normalize)
+    }
+
     #[test]
     fn theme_completion_skips_the_local_directory_once_the_deadline_expired() {
         // Regression: the local theme scan (up to `MAX_THEME_FILES` reads and
@@ -1010,6 +1046,85 @@ mod tests {
         assert!(names(&budget()).iter().any(|name| name == "user-late"));
         // Out of budget: the presets alone, in their own order, nothing local.
         assert_eq!(names(&expired()), crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_expiring_after_the_final_files_read_yields_presets_only() {
+        // Expiring after the final read but before parsing must discard the
+        // local theme rather than parse it and return it alongside presets.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names: Vec<_> = scan_theme_dir_with_expiry(dir.path(), expires_on_check(4))
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        assert_eq!(names, crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_expiring_after_collecting_a_local_candidate_yields_presets_only() {
+        // By the fifth check the local theme has been parsed and collected;
+        // expiry before collision counting still returns presets alone.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names: Vec<_> = scan_theme_dir_with_expiry(dir.path(), expires_on_check(5))
+            .into_iter()
+            .map(|candidate| candidate.value)
+            .collect();
+        assert_eq!(names, crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn theme_scan_checks_the_deadline_after_each_read_and_after_the_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let checks = std::cell::Cell::new(0);
+        let visited = scan_theme_dir_with_expiry(dir.path(), || {
+            checks.set(checks.get() + 1);
+            false
+        });
+        assert!(
+            visited
+                .iter()
+                .any(|candidate| candidate.value == "user-late")
+        );
+        // Initial + one entry + open + post-read + post-loop.
+        assert_eq!(checks.get(), 5);
+    }
+
+    #[test]
+    fn theme_scan_normalizes_presets_once_not_per_local_theme() {
+        // Regression: the per-file `is_builtin` check re-normalized every
+        // preset name for each local theme file. Only one normalization per
+        // preset plus one per local file should happen.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-one");
+        write_user_theme(dir.path(), "user-two");
+        let mut normalize_calls = 0usize;
+        let mut expired = || false;
+        let candidates = theme_candidates_from_dir_with(
+            dir.path(),
+            &mut expired,
+            &mut |name: &str| {
+                normalize_calls += 1;
+                crate::theme_identity::identity(name)
+            },
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.value == "user-one")
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate.value == "user-two")
+        );
+        assert_eq!(
+            normalize_calls,
+            crate::theme::PRESETS.len() + 2,
+            "preset identities must be normalized once, plus one per local file"
+        );
     }
 
     #[test]
@@ -1055,6 +1170,39 @@ mod tests {
             crate::theme::PRESETS.len() + 1,
             "{candidates:?}"
         );
+    }
+
+    #[test]
+    fn theme_completion_filters_preset_claimant_before_id_collision_counting() {
+        // A local file whose normalized name claims a preset identity is
+        // filtered before persisted-ID counts. Otherwise it would collide with
+        // a legitimate local theme sharing that ID and hide both.
+        let dir = tempfile::tempdir().unwrap();
+        let preset = crate::theme::PRESETS[0];
+        let cfg = Config::default();
+        let claimant_name = preset.to_uppercase();
+        assert_ne!(claimant_name, preset);
+        assert_eq!(crate::theme_identity::identity(&claimant_name), preset);
+        let mut claimant =
+            crate::theme_user::UserTheme::from_palette(claimant_name, &cfg.palette());
+        let legitimate = crate::theme_user::UserTheme::from_palette("user-local", &cfg.palette());
+        claimant.meta.id = legitimate.meta.id.clone();
+        std::fs::write(
+            dir.path().join(format!("{preset}.toml")),
+            claimant.to_toml().unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("user-local.toml"),
+            legitimate.to_toml().unwrap(),
+        )
+        .unwrap();
+
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
+        let names: Vec<&str> = candidates.iter().map(|c| c.value.as_str()).collect();
+        assert!(names.contains(&"user-local"), "{names:?}");
+        assert_eq!(names.iter().filter(|name| **name == preset).count(), 1);
+        assert_eq!(names.len(), crate::theme::PRESETS.len() + 1, "{names:?}");
     }
 
     #[test]
