@@ -511,8 +511,9 @@ fn leader_exit_observation_retries_after_eintr() {
         std::thread::sleep(Duration::from_millis(5));
     }
     inject_test_run_fault(TestRunFault::LeaderExitInterrupted);
-    assert!(leader_exited_nowait(pid).unwrap());
+    let observed = leader_exited_nowait(pid);
     child.wait().unwrap();
+    assert!(observed.unwrap());
 }
 
 #[cfg(target_os = "linux")]
@@ -528,6 +529,16 @@ fn live_group_scan_tolerates_non_utf8_process_names() {
     );
     std::fs::write(pid_dir.join("stat"), stat).unwrap();
     assert!(process_group_has_live_members_in(root.path(), 4242).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_group_scan_ignores_malformed_stat_without_closing_parenthesis() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_dir = root.path().join("4242");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    std::fs::write(pid_dir.join("stat"), b"4242 S 1 1 0 0 0\n").unwrap();
+    assert!(!process_group_has_live_members_in(root.path(), 1).unwrap());
 }
 
 /// THE-3341: a pipe reader that misses its receive margin is a timeout only

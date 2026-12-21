@@ -1521,10 +1521,10 @@ fn process_group_has_live_members_in(proc_root: &Path, pgid: u32) -> std::io::Re
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
         };
-        let Some(fields) = stat.rsplit(|byte| *byte == b')').next() else {
+        let Some(close) = stat.iter().rposition(|byte| *byte == b')') else {
             continue;
         };
-        let mut fields = fields
+        let mut fields = stat[close + 1..]
             .split(|byte| byte.is_ascii_whitespace())
             .filter(|field| !field.is_empty());
         let Some(state) = fields.next().and_then(|field| field.first()).copied() else {
@@ -1553,36 +1553,42 @@ pub(crate) fn process_group_has_live_members(_pgid: u32) -> std::io::Result<bool
     ))
 }
 
+#[cfg(unix)]
+fn leader_exit_nowait_once(pid: u32) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if consume_test_run_fault(TestRunFault::LeaderExitInterrupted) {
+        return Err(std::io::Error::from_raw_os_error(libc::EINTR));
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid initializes siginfo on success; WNOWAIT leaves the child
+    // waitable.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: successful waitid initialized the siginfo structure.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
 /// Whether the (direct, still-unreaped) child `pid` has exited, observed with
 /// `WNOWAIT` so it stays waitable: its zombie pins the pid/pgid, so a group
 /// kill issued before the reap can never hit a recycled, unrelated group.
+/// Retries an interrupted observation (`EINTR`).
 #[cfg(unix)]
 pub(crate) fn leader_exited_nowait(pid: u32) -> std::io::Result<bool> {
     loop {
-        #[cfg(test)]
-        if consume_test_run_fault(TestRunFault::LeaderExitInterrupted) {
-            continue;
+        match leader_exit_nowait_once(pid) {
+            Ok(exited) => return Ok(exited),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: waitid initializes siginfo on success; WNOWAIT leaves the child
-        // waitable.
-        let rc = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid as libc::id_t,
-                info.as_mut_ptr(),
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if rc != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(error);
-        }
-        // SAFETY: successful waitid initialized the siginfo structure.
-        return Ok(unsafe { info.assume_init().si_pid() } != 0);
     }
 }
 
