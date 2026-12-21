@@ -133,8 +133,15 @@ impl DbSource {
                  WHERE expires_at IS NULL OR expires_at > strftime('%s', 'now') * 1000 \
                  ORDER BY session_id"
             }
+            // The `host <verb> <name>` slots take the `[host.<name>]` alias and
+            // rebuild the id as `host:<name>` themselves, so the alias is the
+            // value — never the stored id (`host:gpu`, `anon-ssh:…`, `local`,
+            // `cloud:…`), which no host verb accepts back. Rows that are not
+            // named hosts have no alias and are not offered.
             SourceKind::Host => {
-                "SELECT host_id, COALESCE(name, '') FROM hosts ORDER BY last_used DESC"
+                "SELECT substr(host_id, 6), COALESCE(reach_kind, '') FROM hosts \
+                 WHERE substr(host_id, 1, 5) = 'host:' AND length(host_id) > 5 \
+                 ORDER BY last_used DESC"
             }
             // Unreachable via `new`/`at` (debug-asserted); an empty query is
             // the fail-open answer rather than a panic on a <TAB>.
@@ -709,10 +716,25 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO hosts (host_id, name, last_used) VALUES ('h-1', 'builder', 5)",
+                "INSERT INTO hosts (host_id, name, last_used) \
+                 VALUES ('host:build-host-1', 'build-host-1', 5)",
                 [],
             )
             .unwrap();
+            // Host rows no `host <verb>` can address: the local host, an inline
+            // `[env.*.ssh]` target and a cloud template have no config alias.
+            for id in [
+                "local",
+                "anon-ssh:me@build-host-2:22",
+                "cloud:sprites/base",
+                "host:",
+            ] {
+                conn.execute(
+                    "INSERT INTO hosts (host_id, name, last_used) VALUES (?1, 'x', 9)",
+                    [id],
+                )
+                .unwrap();
+            }
             conn.execute(
                 "INSERT INTO session_leases (session_id, daemon_id, kind, created_at, expires_at) \
                  VALUES ('live-1', 'd', 'relay', 1, NULL)",
@@ -823,10 +845,32 @@ mod tests {
         let (_d, path) = seeded();
         assert!(
             DbSource::at(SourceKind::Host, &path)
-                .candidates("bui", &budget())
+                .candidates("ssh", &budget())
                 .is_empty()
         );
-        assert_eq!(values(SourceKind::Host, &path, "h-"), ["h-1"]);
+        assert_eq!(values(SourceKind::Host, &path, "build-"), ["build-host-1"]);
+    }
+
+    #[test]
+    fn hosts_complete_the_alias_the_host_verbs_take_not_the_stored_id() {
+        // Regression: the source offered `hosts.host_id` verbatim. Every
+        // `host <verb> <name>` slot resolves its argument as a `[host.<name>]`
+        // alias (`HostId::named(name)` / `Config::host_binding(name)`), so an
+        // accepted `host:build-host-1` became `host:host:build-host-1` and the
+        // verb failed; `local`, `anon-ssh:…` and `cloud:…` rows have no alias
+        // at all and could never be addressed.
+        let (_d, path) = seeded();
+        let hosts = values(SourceKind::Host, &path, "");
+        assert_eq!(hosts, ["build-host-1"]);
+        for alias in &hosts {
+            assert!(
+                crate::host::HostId::parse(crate::host::HostId::named(alias).as_str()).is_some(),
+                "{alias} must round-trip as a named host id"
+            );
+        }
+        // The stored id spelling completes nothing.
+        assert!(values(SourceKind::Host, &path, "host:").is_empty());
+        assert!(values(SourceKind::Host, &path, "anon-").is_empty());
     }
 
     #[test]
@@ -850,9 +894,9 @@ mod tests {
         let (_d, path) = seeded();
         assert_eq!(values(SourceKind::Session, &path, ""), ["live-1"]);
         let hosts = values(SourceKind::Host, &path, "");
-        assert_eq!(hosts, ["h-1"]);
+        assert_eq!(hosts, ["build-host-1"]);
         let described = DbSource::at(SourceKind::Host, &path).candidates("", &budget());
-        assert_eq!(described[0].description.as_deref(), Some("builder"));
+        assert_eq!(described[0].description.as_deref(), Some("ssh"));
     }
 
     #[test]
