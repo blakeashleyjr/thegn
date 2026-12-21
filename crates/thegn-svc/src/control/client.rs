@@ -1068,7 +1068,11 @@ impl ControlClient {
                     })
                     .await?;
                 drop(snapshot_tx);
-                send_request(stream, method, path, self.token(), body, connect, max).await
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
+                send_request(stream, method, path, peer, body, connect, max).await
             }
         }
     }
@@ -1158,11 +1162,15 @@ impl ControlClient {
                     iroh_control_stream(endpoint, relay),
                 )
                 .await?;
+                let peer = RequestPeer {
+                    host: "thegn-iroh",
+                    token: self.token(),
+                };
                 let (status, value) = send_request(
                     stream,
                     "GET",
                     "/v1/me",
-                    self.token(),
+                    peer,
                     None,
                     connect,
                     self.body_cap(false),
@@ -1212,7 +1220,12 @@ impl ControlClient {
         let v = self
             .request("GET", &session_path(session, "/model")?, None)
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let model: SessionModel = serde_json::from_value(v)?;
+        anyhow::ensure!(
+            model.session_id == session,
+            "session model identity did not match the request"
+        );
+        Ok(model)
     }
 
     /// Apply an ordered semantic layout operation batch.
@@ -1221,7 +1234,14 @@ impl ControlClient {
         let v = self
             .request("POST", &path, Some(serde_json::to_value(request)?))
             .await?;
-        Ok(serde_json::from_value(v)?)
+        let reply: LayoutApplyReply = serde_json::from_value(v)?;
+        if let LayoutApplyReply::Delta { delta } = &reply {
+            anyhow::ensure!(
+                delta.session_id == request.session_id,
+                "layout delta identity did not match the request"
+            );
+        }
+        Ok(reply)
     }
 
     /// Search daemon-retained terminal history; the daemon returns bounded hits only.
@@ -2687,6 +2707,28 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
     }
 }
 
+/// Bound and sanitize peer-controlled refusal text before it reaches an error
+/// line or UI: control characters could inject terminal escapes and an
+/// unbounded reason could flood the caller.
+fn sanitize_peer_error(text: &str) -> String {
+    const MAX_CHARS: usize = 512;
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut truncated = false;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        if kept == MAX_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        kept += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The error for the server's attach-failure envelope (a JSON text frame sent
 /// instead of the greeting). A current server sends `{"error","code"}` and the
 /// result is a typed [`ControlRequestError`] — the same type an HTTP refusal
@@ -2695,10 +2737,12 @@ fn status_for_code(code: ControlErrorCode) -> u16 {
 fn attach_refusal(text: &str) -> anyhow::Error {
     // best-effort: malformed refusal envelopes stay readable as raw text.
     let body = serde_json::from_str::<Value>(text).ok();
-    let message = body
-        .as_ref()
-        .and_then(|v| v.get("error").and_then(Value::as_str))
-        .map_or_else(|| text.to_string(), str::to_string);
+    let message = sanitize_peer_error(
+        &body
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(Value::as_str))
+            .map_or_else(|| text.to_string(), str::to_string),
+    );
     let code = body
         .as_ref()
         .and_then(|v| v.get("code"))
@@ -3403,6 +3447,19 @@ mod tests {
         assert!(old.downcast_ref::<ControlRequestError>().is_none());
         assert_eq!(old.to_string(), "attach refused: no such session");
         assert_eq!(attach_refusal("plain").to_string(), "attach refused: plain");
+    }
+
+    #[test]
+    fn attach_refusal_strips_control_characters_and_bounds_peer_text() {
+        let typed = attach_refusal("{\"error\":\"bad\\u001b[31mred\",\"code\":\"bad_request\"}");
+        let message = typed.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("bad[31mred"), "{message:?}");
+
+        let plain = attach_refusal(&format!("\u{1b}[2J{}", "x".repeat(2048)));
+        let message = plain.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.chars().count() < 600, "{message}");
     }
 
     #[tokio::test]
@@ -4398,6 +4455,20 @@ mod tests {
             path if path.ends_with("/snapshot") => {
                 client.snapshot("s1").await.map(|_| Value::Bool(true))
             }
+            "/v1/sessions/s1/model" => client
+                .session_model("s1")
+                .await
+                .map(|_| Value::Bool(true)),
+            "/v1/sessions/s1/layout/apply" => client
+                .apply_layout(&ApplyLayoutRequest {
+                    session_id: "s1".into(),
+                    expected_epoch: "epoch".into(),
+                    base_revision: 1,
+                    operation_id: "op".into(),
+                    operations: Vec::new(),
+                })
+                .await
+                .map(|_| Value::Bool(true)),
             _ => client.call_raw("GET", path, None).await,
         };
         server.await.unwrap();
@@ -5016,6 +5087,46 @@ mod tests {
                     expected,
                     "origin={origin}, body={body:?}, result={result:?}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn session_model_and_layout_delta_require_matching_session_identity() {
+        let model_match = br#"{"session_id":"s1","revision":1,"model":{}}"#;
+        let model_other = br#"{"session_id":"s2","revision":1,"model":{}}"#;
+        let delta_match = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s1",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        let delta_other = br#"{
+            "outcome":"delta",
+            "delta":{
+                "session_id":"s2",
+                "base_revision":1,
+                "revision":2,
+                "operations":[]
+            }
+        }"#;
+        for origin in [false, true] {
+            for (path, body, expected) in [
+                ("/v1/sessions/s1/model", model_match.as_slice(), true),
+                ("/v1/sessions/s1/model", model_other.as_slice(), false),
+                ("/v1/sessions/s1/layout/apply", delta_match.as_slice(), true),
+                ("/v1/sessions/s1/layout/apply", delta_other.as_slice(), false),
+            ] {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    one_response_client(origin, Some("application/json"), body, path),
+                )
+                .await
+                .expect("identity probe exceeded timeout");
+                assert_eq!(result.is_ok(), expected, "origin={origin}, path={path}");
             }
         }
     }
