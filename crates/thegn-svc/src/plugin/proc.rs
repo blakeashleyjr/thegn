@@ -195,6 +195,29 @@ pub(crate) enum FrameReject {
     Depth,
 }
 
+#[cfg(test)]
+thread_local! {
+    static SECOND_PASS_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn second_pass_decodes_for_test() -> usize {
+    SECOND_PASS_DECODES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_second_pass_decodes_for_test() {
+    SECOND_PASS_DECODES.with(|passes| passes.set(0));
+}
+
+fn deserialize_decoded_value<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    #[cfg(test)]
+    SECOND_PASS_DECODES.with(|passes| passes.set(passes.get().saturating_add(1)));
+    serde_json::from_value(value)
+}
+
 /// Decode one canonical RPC frame. One duplicate-aware JSON parse supports
 /// classification and typed construction without losing duplicate members.
 pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
@@ -286,31 +309,11 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
 
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
-    struct Message {
-        #[serde(default)]
-        id: Option<u64>,
-        method: String,
-        #[serde(default)]
-        params: Value,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
     struct Error {
         code: RpcErrorCode,
         message: String,
         #[serde(default)]
         data: Value,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Response {
-        id: u64,
-        #[serde(default)]
-        result: Value,
-        #[serde(default)]
-        error: Option<Error>,
     }
 
     if json_depth_exceeds(text, MAX_FRAME_DEPTH) {
@@ -353,12 +356,21 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
         {
             return Err(FrameReject::Id);
         }
-        let message: Message = serde_json::from_value(value).map_err(|_| FrameReject::Member)?;
-        return Ok(Frame::Message(RpcMessage {
-            id: message.id,
-            method: message.method,
-            params: message.params,
-        }));
+        let mut fields = match value {
+            Value::Object(fields) => fields,
+            _ => return Err(FrameReject::NotObject),
+        };
+        let method = match fields.remove("method") {
+            Some(Value::String(method)) => method,
+            _ => return Err(FrameReject::Method),
+        };
+        let id = match fields.remove("id") {
+            None => None,
+            Some(Value::Number(number)) => number.as_u64().ok_or(FrameReject::Id)?,
+            Some(_) => return Err(FrameReject::Id),
+        };
+        let params = fields.remove("params").unwrap_or(Value::Null);
+        return Ok(Frame::Message(RpcMessage { id, method, params }));
     }
 
     if has_result == has_error {
@@ -367,23 +379,28 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
     if object.get("id").and_then(Value::as_u64).is_none() {
         return Err(FrameReject::Id);
     }
-    let response: Response = serde_json::from_value(value).map_err(|_| FrameReject::Member)?;
+    let mut fields = match value {
+        Value::Object(fields) => fields,
+        _ => return Err(FrameReject::NotObject),
+    };
+    let id = match fields.remove("id") {
+        Some(Value::Number(number)) => number.as_u64().ok_or(FrameReject::Id)?,
+        _ => return Err(FrameReject::Id),
+    };
     if has_result {
-        Ok(Frame::Response(RpcResponse::ok(
-            response.id,
-            response.result,
-        )))
-    } else {
-        let error = response.error.ok_or(FrameReject::ResponseArms)?;
-        Ok(Frame::Response(RpcResponse::err(
-            response.id,
-            RpcError {
-                code: error.code,
-                message: error.message,
-                data: error.data,
-            },
-        )))
+        let result = fields.remove("result").unwrap_or(Value::Null);
+        return Ok(Frame::Response(RpcResponse::ok(id, result)));
     }
+    let error_value = fields.remove("error").ok_or(FrameReject::ResponseArms)?;
+    let error: Error = deserialize_decoded_value(error_value).map_err(|_| FrameReject::Member)?;
+    Ok(Frame::Response(RpcResponse::err(
+        id,
+        RpcError {
+            code: error.code,
+            message: error.message,
+            data: error.data,
+        },
+    )))
 }
 
 /// Return whether JSON container nesting exceeds `limit`, without allocating.
@@ -1485,11 +1502,39 @@ pub(crate) const fn bounded_group_termination_supported() -> bool {
     cfg!(target_os = "linux")
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static GROUP_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn group_proc_scans_for_test() -> usize {
+    GROUP_PROC_SCANS.with(std::cell::Cell::get)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn reset_group_proc_scans_for_test() {
+    GROUP_PROC_SCANS.with(|scans| scans.set(0));
+}
+
 /// Whether a process group still has any live members. Linux reports a
 /// group containing only zombies as present to `kill(-pgid, 0)`, so inspect
 /// `/proc` and ignore exited-but-unreaped entries when settling bridge reads.
 #[cfg(target_os = "linux")]
 pub(crate) fn process_group_has_live_members(pgid: u32) -> std::io::Result<bool> {
+    if pgid == 0 || pgid > i32::MAX as u32 {
+        return Ok(false);
+    }
+    // A failed signal-0 is a cheap proof the group is gone; only a group that
+    // still exists (perhaps as zombies) needs the full /proc scan below.
+    // SAFETY: signal 0 performs only existence and permission checks.
+    if unsafe { libc::kill(-(pgid as i32), 0) } == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    {
+        return Ok(false);
+    }
+    #[cfg(test)]
+    GROUP_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let entries = std::fs::read_dir("/proc")?;
     for entry in entries {
         let entry = entry?;

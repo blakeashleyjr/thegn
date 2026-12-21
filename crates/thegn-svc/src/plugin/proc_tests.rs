@@ -79,6 +79,29 @@ fn strict_frame_decoder_accepts_only_canonical_rpc_frames() {
 }
 
 #[test]
+fn canonical_message_and_result_frames_avoid_a_second_deserialization() {
+    use thegn_core::plugin_api::Frame;
+
+    reset_second_pass_decodes_for_test();
+    let message = decode_frame(r#"{"id":9,"method":"x","params":{"a":1}}"#).unwrap();
+    assert!(matches!(message, Frame::Message(_)));
+    let response = decode_frame(r#"{"id":10,"result":{"a":1}}"#).unwrap();
+    assert!(matches!(response, Frame::Response(_)));
+    assert_eq!(
+        second_pass_decodes_for_test(),
+        0,
+        "a message or result must be built without re-deserializing the Value tree"
+    );
+    let error = decode_frame(r#"{"id":11,"error":{"code":"invalid","message":"bad"}}"#).unwrap();
+    assert!(matches!(error, Frame::Response(_)));
+    assert_eq!(
+        second_pass_decodes_for_test(),
+        1,
+        "only an error member still uses the derived deserializer"
+    );
+}
+
+#[test]
 fn frame_depth_is_bounded_before_json_materialization() {
     let at_limit = format!(
         "{{\"method\":\"x\",\"params\":{}0{}}}",
@@ -647,6 +670,27 @@ fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
     assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
     assert_eq!(lines.0[1], "after");
     assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_process_group_skips_the_proc_scan() {
+    // Linux caps PIDs below this value, so no live process group can use it.
+    let absent_pgid = 1_000_000_000u32;
+    // SAFETY: signal 0 only checks whether the process group exists.
+    assert_eq!(unsafe { libc::kill(-(absent_pgid as i32), 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
+
+    reset_group_proc_scans_for_test();
+    assert!(!process_group_has_live_members(absent_pgid).unwrap());
+    assert_eq!(
+        group_proc_scans_for_test(),
+        0,
+        "an absent process group must not scan /proc"
+    );
 }
 
 #[test]
