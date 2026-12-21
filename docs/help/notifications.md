@@ -149,7 +149,7 @@ The available keys are:
 - `chime_file` — the legacy absolute or `~`-expanded file for `mode = "chime"`.
 - `command` — the legacy user-configured shell command for `mode = "command"`.
 - `per_priority` — legacy command-mode overrides keyed by `info`, `notice`, or
-  `alert`.
+  `alert`. Any other key fails config validation.
 - `per_kind` — a map from the single notification catalog's snake_case names
   to sound references. Names must exactly match the catalog; padded or unknown
   names fail config validation.
