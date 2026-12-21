@@ -227,14 +227,16 @@ impl NotificationStore for Db {
                 let read = i64::from(rows.iter().all(|(_, read)| *read != 0));
                 db.conn().execute(
                     "UPDATE notifications SET message=?2, read=?3
-                     WHERE id=?1",
+                     WHERE id=?1 AND (message IS NOT ?2 OR read IS NOT ?3)",
                     params![keep_id, message, read],
                 )?;
-                db.conn().execute(
-                    "DELETE FROM notifications
-                     WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
-                    params![kind, source_ref, worktree_path, keep_id],
-                )?;
+                if rows.len() > 1 {
+                    db.conn().execute(
+                        "DELETE FROM notifications
+                         WHERE kind=?1 AND issue_id=?2 AND worktree_path=?3 AND id<>?4",
+                        params![kind, source_ref, worktree_path, keep_id],
+                    )?;
+                }
             } else {
                 db.conn().execute(
                     "INSERT INTO notifications(kind,issue_id,message,created_at_ms,read,worktree_path)
@@ -486,7 +488,8 @@ impl NotificationStore for Db {
 
     /// Mark all notifications as read.
     fn mark_all_notifications_read(&self) -> Result<()> {
-        self.conn().execute("UPDATE notifications SET read=1", [])?;
+        self.conn()
+            .execute("UPDATE notifications SET read=1 WHERE read=0", [])?;
         Ok(())
     }
 
@@ -514,7 +517,7 @@ impl NotificationStore for Db {
         // leaves the statement marking everything read, which is the same
         // answer the display filter gives.
         if all_known.is_empty() {
-            self.conn().execute("UPDATE notifications SET read=1", [])?;
+            self.mark_all_notifications_read()?;
             return Ok(());
         }
         let ph = std::iter::repeat_n("?", all_known.len())
@@ -522,7 +525,7 @@ impl NotificationStore for Db {
             .join(",");
         arms.push(format!("worktree_path NOT IN ({ph})"));
         let sql = format!(
-            "UPDATE notifications SET read=1 WHERE {}",
+            "UPDATE notifications SET read=1 WHERE read=0 AND ({})",
             arms.join("\n    OR ")
         );
         let binds = repo_paths.iter().chain(all_known.iter());
@@ -533,7 +536,7 @@ impl NotificationStore for Db {
 
     fn mark_notifications_read_for_worktree(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1",
+            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
             params![worktree_path],
         )?;
         Ok(())
@@ -1568,7 +1571,7 @@ impl Db {
         use crate::store::WorkspaceStore;
         let registered: std::collections::HashSet<String> =
             self.worktrees()?.into_iter().map(|w| w.worktree).collect();
-        let mut resolved = 0;
+        let mut resolved_ids = Vec::new();
         for n in self.get_unread_notifications()? {
             if n.kind != crate::notification::NotificationKind::AgentAttention {
                 continue;
@@ -1577,11 +1580,22 @@ impl Db {
                 && !registered.contains(&n.worktree_path)
                 && !std::path::Path::new(&n.worktree_path).exists();
             if n.orphaned(gone, &session_live) {
-                self.mark_notification_read(n.id)?;
-                resolved += 1;
+                resolved_ids.push(n.id);
             }
         }
-        Ok(resolved)
+        if resolved_ids.is_empty() {
+            return Ok(0);
+        }
+        self.transaction_immediate(|db| -> Result<()> {
+            let mut update = db
+                .conn()
+                .prepare("UPDATE notifications SET read=1 WHERE id=?1 AND read=0")?;
+            for id in &resolved_ids {
+                update.execute(params![*id])?;
+            }
+            Ok(())
+        })?;
+        Ok(resolved_ids.len())
     }
 }
 
@@ -1779,6 +1793,102 @@ mod tests {
             .unwrap();
         assert_eq!(acked_at, -123);
         assert_eq!(since, 11);
+    }
+
+    #[test]
+    fn upsert_notification_by_source_does_not_rewrite_unchanged_row() {
+        let db = Db::open_memory().unwrap();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "first", "/wt/a")
+            .unwrap();
+        let before = db.conn().total_changes();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "first", "/wt/a")
+            .unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "an unchanged source notification must not be rewritten"
+        );
+
+        let id = db.get_all_notifications(10).unwrap()[0].id;
+        db.mark_notification_read(id).unwrap();
+        db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "second", "/wt/a")
+            .unwrap();
+        let rows = db.get_all_notifications(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message, "second");
+        assert!(rows[0].read, "read state is preserved");
+    }
+
+    #[test]
+    fn mark_read_operations_do_not_rewrite_already_read_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("status_changed", "THE-1", "a", "/wt/a")
+            .unwrap();
+        db.put_notification("status_changed", "THE-2", "b", "/wt/b")
+            .unwrap();
+        db.put_notification("status_changed", "THE-3", "c", "")
+            .unwrap();
+        db.mark_all_notifications_read().unwrap();
+        let before = db.conn().total_changes();
+
+        db.mark_all_notifications_read().unwrap();
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        db.mark_notifications_read_scoped(&[], &[]).unwrap();
+
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "marking already-read rows must not write them again"
+        );
+    }
+
+    #[test]
+    fn resolve_orphan_attention_prepares_one_update() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").to_string_lossy().into_owned();
+        for index in 0..3 {
+            db.put_notification(
+                "agent_attention",
+                &format!("orphan-{index}"),
+                "lost",
+                &gone,
+            )
+            .unwrap();
+        }
+        db.put_notification("agent_failed", "", "boom", &gone)
+            .unwrap();
+
+        let updates = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&updates);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Update {
+                    table_name: "notifications",
+                    column_name: "read",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+
+        assert_eq!(db.resolve_orphan_attention(|_| false).unwrap(), 3);
+        assert_eq!(
+            updates.load(Ordering::SeqCst),
+            1,
+            "orphan resolution should prepare one batched update statement"
+        );
     }
 
     #[test]
