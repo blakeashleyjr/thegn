@@ -4814,6 +4814,8 @@ stream_gap_window_secs = 600
 # events, an [autopilot] repo, or [pr_queue] enabled. Only one poller of each
 # kind runs at a time; an open UI reads the daemon's results instead of
 # polling. Read when the daemon starts: restart the daemon after changing it.
+# `thegn serve` drives an enabled PR queue even with this off: a server has no
+# UI that could.
 headless_producers = false
 # Hold injected messages while a user draft is open until this many seconds of
 # quiet have passed. Set to 0 to release immediately.

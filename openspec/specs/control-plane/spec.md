@@ -494,6 +494,66 @@ requiring UI hydration; in-process mode retains compositor-owned scheduling.
 - **WHEN** a server has no attached clients and no panes
 - **THEN** it remains available and continues provider reaping, measurement, and due-reminder evaluation
 
+### Requirement: Queue workers run in the service without a client
+
+The merge-queue driver, the fold actor, the merged-worktree sweep and the
+PR-queue driver SHALL be runnable by the daemon service and SHALL make progress
+with zero event subscribers and no attached client. A service queue worker MUST
+run off the runtime's async workers, MUST NOT require a terminal waker or a UI
+channel, and SHALL leave its result where a client that attaches later reads
+it: the queue rows, and the notification inbox for settled transitions and
+summaries. Publishing to the event feed is best-effort and a feed with no
+subscriber MUST NOT stop or fail a worker.
+
+The merge-queue driver and the fold actor both move a target ref, so the
+service SHALL run at most one of them per repository at a time, sharing the
+slot `merge.drain` holds for its drain; a second request for the same
+repository is refused, not queued. The sweep SHALL have its own per-repository
+slot. A worker SHALL observe daemon shutdown as cancellation, and a graceful
+shutdown SHALL wait a bounded time for running workers.
+
+Every daemon SHALL sweep merged worktrees on its existing maintenance cadence
+with no timer of its own: one read of the queue table per pass, and Git only
+for a repository that has a local, registered, landed worktree whose grace
+period (`on_landed = "expire"`, `merged_ttl_secs`) has elapsed. The pass at
+daemon start is skipped. A daemon sweep is never forced.
+
+A daemon started in server mode SHALL arm the PR-queue producer whenever
+`[pr_queue] enabled` is on, without `[daemon] headless_producers`, under the
+same single-producer lease and automation pause as an opted-in daemon. A local
+pane daemon SHALL keep the opt-in, and no other producer kind is armed by
+server mode alone.
+
+#### Scenario: A drain finishes with nobody subscribed
+
+- **WHEN** the service drains a repository's merge queue while no client is attached and the event feed has no subscriber
+- **THEN** the queued branch lands, its row reads `landed`, and the landing is in the notification inbox
+
+#### Scenario: The fold actor reports headlessly
+
+- **WHEN** the service batch-folds a repository's queued branches with no subscriber
+- **THEN** the target advances and one summary notification records how many landed and how many were deferred
+
+#### Scenario: One target-ref worker per repository
+
+- **WHEN** a drain or fold is requested for a repository that already has one running in the service
+- **THEN** the request is refused as already running and the queue rows are untouched
+
+#### Scenario: The daemon sweep waits for the grace period
+
+- **WHEN** a landed worktree is still inside `merged_ttl_secs` at a maintenance pass
+- **THEN** the pass runs no Git for its repository and the worktree stays
+
+#### Scenario: A server drives the PR queue without the opt-in
+
+- **WHEN** `thegn serve` starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** the PR-queue producer is armed and takes the PR-queue lease, and no other producer kind is armed
+
+#### Scenario: A local pane daemon keeps the opt-in
+
+- **WHEN** a local pane daemon starts with `[pr_queue] enabled = true` and `[daemon] headless_producers = false`
+- **THEN** no producer is installed and the terminal UI drives the PR queue
+
 ### Requirement: Paired read-mostly clients can monitor and lightly control an instance
 
 The control API and event feed SHALL support a read-mostly paired client that

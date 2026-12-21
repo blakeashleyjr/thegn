@@ -171,6 +171,19 @@ pub(crate) fn collect_step(
 }
 
 pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], out: &DriveOutcome) {
+    drop(record_headless_drain(cfg, db, steps, out));
+}
+
+/// Record a headless drain's routed notices in the inbox and return the ids of
+/// the rows it wrote, so a caller with an event feed (the daemon's service
+/// worker) can announce them. Same routing and hold dedupe as a CLI drain.
+pub(crate) fn record_headless_drain(
+    cfg: &Config,
+    db: &Db,
+    steps: &[CliDrainStep],
+    out: &DriveOutcome,
+) -> Vec<i64> {
+    let mut recorded = Vec::new();
     let effective = cfg.effective_notifications(None);
     let ctx = RouteCtx {
         now_local: Some(chrono::Local::now().naive_local()),
@@ -208,11 +221,11 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
                 ),
             }
         }
-        let insert_result = db
-            .put_notification(kind.as_str(), &step.worktree, &message, &step.worktree)
-            .map(|_| ());
-        if let Err(error) = insert_result {
-            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue notification");
+        match db.put_notification(kind.as_str(), &step.worktree, &message, &step.worktree) {
+            Ok(id) => recorded.push(id),
+            Err(error) => {
+                tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue notification");
+            }
         }
     }
 
@@ -223,14 +236,18 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
         }
         let result = if source_ref.starts_with("persistence:") {
             db.put_notification_if_unread_absent(kind.as_str(), "", &message, "")
-                .map(|id| id.is_some())
         } else {
-            db.put_notification_once(kind.as_str(), "", &message, "")
+            db.put_notification_once_id(kind.as_str(), "", &message, "")
         };
-        if let Err(error) = result {
-            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue completion notification");
+        match result {
+            Ok(Some(id)) => recorded.push(id),
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue completion notification");
+            }
         }
     }
+    recorded
 }
 
 pub(crate) fn hold_already_unread(

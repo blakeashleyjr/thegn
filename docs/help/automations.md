@@ -157,6 +157,10 @@ at most 8 worktrees per tick, for the forge rate limit), mention polling
 (`[notifications] github_mentions`) and the PR queue drive (`[pr_queue]
 enabled`).
 
+A `thegn serve` daemon runs one of these without the switch: with
+`[pr_queue] enabled` it drives the PR queue, because a server has no UI that
+could. The other kinds stay behind `headless_producers` there too.
+
 A kind is armed only when something needs it, for example an enabled
 `issue_matched` rule, an `[autopilot]` repo, or an enabled PR rule. With
 nothing armed, the daemon starts no task and does not idle-exit while one is

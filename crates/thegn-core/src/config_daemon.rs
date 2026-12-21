@@ -150,6 +150,7 @@ pub struct DaemonConfig {
     /// mentions, PR queue) so rules and autopilot fire with no UI open
     /// (THE-2208). Off by default; even when on, a producer is armed only
     /// when a rule, autopilot or the PR queue needs it. Read at daemon start.
+    /// `thegn serve` drives an enabled PR queue even with this off.
     pub headless_producers: bool,
     /// Seconds without user input before an injected send may enter an unfinished draft.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
