@@ -4,7 +4,7 @@
 //! account bindings, warm-pool sandbox binding), may wait on the keyring for
 //! the provider token and can run `ssh-keygen` for a first managed key. None of
 //! that may run on the compositor loop, so the spec worker resolves one
-//! [`ProviderPaneRoute`] per leaf beside the launch specs and the loop only
+//! `ProviderPaneRoute` per leaf beside the launch specs and the loop only
 //! schedules the decision it is handed.
 
 use std::collections::HashMap;
@@ -13,13 +13,17 @@ use thegn_core::config::Config;
 
 /// The launch decision for one leaf, made off the compositor loop.
 pub(crate) enum ProviderPaneRoute {
-    /// No provider route applies (no provider env, a CLI-exec provider, a
-    /// missing token, a refused or unreadable resolution): the leaf opens
-    /// through its resolved launch spec.
+    /// No native provider route applies: the leaf opens through its resolved
+    /// launch spec. Provider halt policy is decided by the spec worker first.
     Bridge,
     /// SSH-over-WSS (`connect = "ssh"`): a local `ssh` client over the provider
     /// proxy. `argv` is the complete command line.
-    Ssh { argv: Vec<String> },
+    Ssh {
+        argv: Vec<String>,
+        /// Native route prepared on the same worker, used only if the local
+        /// SSH executable cannot be spawned.
+        fallback: Box<ProviderPaneRoute>,
+    },
     /// Native provider exec: a CLI-free stream pane inside the sandbox.
     /// `program` labels the pane (the agent's command stem, or `sh`).
     Native {
@@ -70,7 +74,7 @@ impl ProviderPaneRoute {
 }
 
 /// The per-leaf routes a spec batch carries to the compositor loop. A leaf
-/// with no entry takes [`ProviderPaneRoute::Bridge`].
+/// with no entry takes `ProviderPaneRoute::Bridge`.
 #[derive(Default)]
 pub(crate) struct ProviderPaneRoutes {
     by_leaf: HashMap<u32, ProviderPaneRoute>,
@@ -106,7 +110,10 @@ impl ProviderPaneRoutes {
             .iter()
             .map(|leaf| {
                 let route = match &ssh {
-                    Some(argv) => ProviderPaneRoute::Ssh { argv: argv.clone() },
+                    Some(argv) => ProviderPaneRoute::Ssh {
+                        argv: argv.clone(),
+                        fallback: Box::new(ProviderPaneRoute::native(cfg, worktree, agent)),
+                    },
                     // A native shell owns its provider client, so each leaf
                     // resolves its own.
                     None => ProviderPaneRoute::native(cfg, worktree, agent),
@@ -117,7 +124,7 @@ impl ProviderPaneRoutes {
         Self { by_leaf }
     }
 
-    /// [`Self::resolve`] for a worker's resolved spec batch: the leaves are the
+    /// `resolve` for a worker's resolved spec batch: the leaves are the
     /// ones the batch has specs for, and the remembered agent is read through
     /// the worker's open state handle when it has one.
     // off-loop: see `resolve`.
@@ -184,6 +191,7 @@ mod tests {
             3,
             ProviderPaneRoute::Ssh {
                 argv: vec!["ssh".into()],
+                fallback: Box::new(ProviderPaneRoute::Bridge),
             },
         );
         assert!(matches!(routes.take(3), ProviderPaneRoute::Ssh { .. }));

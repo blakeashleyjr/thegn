@@ -60,15 +60,22 @@ route is never reused from an earlier batch.
 
 #### Scenario: The provider credential is missing
 
-- **WHEN** the selected provider env has no usable token
-- **THEN** the worker decides the launch-spec route and the pane opens through
-  its resolved launch spec
+- **WHEN** the selected provider env has no usable token and its failover
+  policy requires a halt
+- **THEN** the worker returns the existing sandbox halt and no pane opens
 
-#### Scenario: The sandbox binding changes before a split
+#### Scenario: A permitted launch cannot build a native provider route
 
-- **WHEN** a worktree is bound to a different sandbox between two pane opens
-- **THEN** the later open's decision names the newly bound sandbox, and a
-  session persisted for the previous sandbox is not attached
+- **WHEN** the resolved launch spec is permitted but native provider exec is
+  unavailable for another reason
+- **THEN** the worker carries the resolved launch-spec route to the loop
+
+#### Scenario: The sandbox binding changes between pane batches
+
+- **WHEN** a worktree is bound to a different sandbox before the later batch's
+  route is resolved
+- **THEN** that batch's decision names the newly bound sandbox, and a session
+  persisted for the previous sandbox is not attached
 
 ### Requirement: A per-env exec mode selects native vs CLI
 

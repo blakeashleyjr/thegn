@@ -2150,11 +2150,11 @@ impl Panes {
                     ),
                     None => (route, None),
                 };
-            let native = match route {
+            let route = match route {
                 // SSH-over-WSS (`connect = "ssh"`): a LOCAL `ssh` client
                 // tunneled over the `sprite-proxy` ProxyCommand — ssh owns the
                 // PTY (no hand-rolled WSS relay). A normal local PTY pane.
-                crate::provider_route::ProviderPaneRoute::Ssh { argv } => {
+                crate::provider_route::ProviderPaneRoute::Ssh { argv, fallback } => {
                     match self.spawn_for_leaf(*old, |panes| {
                         panes.spawn_argv_env(&argv, cwd.as_deref(), &[], center)
                     }) {
@@ -2165,10 +2165,13 @@ impl Panes {
                         Err(e) => {
                             tracing::warn!(target: "thegn::startup", "ssh-over-wss spawn failed, falling back: {}", spawn_failure_line(&e));
                             note_daemon_fallback(DaemonFallback::SshOverWss, worktree, &e);
-                            None
+                            *fallback
                         }
                     }
                 }
+                route => route,
+            };
+            let native = match route {
                 // Native provider exec (CLI-free): attach the leaf over the
                 // provider's WSS exec, running the worktree's remembered agent
                 // or a login shell. A persisted session id for this leaf
@@ -2209,6 +2212,7 @@ impl Panes {
                     }
                 }
                 crate::provider_route::ProviderPaneRoute::Bridge => None,
+                crate::provider_route::ProviderPaneRoute::Ssh { .. } => None,
             };
             if let Some((n, program)) = native {
                 let session = native_reattach_session(
@@ -3349,6 +3353,7 @@ mod tests {
                 second,
                 crate::provider_route::ProviderPaneRoute::Ssh {
                     argv: vec!["/bin/sh".into()],
+                    fallback: Box::new(crate::provider_route::ProviderPaneRoute::Bridge),
                 },
             );
         let chrome = layout::compute(160, 40, true, true);

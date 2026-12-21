@@ -75,11 +75,9 @@ pub(crate) fn worktree_is_remote_in(db: &thegn_core::db::Db, worktree: &str) -> 
 /// resolve the routes it carries in `SpecBatch::provider_routes`. Opens the
 /// state DB, so it belongs on the worker thread — never the compositor loop.
 ///
-/// Only a provider-configured host can take the native-exec/ssh restore branch
-/// that reads this, so a config without one reads nothing: the same gate the
-/// on-loop per-leaf read applied. The row is carried UNFILTERED — the `[tools]`
-/// and `shell` exclusions depend on the config live at spawn time, so the spawn
-/// keeps applying them.
+/// Only a provider-configured host needs this row for its native route. The
+/// worker filters it against the config snapshot used to resolve the route;
+/// callers must not treat it as a decision valid after a config reload.
 pub(crate) fn remembered_agent_row(
     cfg: &thegn_core::config::Config,
     worktree: &str,
