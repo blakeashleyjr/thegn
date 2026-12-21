@@ -2094,8 +2094,26 @@ fn git_lock_queue(key: &Path) -> Arc<GitLockQueueEntry> {
     }))
 }
 
+/// Longest a cancellable git-mutation wait sleeps before rechecking its flag.
+const GIT_LOCK_CANCEL_POLL: Duration = Duration::from_millis(50);
+
+fn git_lock_wait_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
+}
+
+fn git_lock_wait_cancelled_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Interrupted,
+        "git-mutation lock wait was cancelled",
+    )
+}
+
 impl GitLockQueueTicket {
-    fn acquire(key: &Path, wait: Duration) -> std::io::Result<(Self, Duration)> {
+    fn acquire(
+        key: &Path,
+        wait: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> std::io::Result<(Self, Duration)> {
         let queue = git_lock_queue(key);
         let mut state = queue
             .state
@@ -2122,6 +2140,11 @@ impl GitLockQueueTicket {
                     budget,
                 ));
             }
+            if git_lock_wait_cancelled(cancel) {
+                state.waiting.retain(|queued| *queued != id);
+                queue.changed.notify_all();
+                return Err(git_lock_wait_cancelled_error());
+            }
             let now = Instant::now();
             if now >= deadline {
                 state.waiting.retain(|queued| *queued != id);
@@ -2131,9 +2154,13 @@ impl GitLockQueueTicket {
                     format!("timed out waiting in git-mutation queue at position {position}"),
                 ));
             }
+            let mut slice = deadline.saturating_duration_since(now);
+            if cancel.is_some() {
+                slice = slice.min(GIT_LOCK_CANCEL_POLL);
+            }
             let (next, _) = queue
                 .changed
-                .wait_timeout(state, deadline.saturating_duration_since(now))
+                .wait_timeout(state, slice)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             state = next;
         }
@@ -2239,9 +2266,29 @@ pub fn try_lock_git_mutations(worktree: &Path) -> std::io::Result<GitLock> {
 /// Acquire the git-mutation lock, waiting at most `wait` for another thegn
 /// holder. Required write paths should use this bounded API so contention can
 /// never block a worker indefinitely.
+pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
+    lock_git_mutations_within(worktree, wait, None)
+}
+
+/// Like [`try_lock_git_mutations_within`], but also gives up with
+/// [`std::io::ErrorKind::Interrupted`] shortly after `cancel` is set, so an
+/// abandoned waiter (for example a disconnected client's request) stops
+/// queueing instead of running out its whole budget.
+pub fn try_lock_git_mutations_within_cancellable(
+    worktree: &Path,
+    wait: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<GitLock> {
+    lock_git_mutations_within(worktree, wait, Some(cancel))
+}
+
 #[allow(deprecated)]
 #[cfg(not(windows))]
-pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
+fn lock_git_mutations_within(
+    worktree: &Path,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     let key = git_lock_key(worktree)?;
     if mutation_txn_is_active(&key) {
         return Ok(GitLock {
@@ -2249,7 +2296,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
             queue: None,
         });
     }
-    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let (path, file) = open_git_mutation_lock_file(&key)?;
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
@@ -2259,6 +2306,9 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
     })?;
     let mut backoff = Duration::from_millis(5);
     loop {
+        if git_lock_wait_cancelled(cancel) {
+            return Err(git_lock_wait_cancelled_error());
+        }
         match file.try_lock() {
             Ok(()) => {
                 return Ok(GitLock {
@@ -2287,7 +2337,11 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
 }
 
 #[cfg(windows)]
-pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io::Result<GitLock> {
+fn lock_git_mutations_within(
+    worktree: &Path,
+    wait: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<GitLock> {
     use std::os::windows::fs::OpenOptionsExt;
 
     let key = git_lock_key(worktree)?;
@@ -2297,7 +2351,7 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
             queue: None,
         });
     }
-    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait)?;
+    let (queue, budget) = GitLockQueueTicket::acquire(&key, wait, cancel)?;
     let path = key.join("thegn-git.lock");
     let deadline = Instant::now().checked_add(budget).ok_or_else(|| {
         std::io::Error::new(
@@ -2307,6 +2361,9 @@ pub fn try_lock_git_mutations_within(worktree: &Path, wait: Duration) -> std::io
     })?;
     let mut backoff = Duration::from_millis(5);
     loop {
+        if git_lock_wait_cancelled(cancel) {
+            return Err(git_lock_wait_cancelled_error());
+        }
         let result = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -2939,14 +2996,14 @@ mod tests {
         let map = GIT_LOCK_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
         map.lock().unwrap().insert(key.clone(), Arc::clone(&queue));
         let (first, first_budget) =
-            GitLockQueueTicket::acquire(&key, Duration::from_secs(1)).unwrap();
+            GitLockQueueTicket::acquire(&key, Duration::from_secs(1), None).unwrap();
         assert_eq!(first_budget, Duration::from_secs(1));
 
         let second_key = key.clone();
         let (second_sender, second_receiver) = std::sync::mpsc::channel();
         let second = std::thread::spawn(move || {
             let (ticket, budget) =
-                GitLockQueueTicket::acquire(&second_key, Duration::from_secs(1)).unwrap();
+                GitLockQueueTicket::acquire(&second_key, Duration::from_secs(1), None).unwrap();
             second_sender.send((ticket, budget)).unwrap();
         });
         let wait_deadline = Instant::now() + Duration::from_secs(1);
@@ -2958,7 +3015,7 @@ mod tests {
         let (third_sender, third_receiver) = std::sync::mpsc::channel();
         let third = std::thread::spawn(move || {
             let (ticket, budget) =
-                GitLockQueueTicket::acquire(&third_key, Duration::from_secs(1)).unwrap();
+                GitLockQueueTicket::acquire(&third_key, Duration::from_secs(1), None).unwrap();
             third_sender.send((ticket, budget)).unwrap();
         });
         let wait_deadline = Instant::now() + Duration::from_secs(1);
@@ -4032,6 +4089,59 @@ mod tests {
         );
         drop(held);
         worker.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn typed_git_lock_within_cancellable_stops_waiting_when_cancelled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worktree = temp.path().join("repo");
+        std::fs::create_dir_all(worktree.join(".git")).unwrap();
+        let held = try_lock_git_mutations(&worktree).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // One waiter polls the OS lock at the queue head, the other waits
+        // behind it in the local FIFO: both wait paths must observe the flag.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let (worktree, cancel, sender) = (worktree.clone(), cancel.clone(), sender.clone());
+                std::thread::spawn(move || {
+                    let result = try_lock_git_mutations_within_cancellable(
+                        &worktree,
+                        Duration::from_secs(60),
+                        &cancel,
+                    )
+                    .map(|_| ())
+                    .map_err(|error| error.kind());
+                    sender.send(result).unwrap();
+                })
+            })
+            .collect();
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            receiver.try_recv().is_err(),
+            "waiters keep waiting while the lock is held and not cancelled"
+        );
+        cancel.store(true, Ordering::Release);
+        for _ in 0..2 {
+            assert_eq!(
+                receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+                Err(std::io::ErrorKind::Interrupted),
+                "cancellation must end the wait long before the 60 s budget"
+            );
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        drop(held);
+        assert!(
+            try_lock_git_mutations_within(&worktree, Duration::from_millis(100)).is_ok(),
+            "cancelled waiters must leave the queue and the lock usable"
+        );
     }
 
     #[cfg(unix)]
