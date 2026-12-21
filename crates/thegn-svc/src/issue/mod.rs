@@ -1026,14 +1026,7 @@ impl IssueRouter {
                 reason: "tracker rows failed identity validation",
             });
         }
-        let end = offset.saturating_add(limit).min(valid.len());
-        if offset > valid.len() {
-            return Err(IssueError::Parse(
-                "legacy issue continuation is out of range".into(),
-            ));
-        }
-        let page = valid[offset..end].to_vec();
-        let next_cursor = (end < valid.len()).then(|| format!("legacy-offset:{end}"));
+        let (page, next_cursor) = legacy_page(valid, offset, limit)?;
         Ok(IssuePage {
             issues: stamp_issues(page, &backend.account),
             next_cursor,
@@ -1382,8 +1375,21 @@ impl IssueRouter {
         }
         let mut matches = Vec::new();
         let mut failed = Vec::new();
-        for backend in backends {
-            match backend.inner.has_team_key(team).await {
+        // One team lookup per account is a network round trip: overlap them
+        // under the same bound as the list and search fan-outs, but let each
+        // lookup keep its own provider operation deadline instead of imposing
+        // an aggregate cutoff on accounts queued behind the first four.
+        let lookups = backends
+            .into_iter()
+            .map(|backend| {
+                (
+                    backend,
+                    async move { backend.inner.has_team_key(team).await },
+                )
+            })
+            .collect();
+        for (backend, result) in fan_out_ordered(lookups).await {
+            match result {
                 Ok(true) => matches.push(backend.account.clone()),
                 Ok(false) => {}
                 Err(error) => failed.push((backend.account.clone(), error.to_string())),
@@ -1709,18 +1715,7 @@ impl IssueRouter {
         task_id: &str,
     ) -> Result<(), IssueError> {
         let board = self.kaneo_board_for_account(account, project_id).await?;
-        let task_id = format!("kaneo:{task_id}");
-        if board
-            .iter()
-            .flat_map(|column| &column.issues)
-            .any(|issue| issue.id == task_id)
-        {
-            Ok(())
-        } else {
-            Err(IssueError::Policy(
-                "Kaneo task is not in the selected project",
-            ))
-        }
+        kaneo_board_has_task(&board, task_id)
     }
 
     /// Move a task only after resolving it inside the selected account and
@@ -1744,8 +1739,11 @@ impl IssueRouter {
                 "Kaneo project is not in the selected account",
             ));
         }
-        self.verify_kaneo_task(account, source_project, task_id)
-            .await?;
+        // Both projects were just checked against this account's project
+        // list, so read the source board directly instead of listing the
+        // projects a second time.
+        let board = backend.board(source_project).await?;
+        kaneo_board_has_task(&board, task_id)?;
         backend
             .move_task(task_id, destination_project, destination_status)
             .await
@@ -1795,6 +1793,21 @@ impl IssueRouter {
     }
 }
 
+fn kaneo_board_has_task(board: &[kaneo::KaneoColumnInfo], task_id: &str) -> Result<(), IssueError> {
+    let task_id = format!("kaneo:{task_id}");
+    if board
+        .iter()
+        .flat_map(|column| &column.issues)
+        .any(|issue| issue.id == task_id)
+    {
+        Ok(())
+    } else {
+        Err(IssueError::Policy(
+            "Kaneo task is not in the selected project",
+        ))
+    }
+}
+
 /// The provider namespace of an issue id: `plugin:<namespace>` for plugin
 /// ids (whose namespace itself contains a colon), else the text before the
 /// first `:`, else the whole (bare) id.
@@ -1836,6 +1849,29 @@ fn valid_account_identity(provider: &str, account: &str) -> bool {
     thegn_core::issue::IssueRef::new(provider, account, format!("{provider}:page")).is_ok()
 }
 
+/// Cut one page out of a complete legacy listing, moving the page's rows
+/// rather than cloning them, and name the offset the next page starts at.
+fn legacy_page(
+    valid: Vec<Issue>,
+    offset: usize,
+    limit: usize,
+) -> Result<(Vec<Issue>, Option<String>), IssueError> {
+    let total = valid.len();
+    if offset > total {
+        return Err(IssueError::Parse(
+            "legacy issue continuation is out of range".into(),
+        ));
+    }
+    let end = offset.saturating_add(limit).min(total);
+    let next_cursor = (end < total).then(|| format!("legacy-offset:{end}"));
+    let page_len = end - offset;
+    // Collect into a page-sized allocation: reusing the full listing's Vec
+    // buffer would retain all rows' storage for a small or empty page.
+    let mut page: Vec<Issue> = Vec::with_capacity(page_len);
+    page.extend(valid.into_iter().skip(offset).take(page_len));
+    Ok((page, next_cursor))
+}
+
 fn stamp_issues(issues: Vec<Issue>, account: &str) -> Vec<Issue> {
     issues
         .into_iter()
@@ -1862,25 +1898,42 @@ where
     .await
 }
 
+/// Overlap reads with the shared account bound in input order, without an
+/// aggregate deadline. Callers whose backend operation already owns a
+/// deadline use this so queued accounts are not cancelled by elapsed time.
+async fn fan_out_ordered<M, T, Fut>(futures: Vec<(M, Fut)>) -> Vec<(M, T)>
+where
+    Fut: Future<Output = T>,
+{
+    let futures = futures
+        .into_iter()
+        .map(|(metadata, future)| async move { (metadata, future.await) });
+    stream::iter(futures)
+        .buffered(MAX_CONCURRENT_ACCOUNTS)
+        .collect()
+        .await
+}
+
 /// Interleave account-ranked rows fairly, retaining the first row for each
 /// producing account and stable issue id. The same key from two accounts (for
 /// example, two Linear workspaces both having ENG-1) is kept as two rows, each
 /// stamped with its account. A zero limit means unbounded, matching provider
 /// semantics.
 fn merge_fair(per_account: Vec<Vec<Issue>>, limit: usize) -> Vec<Issue> {
-    let mut positions = vec![0; per_account.len()];
+    // The rows are owned, so move each one into the merged list: cloning them
+    // would copy every title, body, and label list on each list and search.
+    let mut queues: Vec<_> = per_account.into_iter().map(Vec::into_iter).collect();
     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
     let mut merged = Vec::new();
     loop {
         let mut advanced = false;
-        for (account, issues) in per_account.iter().enumerate() {
-            let Some(issue) = issues.get(positions[account]) else {
+        for issues in &mut queues {
+            let Some(issue) = issues.next() else {
                 continue;
             };
-            positions[account] += 1;
             advanced = true;
             if seen.insert((issue.account.clone(), issue.id.clone())) {
-                merged.push(issue.clone());
+                merged.push(issue);
                 if limit > 0 && merged.len() == limit {
                     return merged;
                 }
@@ -3556,6 +3609,13 @@ mod tests {
                 Ok(vec![self.issue.clone()])
             })
         }
+
+        fn has_team_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
+            Box::pin(async move {
+                self.barrier.wait().await;
+                Ok(self.issue.title == "A")
+            })
+        }
     }
 
     fn barrier_router(barrier: Arc<tokio::sync::Barrier>) -> IssueRouter {
@@ -3761,6 +3821,97 @@ mod tests {
             "search calls must overlap to release the barrier"
         );
         assert_eq!(searched.unwrap().unwrap().len(), 2);
+    }
+
+    /// Serial team lookups never release a two-party barrier: the first
+    /// account would wait for a second lookup that has not started.
+    #[test]
+    fn unique_team_lookups_run_concurrently() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let router = barrier_router(Arc::new(tokio::sync::Barrier::new(2)));
+        let resolved = runtime.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                router.get_issue_for_unique_team("linear:ABC-1", "ABC"),
+            )
+            .await
+        });
+        assert!(
+            resolved.is_ok(),
+            "team lookups must overlap to release the barrier"
+        );
+        // Only account A reports the team, so the read reaches A's backend,
+        // whose fixture `get_issue` answers with this marker error.
+        assert!(matches!(
+            resolved.unwrap(),
+            Err(IssueError::Api(message)) if message == "not used"
+        ));
+    }
+
+    /// The merge owns its rows, so each kept row must be the same allocation
+    /// the account produced, not a copy of it.
+    #[test]
+    fn merge_fair_moves_rows_instead_of_cloning_them() {
+        let mut first = fixed_issue("ABC-1");
+        first.account = Some("a".into());
+        let mut second = fixed_issue("ABC-2");
+        second.account = Some("b".into());
+        let pointers = [first.title.as_ptr(), second.title.as_ptr()];
+        let merged = merge_fair(vec![vec![first], vec![second]], 0);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].title.as_ptr(), pointers[0]);
+        assert_eq!(merged[1].title.as_ptr(), pointers[1]);
+    }
+
+    /// A legacy page is cut out of an owned listing: its rows are moved, and
+    /// the offsets, cursor, and range check stay as they were.
+    #[test]
+    fn legacy_page_moves_rows_and_keeps_offsets() {
+        let rows: Vec<Issue> = ["ABC-1", "ABC-2", "ABC-3"]
+            .into_iter()
+            .map(fixed_issue)
+            .collect();
+        let second_title = rows[1].title.as_ptr();
+        let (page, next) = legacy_page(rows.clone(), 0, 2).unwrap();
+        assert_eq!(page.len(), 2);
+        assert_eq!(next.as_deref(), Some("legacy-offset:2"));
+        let (page, next) = legacy_page(rows.clone(), 3, 2).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next, None);
+        assert!(matches!(
+            legacy_page(rows.clone(), 4, 2),
+            Err(IssueError::Parse(_))
+        ));
+        let (page, next) = legacy_page(rows, 1, usize::MAX).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(page.len(), 2);
+        assert_eq!(page[0].title.as_ptr(), second_title);
+    }
+
+    #[test]
+    fn legacy_page_releases_full_list_capacity() {
+        let rows: Vec<Issue> = (0..2000)
+            .map(|index| fixed_issue(&format!("ABC-{index}")))
+            .collect();
+        let (page, next) = legacy_page(rows, 1999, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(next, None);
+        assert!(
+            page.capacity() <= 1,
+            "one-row page retained full-list capacity: {}",
+            page.capacity()
+        );
+
+        let rows: Vec<Issue> = (0..2000)
+            .map(|index| fixed_issue(&format!("ABC-{index}")))
+            .collect();
+        let (page, next) = legacy_page(rows, 2000, 1).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next, None);
+        assert_eq!(page.capacity(), 0);
     }
 
     #[test]
@@ -4710,6 +4861,64 @@ mod tests {
         }
     }
 
+    struct DelayedTeamBackend {
+        issue: Issue,
+        found: bool,
+        delay: Duration,
+    }
+
+    impl IssueBackend for DelayedTeamBackend {
+        fn provider_id(&self) -> &str {
+            "linear"
+        }
+        fn caps(&self) -> IssueCaps {
+            IssueCaps::default()
+        }
+        fn list_issues<'a>(
+            &'a self,
+            _filter: &'a IssueFilter,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn get_issue<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>> {
+            let issue = self.issue.clone();
+            Box::pin(async move {
+                Ok(IssueDetail {
+                    issue,
+                    ..Default::default()
+                })
+            })
+        }
+        fn create_issue<'a>(
+            &'a self,
+            _draft: &'a IssueDraft,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn update_issue<'a>(
+            &'a self,
+            _id: &'a str,
+            _patch: &'a IssuePatch,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn has_team_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
+            let found = self.found;
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(found)
+            })
+        }
+    }
+
     fn ref_router(
         order: &[&str],
         id: &str,
@@ -4799,6 +5008,28 @@ mod tests {
             .block_on(router.get_issue_for_unique_team("linear:THE-1", "THE"))
             .unwrap();
         assert_eq!(detail.issue.account.as_deref(), Some("work"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_team_lookups_keep_their_own_operation_budget() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for index in 0..5 {
+            router
+                .push_backend(
+                    format!("account-{index}"),
+                    Box::new(DelayedTeamBackend {
+                        issue: fixed_issue("THE-1"),
+                        found: index == 4,
+                        delay: Duration::from_secs(16),
+                    }),
+                )
+                .unwrap();
+        }
+        let detail = router
+            .get_issue_for_unique_team("linear:THE-1", "THE")
+            .await
+            .unwrap();
+        assert_eq!(detail.issue.account.as_deref(), Some("account-4"));
     }
 
     #[test]

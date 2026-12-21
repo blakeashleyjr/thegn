@@ -2340,6 +2340,55 @@ mod tests {
         }
     }
 
+    /// A move checks both projects against one project listing, then reads the
+    /// source board: it must not list the account's projects a second time.
+    #[tokio::test]
+    async fn account_move_lists_projects_once() {
+        let board = json!({"data":{"workspaceId":"ws-1","columns":[{"slug":"todo","name":"To Do","tasks":[{"id":"t1","title":"Task","status":"todo","projectId":"p1"}]}]}});
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "GET /api/project?workspaceId=ws-1".into(),
+                    StatusCode::OK,
+                    json!([{"id":"p1","name":"One"},{"id":"p2","name":"Two"}]).to_string(),
+                ),
+                (
+                    "GET /api/task/tasks/p1?limit=100".into(),
+                    StatusCode::OK,
+                    board.to_string(),
+                ),
+                ("/api/task/move/t1".into(), StatusCode::OK, "{}".into()),
+            ],
+            Some("p1".into()),
+        )
+        .await;
+        let mut router =
+            crate::issue::IssueRouter::from_config(&thegn_core::config::IssuesConfig::default());
+        router
+            .push_backend("work".into(), Box::new(backend))
+            .unwrap();
+        router
+            .kaneo_move_for_account("work", "p1", "t1", "p2", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/project?workspaceId=ws-1",
+                "GET /api/task/tasks/p1?limit=100",
+                "PUT /api/task/move/t1",
+            ]
+        );
+        // A task that is not on the source board is still refused before the move.
+        let missing = router
+            .kaneo_move_for_account("work", "p1", "t9", "p2", None)
+            .await;
+        assert!(matches!(missing, Err(IssueError::Policy(_))), "{missing:?}");
+        assert_eq!(calls.lock().unwrap().len(), 5);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
     #[tokio::test]
     async fn failed_task_label_read_is_not_reported_as_a_missing_label() {
         let (backend, server, _) = kaneo_fixture(
