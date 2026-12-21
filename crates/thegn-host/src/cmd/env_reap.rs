@@ -562,6 +562,39 @@ mod sprites {
     /// A `creating` record with no sprite older than this is stale.
     const STALE_CREATING_SECS: i64 = 3600;
 
+    /// Test-only semantic observations of the reap pass's work: ledger-wide
+    /// set builds, per-account index builds and apply-target lookups.
+    #[cfg(test)]
+    mod semantic_observation {
+        use std::cell::RefCell;
+
+        thread_local! {
+            static EVENTS: RefCell<Option<Vec<&'static str>>> = const { RefCell::new(None) };
+        }
+
+        pub(super) fn record(event: &'static str) {
+            EVENTS.with_borrow_mut(|events| {
+                if let Some(events) = events {
+                    events.push(event);
+                }
+            });
+        }
+
+        pub(super) fn capture<T>(action: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+            struct Restore(Option<Vec<&'static str>>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    EVENTS.with_borrow_mut(|events| *events = self.0.take());
+                }
+            }
+            let restore = Restore(EVENTS.replace(Some(Vec::new())));
+            let result = action();
+            let events = EVENTS.replace(None).expect("active observation");
+            drop(restore);
+            (result, events)
+        }
+    }
+
     /// The provider calls the sprites reap makes. Production wraps a scoped
     /// [`thegn_svc::provider::SpritesProvider`]; tests use a fake.
     pub(super) trait SpritesReapApi {
@@ -871,6 +904,42 @@ mod sprites {
         }
     }
 
+    /// Ledger-wide name sets: they depend only on the ledger, never on the
+    /// account being judged.
+    fn ledger_wide_name_sets(records: &[VpsRecord]) -> (BTreeSet<&str>, BTreeSet<&str>) {
+        let any_record: BTreeSet<&str> = records.iter().map(|r| r.name.as_str()).collect();
+        let disowned_names: BTreeSet<&str> = records
+            .iter()
+            .filter(|record| record.provider == LEDGER_PROVIDER && record.state == "disowned")
+            .map(|record| record.name.as_str())
+            .collect();
+        #[cfg(test)]
+        semantic_observation::record("sprites_ledger_any_record_set");
+        #[cfg(test)]
+        semantic_observation::record("sprites_ledger_disowned_set");
+        (any_record, disowned_names)
+    }
+
+    /// First record per name, as a linear search of the slice would find.
+    fn first_record_index<'a>(records: &[&'a VpsRecord]) -> BTreeMap<&'a str, &'a VpsRecord> {
+        let mut index = BTreeMap::new();
+        for record in records {
+            index.entry(record.name.as_str()).or_insert(*record);
+        }
+        #[cfg(test)]
+        semantic_observation::record("sprites_target_index_build");
+        index
+    }
+
+    fn indexed_record<'a>(
+        index: &BTreeMap<&'a str, &'a VpsRecord>,
+        name: &str,
+    ) -> Option<&'a VpsRecord> {
+        #[cfg(test)]
+        semantic_observation::record("sprites_target_lookup");
+        index.get(name).copied()
+    }
+
     /// The reap pass (testable core: no stdout, no tty, no config). The ledger
     /// is the process registry dir (tests isolate it with `IsolatedState`).
     pub(super) fn reap(
@@ -938,13 +1007,7 @@ mod sprites {
         }
 
         // Ledger-wide name sets: the same for every account, so built once.
-        let any_record: BTreeSet<&str> = view.records.iter().map(|r| r.name.as_str()).collect();
-        let disowned_names: BTreeSet<&str> = view
-            .records
-            .iter()
-            .filter(|record| record.provider == LEDGER_PROVIDER && record.state == "disowned")
-            .map(|record| record.name.as_str())
-            .collect();
+        let (any_record, disowned_names) = ledger_wide_name_sets(&view.records);
 
         let mut complete = true;
         let mut accounts = Vec::new();
@@ -981,10 +1044,7 @@ mod sprites {
             let by_name: BTreeMap<&str, &SandboxInfo> =
                 rows.iter().map(|row| (row.id.as_str(), row)).collect();
             // First record per name, as a linear search of `mine` would find.
-            let mut mine_by_name: BTreeMap<&str, &VpsRecord> = BTreeMap::new();
-            for record in &mine {
-                mine_by_name.entry(record.name.as_str()).or_insert(*record);
-            }
+            let mine_by_name = first_record_index(&mine);
             let index = accounts.len();
             let mut entries = Vec::new();
 
@@ -1104,7 +1164,7 @@ mod sprites {
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for entry in &entries {
                 if entry.class.action().is_some()
-                    && let Some(record) = mine_by_name.get(entry.name.as_str())
+                    && let Some(record) = indexed_record(&mine_by_name, entry.name.as_str())
                 {
                     targets.push((index, entry.name.clone(), entry.class, (*record).clone()));
                 }
@@ -1592,6 +1652,10 @@ mod sprites {
                 .iter()
                 .map(|e| (e.name.clone(), e.class))
                 .collect()
+        }
+
+        fn count_events(events: &[&'static str], name: &str) -> usize {
+            events.iter().filter(|event| **event == name).count()
         }
 
         fn unrecorded_report(fake: &Arc<Fake>, yes: bool) -> SpritesReport {
@@ -2467,6 +2531,91 @@ mod sprites {
             assert_eq!(*b.destroys.lock().unwrap(), ["sx-b-old"]);
             assert!(registry::read_checked("sx-a-gone").unwrap().is_none());
             assert!(registry::read_checked("sx-b-gone").unwrap().is_none());
+        }
+
+        /// The ledger-wide name sets depend only on the ledger and the
+        /// per-account record index replaces a linear scan per apply target:
+        /// many accounts and actionable records must build each set once,
+        /// build one index per account and look up each target once.
+        #[test]
+        fn sprites_reap_indexes_ledger_sets_and_apply_targets_once() {
+            let _state = crate::testenv::IsolatedState::new();
+            let now_s = NOW_MS / 1000;
+            let accounts = ["acct1-a", "acct1-b", "acct1-c"];
+            let mut envs = Vec::new();
+            let mut actionable = 0_usize;
+            for (ai, account) in accounts.iter().enumerate() {
+                let mut rows = Vec::new();
+                for ri in 0..8 {
+                    let name = format!("sx-{ai}-{ri:02}");
+                    registry::write(&VpsRecord {
+                        name: name.clone(),
+                        provider: LEDGER_PROVIDER.into(),
+                        state: "ready".into(),
+                        instance_id: String::new(),
+                        ip: String::new(),
+                        created_at: now_s - 7200,
+                        intent_id: None,
+                        owner: "ctl-a".into(),
+                        account: (*account).into(),
+                        worktree: String::new(),
+                    })
+                    .unwrap();
+                    if ri % 2 == 0 {
+                        rows.push(row(&name, Some(NOW_MS - 5 * HOUR_MS)));
+                    }
+                    actionable += 1;
+                }
+                let fake = Arc::new(Fake {
+                    scope: Some(OwnerScope {
+                        owner: "ctl-a".into(),
+                        account: (*account).into(),
+                    }),
+                    listing: Mutex::new(Some(Listing::Complete(rows))),
+                    usage: Mutex::new(BTreeMap::new()),
+                    usage_calls: Mutex::new(Vec::new()),
+                    usage_rounds: Mutex::new(0),
+                    destroys: Mutex::new(Vec::new()),
+                });
+                envs.push(SpritesEnv {
+                    name: format!("env-{ai}"),
+                    api: Some(Box::new(fake.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                });
+            }
+            let (report, events) = super::semantic_observation::capture(|| {
+                reap(
+                    &envs,
+                    APPLY_YES,
+                    &mut no_tty,
+                    &crate::sprites_reaper::BoundSet::default(),
+                    NOW_MS,
+                )
+                .unwrap()
+            });
+            assert_eq!(report.accounts.len(), accounts.len());
+            assert_eq!(report.failed(), 0, "{:?}", report.results);
+            assert_eq!(report.results.len(), actionable);
+            assert_eq!(
+                count_events(&events, "sprites_ledger_any_record_set"),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_ledger_disowned_set"),
+                1,
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_target_index_build"),
+                accounts.len(),
+                "{events:?}"
+            );
+            assert_eq!(
+                count_events(&events, "sprites_target_lookup"),
+                actionable,
+                "one indexed lookup per target, not a record scan per target: {events:?}"
+            );
         }
     }
 }

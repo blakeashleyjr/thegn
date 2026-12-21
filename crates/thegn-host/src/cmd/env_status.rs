@@ -749,6 +749,61 @@ mod tests {
         );
     }
 
+    /// `env status --watch` rebuilds a report every interval, so resolving
+    /// the worktree (one top-level `git rev-parse`) must happen once per
+    /// report rather than once for the report and again for the env lookup.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn build_report_resolves_the_worktree_once() {
+        let _state = crate::testenv::IsolatedState::new();
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = std::fs::canonicalize(temp.path())
+            .expect("canonical fixture directory")
+            .join("repo");
+        std::fs::create_dir_all(&root).expect("create repository directory");
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git init failed");
+        let root_s = root.to_string_lossy().into_owned();
+        let (result, rev_parses) = std::thread::Builder::new()
+            .name("envstatusprobe".into())
+            .spawn(move || {
+                drop(thegn_core::git_spawn_stats::take_window());
+                let result = build_report(&Config::default(), Some(root_s));
+                let window = thegn_core::git_spawn_stats::take_window();
+                let rev_parses: u64 = window
+                    .iter()
+                    .filter(|(site, thread, sub, _)| {
+                        site.starts_with("repo.rs:")
+                            && thread == "envstatusprobe"
+                            && sub == "rev-parse"
+                    })
+                    .map(|(_, _, _, count)| *count)
+                    .sum();
+                (
+                    result.map(|_| ()).map_err(|error| format!("{error:#}")),
+                    rev_parses,
+                )
+            })
+            .expect("spawn probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let error = result.expect_err("local checkout has no remote sandbox");
+        assert!(
+            error.contains("has no remote sandbox") && error.contains("placement local"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            rev_parses, 1,
+            "build_report must resolve the worktree once per report"
+        );
+    }
+
     #[test]
     fn clap_parses_status_flags() {
         use clap::Parser;
