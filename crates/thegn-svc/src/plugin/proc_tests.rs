@@ -66,6 +66,15 @@ fn strict_frame_decoder_accepts_only_canonical_rpc_frames() {
             FrameReject::Member,
         ),
         (r#"{"id":1,"id":2,"result":0}"#, FrameReject::Member),
+        (
+            r#"{"id":7,"result":1,"params":{}}"#,
+            FrameReject::Member,
+        ),
+        (
+            r#"{"id":7,"error":{"code":"invalid","message":"bad"},"params":null}"#,
+            FrameReject::Member,
+        ),
+        (r#"{"id":7,"error":null}"#, FrameReject::ResponseArms),
         (r#"{"method":"x","id":null}"#, FrameReject::Id),
         (r#"{"method":"x","id":-1}"#, FrameReject::Id),
         (r#"{"method":"x","id":"1"}"#, FrameReject::Id),

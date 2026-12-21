@@ -366,7 +366,7 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
         };
         let id = match fields.remove("id") {
             None => None,
-            Some(Value::Number(number)) => number.as_u64().ok_or(FrameReject::Id)?,
+            Some(Value::Number(number)) => Some(number.as_u64().ok_or(FrameReject::Id)?),
             Some(_) => return Err(FrameReject::Id),
         };
         let params = fields.remove("params").unwrap_or(Value::Null);
@@ -378,6 +378,12 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
     }
     if object.get("id").and_then(Value::as_u64).is_none() {
         return Err(FrameReject::Id);
+    }
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "id" | "result" | "error"))
+    {
+        return Err(FrameReject::Member);
     }
     let mut fields = match value {
         Value::Object(fields) => fields,
@@ -392,6 +398,9 @@ pub(crate) fn decode_frame(text: &str) -> Result<Frame, FrameReject> {
         return Ok(Frame::Response(RpcResponse::ok(id, result)));
     }
     let error_value = fields.remove("error").ok_or(FrameReject::ResponseArms)?;
+    if error_value.is_null() {
+        return Err(FrameReject::ResponseArms);
+    }
     let error: Error = deserialize_decoded_value(error_value).map_err(|_| FrameReject::Member)?;
     Ok(Frame::Response(RpcResponse::err(
         id,
