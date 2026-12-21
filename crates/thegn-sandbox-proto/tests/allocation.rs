@@ -65,10 +65,7 @@ fn decoding_request_env_moves_chunks_instead_of_cloning_them() {
     let mut env = keep.clone();
     env.extend(encode_request_env(&request).unwrap());
     let first_chunk = keep.len();
-    assert!(
-        env.len() > first_chunk + 3,
-        "expected a multi-chunk transport"
-    );
+    assert!(env.len() > first_chunk + 3, "expected a multi-chunk transport");
     env[first_chunk + 1].0 = env[first_chunk].0.clone();
     let (result, duplicate_allocated) = allocated_bytes(|| decode_request_env(&mut env));
     assert_eq!(result, Err(ProtoError::DuplicateChunk(0)));

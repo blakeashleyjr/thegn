@@ -30,8 +30,10 @@ pub const REQ_MAX_BYTES: usize = 1 << 20;
 /// `deny_unknown_fields` makes version skew fail closed: a field the helper
 /// does not know is an error rather than something silently dropped.
 ///
-/// `Debug` is written by hand: it prints environment variable names but never
-/// their values, so a logged request cannot leak workload secrets (B30).
+/// `Debug` is written by hand: it prints environment variable names with their
+/// values redacted and redacts `WinNetPolicy::ProxyOnly.proxy_url`, so neither
+/// protected field leaks through a logged request (B30). Other fields such as
+/// `argv` still print.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct WinSandboxRequest {
