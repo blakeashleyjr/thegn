@@ -12,7 +12,7 @@ Custom Git commands SHALL compile into typed argument data or validated shell te
 
 Config writes MAY retain existing legacy command definitions while validating every added or edited definition. In shell templates with placeholders, carriage return and form feed SHALL NOT delimit safe words.
 
-An empty commit id, branch name, upstream, selected file or worktree path SHALL count as a missing value. Free text (a commit subject or author, a stash message, a prompt answer) MAY be empty and SHALL stay one argument.
+An empty commit id, branch name, upstream, selected file or worktree path SHALL count as a missing value. Free text (a commit subject or author, a stash message, a prompt answer) MAY be empty; in argv templates and safe shell templates it SHALL stay one argument. An explicitly unsafe raw unquoted shell expansion MAY drop an empty free-text value, because raw expansion keeps ordinary shell word splitting.
 
 #### Scenario: Empty checked-out branch name
 
