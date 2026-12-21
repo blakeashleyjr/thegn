@@ -178,6 +178,25 @@ impl StableClock {
     }
 }
 
+/// Last rendered screen keyed by snapshot `seq`. A repeated `seq` means the
+/// daemon repaint is unchanged (the same premise `stable:<ms>` uses), so
+/// polling a screen regex does not replay the ANSI into a fresh emulator.
+#[derive(Default)]
+struct ScreenCache {
+    seq: Option<u64>,
+    text: String,
+}
+
+impl ScreenCache {
+    fn text(&mut self, seq: u64, rows: u16, cols: u16, ansi: &[u8]) -> &str {
+        if self.seq != Some(seq) {
+            self.text = super::snapshot_text(rows, cols, ansi);
+            self.seq = Some(seq);
+        }
+        &self.text
+    }
+}
+
 /// Poll `client.snapshot` every 100 ms until the condition holds or the timeout passes.
 pub(crate) async fn wait_screen(
     client: &thegn_svc::control::client::ControlClient,
@@ -198,13 +217,14 @@ pub(crate) async fn wait_screen(
         since: started,
     };
     let mut last_seq: Option<u64> = None;
+    let mut screen = ScreenCache::default();
 
     loop {
         let (seq, rows, cols, ansi) = client.snapshot(session).await?;
         let matched = match wait {
             ScreenWait::Matches(regex) => {
-                let text = super::snapshot_text(rows, cols, &ansi);
-                regex.is_match(&text)
+                let text = screen.text(seq, rows, cols, &ansi);
+                regex.is_match(text)
             }
             ScreenWait::Stable(need) => stable.observe(seq, Instant::now(), *need),
         };
@@ -366,6 +386,17 @@ mod tests {
         ));
         assert!(parse_screen_wait("exited").unwrap().is_none());
         assert!(parse_screen_wait("stable:x").is_err());
+    }
+
+    #[test]
+    fn screen_cache_reuses_the_render_for_an_unchanged_seq() {
+        let mut cache = ScreenCache::default();
+        let first = cache.text(7, 2, 20, b"\x1b[H\x1b[2Jone").to_string();
+        let same_seq = cache.text(7, 2, 20, b"\x1b[H\x1b[2Jchanged").to_string();
+        assert_eq!(first, "one");
+        assert_eq!(same_seq, first, "a repeated seq must reuse the rendered text");
+        let next_seq = cache.text(8, 2, 20, b"\x1b[H\x1b[2Jtwo").to_string();
+        assert_eq!(next_seq, "two");
     }
 
     #[test]

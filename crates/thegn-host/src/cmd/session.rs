@@ -502,11 +502,11 @@ fn sessions_json(sessions: &[thegn_svc::control::SessionInfo]) -> Result<serde_j
 /// the terminal (THE-507).
 fn terminal_safe_pretty_json<T: serde::Serialize>(value: &T) -> serde_json::Result<String> {
     let pretty = serde_json::to_string_pretty(value)?;
-    Ok(pretty
-        .lines()
-        .map(json_terminal_safe)
-        .collect::<Vec<_>>()
-        .join("\n"))
+    let safe = json_terminal_safe(&pretty);
+    if let std::borrow::Cow::Owned(escaped) = safe {
+        return Ok(escaped);
+    }
+    Ok(pretty)
 }
 
 /// Parse a `--until`/`condition` string into a `WaitCondition` JSON value.
@@ -706,6 +706,30 @@ fn search_scope_worktree(
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+/// Resolve a plain open's prompt and scrub it when the brief hook is active.
+/// An empty prompt or an inactive hook cannot be changed by scrubbing, so
+/// neither pays for worktree resolution (which may run a git probe).
+fn resolve_open_prompt(
+    cfg: &Config,
+    prompt: &str,
+    brief_file: Option<&str>,
+    vars: &[String],
+    resolve_worktree: impl FnOnce() -> std::path::PathBuf,
+) -> Result<String> {
+    let rendered = crate::cmd::session_brief::resolve_brief(prompt, brief_file, vars)?;
+    if rendered.is_empty()
+        || !cfg
+            .privacy
+            .hooks
+            .iter()
+            .any(|configured| configured == "brief")
+    {
+        return Ok(rendered);
+    }
+    let worktree = resolve_worktree();
+    crate::cmd::scrub::scrub_outgoing(cfg, &worktree, "brief", &rendered)
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -731,14 +755,13 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             brief_file,
             vars,
             ..
-        } => {
-            let rendered =
-                crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
-            let worktree = crate::cmd::resolve_worktree(None);
-            Some(crate::cmd::scrub::scrub_outgoing(
-                cfg, &worktree, "brief", &rendered,
-            )?)
-        }
+        } => Some(resolve_open_prompt(
+            cfg,
+            prompt,
+            brief_file.as_deref(),
+            vars,
+            || crate::cmd::resolve_worktree(None),
+        )?),
         _ => None,
     };
     match &action {
@@ -1664,11 +1687,12 @@ fn resolve_lookup(
     match res {
         Ok(issue) => {
             let snap = want_snapshot.then(|| thegn_core::issue_snapshot::render(&issue));
+            let thegn_core::issue::Issue { title, body, url, .. } = issue;
             let facts = IssueFacts {
                 number,
-                title: issue.title.clone(),
-                body: issue.body.clone().unwrap_or_default(),
-                url: issue.url.clone(),
+                title,
+                body: body.unwrap_or_default(),
+                url,
             };
             Ok((facts, snap))
         }
@@ -4936,6 +4960,8 @@ mod issue_snapshot_tests {
     fn lookup_success_renders_issue() {
         let (facts, snap) = resolve_lookup("linear:THE-1", false, true, Ok(issue("hi"))).unwrap();
         assert_eq!(facts.title, "hi");
+        assert_eq!(facts.body, "b");
+        assert_eq!(facts.url, "u");
         assert!(snap.unwrap().contains("\"title\": \"hi\""));
         let (_, none) = resolve_lookup("linear:THE-1", false, false, Ok(issue("hi"))).unwrap();
         assert!(none.is_none());
@@ -5416,5 +5442,57 @@ mod hunt_host_36_tests {
         assert_eq!(snap["id"], "linear:THE-9");
         assert_eq!(snap["fetched"], false);
         assert_eq!(facts.number, "THE-9");
+    }
+}
+
+#[cfg(test)]
+mod perf_host_36_tests {
+    use super::resolve_open_prompt;
+    use thegn_core::config::Config;
+
+    #[test]
+    fn empty_prompt_skips_worktree_resolution_and_scrub() {
+        let mut cfg = Config::default();
+        cfg.privacy.hooks = vec!["brief".into()];
+        let mut resolved = false;
+        let prompt = resolve_open_prompt(&cfg, "", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .unwrap();
+        assert_eq!(prompt, "");
+        assert!(!resolved);
+    }
+
+    #[test]
+    fn disabled_brief_hook_skips_worktree_resolution() {
+        let mut cfg = Config::default();
+        cfg.privacy.hooks.clear();
+        let mut resolved = false;
+        let prompt = resolve_open_prompt(&cfg, "hello", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .unwrap();
+        assert_eq!(prompt, "hello");
+        assert!(!resolved);
+    }
+
+    #[test]
+    fn active_brief_hook_resolves_worktree_and_scrubs() {
+        let mut cfg = Config::default();
+        cfg.privacy.hooks = vec!["brief".into()];
+        cfg.privacy.replacements = vec![thegn_core::privacy_scrub::Replacement {
+            from: "secret".into(),
+            to: "public".into(),
+        }];
+        let mut resolved = false;
+        let prompt = resolve_open_prompt(&cfg, "say secret", None, &[], || {
+            resolved = true;
+            std::path::PathBuf::from("/wt/never")
+        })
+        .unwrap();
+        assert!(resolved);
+        assert_eq!(prompt, "say public");
     }
 }
