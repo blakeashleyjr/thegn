@@ -117,6 +117,40 @@ window. The masthead, palette, and `?tui` reload paths also require a
 write-scoped token; a browser paired with the read-only code above must redeem
 a fresh code from `thegn pair new --scope read,write` first.
 
+## Manage account access
+
+Open **Switch account** from the command palette, then press `Tab` to move
+from the account list to **Account access**. Each account has two kinds of
+row: its credential, owned by the provider that holds it, and the agents'
+access to it, owned by the binding policy. Issue-tracker accounts have a
+credential row. `Tab` or `Esc` returns to the account list.
+
+Every row lists five controls: reconnect, replace credential, disconnect,
+grant and revoke. A control the owner cannot perform stays in the list with
+the reason, for example that signing in to a coding agent is interactive and
+happens in a terminal, or that a credential home is not managed by thegn.
+
+`Enter` on a control does not send anything. It shows the provider, account
+and client, the owner, and the permission scope the action covers. A second
+`Enter` on the same control confirms it; any other key withdraws it. The
+daemon then checks that the account, owner and scope are still the ones you
+confirmed and refuses when they changed.
+
+- **Disconnect** signs a thegn-managed coding-agent account out by removing
+  the login in its credential home. Other accounts are untouched.
+- **Reconnect** has the issue tracker check the credential the daemon already
+  stores for that one account.
+- **Grant** makes the workspace's agents launch with the account, and
+  **Revoke** removes that choice so the broader default applies again.
+
+Credential values never pass through this view: there is nowhere to type one,
+and the request has no field for one. Replace an issue-tracker token with
+`thegn secret set`, and sign a coding agent in again from a terminal.
+
+These controls need an `admin`-scoped token. The desktop client on the
+daemon's own machine has one; a browser paired with a `read` or `write` code is
+refused and the picker says so.
+
 ## Where it runs
 
 The repository's Nix desktop package (`thegn-gui`) targets Linux. The browser

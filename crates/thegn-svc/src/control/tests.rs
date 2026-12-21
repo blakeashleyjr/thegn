@@ -678,6 +678,16 @@ impl ControlApi for FakeApi {
         ));
         Box::pin(async move { Ok(empty_bindings(req.worktree)) })
     }
+    fn connections_act(
+        &self,
+        req: super::ConnectionActionReq,
+    ) -> BoxFuture<'_, ControlResult<super::BindingsReply>> {
+        self.record(&format!(
+            "connections_act:{}:{}:{}:{:?}",
+            req.worktree, req.provider, req.account, req.action
+        ));
+        Box::pin(async move { Ok(empty_bindings(req.worktree)) })
+    }
     fn workspaces_list(&self) -> BoxFuture<'_, ControlResult<Vec<super::WorkspaceInfo>>> {
         self.record("workspaces_list");
         Box::pin(async { Ok(vec![workspace_fixture("/r")]) })
@@ -3631,6 +3641,7 @@ fn empty_bindings(worktree: String) -> super::BindingsReply {
         bundles: super::NamedBindings::default(),
         identities: super::NamedBindings::default(),
         verification: None,
+        connections: Vec::new(),
     }
 }
 
@@ -3649,6 +3660,8 @@ fn workspace_fixture(path: &str) -> super::WorkspaceInfo {
 fn default_body(path: &str) -> &'static str {
     if path.contains("/git/sync") {
         r#"{"worktree":"/w","op":"fetch"}"#
+    } else if path.contains("/connections/act") {
+        r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#
     } else if path.contains("/bindings") {
         r#"{"worktree":"/w","kind":"bundle","name":"b"}"#
     } else if path.ends_with("/v1/workspaces") {
@@ -4433,6 +4446,14 @@ const NATIVE_ROWS: &[NativeRow] = &[
         refused_with: "read",
         body: r#"{"worktree":"/w","kind":"identity","name":"work"}"#,
         recorded: "bindings_set:/w:Identity:Some(\"work\")",
+    },
+    NativeRow {
+        method: "POST",
+        path: "/v1/connections/act",
+        needs: "admin",
+        refused_with: "write",
+        body: r#"{"worktree":"/w","provider":"linear","account":"work","client":"linear","owner_kind":"provider","owner":"issue-tracker","scope":"issue tracker","action":"reconnect"}"#,
+        recorded: "connections_act:/w:linear:work:Reconnect",
     },
     NativeRow {
         method: "GET",

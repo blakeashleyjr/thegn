@@ -833,6 +833,7 @@ fn overlay_label(overlay: &Overlay) -> &'static str {
             Some(crate::surfaces::bindings::PickerMode::Account) => "Switch account",
             Some(crate::surfaces::bindings::PickerMode::Bundle) => "Switch environment bundle",
             Some(crate::surfaces::bindings::PickerMode::Identity) => "Switch identity",
+            Some(crate::surfaces::bindings::PickerMode::Connections) => "Account access",
             None => "Binding picker",
         },
         Overlay::Search(state) => {

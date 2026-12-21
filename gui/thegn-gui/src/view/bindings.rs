@@ -19,13 +19,7 @@ use crate::ui::widgets::Control;
 pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u64) {
     let Some(mode) = s.mode else { return };
     let roles = p.roles();
-    frame(
-        p,
-        g,
-        mode.title(),
-        None,
-        "Type to filter · ↑/↓ move · Enter apply · Esc close",
-    );
+    frame(p, g, mode.title(), None, mode.hint());
     field(p, g, &s.filter, "Filter choices…");
     let search_id = p.id("search");
     p.name(search_id, &format!("Filter, {}", s.filter.text()));
@@ -35,11 +29,28 @@ pub(super) fn paint(p: &mut Painter<'_>, g: &Geom, s: &BindingsState, wall_ms: u
         .data
         .as_ref()
         .is_some_and(|data| data.verification.is_some());
-    let (error_band, list) =
-        geom::bindings_list(g.body, scale, s.error.is_some() || has_verification);
+    let confirmation = s.confirmation_detail();
+    let (error_band, list) = geom::bindings_list(
+        g.body,
+        scale,
+        s.error.is_some() || has_verification || confirmation.is_some(),
+    );
     let now_ms = i64::try_from(wall_ms).unwrap_or(i64::MAX);
     let verification = s.verification_detail(now_ms);
-    if let Some((detail, tone)) = &verification {
+    if let Some(confirm) = &confirmation {
+        // The identity and scope about to be acted on outrank everything else
+        // on this line until the choice is confirmed or withdrawn.
+        let ty = p.style(Type::Caption);
+        p.text_fit(
+            confirm,
+            &ty,
+            error_band.x,
+            error_band.y,
+            error_band.h,
+            error_band.w,
+            roles.warn.fg,
+        );
+    } else if let Some((detail, tone)) = &verification {
         let ty = p.style(Type::Caption);
         p.text_fit(
             detail,

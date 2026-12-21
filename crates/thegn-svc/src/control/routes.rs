@@ -163,6 +163,9 @@ pub static ROUTES: &[Route] = &[
     route("/v1/bindings", &["bindings.list", "bindings.set"], || {
         get(http::bindings_list).post(http::bindings_set)
     }),
+    route("/v1/connections/act", &["connections.act"], || {
+        post(http::connections_act)
+    }),
     route("/v1/pool/target", &["pool.target_adjust"], || {
         post(http::pool_target_adjust)
     }),
@@ -442,6 +445,7 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("workspaces.remove", "POST", "/v1/workspaces/remove"),
     ("bindings.list", "GET", "/v1/bindings"),
     ("bindings.set", "POST", "/v1/bindings"),
+    ("connections.act", "POST", "/v1/connections/act"),
     ("pool.target_adjust", "POST", "/v1/pool/target"),
     ("notify.mark_read", "POST", "/v1/notify/read"),
     ("notify.mark_all_read", "POST", "/v1/notify/read-all"),

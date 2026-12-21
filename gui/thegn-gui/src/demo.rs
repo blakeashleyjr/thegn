@@ -1219,6 +1219,10 @@ pub async fn run(mut cmds: mpsc::UnboundedReceiver<NetCmd>, sink: NetSink) {
                 }
                 sink.send(NetEvent::BindingsSet { req, result: Ok(state) });
             }
+            NetCmd::ConnectionAct { body, req } => {
+                let state = bindings::apply(bindings::snapshot(body.worktree.clone()), &body);
+                sink.send(NetEvent::ConnectionAct { req, result: Ok(state) });
+            }
             NetCmd::ReviewLogs { req, .. } => sink.send(NetEvent::ReviewData { req, surface: crate::net::ReviewSurface::CheckLogs, result: Ok(serde_json::json!({"logs":[{"text":"running demo check\nstep 1: ok\nstep 2: passed"}]})) }),
             NetCmd::SearchQuery { body, generation } => {
                 let rows = if body.query.is_empty() { Vec::new() } else { vec![

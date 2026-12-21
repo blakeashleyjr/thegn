@@ -490,6 +490,7 @@ fn bindings_reply(
             names: cfg.identities.keys().cloned().collect(),
         },
         verification: None,
+        connections: Vec::new(),
     })
 }
 
@@ -635,7 +636,11 @@ impl DaemonService {
                     .find(|row| row.worktree == worktree)
                     .map(|row| row.repo_root)
                     .ok_or_else(|| anyhow::anyhow!("worktree disappeared during bindings read"))?;
-                Ok((bindings_reply(&cfg, db, &worktree)?, repo_root))
+                let mut reply = bindings_reply(&cfg, db, &worktree)?;
+                reply.connections = super::native_connections::rows(
+                    &super::native_connections::entries(&cfg, db, &worktree, &repo_root)?,
+                );
+                Ok((reply, repo_root))
             })
             .await?;
         if let (Some(provider), Some(account)) = (provider, account) {

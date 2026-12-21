@@ -1631,6 +1631,19 @@ fn scope_wt(p: &str, worktree: &str) -> String {
     format!("account:{p}:wt:{worktree}")
 }
 
+/// Which pointer selected the active account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSource {
+    /// A pin on this worktree alone.
+    Worktree,
+    /// The trusted `[workspace]` config overlay.
+    Overlay,
+    /// The workspace pointer the pickers write.
+    Workspace,
+    /// The pointer shared by every workspace.
+    Global,
+}
+
 /// The active account name for `provider`, by precedence, with every pointer
 /// read checked: a failed read is an error, never a fall-through to a broader
 /// scope (that would select another account's credentials).
@@ -1641,13 +1654,24 @@ pub fn active_name_checked(
     slug: Option<&str>,
     provider_id: &str,
 ) -> anyhow::Result<Option<String>> {
+    Ok(active_source_checked(cfg, db, worktree, slug, provider_id)?.map(|(name, _)| name))
+}
+
+/// [`active_name_checked`], with the pointer that supplied the name.
+pub fn active_source_checked(
+    cfg: &Config,
+    db: &Db,
+    worktree: &str,
+    slug: Option<&str>,
+    provider_id: &str,
+) -> anyhow::Result<Option<(String, ActiveSource)>> {
     use anyhow::Context as _;
 
     if let Some(n) = db
         .get_ui_state(&scope_wt(provider_id, worktree), "active")
         .with_context(|| format!("read the {provider_id} account pinned to worktree {worktree}"))?
     {
-        return Ok(Some(n));
+        return Ok(Some((n, ActiveSource::Worktree)));
     }
     if let Some(slug) = slug {
         // THE-515: the trusted overlay is selected by the one refusing
@@ -1658,7 +1682,7 @@ pub fn active_name_checked(
             crate::workspace_overlay::WorkspaceOverlay::Refused(_) => return Ok(None),
             overlay => {
                 if let Some(n) = overlay.overlay().and_then(|w| w.accounts.get(provider_id)) {
-                    return Ok(Some(n.clone()));
+                    return Ok(Some((n.clone(), ActiveSource::Overlay)));
                 }
             }
         }
@@ -1666,11 +1690,13 @@ pub fn active_name_checked(
             .get_ui_state(&scope_ws(provider_id, slug), "active")
             .with_context(|| format!("read the {provider_id} account pinned to workspace {slug}"))?
         {
-            return Ok(Some(n));
+            return Ok(Some((n, ActiveSource::Workspace)));
         }
     }
-    db.get_ui_state(&scope_global(provider_id), "active")
-        .with_context(|| format!("read the global {provider_id} account"))
+    Ok(db
+        .get_ui_state(&scope_global(provider_id), "active")
+        .with_context(|| format!("read the global {provider_id} account"))?
+        .map(|n| (n, ActiveSource::Global)))
 }
 
 /// The active account *name* for `provider`, by precedence. `None` ⇒ no
@@ -1715,6 +1741,25 @@ pub fn set_active(
     };
     db.set_ui_state(&scope, "active", name)?;
     Ok(())
+}
+
+/// Remove the active-account pointer at `bind`, but only while it still names
+/// `name`. `false` when the pointer named another account or was absent, so a
+/// stale request never clears someone else's selection.
+pub fn clear_active(
+    db: &Db,
+    bind: Bind,
+    worktree: &str,
+    slug: Option<&str>,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<bool> {
+    let scope = match bind {
+        Bind::Global => scope_global(provider_id),
+        Bind::Workspace => scope_ws(provider_id, slug.unwrap_or_default()),
+        Bind::Worktree => scope_wt(provider_id, worktree),
+    };
+    db.del_ui_state_if(&scope, "active", name)
 }
 
 /// Resolve the credential-home dir to inject for the active account, if any.
@@ -3399,6 +3444,33 @@ mod tests {
             active_name(&cfg, &db, "/elsewhere", Some(""), "codex").as_deref(),
             Some("ws-default")
         );
+    }
+
+    #[test]
+    fn clear_active_removes_only_the_named_pointer_and_reports_its_source() {
+        let db = Db::open_memory().unwrap();
+        db.slug_for_repo("/src/repo", "repo").unwrap();
+        let mut cfg = Config::default();
+        cfg.workspace.entry("repo".into()).or_default().repo_path = Some("/src/repo".into());
+        let source =
+            |db: &Db| active_source_checked(&cfg, db, "/wt", Some("repo"), "codex").unwrap();
+
+        set_active(&db, Bind::Global, "/wt", Some("repo"), "codex", "g").unwrap();
+        set_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap();
+        assert_eq!(source(&db), Some(("work".into(), ActiveSource::Workspace)));
+
+        // A request naming another account clears nothing.
+        assert!(!clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "home").unwrap());
+        assert_eq!(source(&db), Some(("work".into(), ActiveSource::Workspace)));
+
+        // The exact account is cleared, and the broader pointer shows through.
+        assert!(clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap());
+        assert_eq!(source(&db), Some(("g".into(), ActiveSource::Global)));
+        // A repeat finds nothing left to clear.
+        assert!(!clear_active(&db, Bind::Workspace, "/wt", Some("repo"), "codex", "work").unwrap());
+
+        set_active(&db, Bind::Worktree, "/wt", Some("repo"), "codex", "pin").unwrap();
+        assert_eq!(source(&db), Some(("pin".into(), ActiveSource::Worktree)));
     }
 
     #[test]

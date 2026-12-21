@@ -77,6 +77,7 @@ pub static ROUTE_TYPES: &[(&str, &str, &str)] = &[
     ),
     ("bindings.list", "BindingsQuery", "BindingsReply"),
     ("bindings.set", "BindingSetReq", "BindingsReply"),
+    ("connections.act", "ConnectionActionReq", "BindingsReply"),
     ("pool.target_adjust", "PoolTargetReq", "PoolTargetReply"),
     ("notify.mark_read", "NotifyMarkReadReq", "{ok}"),
     ("notify.mark_all_read", "NotifyMarkAllReadReq", "{ok}"),

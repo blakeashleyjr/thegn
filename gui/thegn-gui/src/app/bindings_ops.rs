@@ -15,6 +15,7 @@ impl App {
         let error = match &self.surfaces.overlay {
             Some(Overlay::Bindings(s)) => {
                 s.error.is_some()
+                    || s.confirm.is_some()
                     || s.data
                         .as_ref()
                         .is_some_and(|data| data.verification.is_some())
@@ -40,8 +41,23 @@ impl App {
         if let Some(Overlay::Bindings(state)) = &mut self.surfaces.overlay
             && let Some(key) = key
         {
+            // A pending confirmation survives only the Enter that confirms it:
+            // any other key withdraws it, and Esc does nothing else.
+            let pending = state.confirm.is_some();
+            if pending && !matches!(key, OKey::Enter) {
+                state.confirm = None;
+            }
             match key {
+                OKey::Close if pending => {}
+                // Esc in the access controls goes back to the accounts.
+                OKey::Close if state.mode == Some(PickerMode::Connections) => {
+                    state.toggle_connections();
+                }
                 OKey::Close => close = true,
+                OKey::Tab | OKey::BackTab if !state.busy => {
+                    state.toggle_connections();
+                    state.keep_visible(visible);
+                }
                 OKey::Up => state.move_selection(-1, visible),
                 OKey::Down => state.move_selection(1, visible),
                 OKey::PageUp => state.move_selection(-(visible as isize), visible),
@@ -182,6 +198,42 @@ impl App {
         self.input_chrome();
     }
 
+    /// The answer to a confirmed access control. The picker stays open on the
+    /// fresh listing, so the result of the action is what the rows now say.
+    pub(super) fn connection_act_result(
+        &mut self,
+        req: u64,
+        result: Result<crate::net::BindingsReply, String>,
+    ) {
+        if !self.surfaces.reqs.accepts(ReqKind::Bindings, req) {
+            return;
+        }
+        let keep_busy = self.unresolved.blocks(Affects::Bindings);
+        let visible = self.bindings_capacity();
+        let Some(Overlay::Bindings(state)) = &mut self.surfaces.overlay else {
+            return;
+        };
+        state.busy = keep_busy;
+        state.confirm = None;
+        let done = match result {
+            Ok(data) => {
+                state.data = Some(data);
+                state.error = None;
+                state.selected = state.selected.min(state.choices().len().saturating_sub(1));
+                state.keep_visible(visible);
+                true
+            }
+            Err(error) => {
+                state.error = Some(format!("Account access not changed: {error}"));
+                false
+            }
+        };
+        if done {
+            self.notify(Level::Success, "Account access updated");
+        }
+        self.input_chrome();
+    }
+
     pub(super) fn apply_binding_choice(&mut self, choice: Choice, fx: &mut Vec<Effect>) {
         if self.outcome_blocks(Affects::Bindings) {
             return;
@@ -197,10 +249,23 @@ impl App {
             self.input_chrome();
             return;
         }
-        let Some(mode) = state.mode else { return };
+        if let Some(chosen) = choice.connection {
+            // The first Enter only shows the identity and scope.
+            state.error = None;
+            if let Some(body) = state.choose_connection(chosen) {
+                state.busy = true;
+                let req = self.surfaces.reqs.issue(ReqKind::Bindings);
+                fx.push(Effect::Net(NetCmd::ConnectionAct { body, req }));
+            }
+            self.input_chrome();
+            return;
+        }
+        let Some(kind) = state.mode.and_then(PickerMode::kind) else {
+            return;
+        };
         let body = crate::net::BindingSetReq {
             worktree: state.worktree.clone(),
-            kind: mode.kind(),
+            kind,
             provider: choice.provider,
             name: choice.value,
         };

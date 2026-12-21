@@ -30,6 +30,7 @@ pub(crate) mod info_rows;
 pub(crate) mod launch_catalog;
 pub(crate) mod lead_caps;
 pub(crate) mod native_actions;
+pub(crate) mod native_connections;
 pub(crate) mod native_rows;
 pub(crate) mod pipeline_reaper;
 pub(crate) mod pipeline_retry;
