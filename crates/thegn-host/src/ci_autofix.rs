@@ -303,6 +303,26 @@ fn authorize_entry(
     unsupported_hold
 }
 
+/// The fixed tail of the suggest-mode notification that offers the fix action.
+/// Hold messages embed the provider's job name, so the action is recognised by
+/// this tail and never by a substring a job name could supply.
+const EVIDENCE_READY_SUFFIX: &str = "; CI log evidence is ready for a PR-agent handoff";
+
+/// The candidate a notification row may offer as a human-authorized fix: only
+/// a `pr_queue_needs_human` row whose message ends with the evidence-ready
+/// wording. A held candidate, or a row of another kind that merely carries a
+/// `ci-autofix:` source reference, offers nothing.
+pub(crate) fn fix_action_candidate(
+    n: &thegn_core::notification::Notification,
+) -> Option<thegn_core::ci_log::CiLogCandidate> {
+    if n.kind != thegn_core::notification::NotificationKind::PrQueueNeedsHuman
+        || !n.message.ends_with(EVIDENCE_READY_SUFFIX)
+    {
+        return None;
+    }
+    candidate_from_notification(n)
+}
+
 /// Parse the candidate carried by a `pr_queue_needs_human` notification.  The
 /// worktree is a separate notification field, while the source reference keeps
 /// the run/job/head identity opaque to the generic notification store.
@@ -578,7 +598,16 @@ fn consider_candidate_with_forge_result(
             notify(crate::pr_authorship::HELD.into());
             return;
         }
-        Err(_) => None,
+        // Fail closed: an unreadable location is not "local". Treating it as
+        // local would run the fixer in a same-named host directory for a
+        // worktree that lives on a remote.
+        Err(error) => {
+            notify(format!(
+                "CI autofix for PR #{} held: could not read the worktree's location ({error}); agent dispatch refused",
+                item.number
+            ));
+            return;
+        }
     };
     let loc = thegn_core::remote::GitLoc::from_db(worktree, location.as_deref());
     let forges;
@@ -682,7 +711,7 @@ fn consider_candidate_with_forge_result(
 
     if ci.autofix.mode == CiAutofixMode::Suggest && !human_authorized {
         notify(format!(
-            "CI job {} failed for PR #{}; CI log evidence is ready for a PR-agent handoff",
+            "CI job {} failed for PR #{}{EVIDENCE_READY_SUFFIX}",
             entry.job_name, item.number
         ));
         return;
@@ -1322,6 +1351,83 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+    }
+
+    #[test]
+    fn unreadable_worktree_location_holds_without_claim_spawn_or_spend() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        // Without the own-PR gate nothing else stops on a location read error.
+        handoff.config.pr_queue.own_prs_only = false;
+        handoff
+            .db
+            .conn_for_test()
+            .execute_batch("ALTER TABLE worktrees RENAME COLUMN location TO location_unreadable;")
+            .unwrap();
+        assert!(handoff.db.location_for(&handoff.entry.worktree).is_err());
+
+        consider(&handoff, false);
+
+        assert!(
+            !handoff.sentinel.exists(),
+            "an unreadable location must not be dispatched as a local worktree"
+        );
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(
+            handoff
+                .db
+                .claim_ci_autofix(&handoff.entry.candidate())
+                .unwrap()
+        );
+        assert!(
+            handoff
+                .db
+                .get_unread_notifications()
+                .unwrap()
+                .iter()
+                .any(|notification| notification
+                    .message
+                    .contains("could not read the worktree's location"))
+        );
+    }
+
+    #[test]
+    fn fix_action_is_offered_only_by_the_evidence_ready_needs_human_row() {
+        use thegn_core::notification::{Notification, NotificationKind};
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        // The provider (a fork's workflow file) chooses the job name.
+        handoff.entry.job_name = "CI log evidence is ready".into();
+
+        consider(&handoff, false);
+        let ready = handoff.db.get_unread_notifications().unwrap();
+        let ready = ready
+            .iter()
+            .find(|n| n.source_ref.starts_with("ci-autofix:"))
+            .expect("suggest mode records the candidate");
+        assert_eq!(
+            fix_action_candidate(ready),
+            Some(handoff.entry.candidate()),
+            "the genuine suggestion keeps its action"
+        );
+
+        // A hold that embeds the hostile job name is not a suggestion.
+        let held = Notification {
+            message: format!(
+                "CI job {} failed for PR #7; the PR-queue agent budget is exhausted",
+                handoff.entry.job_name
+            ),
+            ..ready.clone()
+        };
+        assert!(candidate_from_notification(&held).is_some());
+        assert_eq!(fix_action_candidate(&held), None);
+
+        // Nor is a row of another kind that carries the same reference and wording.
+        let pushed = Notification {
+            kind: NotificationKind::AgentDone,
+            ..ready.clone()
+        };
+        assert_eq!(fix_action_candidate(&pushed), None);
     }
 
     #[test]
