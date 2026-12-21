@@ -859,6 +859,32 @@ pub(super) async fn authed_shaped(
     .await
 }
 
+/// `authed_shaped` for a verb whose handler demands one scope more than its
+/// `required_scope` row (`workers.approve`: a write capability only an
+/// admin may use). Checking `also` here, not in the handler after the fact,
+/// puts the refusal in the audit trail as `no_scope` and keeps an `ok` record
+/// from being written for a call that is then refused.
+#[allow(clippy::result_large_err)]
+pub(super) async fn authed_shaped_also(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    also: Scope,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[required_scope(verb), also],
+        target,
+        false,
+        shape,
+    )
+    .await
+}
+
 /// [`authed_target`] for a WebSocket upgrade: additionally accepts a
 /// single-use ticket (`auth.ws_ticket`) offered in `Sec-WebSocket-Protocol`
 /// when no bearer header is present — the only credential a browser can attach
@@ -2223,9 +2249,10 @@ pub(super) async fn search_sessions(
     headers: HeaderMap,
     Query(query): Query<SessionSearchQuery>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::SearchSessions).await {
-        return response;
-    }
+    let ctx = match authed(&state, &headers, Verb::SearchSessions).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
     let worktree = match query.scope.as_str() {
         "workspace" if query.worktree.is_none() => None,
         "worktree"
@@ -2257,7 +2284,7 @@ pub(super) async fn search_sessions(
         .search_sessions(&query.query, worktree, query.regex)
         .await
     {
-        Ok(reply) => axum::Json(reply).into_response(),
+        Ok(reply) => axum::Json(redact_search_for(&ctx, reply)).into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -3839,6 +3866,26 @@ fn redact_for(ctx: &AuthCtx, bytes: Vec<u8>) -> Vec<u8> {
             std::borrow::Cow::Borrowed(_) => None,
         };
     redacted.map_or(bytes, String::into_bytes)
+}
+
+/// A Lead-confined `sessions.search` reply has the same credential shapes
+/// replaced in every hit line as a Lead-confined snapshot: the hits are lines
+/// of the same pane history, so an unredacted search for a token prefix would
+/// read back exactly what the snapshot hides.
+pub(super) fn redact_search_for(
+    ctx: &AuthCtx,
+    mut reply: super::SessionSearchReply,
+) -> super::SessionSearchReply {
+    if ctx.lead_confined {
+        for hit in &mut reply.hits {
+            if let std::borrow::Cow::Owned(redacted) =
+                thegn_core::lead_confine::redact_credentials(&hit.line)
+            {
+                hit.line = redacted;
+            }
+        }
+    }
+    reply
 }
 
 /// The issues verbs' Lead shape: the daemon's `issues_*_confined` path
