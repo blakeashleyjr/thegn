@@ -899,7 +899,10 @@ pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use thegn_core::plugin_api::{ApiVersion, Contribution, ExtensionPoint, PluginManifest};
+    use thegn_core::plugin_api::{
+        ADAPTER_DISPOSITIONS, AdapterDecision, ApiVersion, Contribution, ExtensionPoint,
+        PluginManifest, PluginMode, RejectionKind,
+    };
 
     /// The missing-backend reason these tests admit against, so they behave
     /// the same on a host with a working bwrap (THE-536C).
@@ -1816,26 +1819,33 @@ cadence = { kind = "interval", millis = 250 }
         assert!(developer_guide.contains("x-thegn-host-verb-support"));
         assert!(developer_guide.contains("x-thegn-host-call-capabilities"));
 
-        for (name, capability) in [
-            ("Automation", "surface:automation"),
-            ("HarnessAdapter", "surface:harness"),
-            ("ProgramAdapter", "surface:program"),
-            ("CiProvider", "surface:provider"),
-            ("ForgeProvider", "surface:provider"),
-        ] {
+        for disposition in ADAPTER_DISPOSITIONS {
+            let name = disposition.extension_point.wire_name();
             let row = developer_guide.lines().find_map(|line| {
                 let cells = line
                     .strip_prefix('|')?
                     .split('|')
                     .map(str::trim)
                     .collect::<Vec<_>>();
-                (cells.len() >= 8 && cells[0].trim_matches('`') == name).then_some(cells)
+                // Eight columns plus the empty cell after the closing pipe;
+                // the seven-column support matrix never matches.
+                (cells.len() >= 9 && cells[0].trim_matches('`') == name).then_some(cells)
             });
-            let row = row.unwrap_or_else(|| panic!("deferred disposition omits {name}"));
-            assert_eq!(row[1], "defer", "wrong disposition for {name}");
-            assert_eq!(row[2], "THE-200", "wrong owner issue for {name}");
-            assert_eq!(row[3].trim_matches('`'), capability);
-            assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
+            let row = row.unwrap_or_else(|| panic!("adapter disposition omits {name}"));
+            assert_eq!(
+                row[1],
+                disposition.decision.as_str(),
+                "wrong disposition for {name}"
+            );
+            assert_eq!(
+                row[2], disposition.owner_issue,
+                "wrong owner issue for {name}"
+            );
+            assert_eq!(row[3].trim_matches('`'), disposition.capability);
+            if disposition.host_call_scopes.is_empty() {
+                assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
+            }
+            assert!(help.contains(name), "plugin help omits {name}");
         }
 
         let example: PluginSpec = toml::from_str(include_str!(
@@ -1844,6 +1854,62 @@ cadence = { kind = "interval", millis = 250 }
         .unwrap();
         assert_eq!(example.manifest.api, API_VERSION);
         assert!(negotiate(&example).is_ok());
+    }
+
+    #[test]
+    fn plugin_check_reports_every_non_adopted_adapter_as_typed_unsupported() {
+        for disposition in ADAPTER_DISPOSITIONS
+            .iter()
+            .filter(|row| row.decision != AdapterDecision::Adopt)
+        {
+            let name = disposition.extension_point.wire_name();
+            let mut plugin_spec = spec("adapter-check", vec!["true".into()]);
+            plugin_spec.mode = PluginMode::Resident;
+            plugin_spec
+                .manifest
+                .capabilities
+                .push(Capability::parse(disposition.capability).unwrap());
+            plugin_spec.manifest.contributions.push(Contribution {
+                id: thegn_core::plugin_api::ContributionId::new("adapter-check.row"),
+                extension_point: disposition.extension_point.clone(),
+                label: "Adapter".into(),
+                surface: Some(thegn_core::plugin_api::SurfaceId::new(
+                    "adapter-check.surface",
+                )),
+                cadence: CadenceHint::OnDemand,
+                metadata: Default::default(),
+                caps: serde_json::Value::Null,
+                chord: None,
+            });
+
+            let negotiated = negotiate(&plugin_spec).unwrap();
+            assert!(negotiated.accepted_contributions.is_empty(), "{name}");
+            assert!(
+                !negotiated
+                    .supported_extension_points
+                    .contains(&disposition.extension_point),
+                "{name} must not be registrable at runtime"
+            );
+            assert_eq!(
+                negotiated.rejected_contributions[0].kind,
+                RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                },
+                "{name}"
+            );
+
+            let problems = check_spec(&LoadedPlugin {
+                spec: plugin_spec,
+                dir: None,
+                trusted_native_ignored: false,
+            });
+            assert!(
+                problems.iter().any(|problem| problem
+                    .problem
+                    .contains(&format!("unsupported extension point {name}: reserved"))),
+                "plugin check must report {name} unsupported: {problems:?}"
+            );
+        }
     }
 
     #[test]
