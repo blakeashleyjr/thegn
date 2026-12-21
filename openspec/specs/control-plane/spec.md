@@ -1860,6 +1860,59 @@ five-second deadline for its first stream.
   seconds, or opens no first stream within five seconds
 - **THEN** the listener closes the connection and releases its connection slot
 
+### Requirement: The Iroh control client keeps one persistent session
+
+A control client for an Iroh address SHALL own one Iroh endpoint and at most
+one QUIC connection to the daemon. It SHALL connect on its first request, not
+when it is constructed, and SHALL carry each HTTP request and each WebSocket on
+its own bidirectional stream of that connection, so later requests make no new
+handshake. Clones of a client SHALL share the session. When the connection is
+closed or a stream cannot be opened on it, the next request SHALL dial again
+with the same endpoint identity; a request that was already in flight on the
+lost connection SHALL fail and SHALL NOT be replayed. The client SHALL treat a
+wall-clock advance that exceeds the monotonic-clock advance by more than five
+seconds between two uses as a resume from suspend and SHALL dial again before
+that request instead of waiting for a QUIC timeout.
+
+The client SHALL check the address against the relay policy on every request,
+before it binds or dials: an address with a relay under a direct-only policy,
+a relay outside a custom policy, or a relay URL that carries credentials SHALL
+be refused. Attach streams SHALL have a higher send priority than unary
+requests, and unary requests a higher priority than the event subscription.
+The client SHALL report its endpoint ID, its handshake count, and the selected
+path kind and round-trip time of the open connection.
+
+`thegn pair direct` SHALL give each saved profile its own persistent client
+key, stored in the secret store as `iroh-client-<profile>` and created on
+first use, so the daemon sees the same endpoint ID from every process that
+uses the profile. A stored key that cannot be decoded SHALL be an error and
+SHALL NOT be replaced. A client that is given no key SHALL use a key that is
+stable for the life of that client only.
+
+#### Scenario: Many requests share one handshake
+
+- **WHEN** a client makes 100 requests, some of them concurrently, to a
+  reachable daemon
+- **THEN** it completes exactly one QUIC handshake
+
+#### Scenario: The daemon restarts
+
+- **WHEN** the daemon closes its endpoint and comes back at the same address
+  with the same identity
+- **THEN** the client's next request dials once more, succeeds, and presents
+  the same client endpoint ID as before
+
+#### Scenario: The client machine resumes from suspend
+
+- **WHEN** the wall clock has advanced a minute further than the monotonic
+  clock since the client's last request
+- **THEN** the next request dials a new connection before it is sent
+
+#### Scenario: The client process restarts
+
+- **WHEN** two client processes use the same saved profile
+- **THEN** the daemon authenticates the same endpoint ID for both
+
 ### Requirement: Unsafe or incomplete topology is diagnosable
 
 Config validation, startup, and `thegn doctor` SHALL distinguish safe loopback,

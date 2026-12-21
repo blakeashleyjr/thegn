@@ -30,6 +30,10 @@ use thegn_core::store::ControlStore;
 use super::ControlErrorCode;
 #[cfg(feature = "iroh")]
 use super::iroh::RelayPolicy;
+#[cfg(feature = "iroh")]
+pub use super::iroh_session::IrohSessionStats;
+#[cfg(feature = "iroh")]
+use super::iroh_session::{IrohSession, StreamClass};
 use super::{
     CiLogsReply, CiRunsReply, DispatchPage, EditorOpenRequest, ForkSpec, OpenSpec, RecordStatus,
     SessionInfo,
@@ -213,6 +217,10 @@ pub struct ControlClient {
     /// request is made; it must never degrade to reqwest's policy-free
     /// default client.
     http_client: Option<std::result::Result<reqwest::Client, ControlTransportError>>,
+    /// Present only for [`ControlAddr::Iroh`]. Clones share the session, so
+    /// they share its endpoint and its one QUIC connection.
+    #[cfg(feature = "iroh")]
+    iroh_session: Option<std::sync::Arc<IrohSession>>,
     limits: ControlLimits,
 }
 
@@ -903,11 +911,72 @@ impl ControlClient {
         let limits = ControlLimits::default();
         let http_client = matches!(&addr, ControlAddr::HttpOrigin { .. })
             .then(|| build_http_client(limits.connect_timeout));
+        #[cfg(feature = "iroh")]
+        let iroh_session = matches!(&addr, ControlAddr::Iroh { .. })
+            .then(|| std::sync::Arc::new(IrohSession::ephemeral()));
         Self {
             addr,
             http_client,
+            #[cfg(feature = "iroh")]
+            iroh_session,
             limits,
         }
+    }
+
+    /// Present a persistent Iroh client identity instead of a key generated
+    /// for this client, so the daemon sees the same endpoint ID after the
+    /// client process restarts. It has no effect on other address kinds.
+    ///
+    /// Call it before the first request: it replaces the session, so an
+    /// already open connection is not reused.
+    #[cfg(feature = "iroh")]
+    #[must_use]
+    pub fn with_iroh_secret(mut self, secret: &[u8; 32]) -> Self {
+        if self.iroh_session.is_some() {
+            self.iroh_session = Some(std::sync::Arc::new(IrohSession::with_secret(secret)));
+        }
+        self
+    }
+
+    /// The state of this client's Iroh session: its endpoint ID, how many
+    /// handshakes it has made, and the selected path and round-trip time of
+    /// the open connection. `None` for other address kinds.
+    #[cfg(feature = "iroh")]
+    pub async fn iroh_session_stats(&self) -> Option<IrohSessionStats> {
+        Some(self.iroh_session.as_ref()?.stats().await)
+    }
+
+    /// Make this client's session see a suspend of `slept` since its last use.
+    #[cfg(all(test, feature = "iroh"))]
+    pub(super) fn simulate_iroh_suspend(&self, slept: Duration) {
+        if let Some(session) = &self.iroh_session {
+            session.simulate_suspend(slept);
+        }
+    }
+
+    /// The request peer for the Iroh listener, which has no Host policy: the
+    /// authenticated endpoint ID names the daemon, so a fixed name will do.
+    #[cfg(feature = "iroh")]
+    fn iroh_peer(&self) -> RequestPeer<'_> {
+        RequestPeer {
+            host: "thegn-iroh",
+            token: self.token(),
+        }
+    }
+
+    /// Open one stream of `class` on the shared Iroh connection.
+    #[cfg(feature = "iroh")]
+    async fn iroh_stream(&self, class: StreamClass) -> Result<tokio::io::DuplexStream> {
+        let (
+            ControlAddr::Iroh {
+                endpoint, relay, ..
+            },
+            Some(session),
+        ) = (&self.addr, self.iroh_session.as_deref())
+        else {
+            anyhow::bail!("not an Iroh control address");
+        };
+        iroh_control_stream(session, endpoint, relay, class).await
     }
 
     /// Override the request bounds (tests, or callers with a tighter budget).
@@ -1047,18 +1116,16 @@ impl ControlClient {
                 send_origin_request(client, origin, token, method, path, body, max).await
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
-                // Bind, QUIC connect and the first bidirectional stream all
-                // sit under the connect bound, even for an unbounded wait.
-                let (stream, snapshot_tx, _path) =
-                    bounded(connect, ControlBoundError::ConnectTimeout, async {
-                        iroh_control_stream(endpoint, relay).await
-                    })
-                    .await?;
-                drop(snapshot_tx);
-                send_request(stream, method, path, self.token(), body, connect, max).await
+            ControlAddr::Iroh { .. } => {
+                // A dial (bind, QUIC connect) and the bidirectional stream
+                // all sit under the connect bound, even for an unbounded wait.
+                let stream = bounded(
+                    connect,
+                    ControlBoundError::ConnectTimeout,
+                    self.iroh_stream(StreamClass::Unary),
+                )
+                .await?;
+                send_request(stream, method, path, self.iroh_peer(), body, connect, max).await
             }
         }
     }
@@ -1117,10 +1184,7 @@ impl ControlClient {
     /// status; redirects are refused.
     #[cfg(feature = "iroh")]
     pub async fn me_with_path(&self) -> Result<MeWithPath> {
-        let ControlAddr::Iroh {
-            endpoint, relay, ..
-        } = &self.addr
-        else {
+        let Some(session) = self.iroh_session.as_deref() else {
             anyhow::bail!("connection path is only reported for Iroh control addresses");
         };
         let connect = self.limits.connect_timeout;
@@ -1128,24 +1192,23 @@ impl ControlClient {
             self.limits.request_timeout,
             ControlBoundError::RequestTimeout,
             async {
-                let (stream, snapshot_tx, path_rx) = bounded(
+                let stream = bounded(
                     connect,
                     ControlBoundError::ConnectTimeout,
-                    iroh_control_stream(endpoint, relay),
+                    self.iroh_stream(StreamClass::Unary),
                 )
                 .await?;
                 let (status, value) = send_request(
                     stream,
                     "GET",
                     "/v1/me",
-                    self.token(),
+                    self.iroh_peer(),
                     None,
                     connect,
                     self.body_cap(false),
                 )
                 .await?;
-                drop(snapshot_tx.send(()));
-                let path = path_rx.await.ok().flatten();
+                let path = session.stats().await.path;
                 Ok((status, value, path))
             },
         )
@@ -2194,12 +2257,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode.clone(), liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
+            ControlAddr::Iroh { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
-                    drop(snapshot_tx);
+                    let stream = self.iroh_stream(StreamClass::Events).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -2378,12 +2438,9 @@ impl ControlClient {
                 start_attach(ws, frame_tx, ctrl_rx, mode, liveness, end_tx).await?;
             }
             #[cfg(feature = "iroh")]
-            ControlAddr::Iroh {
-                endpoint, relay, ..
-            } => {
+            ControlAddr::Iroh { .. } => {
                 let ws = bounded(connect, ControlBoundError::ConnectTimeout, async {
-                    let (stream, snapshot_tx, _path) = iroh_control_stream(endpoint, relay).await?;
-                    drop(snapshot_tx);
+                    let stream = self.iroh_stream(StreamClass::Attach).await?;
                     let (ws, _) = tokio_tungstenite::client_async_with_config(
                         req,
                         stream,
@@ -3074,17 +3131,39 @@ struct RequestPeer<'a> {
     token: Option<&'a str>,
 }
 
-/// Send one HTTP/1.1 request over `stream` and collect the JSON body.
+/// Open one stream on the client's shared Iroh connection and bridge it to
+/// an in-memory byte stream. The address is checked against the relay policy
+/// on every call, before the session binds or dials anything.
 #[cfg(feature = "iroh")]
 async fn iroh_control_stream(
+    session: &IrohSession,
     addr: &iroh::EndpointAddr,
     policy: &RelayPolicy,
-) -> Result<(
-    tokio::io::DuplexStream,
-    tokio::sync::oneshot::Sender<()>,
-    tokio::sync::oneshot::Receiver<Option<ControlPath>>,
-)> {
-    use iroh::endpoint::presets::Minimal;
+    class: StreamClass,
+) -> Result<tokio::io::DuplexStream> {
+    let relay_mode = checked_relay_mode(addr, policy)?;
+    let (mut send, mut recv) = session.open(addr, policy, relay_mode, class).await?;
+    let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
+        tokio::select! {
+            _ = tokio::io::copy(&mut client_read, &mut send) => {}
+            _ = tokio::io::copy(&mut recv, &mut client_write) => {}
+        }
+        // End only this stream: the connection stays open for the next one.
+        drop(send.finish());
+    });
+    Ok(client_io)
+}
+
+/// Refuse an address the relay policy does not allow, and return the relay
+/// map the client endpoint may use for it.
+#[cfg(feature = "iroh")]
+fn checked_relay_mode(
+    addr: &iroh::EndpointAddr,
+    policy: &RelayPolicy,
+) -> Result<iroh::endpoint::RelayMode> {
+    use iroh::TransportAddr;
 
     let mut dialable = 0usize;
     for address in &addr.addrs {
@@ -3144,53 +3223,12 @@ async fn iroh_control_stream(
             );
         }
     }
-    let relay_mode = client_relay_mode(policy, addr)?;
-
-    let endpoint = super::iroh::relay_tls(
-        iroh::Endpoint::builder(Minimal)
-            .alpns(vec![IROH_CONTROL_ALPN.to_vec()])
-            .relay_mode(relay_mode),
-        policy,
-    )
-    .clear_address_lookup()
-    .bind()
-    .await
-    .context("bind Iroh control client endpoint")?;
-    let connection = endpoint
-        .connect(addr.clone(), IROH_CONTROL_ALPN)
-        .await
-        .context("connect to Iroh control endpoint")?;
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .context("open Iroh control stream")?;
-    let (client_io, bridge_io) = tokio::io::duplex(64 * 1024);
-    let (snapshot_tx, snapshot_rx) = tokio::sync::oneshot::channel();
-    let (path_tx, path_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let (mut client_read, mut client_write) = tokio::io::split(bridge_io);
-        tokio::select! {
-            _ = tokio::io::copy(&mut client_read, &mut send) => {}
-            _ = tokio::io::copy(&mut recv, &mut client_write) => {}
-        }
-        if snapshot_rx.await.is_ok() {
-            let paths = connection.paths();
-            let path = selected_control_path(
-                paths
-                    .iter()
-                    .map(|path| (path.is_selected(), path.remote_addr())),
-            );
-            let _ = path_tx.send(path);
-        }
-        connection.close(0u32.into(), b"request complete");
-        endpoint.close().await;
-    });
-    Ok((client_io, snapshot_tx, path_rx))
+    client_relay_mode(policy, addr)
 }
 
 #[cfg(feature = "iroh")]
-fn selected_control_path<'a>(
-    paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
+pub(super) fn selected_control_path<'a>(
+    mut paths: impl Iterator<Item = (bool, &'a iroh::TransportAddr)>,
 ) -> Option<ControlPath> {
     let (_, address) = paths.find(|(selected, _)| *selected)?;
     match address {
@@ -4447,6 +4485,8 @@ mod tests {
                 token: "must-not-be-sent".into(),
             },
             http_client: Some(Err(ControlTransportError)),
+            #[cfg(feature = "iroh")]
+            iroh_session: None,
             limits: ControlLimits::default(),
         };
 
