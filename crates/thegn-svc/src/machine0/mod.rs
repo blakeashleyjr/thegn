@@ -1260,10 +1260,13 @@ impl Machine0Provider {
     /// Suspend the VM (scale-to-zero park). Concrete — called by the warm-pool
     /// park path, not enum-dispatched.
     pub async fn suspend(&self, name: &str) -> Result<()> {
+        let vm = self.vm_by_name(name).await?;
         // A suspended/absent VM must not leave a stale cached endpoint behind
-        // for resolve_endpoint to hand to a new pane.
+        // for resolve_endpoint to hand to a new pane. Invalidate after the
+        // lookup so a resolve that ran concurrently during it cannot leave its
+        // freshly cached endpoint behind.
         *self.endpoint.lock().unwrap() = None;
-        let Some(vm) = self.vm_by_name(name).await? else {
+        let Some(vm) = vm else {
             return Ok(());
         };
         if vm.id.is_empty() || !status_running(&vm.status) {
@@ -3136,10 +3139,132 @@ mod tests {
         let error = provider
             .plan_flake()
             .await
-            .expect_err("a local flake with an empty output attribute must be refused");
+            .err()
+            .expect("a local flake with an empty output attribute must be refused");
         assert!(
             error.to_string().contains("empty output attribute"),
             "unexpected error: {error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn suspend_clears_an_endpoint_cached_by_a_concurrent_resolve() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let lookup_started = Arc::new(tokio::sync::Notify::new());
+        let release_lookup = Arc::new(tokio::sync::Notify::new());
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let server_lookup_started = Arc::clone(&lookup_started);
+        let server_release_lookup = Arc::clone(&release_lookup);
+        let server_lookups = Arc::clone(&lookups);
+        let _server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let lookup_started = Arc::clone(&server_lookup_started);
+                let release_lookup = Arc::clone(&server_release_lookup);
+                let lookups = Arc::clone(&server_lookups);
+                tokio::spawn(async move {
+                    let mut bytes = Vec::new();
+                    let mut buffer = [0_u8; 4096];
+                    let body_end = loop {
+                        if let Some(header_start) =
+                            bytes.windows(4).position(|window| window == b"\r\n\r\n")
+                        {
+                            let header_end = header_start + 4;
+                            let headers = String::from_utf8_lossy(&bytes[..header_start]);
+                            let Some(content_length) = headers.lines().find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())
+                                    .flatten()
+                            }) else {
+                                return;
+                            };
+                            let Some(body_end) = header_end.checked_add(content_length) else {
+                                return;
+                            };
+                            if bytes.len() >= body_end {
+                                break body_end;
+                            }
+                        }
+                        let Ok(count) = stream.read(&mut buffer).await else {
+                            return;
+                        };
+                        if count == 0 {
+                            return;
+                        }
+                        bytes.extend_from_slice(&buffer[..count]);
+                    };
+                    bytes.truncate(body_end);
+                    let request = String::from_utf8_lossy(&bytes).into_owned();
+                    let response = if request.contains("tools/call") {
+                        let id = mcp::tests::request_rpc_id(&request);
+                        if request.contains("vm_get_by_name") {
+                            if lookups.fetch_add(1, Ordering::SeqCst) == 0 {
+                                lookup_started.notify_one();
+                                release_lookup.notified().await;
+                            }
+                            let body = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"id":"vm-1","name":"dev","status":"RUNNING","address":"192.0.2.20","defaultSSHUsername":"root"}}}}}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        } else {
+                            let body = format!(
+                                r#"{{"jsonrpc":"2.0","id":{id},"result":{{"structuredContent":{{"ok":true}}}}}}"#
+                            );
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    if stream.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                });
+            }
+        });
+
+        let provider = Arc::new(
+            provider_for_scope(&format!("http://{address}/mcp"), "k", "acct")
+                .with_readiness_check(|_, _, _| Box::pin(async { Ok::<(), anyhow::Error>(()) })),
+        );
+        let suspend_provider = Arc::clone(&provider);
+        let suspend = tokio::spawn(async move { suspend_provider.suspend("dev").await });
+
+        lookup_started.notified().await;
+        let (ip, user) = provider
+            .resolve_endpoint("dev")
+            .await
+            .expect("resolve succeeds while the suspend lookup is in flight");
+        assert_eq!((ip.as_str(), user.as_str()), ("192.0.2.20", "root"));
+        assert!(
+            provider.endpoint.lock().unwrap().is_some(),
+            "the concurrent resolve cached the endpoint"
+        );
+
+        release_lookup.notify_one();
+        suspend
+            .await
+            .expect("suspend task")
+            .expect("suspend succeeds");
+
+        assert!(
+            provider.endpoint.lock().unwrap().is_none(),
+            "suspend must invalidate an endpoint cached by a concurrent resolve"
         );
     }
 
