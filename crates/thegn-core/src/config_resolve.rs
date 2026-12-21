@@ -1402,6 +1402,18 @@ pub fn resolve_repo_sandbox(
     repo_root: &Path,
     approvals: &Approvals,
 ) -> ResolvedRepoSandbox {
+    let overlay = crate::config::load_repo_overlay(repo_root).map(|overlay| overlay.sandbox);
+    resolve_repo_sandbox_with_overlay(cfg, repo_root, approvals, overlay)
+}
+
+/// [`resolve_repo_sandbox`] over an already-loaded repo `[sandbox]` overlay, so
+/// a caller that also needs the overlay's other keys reads the file once.
+fn resolve_repo_sandbox_with_overlay(
+    cfg: &Config,
+    repo_root: &Path,
+    approvals: &Approvals,
+    repo_overlay: Option<SandboxOverlay>,
+) -> ResolvedRepoSandbox {
     let mut sb = cfg.sandbox.clone();
     // Profile sandbox overlay (per-profile network/isolation policy) — trusted.
     if let Some(profile) = cfg.active_profile() {
@@ -1414,8 +1426,8 @@ pub fn resolve_repo_sandbox(
     // Clamp the least-trusted repo overlay against the trusted base.
     let mut events = Vec::new();
     let mut pending = Vec::new();
-    if let Some(overlay) = crate::config::load_repo_overlay(repo_root) {
-        let c = classify_repo_overlay(overlay.sandbox, &sb, approvals);
+    if let Some(overlay) = repo_overlay {
+        let c = classify_repo_overlay(overlay, &sb, approvals);
         c.sanctioned.apply(&mut sb);
         events = c.events;
         pending = c.pending;
@@ -1557,15 +1569,13 @@ fn primary_branch_memo() -> &'static Mutex<PrimaryBranchMemo> {
 struct BoundedLogSet<K> {
     cap: usize,
     set: HashSet<K>,
-    order: VecDeque<K>,
 }
 
-impl<K: Clone + Eq + std::hash::Hash> BoundedLogSet<K> {
+impl<K: Eq + std::hash::Hash> BoundedLogSet<K> {
     fn new(cap: usize) -> Self {
         Self {
             cap: cap.max(1),
             set: HashSet::new(),
-            order: VecDeque::new(),
         }
     }
 
@@ -1575,10 +1585,8 @@ impl<K: Clone + Eq + std::hash::Hash> BoundedLogSet<K> {
         }
         if self.set.len() >= self.cap {
             self.set.clear();
-            self.order.clear();
         }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
+        self.set.insert(key);
         true
     }
 }
@@ -2124,7 +2132,16 @@ pub fn resolve_environment(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
-    resolve_environment_with_primary_probe(cfg, repo_root, loc, worktree, selected, approvals, true)
+    resolve_environment_with_primary_probe(
+        cfg,
+        repo_root,
+        loc,
+        worktree,
+        selected,
+        approvals,
+        true,
+        &crate::config::load_repo_overlay,
+    )
 }
 
 /// Resolve an environment without probing Git for the primary branch. This is
@@ -2139,10 +2156,18 @@ pub fn resolve_environment_loop_safe(
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
     resolve_environment_with_primary_probe(
-        cfg, repo_root, loc, worktree, selected, approvals, false,
+        cfg,
+        repo_root,
+        loc,
+        worktree,
+        selected,
+        approvals,
+        false,
+        &crate::config::load_repo_overlay,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_environment_with_primary_probe(
     cfg: &Config,
     repo_root: &Path,
@@ -2151,9 +2176,21 @@ fn resolve_environment_with_primary_probe(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
     allow_primary_probe: bool,
+    load_overlay: &dyn Fn(&Path) -> Option<crate::config::RepoConfigFile>,
 ) -> (Environment, ResolvedRepoSandbox) {
-    let mut resolved = resolve_repo_sandbox(cfg, repo_root, approvals);
-    let base = resolved.sandbox.clone();
+    // One overlay read serves both the clamped `[sandbox]` table and the `env =`
+    // hint: reading it per consumer doubled the discovery, read and parse when
+    // there was no nonblank explicit env selection, and let the two halves come
+    // from different file states.
+    let (repo_env, repo_overlay) = match load_overlay(repo_root) {
+        Some(overlay) => (overlay.env, Some(overlay.sandbox)),
+        None => (String::new(), None),
+    };
+    let ResolvedRepoSandbox {
+        sandbox: base,
+        mut events,
+        pending,
+    } = resolve_repo_sandbox_with_overlay(cfg, repo_root, approvals, repo_overlay);
     let pick = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_string())
@@ -2176,7 +2213,7 @@ fn resolve_environment_with_primary_probe(
     let default_env = pick_default_env(&base.main_env, &base.default_env, on_primary);
     let (name, source) = if let Some(name) = selected.name.as_deref().and_then(pick) {
         (name, EnvPick::Selected)
-    } else if let Some(name) = pick(&cfg.repo_env_name(repo_root)) {
+    } else if let Some(name) = pick(&repo_env) {
         (name, EnvPick::RepoHint)
     } else if let Some(name) = pick(&default_env) {
         (name, EnvPick::Default)
@@ -2252,7 +2289,7 @@ fn resolve_environment_with_primary_probe(
         let reason = format!(
             "repo env `{name}` would weaken {key}; ignored — select it for this worktree explicitly, or grant it in your own config"
         );
-        resolved.events.push(ClampEvent::deny(
+        events.push(ClampEvent::deny(
             TrustLevel::Repo,
             "env",
             RepoFieldRule::Forbidden,
@@ -2268,7 +2305,14 @@ fn resolve_environment_with_primary_probe(
     if let Some(profile) = selected.profile {
         env.sandbox.profile = profile;
     }
-    (env, resolved)
+    (
+        env,
+        ResolvedRepoSandbox {
+            sandbox: base,
+            events,
+            pending,
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2854,6 +2898,61 @@ mod tests {
         assert!(paths.insert(PathBuf::from("c")));
         assert!(!paths.insert(PathBuf::from("c")));
         assert!(paths.insert(PathBuf::from("a")));
+    }
+
+    /// The log sets hold each key once: a dedupe set that also queued every key
+    /// kept two copies of each path (and failure text) for nothing.
+    #[test]
+    fn primary_branch_log_set_takes_keys_without_cloning_them() {
+        #[derive(PartialEq, Eq, Hash)]
+        struct NotClone(u8);
+        let mut keys = BoundedLogSet::new(2);
+        assert!(keys.insert(NotClone(1)));
+        assert!(!keys.insert(NotClone(1)));
+        assert!(keys.insert(NotClone(2)));
+        assert!(keys.insert(NotClone(3)));
+        assert_eq!(keys.set.len(), 1);
+    }
+
+    /// One resolve reads the repo overlay once, and both the clamped sandbox
+    /// and the `env =` hint come from that single read. The directory holds no
+    /// overlay file, so a second read from disk would lose the hint.
+    #[test]
+    fn resolve_environment_loads_the_repo_overlay_once() {
+        let cfg: Config = toml::from_str("[sandbox]\nprofile = 'hardened'\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let loc = GitLoc::Local(repo.path().to_path_buf());
+        let loads = std::cell::Cell::new(0usize);
+        let load = |root: &Path| {
+            assert_eq!(root, repo.path());
+            loads.set(loads.get() + 1);
+            Some(crate::config::RepoConfigFile {
+                env: "hinted".to_string(),
+                sandbox: SandboxOverlay {
+                    profile: Some(SandboxProfile::Sealed),
+                    ..SandboxOverlay::default()
+                },
+                ..Default::default()
+            })
+        };
+        for allow_primary_probe in [true, false] {
+            loads.set(0);
+            let (env, resolved) = resolve_environment_with_primary_probe(
+                &cfg,
+                repo.path(),
+                &loc,
+                repo.path(),
+                &crate::sandbox_pin::EnvSelection::none(),
+                &Approvals::deny_all(),
+                allow_primary_probe,
+                &load,
+            );
+            assert_eq!(loads.get(), 1, "one overlay read per resolve");
+            assert_eq!(env.name, "hinted", "the env hint comes from that read");
+            assert!(env.unresolved_selection);
+            assert_eq!(resolved.sandbox.profile, SandboxProfile::Sealed);
+            assert_eq!(env.sandbox.profile, SandboxProfile::Sealed);
+        }
     }
 
     #[test]
