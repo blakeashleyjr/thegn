@@ -1066,6 +1066,11 @@ to run bare on that host with no sandbox. The halt also offers
 `[h] run on host`, which runs that worktree bare on the ssh host (never on your
 machine) for this session only; nothing is remembered.
 
+For each `[host.*]` SSH host, `thegn doctor` always makes a fresh runtime
+probe even when the earlier persistence probe failed. If a fresh probe
+reports unreachable, the remaining backends are reported as not probed rather
+than as live results.
+
 If the remote host has no `mosh-server`, the pane prints mosh's error and a
 one-line notice saying how to install mosh (or set `transport = "ssh"`), then
 tries plain SSH. That fallback starts only when usable `dtach` is available;
