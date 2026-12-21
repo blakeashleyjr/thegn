@@ -132,6 +132,18 @@ attempt in the same PDF preview reuses that timeout outcome.
   line and character limits, or a clear unavailable message when extraction
   cannot proceed
 
+#### Scenario: Word alternate content does not duplicate or hide text
+
+- **WHEN** a `.docx` document repeats a text box under `mc:Choice` and
+  `mc:Fallback`, or has a choice with no extractable text
+- **THEN** repeated text is shown once, while a textless choice falls back to
+  the text in `mc:Fallback`
+
+#### Scenario: Word nonbreaking hyphens remain visible
+
+- **WHEN** a `.docx` run contains `<w:noBreakHyphen/>`
+- **THEN** the extracted preview text shows it as `-`
+
 #### Scenario: Archives fall back to a bounded entry listing
 
 - **WHEN** the user previews a zip-based or tar archive
