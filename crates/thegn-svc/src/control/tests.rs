@@ -6064,8 +6064,15 @@ async fn device_me_reports_expiry_fields() {
 #[tokio::test]
 async fn device_me_includes_policy_summary() {
     let r = rig(false);
-    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/w/a/", "/w/b"]);
-    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    let policy = thegn_core::device_policy::DevicePolicy {
+        capabilities: ["me".to_owned(), "overview.get".to_owned()]
+            .into_iter()
+            .collect(),
+        worktrees: vec!["/w/a/".into(), "/w/b".into()],
+        max_input_bytes: 1_500,
+        input_agent_panes_only: false,
+    };
+    let token = device_token(&r, "tablet", Some(&policy.to_json().unwrap()));
 
     let (status, body) = get_json_as(
         &r,
@@ -6119,10 +6126,8 @@ async fn ordinary_me_has_no_device_key() {
     assert!(body.get("device").is_none());
 
     let admin = rig(true);
-    let response = call_response(&admin, "GET", "/v1/me", None, None).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (status, body) = dispatch_owner(admin.state.clone(), "me", "GET", "/v1/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.get("device").is_none());
 }
 
