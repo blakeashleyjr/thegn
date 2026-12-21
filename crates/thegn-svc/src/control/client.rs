@@ -2895,7 +2895,7 @@ fn client_relay_mode(
 }
 
 /// Send one HTTP/1.1 request over `stream` and collect the JSON body.
-async fn send_request<S>(
+pub(super) async fn send_request<S>(
     stream: S,
     method: &str,
     path: &str,

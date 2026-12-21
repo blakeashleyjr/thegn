@@ -14,4 +14,11 @@ roadmap J 125.
       bounded failure, in-process custom relay connectivity, and URL redaction.
 - [x] Add opt-in client relay dialing with default refusal, custom URL
       validation, and relay-only pairing/reconnect coverage.
+- [x] M-REL-10 (THE-3139), partial: `relayed_peer_identity_is_the_client_endpoint_id`
+      proves a phone pairing binds the client endpoint id over relay-only and
+      direct paths.
+- [ ] M-REL-10 (THE-3139): process-level relay qualification
+      (`crates/thegn-host/tests/serve_iroh_relay_process.rs`: relay-only,
+      wrong-IP fallback, revoke, cross-daemon). Blocked on M-REL-5/M-REL-7
+      (`pair direct new --relay-url`, relay-aware `redeem`/`me --json`).
 - [ ] Run `just ci` (central CI verification; this lane cannot build or test).

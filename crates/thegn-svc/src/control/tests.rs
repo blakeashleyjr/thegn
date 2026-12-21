@@ -4531,6 +4531,150 @@ async fn iroh_relay_only_pairing_round_trip() {
     .expect("relay-only pairing should complete within 30 seconds");
 }
 
+/// M-REL-10: the identity a phone pairing binds is the client's endpoint id,
+/// whether the client reached the daemon through the relay or directly. It
+/// must never be the daemon's id, the relay URL or a socket address.
+#[cfg(feature = "iroh")]
+#[tokio::test]
+async fn relayed_peer_identity_is_the_client_endpoint_id() {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        use super::iroh::{
+            CONTROL_ALPN, RelayPolicy, bind_control, control_address, direct_address, relay_tls,
+            serve,
+        };
+        use iroh::Endpoint;
+        use iroh::endpoint::{RelayMode, presets::Minimal};
+        use thegn_core::store::ControlStore;
+
+        let (_map, relay_url, _relay) = iroh::test_utils::run_relay_server().await.unwrap();
+        let policy = RelayPolicy::Custom(vec![relay_url.clone()]);
+        let r = rig(false);
+        let phone_policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work/a"])
+            .to_json()
+            .unwrap();
+        let mint_phone_code = || {
+            let mut code = auth::mint(
+                TokenKind::PairingCode,
+                ScopeSet::parse("read"),
+                "",
+                None,
+                None,
+                1_000,
+            );
+            code.row.device_kind = Some("phone".into());
+            code.row.device_policy = Some(phone_policy.clone());
+            r.db.lock().unwrap().put_pairing(&code.row).unwrap();
+            code.token
+        };
+        let relayed_code = mint_phone_code();
+        let direct_code = mint_phone_code();
+
+        let endpoint = bind_control([5; 32], &policy).await.unwrap();
+        let server_id = endpoint.id();
+        let address = control_address(&endpoint, &policy).await.unwrap();
+        let relay_only = iroh::EndpointAddr::from_parts(
+            address.id,
+            address
+                .relay_urls()
+                .cloned()
+                .map(iroh::TransportAddr::Relay),
+        );
+        assert_eq!(relay_only.ip_addrs().count(), 0);
+        let direct = direct_address(&endpoint).unwrap();
+        assert_eq!(direct.relay_urls().count(), 0);
+        assert!(direct.ip_addrs().count() > 0);
+        let server = tokio::spawn(serve(endpoint, r.state.clone()));
+
+        // Pair over one fresh client endpoint and return the parked row.
+        let pair = |key: iroh::SecretKey,
+                    mode: RelayMode,
+                    relay_only_client: bool,
+                    target: iroh::EndpointAddr,
+                    code: String| {
+            let client_policy = if relay_only_client {
+                policy.clone()
+            } else {
+                RelayPolicy::Disabled
+            };
+            let db = r.db.clone();
+            async move {
+                let mut builder = Endpoint::builder(Minimal)
+                    .alpns(vec![CONTROL_ALPN.to_vec()])
+                    .secret_key(key)
+                    .relay_mode(mode);
+                if relay_only_client {
+                    // No UDP socket: the relay is the only path to the daemon.
+                    builder = builder.clear_ip_transports();
+                }
+                let client = relay_tls(builder, &client_policy)
+                    .clear_address_lookup()
+                    .bind()
+                    .await
+                    .unwrap();
+                let connection = client.connect(target, CONTROL_ALPN).await.unwrap();
+                let (send, recv) = connection.open_bi().await.unwrap();
+                let (status, reply) = super::client::send_request(
+                    tokio::io::join(recv, send),
+                    "POST",
+                    "/v1/pair",
+                    None,
+                    Some(serde_json::json!({ "code": code, "label": "phone" })),
+                    std::time::Duration::from_secs(5),
+                    64 * 1024,
+                )
+                .await
+                .unwrap();
+                assert_eq!(status, 200, "{reply}");
+                assert_eq!(reply["approved"], false, "phone pairings park: {reply}");
+                let pairing_id = reply["pairing_id"].as_str().unwrap().to_owned();
+                connection.close(0u32.into(), b"done");
+                client.close().await;
+                db.lock()
+                    .unwrap()
+                    .pairing_by_id(&pairing_id)
+                    .unwrap()
+                    .unwrap()
+            }
+        };
+
+        let relayed_key = iroh::SecretKey::from_bytes(&[21; 32]);
+        let relayed_id = relayed_key.public().to_string();
+        let relay_map = std::iter::once(relay_url.clone()).collect::<iroh::RelayMap>();
+        let relayed = pair(
+            relayed_key,
+            RelayMode::Custom(relay_map),
+            true,
+            relay_only,
+            relayed_code,
+        )
+        .await;
+
+        let direct_key = iroh::SecretKey::from_bytes(&[22; 32]);
+        let direct_id = direct_key.public().to_string();
+        let direct_row = pair(direct_key, RelayMode::Disabled, false, direct, direct_code).await;
+
+        for (row, expected) in [(&relayed, &relayed_id), (&direct_row, &direct_id)] {
+            let bound = row.bound_peer.as_deref();
+            assert_eq!(
+                bound,
+                Some(expected.as_str()),
+                "bound peer is the client id"
+            );
+            let bound = bound.unwrap();
+            assert_ne!(bound, server_id.to_string(), "never the daemon id");
+            assert!(!bound.contains("://"), "never a relay URL: {bound}");
+            assert!(
+                bound.parse::<std::net::SocketAddr>().is_err(),
+                "never a socket address: {bound}"
+            );
+        }
+        assert_ne!(relayed.bound_peer, direct_row.bound_peer);
+        server.abort();
+    })
+    .await
+    .expect("relayed and direct phone pairings should complete within 30 seconds");
+}
+
 #[cfg(feature = "iroh")]
 #[tokio::test]
 async fn relay_policy_disabled_matches_bind_direct() {
