@@ -260,12 +260,11 @@ pub(crate) fn registered_roots(
 }
 
 pub(crate) fn is_removed_root(registered: &std::collections::HashSet<String>, key: &str) -> bool {
-    let absent = matches!(std::path::Path::new(key).try_exists(), Ok(false));
     !registered.contains(key)
         && !registered
             .iter()
             .any(|root| std::path::Path::new(root).starts_with(std::path::Path::new(key)))
-        && absent
+        && matches!(std::path::Path::new(key).try_exists(), Ok(false))
 }
 
 /// Retire everything a removed worktree path owns besides its registry row:
@@ -1452,7 +1451,10 @@ impl WorkspaceStore for Db {
                 active_tab: r.get::<_, Option<i64>>(4)?.unwrap_or(0),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        // Skip an undecodable legacy row rather than failing the whole session:
+        // startup falls back to an empty session on a resurrect error and then
+        // persists it, clearing the surviving layout rows.
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     /// All persisted tabs for every group in a session, ordered (group, tab).
@@ -1474,7 +1476,8 @@ impl WorkspaceStore for Db {
                 scrollback_snapshot: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        // Same: keep the rest of the layout readable when one row is malformed.
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     /// The persisted group row and tabs of the TERMINAL group `name`, plus the
@@ -1512,7 +1515,16 @@ impl WorkspaceStore for Db {
                JOIN tab_groups g
                  ON g.session_name = t.session_name AND g.name = t.group_name
               WHERE g.kind = 'terminal' AND g.name = ?1
-              ORDER BY t.session_name, t.ordinal",
+                AND t.session_name = (
+                    SELECT t2.session_name
+                      FROM group_tabs t2
+                      JOIN tab_groups g2
+                        ON g2.session_name = t2.session_name AND g2.name = t2.group_name
+                     WHERE g2.kind = 'terminal' AND g2.name = ?1
+                     ORDER BY t2.session_name, t2.ordinal
+                     LIMIT 1
+                )
+              ORDER BY t.ordinal",
         )?;
         let rows = stmt.query_map(params![name], |r| {
             Ok((
@@ -4055,50 +4067,6 @@ mod tests {
         db.put_tab_group(
             "s",
             &TabGroupRow {
-                name: "g".into(),
-                kind: "branch".into(),
-                worktree: "/wt/g".into(),
-                ordinal: 0,
-                active_tab: 0,
-            },
-        )
-        .unwrap();
-        db.conn()
-            .execute(
-                "UPDATE tab_groups SET kind=CAST(X'80' AS BLOB) WHERE session_name='s'",
-                [],
-            )
-            .unwrap();
-        assert!(db.groups_for_session("s").is_err());
-
-        let db = Db::open_memory().unwrap();
-        db.put_group_tab(
-            "s",
-            &GroupTabRow {
-                group_name: "g".into(),
-                ordinal: 0,
-                title: "t".into(),
-                pane_tree: "1".into(),
-                focused_pane: 0,
-                pane_cwds: String::new(),
-                pane_cmds: String::new(),
-                pane_sessions: String::new(),
-                scrollback_snapshot: String::new(),
-            },
-        )
-        .unwrap();
-        db.conn()
-            .execute(
-                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) WHERE session_name='s'",
-                [],
-            )
-            .unwrap();
-        assert!(db.group_tabs_for_session("s").is_err());
-
-        let db = Db::open_memory().unwrap();
-        db.put_tab_group(
-            "s",
-            &TabGroupRow {
                 name: "prod".into(),
                 kind: "terminal".into(),
                 worktree: String::new(),
@@ -4129,6 +4097,114 @@ mod tests {
             )
             .unwrap();
         assert!(db.terminal_group_tabs("prod").is_err());
+    }
+
+    #[test]
+    fn layout_readers_skip_malformed_rows_and_preserve_valid_layout() {
+        use crate::models::{GroupTabRow, TabGroupRow};
+
+        let db = Db::open_memory().unwrap();
+        for (name, worktree, ordinal) in [("good", "/wt/good", 0), ("bad", "/wt/bad", 1)] {
+            db.put_tab_group(
+                "s",
+                &TabGroupRow {
+                    name: name.into(),
+                    kind: "branch".into(),
+                    worktree: worktree.into(),
+                    ordinal,
+                    active_tab: 0,
+                },
+            )
+            .unwrap();
+        }
+        for (ordinal, title) in [(0, "still here"), (1, "corrupt")] {
+            db.put_group_tab(
+                "s",
+                &GroupTabRow {
+                    group_name: "good".into(),
+                    ordinal,
+                    title: title.into(),
+                    pane_tree: "1".into(),
+                    focused_pane: 0,
+                    pane_cwds: String::new(),
+                    pane_cmds: String::new(),
+                    pane_sessions: String::new(),
+                    scrollback_snapshot: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        db.conn()
+            .execute(
+                "UPDATE tab_groups SET kind=CAST(X'80' AS BLOB) \
+                 WHERE session_name='s' AND name='bad'",
+                [],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) \
+                 WHERE session_name='s' AND group_name='good' AND ordinal=1",
+                [],
+            )
+            .unwrap();
+
+        let groups = db.groups_for_session("s").unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "good");
+        let tabs = db.group_tabs_for_session("s").unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].ordinal, 0);
+        assert_eq!(tabs[0].title, "still here");
+    }
+
+    #[test]
+    fn terminal_group_tabs_ignores_malformed_later_duplicate_donor() {
+        use crate::models::{GroupTabRow, TabGroupRow};
+
+        let db = Db::open_memory().unwrap();
+        for session in ["a", "b"] {
+            db.put_tab_group(
+                session,
+                &TabGroupRow {
+                    name: "prod".into(),
+                    kind: "terminal".into(),
+                    worktree: String::new(),
+                    ordinal: 0,
+                    active_tab: 0,
+                },
+            )
+            .unwrap();
+            db.put_group_tab(
+                session,
+                &GroupTabRow {
+                    group_name: "prod".into(),
+                    ordinal: 0,
+                    title: "main".into(),
+                    pane_tree: "1".into(),
+                    focused_pane: 0,
+                    pane_cwds: String::new(),
+                    pane_cmds: String::new(),
+                    pane_sessions: String::new(),
+                    scrollback_snapshot: String::new(),
+                },
+            )
+            .unwrap();
+        }
+        db.conn()
+            .execute(
+                "UPDATE group_tabs SET title=CAST(X'80' AS BLOB) WHERE session_name='b'",
+                [],
+            )
+            .unwrap();
+
+        let (session, _, tabs) = db
+            .terminal_group_tabs("prod")
+            .unwrap()
+            .expect("the first valid donor remains restorable");
+        assert_eq!(session, "a");
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].title, "main");
     }
 
     #[test]
@@ -4273,9 +4349,19 @@ mod tests {
         use crate::store::CacheStore;
 
         let db = Db::open_memory().unwrap();
-        // A path component beyond NAME_MAX makes `exists()` return false while
-        // `try_exists()` reports an error: that is not proof the worktree is gone.
-        let key = format!("/gone/{}", "x".repeat(300));
+        // A child component beyond NAME_MAX under an existing directory makes
+        // `exists()` return false while `try_exists()` reports an error: that is
+        // not proof the worktree is gone.
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir
+            .path()
+            .join("x".repeat(300))
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            std::path::Path::new(&key).try_exists().is_err(),
+            "fixture must produce an indeterminate existence result"
+        );
         db.put_pr_cache(&key, "main", "[]").unwrap();
         assert_eq!(
             db.prune_orphan_worktree_caches(ORPHAN_CACHE_SWEEP_MAX_KEYS)
