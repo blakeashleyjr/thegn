@@ -313,7 +313,8 @@ Create a Linear tracker issue with `thegn issue tracker create --title TITLE
 --body-file PATH [--account NAME] [--parent linear:KEY] [--label NAME ...]
 [--priority PRIORITY] [--project ID]`. `--children-file PATH` accepts a JSON
 array of issue drafts and can be paired with `--parent linear:KEY`, or with
-`--title` to create a parent first. Batches are limited to 50 children. A dry
+`--title` to create a parent first. `--body-file` is the body of the `--title`
+issue and is refused without it. Batches are limited to 50 children. A dry
 run prints the selected account and prepared payloads without writing; `--json`
 emits machine-readable output. `thegn issue tracker close linear:KEY
 --account NAME [--comment TEXT-or-@FILE]` marks the issue Done, then posts the
@@ -952,7 +953,9 @@ resubmit while the builder's status files remain available for recovery.
 (the project's `[project.<slug>.jobs] runner`, the global `[jobs] runner`, or
 local when neither is set) without dispatching anything. `--json` prints one
 document with `project`, `destination`, `env`, `source`, `reason`, `status` and
-`automatic` (`auto` or `off`).
+`automatic` (`auto` or `off`). When the project's block is refused as ambiguous,
+`thegn job run` stops with that reason and does not use the global `[jobs]
+runner`; `--runner <env>` names one explicitly.
 Provider tokens stay on this machine and never reach the recipe. `--deadline`
 (default 1800, at most 86400) is clamped to the runner's own limit.
 

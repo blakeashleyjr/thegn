@@ -12,7 +12,9 @@ pub enum TrackerAction {
     Create {
         #[arg(long)]
         title: Option<String>,
-        #[arg(long)]
+        /// The body of the `--title` issue. Without `--title` there is no
+        /// issue to attach it to, so the flag is refused rather than dropped.
+        #[arg(long, requires = "title")]
         body_file: Option<std::path::PathBuf>,
         #[arg(long)]
         children_file: Option<std::path::PathBuf>,
@@ -535,16 +537,24 @@ pub fn run(
 fn read_bounded_body(path: &std::path::Path, limit: usize) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
-    let mut body = String::new();
+    // Read bytes and judge the size before decoding: the cap can fall inside
+    // a multi-byte character, and decoding the cut read would report an
+    // oversized file as invalid UTF-8.
+    let mut body = Vec::new();
     file.take(limit.saturating_add(1) as u64)
-        .read_to_string(&mut body)?;
+        .read_to_end(&mut body)?;
     if body.len() > limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("issue body exceeds {limit} bytes"),
         ));
     }
-    Ok(body)
+    String::from_utf8(body).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "issue body is not valid UTF-8",
+        )
+    })
 }
 
 fn current_dir_optional() -> Option<std::path::PathBuf> {
@@ -594,6 +604,57 @@ mod tests {
         );
         std::fs::write(&path, "1234").unwrap();
         assert_eq!(read_bounded_body(&path, 4).unwrap(), "1234");
+    }
+
+    /// The size cap can land inside a multi-byte character. The cut read then
+    /// failed UTF-8 decoding, so an oversized body was reported as "stream did
+    /// not contain valid UTF-8" instead of as too large.
+    #[test]
+    fn an_oversized_body_cut_inside_a_character_reports_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("body.txt");
+        // 3 + 3 bytes: a 4-byte cap reads 5, ending mid-character.
+        std::fs::write(&path, "123\u{20ac}").unwrap();
+        let error = read_bounded_body(&path, 4).unwrap_err();
+        assert!(error.to_string().contains("exceeds 4 bytes"), "{error}");
+        assert_eq!(read_bounded_body(&path, 6).unwrap(), "123\u{20ac}");
+        // Bytes that are not UTF-8 at all still say so.
+        std::fs::write(&path, [b'a', 0xff, b'b']).unwrap();
+        let error = read_bounded_body(&path, 16).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+    }
+
+    /// `--body-file` belongs to the `--title` issue. In a children-only batch
+    /// it was parsed and then silently dropped, so the body never reached the
+    /// tracker.
+    #[test]
+    fn body_file_without_a_title_is_refused() {
+        let error = Wrapper::try_parse_from([
+            "issue",
+            "create",
+            "--children-file",
+            "children.json",
+            "--parent",
+            "linear:THE-1",
+            "--body-file",
+            "body.md",
+        ])
+        .err()
+        .expect("--body-file without --title must be refused");
+        assert!(error.to_string().contains("--title"), "{error}");
+        assert!(
+            Wrapper::try_parse_from([
+                "issue",
+                "create",
+                "--title",
+                "Parent",
+                "--body-file",
+                "body.md",
+                "--children-file",
+                "children.json",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]
