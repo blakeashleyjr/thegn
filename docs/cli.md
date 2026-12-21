@@ -596,7 +596,10 @@ thegn skills seed [--worktree <path>] [--json]
 ```
 
 `list` prints deterministic metadata for the merged skill registry; `show`
-prints one canonical, unmarked `SKILL.md` without writing anything. The three
+prints one canonical, unmarked `SKILL.md` without writing anything. When stdout
+is an interactive terminal, `show` neutralises terminal control and invisible
+formatting characters before display; redirected output stays byte-identical to
+the canonical document. The three
 shipped skills are compiled into the binary, so both commands work without a
 network, a state database, or prior setup. Directories in `[skills].user_dirs`
 extend that set from immediate `<name>/SKILL.md` packages. Discovery is
