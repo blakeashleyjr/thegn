@@ -417,3 +417,95 @@ fn hostile_encoded_word_run_stays_raw_and_bounded() {
     let hostile = "=?a?Q? ".repeat(10_000);
     assert_eq!(decode_words(&hostile), hostile);
 }
+
+/// HUNT2-perf-svc-23: a reply fed one byte at a time must parse to exactly
+/// what one whole-buffer parse gives, without restarting from byte 0.
+#[test]
+fn resumed_parse_matches_a_whole_buffer_parse_byte_by_byte() {
+    let wire: &[u8] = b"* 1 FETCH (UID 7 BODY[HEADER] {10}\r\nA: b\r\n\r\n\r\n FLAGS (\\Seen) X {3+}\r\nabc)\r\n* SEARCH 1 2\r\n+ {5}\r\nA9 OK done\r\n";
+    let mut whole = Vec::new();
+    let mut rest = wire;
+    while let Some((response, used)) = parse_response(rest).unwrap() {
+        whole.push(response);
+        rest = &rest[used..];
+    }
+    assert_eq!(whole.len(), 4);
+    assert!(rest.is_empty());
+
+    let mut fed = Vec::new();
+    let mut buf = Vec::new();
+    let mut resume = Resume::default();
+    for &byte in wire {
+        buf.push(byte);
+        while let Some((response, used)) = parse_response_resume(&buf, &mut resume).unwrap() {
+            assert_eq!(resume, Resume::default(), "a returned response resets it");
+            fed.push(response);
+            buf.drain(..used);
+        }
+    }
+    assert_eq!(fed, whole);
+    assert!(buf.is_empty());
+}
+
+/// HUNT2-perf-svc-23: an incomplete parse records how far it got. Before the
+/// fix every read rescanned the buffer from byte 0, so a 1 MiB `* SEARCH`
+/// line arriving in small reads cost quadratic work.
+#[test]
+fn incomplete_parse_records_the_scanned_prefix() {
+    // An unterminated line: everything but a possible trailing CR is done.
+    let mut buf = b"* SEARCH".to_vec();
+    buf.extend(b" 123456".repeat(10_000));
+    let mut resume = Resume::default();
+    assert_eq!(parse_response_resume(&buf, &mut resume), Ok(None));
+    assert_eq!(resume.pos, 0);
+    assert_eq!(resume.scanned, buf.len() - 1);
+
+    // A CRLF split across two reads is still found.
+    buf.push(b'\r');
+    assert_eq!(parse_response_resume(&buf, &mut resume), Ok(None));
+    assert_eq!(resume.scanned, buf.len() - 1);
+    buf.push(b'\n');
+    let (response, used) = parse_response_resume(&buf, &mut resume)
+        .unwrap()
+        .expect("complete");
+    assert_eq!(used, buf.len());
+    assert_eq!(search(&response).unwrap().unwrap().len(), 10_000);
+
+    // An announced literal is skipped, not rescanned, while it arrives.
+    let mut buf = b"* 1 FETCH (BODY[] {10}\r\n".to_vec();
+    let after_literal = buf.len() + 10;
+    let mut resume = Resume::default();
+    for byte in b"0123456789" {
+        assert_eq!(parse_response_resume(&buf, &mut resume), Ok(None));
+        assert_eq!((resume.pos, resume.scanned), (after_literal, after_literal));
+        buf.push(*byte);
+    }
+    buf.extend_from_slice(b")\r\n");
+    assert!(parse_response_resume(&buf, &mut resume).unwrap().is_some());
+
+    // Successive reads scan only their new bytes, so total work stays linear
+    // in the bytes buffered rather than quadratic in the number of reads.
+    super::reset_crlf_scan_bytes();
+    let mut buf = b"* SEARCH".to_vec();
+    let mut resume = Resume::default();
+    for _ in 0..2_000 {
+        buf.extend_from_slice(b" 123456");
+        assert_eq!(parse_response_resume(&buf, &mut resume), Ok(None));
+    }
+    let scanned = super::crlf_scan_bytes();
+    assert!(
+        scanned <= buf.len() * 2,
+        "scanned {scanned} bytes while growing to {}; a rescan from zero is quadratic",
+        buf.len()
+    );
+
+    // The line bound still applies to a resumed scan.
+    let mut buf = vec![b'a'; MAX_LINE];
+    let mut resume = Resume::default();
+    assert_eq!(parse_response_resume(&buf, &mut resume), Ok(None));
+    buf.push(b'a');
+    assert_eq!(
+        parse_response_resume(&buf, &mut resume),
+        Err(ProtoError::BodyLimit("line"))
+    );
+}
