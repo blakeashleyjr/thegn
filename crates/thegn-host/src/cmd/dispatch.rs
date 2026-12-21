@@ -1197,7 +1197,13 @@ pub(crate) fn dispatch_identity(issue_id: &str, worktree: &str) -> Result<(Strin
             worktree
         );
     }
-    Ok((issue, canonical.to_string_lossy().into_owned()))
+    let canonical_text = canonical.to_str().ok_or_else(|| {
+        anyhow::anyhow!(
+            "worktree '{}' resolves to a path that cannot be represented as UTF-8; a pipeline row needs a UTF-8 worktree path",
+            worktree
+        )
+    })?;
+    Ok((issue, canonical_text.to_owned()))
 }
 
 #[cfg(test)]
@@ -3104,7 +3110,7 @@ fn reap(cfg: &Config, apply: bool, json: bool) -> Result<()> {
     if !apply {
         return Ok(());
     }
-    apply_reap_plan(&db, &plan, &run_refs, &evidence)
+    apply_reap_plan_with_output(&db, &plan, &run_refs, &evidence, !json)
 }
 
 pub(crate) fn apply_reap_plan(
@@ -3113,24 +3119,39 @@ pub(crate) fn apply_reap_plan(
     run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
     evidence: &HashMap<i64, ReapRowEvidence>,
 ) -> Result<()> {
+    apply_reap_plan_with_output(db, plan, run_refs, evidence, true)
+}
+
+fn apply_reap_plan_with_output(
+    db: &Db,
+    plan: &[pipeline_reap::Reap],
+    run_refs: &HashMap<i64, thegn_core::issue::DispatchRunRef>,
+    evidence: &HashMap<i64, ReapRowEvidence>,
+    emit: bool,
+) -> Result<()> {
+    let say = |line: String| {
+        if emit {
+            outln!("{line}");
+        }
+    };
     for r in plan {
         match &r.verdict {
             pipeline_reap::ReapVerdict::CloseDone => {
                 // Plain, gated `done`: it passes unforced precisely because the
                 // artifact is committed and a report exists.
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
                 else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (done-gate evidence changed or unavailable)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 if db.compare_and_set_dispatch_status_run_fenced(
@@ -3139,20 +3160,20 @@ pub(crate) fn apply_reap_plan(
                     fence,
                     None,
                 )? {
-                    outln!("dispatch {} → done", r.id);
+                    say(format!("dispatch {} → done", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             pipeline_reap::ReapVerdict::MarkFailed { why } => {
                 let Some(run) = run_refs.get(&r.id) else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                     continue;
                 };
                 let note = format!("reaped: {why}");
@@ -3172,12 +3193,12 @@ pub(crate) fn apply_reap_plan(
                     )?,
                 };
                 if applied {
-                    outln!("dispatch {} → failed", r.id);
+                    say(format!("dispatch {} → failed", r.id));
                 } else {
-                    outln!(
+                    say(format!(
                         "dispatch {} skipped (run changed or spawning; decide by hand)",
                         r.id
-                    );
+                    ));
                 }
             }
             _ => {}
@@ -8172,6 +8193,34 @@ mod tests {
             std::path::PathBuf::from(worktree),
             std::fs::canonicalize(root).unwrap()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dispatch_identity_rejects_non_utf8_canonical_worktree_path() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir
+            .path()
+            .join(OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(git_ok(&repo, &["init", "-q"]), "git init");
+        assert!(git_ok(&repo, &["config", "user.email", "t@t"]));
+        assert!(git_ok(&repo, &["config", "user.name", "t"]));
+        assert!(git_ok(&repo, &["config", "commit.gpgsign", "false"]));
+        assert!(git_ok(
+            &repo,
+            &["commit", "--allow-empty", "-q", "-m", "init"]
+        ));
+        let alias = dir.path().join("utf8-alias");
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+
+        let error = dispatch_identity("linear:X-1", alias.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("UTF-8"), "{error}");
     }
 
     #[test]
