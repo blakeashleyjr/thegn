@@ -647,19 +647,21 @@ fn stop_with_store_target(
         return Ok(());
     }
     if row.provider != "tailscale" {
-        if crate::share::owner_state_of(&row) == ShareOwnerState::Exited
-            && let Some(owner) = row.owner
-        {
-            bail!(
+        match (crate::share::owner_state_of(&row), row.owner) {
+            (ShareOwnerState::Exited, Some(owner)) => bail!(
                 "share: the `thegn share start` that owned port {port} (pid {}) has exited; its {} client may still be running: check for it, then use `thegn share stop {port} --forget` to drop the stale record",
                 owner.pid,
                 row.provider
-            );
+            ),
+            (ShareOwnerState::Alive, _) => bail!(
+                "share: share on port {port} is owned by a running `thegn share start` (provider {}); interrupt that process, or use --forget to drop a stale record",
+                row.provider
+            ),
+            _ => bail!(
+                "share: share on port {port} (provider {}) has no recorded owner or its owner has exited; check for it, then use `thegn share stop {port} --forget` to drop the stale record",
+                row.provider
+            ),
         }
-        bail!(
-            "share: share on port {port} is owned by a running `thegn share start` (provider {}); interrupt that process, or use --forget to drop a stale record",
-            row.provider
-        );
     }
     let label = thegn_core::share::label_for(wt);
     let share_cfg = thegn_core::config::ShareConfig {
@@ -1243,6 +1245,20 @@ mod tests {
         assert!(message.contains("has exited"));
         assert!(message.contains(&owner.pid.to_string()));
         assert_eq!(db.list_shares().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stop_describes_an_unrecorded_owner_without_claiming_it_is_running() {
+        let state = IsolatedState::new();
+        let db = isolated_db(&state);
+        stored_row(&db, "bore", Some("https://public.example"));
+
+        let result = stop_with_store(&Config::default(), &db, "/worktree/demo", 3000, false);
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("no recorded owner"), "{message}");
+        assert!(!message.contains("owned by a running"), "{message}");
+        assert!(message.contains("--forget"), "{message}");
     }
 
     #[test]

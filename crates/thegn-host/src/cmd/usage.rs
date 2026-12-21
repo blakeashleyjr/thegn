@@ -179,7 +179,16 @@ fn render_table(accounts: &[AccountUsage], now_secs: i64) -> String {
     ];
     for a in accounts {
         let peak = a.peak_window();
-        let used = peak.map_or_else(|| "-".to_string(), |w| format!("{:.0}%", w.used_percent));
+        let used = peak.map_or_else(
+            || "-".to_string(),
+            |w| {
+                if w.used_percent.is_finite() {
+                    format!("{:.0}%", w.used_percent.clamp(0.0, 100.0))
+                } else {
+                    "-".to_string()
+                }
+            },
+        );
         let resets = peak
             .and_then(|w| fmt_resets_in(w.resets_at, now_secs))
             .unwrap_or_else(|| "-".to_string());
@@ -351,6 +360,45 @@ mod tests {
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
         assert!(text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn table_renders_non_finite_percentages_as_unknown_and_clamps_range() {
+        let accounts = vec![
+            AccountUsage::ok(
+                "claude",
+                "nan",
+                None,
+                vec![UsageWindow::new("5h", f32::NAN, None)],
+            ),
+            AccountUsage::ok(
+                "claude",
+                "high",
+                None,
+                vec![UsageWindow::new("5h", 150.0, None)],
+            ),
+            AccountUsage::ok(
+                "claude",
+                "negative",
+                None,
+                vec![UsageWindow::new("5h", -3.0, None)],
+            ),
+        ];
+        let text = render_table(&accounts, 0);
+        assert!(!text.contains("NaN"), "{text}");
+        assert!(!text.contains("inf"), "{text}");
+        let nan_line = text.lines().find(|line| line.contains("nan")).unwrap();
+        assert_eq!(nan_line.split_whitespace().last(), Some("-"), "{nan_line}");
+        let high_line = text
+            .lines()
+            .find(|line| line.contains("high"))
+            .unwrap();
+        assert!(high_line.contains("100%"), "{high_line}");
+        let negative_line = text
+            .lines()
+            .find(|line| line.contains("negative"))
+            .unwrap();
+        assert!(negative_line.contains("0%"), "{negative_line}");
     }
 
     #[test]
