@@ -1457,9 +1457,31 @@ impl GitLoc {
         self.git_text_cancellable(args, &cancel)
     }
 
+    /// Read UTF-8 output with the named 60-second read deadline, preserving it
+    /// verbatim (leading and trailing whitespace included); empty success is
+    /// `Ok("")`, while command and decoding failures remain typed.
+    pub fn git_text_untrimmed(
+        &self,
+        args: &[&str],
+    ) -> Result<String, crate::git_run::GitTextError> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        self.git_text_raw_cancellable(args, &cancel)
+    }
+
     /// [`Self::git_text`] that also observes `cancel`: a set flag stops the
     /// command and reports [`crate::git_run::GitOutcome::Cancelled`].
     pub fn git_text_cancellable(
+        &self,
+        args: &[&str],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<String, crate::git_run::GitTextError> {
+        self.git_text_raw_cancellable(args, cancel)
+            .map(|text| text.trim().to_string())
+    }
+
+    /// The shared guarded read behind [`Self::git_text`] and
+    /// [`Self::git_text_untrimmed`], returning stdout exactly as Git wrote it.
+    fn git_text_raw_cancellable(
         &self,
         args: &[&str],
         cancel: &std::sync::atomic::AtomicBool,
@@ -1510,7 +1532,6 @@ impl GitLoc {
             cancel,
         )
         .into_text()
-        .map(|text| text.trim().to_string())
     }
 
     /// Run a git command that prints exactly one path and return it without

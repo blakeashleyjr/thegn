@@ -158,7 +158,7 @@ pub(crate) fn resolve_comparison_ref(loc: &GitLoc, refname: &str) -> Result<Stri
 
 /// Fetch the tracked worktree comparison used by the internal diff viewer.
 pub(crate) fn fetch_worktree_comparison(loc: &GitLoc, target: &str) -> Result<String, String> {
-    loc.git_text(&[
+    loc.git_text_untrimmed(&[
         "-c",
         "diff.autoRefreshIndex=false",
         "diff",
@@ -519,6 +519,43 @@ mod tests {
         assert_eq!(
             after_index, before_index,
             "comparison leaves the actual index bytes untouched"
+        );
+    }
+
+    #[test]
+    fn fetch_worktree_comparison_preserves_trailing_diff_whitespace() {
+        let repo = tempfile::tempdir().expect("local repo");
+        committed_repo(repo.path());
+        std::fs::write(repo.path().join("blank-context"), "old\n\n")
+            .expect("write blank-context fixture");
+        std::fs::write(repo.path().join("trailing-space"), "old\n")
+            .expect("write trailing-space fixture");
+        git(repo.path(), &["add", "blank-context", "trailing-space"]);
+        git(repo.path(), &["commit", "-q", "-m", "whitespace fixtures"]);
+        let loc = GitLoc::Local(repo.path().to_path_buf());
+        let target = resolve_comparison_ref(&loc, "refs/heads/main").expect("main resolves");
+
+        // A hunk ending in a blank context line (a single space before the
+        // newline) must not have that line trimmed away.
+        std::fs::write(repo.path().join("blank-context"), "new\n\n")
+            .expect("rewrite blank-context fixture");
+        let raw =
+            fetch_worktree_comparison(&loc, &target).expect("working-tree comparison succeeds");
+        assert!(
+            raw.ends_with("+new\n \n"),
+            "blank context line at the end of a hunk is preserved: {raw:?}"
+        );
+
+        // A final added line with trailing whitespace must keep that whitespace.
+        std::fs::write(repo.path().join("blank-context"), "old\n\n")
+            .expect("restore blank-context fixture");
+        std::fs::write(repo.path().join("trailing-space"), "new \n")
+            .expect("rewrite trailing-space fixture");
+        let raw =
+            fetch_worktree_comparison(&loc, &target).expect("working-tree comparison succeeds");
+        assert!(
+            raw.ends_with("+new \n"),
+            "trailing whitespace on a final added line is preserved: {raw:?}"
         );
     }
 
