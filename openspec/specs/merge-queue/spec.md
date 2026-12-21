@@ -923,6 +923,15 @@ SHALL have explicit resource bounds; interrupted locks SHALL be recoverable.
 - **AND** live lock contention remains serialized without deleting or replacing
   the live owner's lock inode
 
+#### Scenario: Lifecycle lock churn stays bounded
+
+- **WHEN** many owner/worktree identities acquire and release host lifecycle
+  locks, or a lock entry is hardlinked or swept between a waiter's open and lock
+- **THEN** each acquisition removes a bounded number of idle lock entries, and
+  only while holding that entry's lock with the name still bound to its inode
+- **AND** a hardlinked lock is refused, and a waiter whose inode was swept
+  reopens the current entry instead of serializing on the orphan
+
 #### Scenario: Credential reads reject substituted entries and overflow
 
 - **WHEN** a credential directory or leaf is replaced by a symlink, FIFO, or

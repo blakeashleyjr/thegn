@@ -112,46 +112,173 @@ fn credential_locks_at(
         std::path::Path::new("run/route-credential-locks"),
     )
     .context("open private SSH route-credential lock directory")?;
-    credential_lock_keys(owner, worktree)
+    let names: Vec<String> = credential_lock_keys(owner, worktree)
         .into_iter()
         .map(|stable_key| {
             let digest = thegn_core::util::hex_lower(Sha256::digest(stable_key.as_bytes()));
-            let file = dir
-                .open_or_create_regular_nofollow(&format!("{digest}.lock"))
-                .context("open route-credential lifecycle lock")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let mut metadata = file.metadata().context("inspect route-credential lock")?;
-                anyhow::ensure!(
-                    metadata.is_file() && metadata.uid() == nix::unistd::geteuid().as_raw(),
-                    "route-credential lock is not an owner-owned regular file"
-                );
-                // The prior implementation created lock files under the
-                // process umask, so eligible locks may be 0644. Tighten the
-                // already-open inode in place; never replace it while another
-                // process may still hold its advisory lock.
-                if metadata.permissions().mode() & 0o077 != 0 {
-                    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .context("restrict legacy route-credential lock")?;
-                    metadata = file.metadata().context("recheck route-credential lock")?;
-                }
-                anyhow::ensure!(
-                    metadata.permissions().mode() & 0o077 == 0,
-                    "route-credential lock is not owner-only"
-                );
-            }
-            match file.try_lock() {
-                Ok(()) => Ok(file),
-                Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
-                    "another process is updating this route credential owner/worktree; retry"
-                ),
-                Err(std::fs::TryLockError::Error(error)) => {
-                    Err(error).context("lock route-credential lifecycle")
-                }
-            }
+            format!("{digest}.lock")
         })
-        .collect()
+        .collect();
+    let held = names
+        .iter()
+        .map(|name| acquire_credential_lock(&dir, name))
+        .collect::<Result<Vec<_>>>()?;
+    // Retention is bounded by sweeping idle lock inodes once this operation is
+    // serialized. A sweep failure never fails the lifecycle operation itself.
+    if let Err(error) = sweep_idle_credential_locks(&dir, &names, CREDENTIAL_LOCK_SWEEP_BUDGET) {
+        tracing::debug!(target: "thegn::route_credential", error = %format!("{error:#}"), "route-credential lock sweep skipped");
+    }
+    Ok(held)
+}
+
+/// Retries when a concurrent sweep unlinks the inode between open and lock.
+const CREDENTIAL_LOCK_ATTEMPTS: usize = 4;
+/// Upper bound on idle lock files examined per acquisition.
+const CREDENTIAL_LOCK_SWEEP_BUDGET: usize = 64;
+
+/// Open, validate and exclusively lock one lifecycle lock. The lock is only
+/// granted when, after `flock`, the directory entry still names the locked
+/// inode: a sweeper unlinks idle locks while holding them, so a waiter that
+/// opened the old inode must reopen instead of serializing on an orphan.
+fn acquire_credential_lock(
+    dir: &thegn_core::fsperm::PrivateDir,
+    name: &str,
+) -> Result<std::fs::File> {
+    for _ in 0..CREDENTIAL_LOCK_ATTEMPTS {
+        let file = dir
+            .open_or_create_regular_nofollow(name)
+            .context("open route-credential lifecycle lock")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mut metadata = file.metadata().context("inspect route-credential lock")?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.uid() == nix::unistd::geteuid().as_raw(),
+                "route-credential lock is not an owner-owned regular file"
+            );
+            // A second name for the inode is a pre-created alias: sweeping
+            // or replacing it would not release the other name.
+            anyhow::ensure!(
+                metadata.nlink() == 1,
+                "route-credential lock has multiple hardlinks"
+            );
+            // The prior implementation created lock files under the
+            // process umask, so eligible locks may be 0644. Tighten the
+            // already-open inode in place; never replace it while another
+            // process may still hold its advisory lock.
+            if metadata.permissions().mode() & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .context("restrict legacy route-credential lock")?;
+                metadata = file.metadata().context("recheck route-credential lock")?;
+            }
+            anyhow::ensure!(
+                metadata.permissions().mode() & 0o077 == 0,
+                "route-credential lock is not owner-only"
+            );
+        }
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another process is updating this route credential owner/worktree; retry"
+            ),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("lock route-credential lifecycle");
+            }
+        }
+        if lock_entry_names_inode(dir, name, &file)? {
+            return Ok(file);
+        }
+    }
+    anyhow::bail!("route-credential lifecycle lock was replaced repeatedly while acquiring; retry")
+}
+
+/// True when `name` in `dir` (not following links) is the same inode as the
+/// already-open `file`. Platforms without inode identity never sweep, so the
+/// entry cannot have been replaced by this protocol there.
+#[cfg(unix)]
+fn lock_entry_names_inode(
+    dir: &thegn_core::fsperm::PrivateDir,
+    name: &str,
+    file: &std::fs::File,
+) -> Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let held = file
+        .metadata()
+        .context("inspect held route-credential lock")?;
+    let Some(named) = dir
+        .metadata_nofollow(name)
+        .context("recheck route-credential lock entry")?
+    else {
+        return Ok(false);
+    };
+    Ok(named.is_file()
+        && named.dev() == held.dev()
+        && named.ino() == held.ino()
+        && held.nlink() == 1)
+}
+
+#[cfg(not(unix))]
+fn lock_entry_names_inode(
+    _dir: &thegn_core::fsperm::PrivateDir,
+    _name: &str,
+    _file: &std::fs::File,
+) -> Result<bool> {
+    Ok(true)
+}
+
+/// Remove at most `budget` idle lock files other than `keep`. An entry is
+/// removed only while this process holds its `flock` and the entry still names
+/// that inode, so a live owner's lock is never removed or replaced, and a waiter
+/// that opened it before removal reopens (see `acquire_credential_lock`).
+/// Returns the number of entries removed.
+#[cfg(unix)]
+fn sweep_idle_credential_locks(
+    dir: &thegn_core::fsperm::PrivateDir,
+    keep: &[String],
+    budget: usize,
+) -> Result<usize> {
+    let mut removed = 0;
+    let entries = std::fs::read_dir(dir.path()).context("list route-credential locks")?;
+    for entry in entries.take(budget) {
+        let Ok(entry) = entry else { continue };
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !is_credential_lock_name(&name) || keep.contains(&name) {
+            continue;
+        }
+        // Read-only, no-follow, regular-file-only open: never creates.
+        let Ok(file) = dir.open_regular_nofollow(&name) else {
+            continue;
+        };
+        if file.try_lock().is_err() {
+            continue;
+        }
+        if lock_entry_names_inode(dir, &name, &file)? && dir.remove_file(&name)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Windows refuses to unlink an open, locked file; retention there is left to
+/// the existing per-identity reuse.
+#[cfg(not(unix))]
+fn sweep_idle_credential_locks(
+    _dir: &thegn_core::fsperm::PrivateDir,
+    _keep: &[String],
+    _budget: usize,
+) -> Result<usize> {
+    Ok(0)
+}
+
+fn is_credential_lock_name(name: &str) -> bool {
+    name.strip_suffix(".lock").is_some_and(|stem| {
+        stem.len() == 64
+            && stem
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn binding_matches_owner(row_label: &str, owner: &str) -> bool {
@@ -1463,6 +1590,107 @@ mod tests {
         assert!(
             credential_locks_at(temp.path(), Some("same-owner"), Some("same-worktree")).is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    fn lock_dir(root: &std::path::Path) -> thegn_core::fsperm::PrivateDir {
+        thegn_core::fsperm::ensure_private_dir(root).unwrap();
+        thegn_core::fsperm::ensure_private_dir_beneath(
+            root,
+            std::path::Path::new("run/route-credential-locks"),
+        )
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn lock_count(root: &std::path::Path) -> usize {
+        root.join("run/route-credential-locks")
+            .read_dir()
+            .unwrap()
+            .filter(|entry| {
+                is_credential_lock_name(entry.as_ref().unwrap().file_name().to_str().unwrap())
+            })
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_lock_churn_retains_only_live_locks() {
+        let temp = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            let worktree = format!("/work/{index}");
+            drop(credential_locks_at(temp.path(), Some("owner"), Some(&worktree)).unwrap());
+        }
+        // Each acquisition sweeps the idle locks left by its predecessors, so
+        // churn leaves only the last operation's (now idle) entries.
+        assert!(lock_count(temp.path()) <= 2, "{}", lock_count(temp.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_sweep_never_removes_a_live_owners_inode_and_is_budgeted() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let live = credential_locks_at(temp.path(), Some("live-owner"), None).unwrap();
+        let live_inode = live[0].metadata().unwrap().ino();
+        let dir = lock_dir(temp.path());
+        for index in 0..10 {
+            let name = format!("{:064x}.lock", index + 1);
+            drop(dir.open_or_create_regular_nofollow(&name).unwrap());
+        }
+        // Unrelated names are never touched.
+        drop(dir.open_or_create_regular_nofollow("notes.txt").unwrap());
+
+        assert!(sweep_idle_credential_locks(&dir, &[], 4).unwrap() <= 4);
+        let removed = sweep_idle_credential_locks(&dir, &[], 64).unwrap();
+        assert!(removed > 0);
+        assert_eq!(lock_count(temp.path()), 1, "only the held lock survives");
+        assert!(dir.entry_exists_nofollow("notes.txt").unwrap());
+        let digest = thegn_core::util::hex_lower(Sha256::digest(b"owner:live-owner"));
+        let survivor = dir
+            .metadata_nofollow(&format!("{digest}.lock"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(survivor.ino(), live_inode);
+        assert!(credential_locks_at(temp.path(), Some("live-owner"), None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swept_lock_inode_is_not_accepted_as_the_lifecycle_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = lock_dir(temp.path());
+        let name = format!("{:064x}.lock", 7);
+        // A waiter opened the inode before a sweeper unlinked it.
+        let stale = dir.open_or_create_regular_nofollow(&name).unwrap();
+        assert!(lock_entry_names_inode(&dir, &name, &stale).unwrap());
+        assert!(dir.remove_file(&name).unwrap());
+        assert!(!lock_entry_names_inode(&dir, &name, &stale).unwrap());
+        // A replacement at the same name is a different inode, not the stale one.
+        drop(dir.open_or_create_regular_nofollow(&name).unwrap());
+        assert!(!lock_entry_names_inode(&dir, &name, &stale).unwrap());
+        stale.try_lock().unwrap();
+        // The real acquisition locks the current inode, so it does not
+        // serialize on the orphan the stale waiter holds.
+        let fresh = acquire_credential_lock(&dir, &name).unwrap();
+        assert!(lock_entry_names_inode(&dir, &name, &fresh).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_lifecycle_lock_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        drop(credential_locks_at(temp.path(), Some("linked-owner"), None).unwrap());
+        let digest = thegn_core::util::hex_lower(Sha256::digest(b"owner:linked-owner"));
+        let dir = temp.path().join("run/route-credential-locks");
+        std::fs::hard_link(
+            dir.join(format!("{digest}.lock")),
+            temp.path().join("alias"),
+        )
+        .unwrap();
+        let error = credential_locks_at(temp.path(), Some("linked-owner"), None).unwrap_err();
+        assert!(format!("{error:#}").contains("hardlinks"), "{error:#}");
     }
 
     #[cfg(unix)]
