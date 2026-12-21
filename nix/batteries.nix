@@ -14,8 +14,13 @@
 in
   (pkgs.writeShellApplication {
     name = "thegn-batteries";
-    runtimeInputs = [pkgs.coreutils];
+    runtimeInputs = [pkgs.coreutils pkgs.python3];
     text = ''
+      if [ "''${1-}" = --batteries-info ]; then
+        python3 -c 'import json,sys; print(json.dumps({"schema_version":1,"context":sys.argv[1],"binary":sys.argv[2],"release_metadata":sys.argv[3] or None,"reinstall":sys.argv[4]}, sort_keys=True))' \
+          "${context}" "${thegn}/bin/thegn" "${if releaseMetadata == null then "" else releaseMetadata}" "${reinstallCommand}"
+        exit 0
+      fi
       config_root="''${XDG_CONFIG_HOME:-$HOME/.config}"
       config_file="$config_root/thegn/alacritty.toml"
 

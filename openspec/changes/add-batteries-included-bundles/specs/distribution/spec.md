@@ -64,9 +64,16 @@ as `release`. Linux installer and Nix batteries launchers SHALL expose the
 installed executable path, release metadata path when available, context, and
 reinstall command through `THEGN_BATTERIES_BINARY`,
 `THEGN_BATTERIES_RELEASE_METADATA`, `THEGN_BATTERIES_CONTEXT`, and
-`THEGN_BATTERIES_REINSTALL`. These launcher values SHALL remain available when
-the executable or metadata file is missing. Source-built Nix batteries SHALL
-identify their context as `development`.
+`THEGN_BATTERIES_REINSTALL`. Each launcher SHALL implement
+`--batteries-info`, printing a JSON descriptor with schema version, context,
+binary path, optional release metadata path, and reinstall command before it
+tries to launch the packaged binary. The command SHALL work when the binary or
+metadata is missing. Source installs SHALL persist the descriptor separately
+from the verified release metadata. A source reinstall SHALL remove stale
+release metadata and report `development`. A version 1 release record without
+`context` SHALL be interpreted as `release`; an explicitly different context
+is invalid. Source-built Nix batteries SHALL identify their context as
+`development`.
 
 #### Scenario: A packaging consumer stages only the verified target binary
 

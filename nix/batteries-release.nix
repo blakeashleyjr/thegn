@@ -9,7 +9,7 @@
   metadata = builtins.fromJSON (builtins.readFile releaseMetadata);
   validMetadata =
     metadata.schema_version == 1
-    && metadata.context == "release"
+    && (metadata.context or "release") == "release"
     && metadata.binary == "thegn"
     && builtins.match "[0-9a-f]{64}" metadata.binary_sha256 != null
     && builtins.match "[0-9a-f]{64}" metadata.archive_sha256 != null
