@@ -87,7 +87,7 @@ manifest = {
     "reps": reps,
     "cpu_sets": cpu_sets,
     "phases": ["cold", "warm"],
-    "phase_ms": 2000,
+    "phase_ms": 3000,
     "gap_ms": 4000,
     "configs": {
         "cur": "4 workers / 8 blocking / 8 bg permits / 45 s keep-alive (production)",
@@ -100,7 +100,7 @@ manifest = {
     },
     "workload": {
         "interactive": "every 40 ms +-25% deterministic jitter; 1.5M-iteration CPU loop + 10 ms blocking wait; direct spawn_blocking; result to event-loop channel",
-        "background": "every 200 ms a burst of 10 try_acquire submissions; 3/5 are 300 ms blocking waits, 2/5 submit 4 x 5M-iteration scans to the native scan pool and wait",
+        "background": "every 200 ms a burst of 10 try_acquire submissions; 3/5 are 500 ms blocking waits, 2/5 submit 8 x 20M-iteration scans to the native scan pool and wait",
         "direct": "every 50 ms one 30 ms blocking wait via spawn_blocking outside the cap",
         "scan_pool_cap": "clamp(available_parallelism / 2, 1, 2), persistent threads",
     },
