@@ -289,6 +289,17 @@ host` with the caveat that the pane runs with no sandbox, the choice pins
 - **THEN** the sandbox halt reports the remote host as unreachable rather than
   claiming that no runtime is installed
 
+#### Scenario: Doctor freshly probes SSH hosts after an earlier persistence failure
+
+- **WHEN** `thegn doctor` reports the remote sandbox runtime for an ssh
+  `[host.*]` whose persistence probe failed earlier in the same run
+- **THEN** the first backend in its sandbox chain is still freshly probed, not
+  synthesized from the persistence result
+- **AND** when that fresh probe returns `Unreachable`, later backends in the
+  chain are not probed and are reported as
+  `unreachable (not probed: earlier backend probe was unreachable)` in text and
+  `"unreachable (not probed)"` in JSON, distinct from an observed `unreachable`
+
 #### Scenario: Doctor bounds ControlMaster and systemd slice checks
 
 - **WHEN** `thegn doctor` checks SSH ControlMaster status or the live
