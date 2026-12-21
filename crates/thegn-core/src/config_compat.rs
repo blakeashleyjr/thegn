@@ -325,6 +325,19 @@ mod tests {
     }
 
     #[test]
+    fn unterminated_string_is_a_parse_error_not_a_budget_refusal() {
+        for source in ["a = \"abc\nb = 1\n", "a = 'abc", "a = \"\"\"abc\n"] {
+            assert!(
+                matches!(normalize_admission(source), Err(NormalizeError::Parse(_))),
+                "{source:?}: {:?}",
+                normalize_admission(source)
+            );
+            let message = normalize(source).unwrap_err();
+            assert!(!message.contains("byte limit"), "{source:?}: {message}");
+        }
+    }
+
+    #[test]
     fn canonical_values_win_and_diagnose_exact_paths() {
         let out = normalize(
             r#"projects_dir = "canonical"
