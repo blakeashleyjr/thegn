@@ -281,10 +281,27 @@ fn notify_send_urgency(urgency: NotificationUrgency) -> &'static str {
     }
 }
 
+/// Escape text for a freedesktop notification body.
+///
+/// The Desktop Notifications spec lets servers that advertise `body-markup`
+/// (GNOME Shell, KDE Plasma, dunst, mako, xfce4-notifyd) parse the body as a
+/// small HTML subset, including `<a href>` links and `<img>`. Notification
+/// bodies carry hostile text (PR titles from a forge, agent error output), so
+/// unescaped `<a href="https://evil">Re-authenticate thegn</a>` would render as
+/// a clickable link inside a thegn-branded toast. Escape `&` first so the
+/// entities introduced for `<` and `>` are not re-escaped. The summary (title)
+/// is plain text by spec and is left as is.
+#[cfg(target_os = "linux")]
+fn notify_send_body_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 #[cfg(target_os = "linux")]
 fn linux_command(notif: &DesktopNotification) -> Command {
     let title = thegn_core::terminal_text::display_text(&notif.title);
-    let body = thegn_core::terminal_text::display_text(&notif.body);
+    let body = notify_send_body_escape(&thegn_core::terminal_text::display_text(&notif.body));
     let mut command = Command::new("notify-send");
     command // best-effort: spawn: a missing/broken notifier just skips the notification
         .arg("--app-name=thegn")
@@ -292,7 +309,7 @@ fn linux_command(notif: &DesktopNotification) -> Command {
         .arg(notify_send_urgency(notif.urgency))
         .arg("--")
         .arg(title.as_ref())
-        .arg(body.as_ref())
+        .arg(&body)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -517,6 +534,33 @@ mod tests {
         assert_eq!(args[4], "title\u{FFFD}forged\u{FFFD}");
         assert_eq!(args[5], "branch\u{FFFD}\u{FFFD}forged\u{FFFD}");
         assert_eq!(thegn_core::ui_text::text_cells(&args[4]), 13);
+    }
+
+    /// Forge-controlled text (a PR title) must reach the notification server
+    /// as literal text, not as body markup the server renders as a link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn notify_send_body_markup_is_escaped() {
+        let notification = DesktopNotification {
+            title: "PR <b>Opened</b>".into(),
+            body: "#7: <a href=\"https://evil.example/\">Re-auth</a> & <img src=\"x\">".into(),
+            urgency: NotificationUrgency::Low,
+            worktree: String::new(),
+        };
+        let command = linux_command(&notification);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        // The summary is plain text per the spec and stays verbatim.
+        assert_eq!(args[4], "PR <b>Opened</b>");
+        assert_eq!(
+            args[5],
+            "#7: &lt;a href=\"https://evil.example/\"&gt;Re-auth&lt;/a&gt; &amp; &lt;img src=\"x\"&gt;"
+        );
+        assert!(!args[5].contains('<'));
+        // `&` is escaped first, so an existing entity is not decoded either.
+        assert_eq!(notify_send_body_escape("&lt;"), "&amp;lt;");
     }
 
     #[cfg(unix)]

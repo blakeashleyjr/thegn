@@ -54,6 +54,19 @@ fails while the child remains live.
 - **THEN** the dispatcher reaps it and resumes delivery of the next queued
   notification
 
+### Requirement: Desktop notification text is delivered as literal text
+
+Desktop notification title and body text SHALL reach the platform notifier as
+data, never as markup or script syntax. On Linux the `notify-send` body SHALL
+escape `&`, `<`, and `>` so a notification server that renders body markup
+shows forge- or agent-supplied text literally.
+
+#### Scenario: A PR title cannot inject a notification link
+
+- **WHEN** a PR title contains `<a href="https://evil.example/">Re-auth</a>`
+- **THEN** the `notify-send` body carries it as `&lt;a href=...&gt;` text and
+  the notification server renders no link
+
 ### Requirement: Notification age classification
 
 The notification model SHALL expose `is_stale(now, priority)` using Unix
