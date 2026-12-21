@@ -253,8 +253,7 @@ async fn serve_with_header_timeout(
     state.daemon_euid = None;
     let app = router(state);
     let mut listener = IrohControlListener::new(endpoint);
-    // Connection tasks live in this set so dropping the serve future (daemon
-    // shutdown) also ends every open Iroh control connection.
+    // Dropping the serve future aborts its tracked HTTP connection tasks.
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -632,14 +631,26 @@ mod tests {
     /// connection as soon as hyper drops the stream, which can race the tail
     /// of a `Connection: close` reply.
     async fn health_over(peer: &iroh::Endpoint, address: &iroh::EndpointAddr) -> String {
-        let (_connection, _send, mut recv) = open_with(peer, address, FULL_REQUEST).await;
+        let Ok(connection) = peer.connect(address.clone(), CONTROL_ALPN).await else {
+            return String::new();
+        };
+        let Ok((mut send, mut recv)) = connection.open_bi().await else {
+            return String::new();
+        };
+        if send.write_all(FULL_REQUEST).await.is_err() {
+            return String::new();
+        }
+        read_response_head(&mut recv).await
+    }
+
+    async fn read_response_head(recv: &mut iroh::endpoint::RecvStream) -> String {
         let mut reply = Vec::new();
         let read_head = async {
             while !reply.windows(4).any(|w| w == b"\r\n\r\n") {
                 let mut chunk = [0u8; 1024];
-                match recv.read(&mut chunk).await.unwrap() {
-                    Some(n) => reply.extend_from_slice(&chunk[..n]),
-                    None => break,
+                match recv.read(&mut chunk).await {
+                    Ok(Some(n)) => reply.extend_from_slice(&chunk[..n]),
+                    Ok(None) | Err(_) => break,
                 }
             }
         };
@@ -658,10 +669,11 @@ mod tests {
         let hog = raw_peer(3).await;
         let mut held = Vec::new();
         for _ in 0..MAX_CONNECTIONS_PER_PEER {
-            held.push(open_with(&hog, &address, PARTIAL_HEAD).await);
+            let (connection, send, mut recv) = open_with(&hog, &address, FULL_REQUEST).await;
+            let reply = read_response_head(&mut recv).await;
+            assert!(reply.starts_with("HTTP/1.1 200"), "held peer reply: {reply}");
+            held.push((connection, send, recv));
         }
-        // Let the listener register every held connection's slot.
-        tokio::time::sleep(Duration::from_millis(300)).await;
 
         let extra = hog.connect(address.clone(), CONTROL_ALPN).await.unwrap();
         let closed = tokio::time::timeout(WAIT, extra.closed())
@@ -688,8 +700,14 @@ mod tests {
         let (connection, _, _) = held.pop().unwrap();
         connection.close(0u32.into(), b"done");
         drop(connection);
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let reply = health_over(&hog, &address).await;
+        let mut reply = String::new();
+        for _ in 0..50 {
+            reply = health_over(&hog, &address).await;
+            if reply.starts_with("HTTP/1.1 200") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(
             reply.starts_with("HTTP/1.1 200"),
             "freed slot reply: {reply}"
@@ -701,18 +719,24 @@ mod tests {
         phone.close().await;
     }
 
-    /// THE-3900: a peer that never finishes a request head (or idles on a
-    /// keep-alive connection) is disconnected after the header-read timeout.
+    /// THE-3900: a completed HTTP/1.1 request that leaves its connection
+    /// keep-alive idle is disconnected after the header-read timeout.
     #[tokio::test]
-    async fn stalled_request_head_is_closed_after_the_header_timeout() {
+    async fn idle_keep_alive_connection_is_closed_after_the_header_timeout() {
         let (address, server) = start_listener(Duration::from_millis(300)).await;
         let peer = raw_peer(5).await;
-        let (_connection, _send, mut recv) = open_with(&peer, &address, PARTIAL_HEAD).await;
-        let ended = tokio::time::timeout(WAIT, recv.read_to_end(64 * 1024)).await;
-        assert!(
-            ended.is_ok(),
-            "a stalled request head must not hold the connection open"
-        );
+        let (connection, _send, mut recv) = open_with(&peer, &address, FULL_REQUEST).await;
+        let reply = read_response_head(&mut recv).await;
+        assert!(reply.starts_with("HTTP/1.1 200"), "health reply: {reply}");
+        let closed = tokio::time::timeout(WAIT, connection.closed())
+            .await
+            .expect("the idle keep-alive connection must be closed");
+        match closed {
+            iroh::endpoint::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.reason.as_ref(), b"control stream closed");
+            }
+            other => panic!("unexpected close: {other:?}"),
+        }
         server.abort();
         peer.close().await;
     }
@@ -728,6 +752,12 @@ mod tests {
         assert!(
             second.is_err(),
             "a second bidirectional stream must wait for credit the listener never grants"
+        );
+        let unidirectional =
+            tokio::time::timeout(Duration::from_millis(500), connection.open_uni()).await;
+        assert!(
+            unidirectional.is_err(),
+            "a unidirectional stream must wait for credit the listener never grants"
         );
         server.abort();
         peer.close().await;

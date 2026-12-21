@@ -58,6 +58,16 @@ pairing code. The redemption store does not bind a code to an endpoint ID.
 - **THEN** protected routes reject the request even if the listener process
   also owns a local Unix socket that grants same-UID administrator access
 
+#### Scenario: One peer cannot exhaust the direct control listener
+
+- **WHEN** a QUIC peer that knows the public endpoint ID opens many
+  connections, opens extra streams, or stalls or idles on an HTTP request head
+- **THEN** the listener holds at most four live connections per remote
+  endpoint ID (closing extra ones after the handshake), grants one
+  bidirectional stream and no unidirectional streams per connection, and
+  closes a connection whose request head (including a keep-alive wait) is not
+  complete within ten seconds, so other peers can still connect
+
 #### Scenario: Direct pairing is revoked or cannot be redeemed
 
 - **WHEN** a code is expired, already redeemed, invalid, or a redeemed token
