@@ -2660,7 +2660,10 @@ impl RootedDir {
                     if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT
                         == SFlag::S_IFREG =>
                 {
-                    Some(stat.st_mode & 0o7777)
+                    // Keep only the permission bits. Setuid, setgid and sticky
+                    // on the old file must not carry over to bytes received
+                    // from a remote provider.
+                    Some(stat.st_mode & 0o777)
                 }
                 Ok(_) => {
                     return Err(std::io::Error::new(
@@ -5333,6 +5336,27 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!(mode_bits(&file).unwrap(), Some(0o640));
+    }
+
+    #[test]
+    fn rooted_dir_publish_drops_setuid_and_setgid_from_existing_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let file = root.join("tool");
+        std::fs::write(&file, b"old").unwrap();
+        set_mode_for_test(&file, 0o6755).unwrap();
+        // The kernel may silently drop setgid for a group the test user is
+        // not in, but the owner can always set setuid.
+        let before = full_mode_bits(&file).unwrap().unwrap();
+        assert_ne!(before & 0o4000, 0, "fixture mode {before:o}");
+
+        // Empty contents: no write(2) reaches the kernel, so nothing but the
+        // publish itself can clear the special bits.
+        open_rooted_dir(root)
+            .unwrap()
+            .publish_file("tool", b"")
+            .unwrap();
+        assert_eq!(full_mode_bits(&file).unwrap(), Some(0o755));
     }
 
     #[test]
