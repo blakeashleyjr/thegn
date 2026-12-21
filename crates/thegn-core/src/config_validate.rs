@@ -1351,6 +1351,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[placement.fleet_budget]` is a free-form provider map: refuse a
     // negative or non-finite limit (warnings ride `validate_diagnostics`).
     batch!(cfg.placement.fleet_budget_errors());
+    // The global spend cap and its price table: a negative or non-finite
+    // value reads as "uncapped" (or meters spend downwards), so refuse it.
+    batch!(cfg.placement.spend_errors());
     errs
 }
 

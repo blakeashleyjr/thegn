@@ -568,6 +568,31 @@ impl PlacementConfig {
         errs
     }
 
+    /// `config validate` refusals for the spend cap and its price table.
+    ///
+    /// `max_monthly_spend` is read as "positive ⇒ capped", so a negative or
+    /// NaN value silently means **uncapped** on a key whose whole job is to
+    /// stop paid lanes. A negative or non-finite `[placement.price]` rate
+    /// defeats the same cap from the other side: the ledger meters spend from
+    /// it, and a negative rate walks the total back down.
+    pub fn spend_errors(&self) -> Vec<String> {
+        let mut errs = Vec::new();
+        if !self.max_monthly_spend.is_finite() || self.max_monthly_spend < 0.0 {
+            errs.push(
+                "placement.max_monthly_spend must be a finite non-negative USD amount (0 = uncapped)"
+                    .to_string(),
+            );
+        }
+        for (key, rate) in &self.price {
+            if !rate.is_finite() || *rate < 0.0 {
+                errs.push(format!(
+                    "placement.price.{key:?} must be a finite non-negative USD/h rate"
+                ));
+            }
+        }
+        errs
+    }
+
     /// `config validate` warnings for `[placement.fleet_budget]`: a key that
     /// is not a known API provider never matches a fleet row, and a warn
     /// limit above the max limit can never show before the refusal.
@@ -689,6 +714,35 @@ mod tests {
 
     fn cfg_from(toml: &str) -> Config {
         toml::from_str(toml).unwrap()
+    }
+
+    #[test]
+    fn spend_cap_and_price_rates_must_be_finite_and_non_negative() {
+        assert!(PlacementConfig::default().spend_errors().is_empty());
+        // `max_monthly_spend > 0.0` is the "capped" test, so each of these
+        // used to validate clean and mean "uncapped".
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let pl = PlacementConfig {
+                max_monthly_spend: bad,
+                ..PlacementConfig::default()
+            };
+            let errs = pl.spend_errors();
+            assert_eq!(errs.len(), 1, "{bad}: {errs:?}");
+            assert!(errs[0].contains("placement.max_monthly_spend"), "{errs:?}");
+        }
+        // A negative rate would meter spend downwards, under the cap forever.
+        let cfg = cfg_from(
+            r#"
+            [placement]
+            max_monthly_spend = 20.0
+            [placement.price]
+            "hetzner:cx32" = -0.5
+            hetzner = 0.02
+            "#,
+        );
+        let errs = cfg.placement.spend_errors();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("hetzner:cx32"), "{errs:?}");
     }
 
     #[test]
@@ -1038,7 +1092,9 @@ mod tests {
             .insert("claude-managed".into(), FleetBudget::default());
         let warnings = pl.fleet_budget_warnings();
         assert!(
-            warnings.iter().any(|warning| warning.contains("claude-managed")),
+            warnings
+                .iter()
+                .any(|warning| warning.contains("claude-managed")),
             "{warnings:?}"
         );
     }

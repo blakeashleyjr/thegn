@@ -190,6 +190,24 @@ impl Requirement {
         Self::ALL.into_iter().find(|r| r.as_str() == s)
     }
 
+    /// Parse a configured gate (`requires` / `land_requires`) for execution.
+    ///
+    /// Every entry recognised ⇒ exactly those requirements. Any entry
+    /// unrecognised ⇒ **every** requirement: the operator wrote a gate the
+    /// build cannot read, so the transition is held to the strictest gate
+    /// there is rather than to the entries that happened to parse. Dropping
+    /// the typo instead would turn `land_requires = ["aproval"]` into an
+    /// empty list — landing unreviewed code — on any config load that skipped
+    /// `config validate`.
+    pub fn parse_gate(raw: &[String]) -> Vec<Requirement> {
+        let parsed: Vec<Requirement> = raw.iter().filter_map(|r| Self::parse(r)).collect();
+        if parsed.len() == raw.len() {
+            parsed
+        } else {
+            Self::ALL.to_vec()
+        }
+    }
+
     /// The known values, comma-separated, for an error message.
     pub fn known_values() -> String {
         Self::ALL
@@ -232,15 +250,14 @@ impl PipelineStage {
         resolve_failover_triggers(&role.triggers, self.failover_triggers.as_deref())
     }
 
-    /// This stage's parsed requirements, dropping anything unrecognised.
-    /// Callers that must *report* a bad value run [`Requirement::parse`] over
-    /// the raw strings instead: validation names the typo, execution ignores it
-    /// — having already refused to run a config that carries one.
+    /// This stage's parsed requirements. An unrecognised entry **fails
+    /// closed**: it demands every known requirement (see
+    /// [`Requirement::parse_gate`]), because a config can be loaded without a
+    /// validate pass and a typo must never read as "no gate". Callers that
+    /// must *report* a bad value run [`Requirement::parse`] over the raw
+    /// strings instead.
     pub fn parsed_requires(&self) -> Vec<Requirement> {
-        self.requires
-            .iter()
-            .filter_map(|r| Requirement::parse(r))
-            .collect()
+        Requirement::parse_gate(&self.requires)
     }
 
     /// `timeout_secs` as the positive millisecond argument of `thegn dispatch
@@ -385,14 +402,12 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// The parsed `land_requires`, dropping anything unrecognised — validation
-    /// names the typo, execution ignores it, having already refused to run a
-    /// config that carries one.
+    /// The parsed `land_requires`. An unrecognised entry **fails closed** to
+    /// every known requirement (see [`Requirement::parse_gate`]): validation
+    /// names the typo, but a tolerant load never ran validation, and a
+    /// misspelt landing gate must not become no gate at all.
     pub fn parsed_land_requires(&self) -> Vec<Requirement> {
-        self.land_requires
-            .iter()
-            .filter_map(|r| Requirement::parse(r))
-            .collect()
+        Requirement::parse_gate(&self.land_requires)
     }
 }
 
@@ -816,7 +831,14 @@ fn validate_supervisor(cfg: &Config) -> Vec<String> {
             ));
         }
         for (i, st) in stages.iter().enumerate() {
-            if st.parsed_requires().contains(&Requirement::ValidationGreen) {
+            // Strictly-parsed on purpose: a typo is named once, below, and
+            // must not also be reported as an unmeetable `validation:green`.
+            if st
+                .requires
+                .iter()
+                .filter_map(|r| Requirement::parse(r))
+                .any(|r| r == Requirement::ValidationGreen)
+            {
                 out.push(format!(
                     "{}.requires: {green:?} can never be satisfied while \
                      pipeline.supervisor.validate_on_exit = false — nothing would ever record \
@@ -1029,6 +1051,41 @@ pub fn pipeline_warnings(cfg: &Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- fail-closed gates ---------------------------------------------------
+
+    #[test]
+    fn an_unknown_requirement_fails_closed_to_every_requirement() {
+        // A tolerant load never ran `config validate`, so the typo reaches
+        // execution. It used to be dropped, leaving the gate EMPTY: a lane
+        // would land with no approval at all.
+        let sup = Supervisor {
+            land_requires: vec!["aproval".to_string()],
+            ..Supervisor::default()
+        };
+        assert_eq!(sup.parsed_land_requires(), Requirement::ALL.to_vec());
+
+        let stage = PipelineStage {
+            requires: vec!["parent_report".to_string(), "approvall".to_string()],
+            ..PipelineStage::default()
+        };
+        let parsed = stage.parsed_requires();
+        assert_eq!(parsed, Requirement::ALL.to_vec());
+        assert!(parsed.contains(&Requirement::Approval));
+    }
+
+    #[test]
+    fn a_well_formed_gate_parses_to_exactly_what_it_names() {
+        let sup = Supervisor::default();
+        assert_eq!(sup.parsed_land_requires(), vec![Requirement::Approval]);
+        let stage = PipelineStage {
+            requires: vec![" validation:green ".to_string()],
+            ..PipelineStage::default()
+        };
+        assert_eq!(stage.parsed_requires(), vec![Requirement::ValidationGreen]);
+        // An explicitly empty gate stays empty: that is a choice, not a typo.
+        assert!(Requirement::parse_gate(&[]).is_empty());
+    }
 
     fn named(name: &str) -> NamedCommand {
         NamedCommand {
@@ -1921,9 +1978,12 @@ permissions = ["Read", "Edit", "Bash(git:*)"]
     }
 
     #[test]
-    fn parsed_requires_drops_what_validation_already_reported() {
+    fn parsed_requires_never_drops_an_unrecognised_entry() {
+        // Deliberately changed: this used to assert `[Approval]`, i.e. the
+        // unknown entry was dropped. Dropping is fail-open (a gate made only
+        // of typos becomes no gate), so an unknown entry now demands all.
         let mut s = stage("code", None);
         s.requires = vec!["approval".into(), "nonsense".into()];
-        assert_eq!(s.parsed_requires(), vec![Requirement::Approval]);
+        assert_eq!(s.parsed_requires(), Requirement::ALL.to_vec());
     }
 }

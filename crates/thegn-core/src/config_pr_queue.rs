@@ -54,6 +54,56 @@ fn de_merge_mode_opt<'de, D: serde::Deserializer<'de>>(
     de_merge_mode(d).map(Some)
 }
 
+/// Deserialize `[pr_queue] agent_isolation_floor`. The enum's own fallback is
+/// `off` — no floor — so a typo (`"shared_kernel"`) would silently drop the
+/// boundary around an autonomous agent. Production admission rejects unknown
+/// values before Serde; a tolerant direct load warns and fails closed to the
+/// strictest class, `guest-kernel`.
+fn de_agent_floor<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::config::IsolationFloor, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(
+        crate::config::IsolationFloor::from_str_validated(&s).unwrap_or_else(|e| {
+            config_warn(&format!(
+                "{e}; [pr_queue] agent_isolation_floor fails closed to \"guest-kernel\""
+            ));
+            crate::config::IsolationFloor::GuestKernel
+        }),
+    )
+}
+
+/// The overlay's `Option` form of `de_agent_floor` (key present ⇒ `Some`).
+fn de_agent_floor_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::config::IsolationFloor>, D::Error> {
+    de_agent_floor(d).map(Some)
+}
+
+/// Deserialize `[pr_queue] agent_on_floor_miss`. The enum's own fallback is
+/// `degrade` — run anyway — so a typo (`"fial"`) would turn a refusal into a
+/// launch below the floor. A tolerant direct load fails closed to `fail`.
+fn de_agent_on_floor_miss<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<crate::config::OnFloorMiss, D::Error> {
+    let s = String::deserialize(d)?;
+    Ok(
+        crate::config::OnFloorMiss::from_str_validated(&s).unwrap_or_else(|e| {
+            config_warn(&format!(
+                "{e}; [pr_queue] agent_on_floor_miss fails closed to \"fail\""
+            ));
+            crate::config::OnFloorMiss::Fail
+        }),
+    )
+}
+
+/// The overlay's `Option` form of `de_agent_on_floor_miss`.
+fn de_agent_on_floor_miss_opt<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::config::OnFloorMiss>, D::Error> {
+    de_agent_on_floor_miss(d).map(Some)
+}
+
 config_enum! {
     /// `[pr_queue] merge_method` — how the forge should combine the commits.
     pub enum PrMergeMethod : "PR merge method" {
@@ -153,10 +203,13 @@ pub struct PrQueueConfig {
     /// `shared-kernel`, refusing on a miss). The queue floor can raise, but
     /// never weaken, the `[sandbox]` floor in force. A fail-closed miss is an
     /// infrastructure failure — the entry is held, never the PR/branch blamed.
+    /// An unknown value fails closed to `guest-kernel`, never to `off`.
+    #[serde(deserialize_with = "de_agent_floor")]
     pub agent_isolation_floor: crate::config::IsolationFloor,
     /// What happens when `agent_isolation_floor` can't be met. Autonomous
     /// handoffs default to `fail`; this cannot weaken the `[sandbox]` floor's
-    /// miss policy.
+    /// miss policy. An unknown value fails closed to `fail`.
+    #[serde(deserialize_with = "de_agent_on_floor_miss")]
     pub agent_on_floor_miss: crate::config::OnFloorMiss,
     /// Refill the attempt budget when the PR's head commit changes and
     /// `pause_on_foreign_push` is disabled.
@@ -308,9 +361,15 @@ pub struct PrQueueOverlay {
     pub agent_timeout_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_sandbox: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_agent_floor_opt"
+    )]
     pub agent_isolation_floor: Option<crate::config::IsolationFloor>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_agent_on_floor_miss_opt"
+    )]
     pub agent_on_floor_miss: Option<crate::config::OnFloorMiss>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_attempts_on_push: Option<bool>,
@@ -652,6 +711,36 @@ mod tests {
         assert_eq!(base.ci_failure, "r-ci");
         assert_eq!(base.conflict, "g-conflict");
         assert_eq!(base.review, "g-review");
+    }
+
+    #[test]
+    fn unknown_agent_floor_and_miss_policy_fail_closed() {
+        use crate::config::{IsolationFloor, OnFloorMiss};
+        // The enum fallbacks are `off` (no floor) and `degrade` (run anyway):
+        // a typo used to remove the boundary around an autonomous agent.
+        let c: PrQueueConfig = toml::from_str(
+            "agent_isolation_floor = \"shared_kernel\"\nagent_on_floor_miss = \"fial\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.agent_isolation_floor, IsolationFloor::GuestKernel);
+        assert_eq!(c.agent_on_floor_miss, OnFloorMiss::Fail);
+
+        // The per-repo overlay must not be a way around it either.
+        let o: PrQueueOverlay =
+            toml::from_str("agent_isolation_floor = \"none\"\nagent_on_floor_miss = \"warn\"\n")
+                .unwrap();
+        let mut base = PrQueueConfig::default();
+        o.apply(&mut base);
+        assert_eq!(base.agent_isolation_floor, IsolationFloor::GuestKernel);
+        assert_eq!(base.agent_on_floor_miss, OnFloorMiss::Fail);
+
+        // Known spellings are untouched, including the explicit opt-out.
+        let c: PrQueueConfig =
+            toml::from_str("agent_isolation_floor = \"off\"\nagent_on_floor_miss = \"degrade\"\n")
+                .unwrap();
+        assert_eq!(c.agent_isolation_floor, IsolationFloor::Off);
+        assert_eq!(c.agent_on_floor_miss, OnFloorMiss::Degrade);
+        assert!(PrQueueOverlay::default().agent_isolation_floor.is_none());
     }
 
     #[test]
