@@ -96,7 +96,16 @@ The activity scan SHALL compare CPU counters per process between samples. A
 process observed for the first time contributes no advance and only establishes
 a baseline; a process that has disappeared contributes nothing rather than a
 negative or saturated delta; and a counter that has decreased for a known
-process identifier MUST be treated as reuse and re-baselined.
+process identifier MUST be treated as reuse and re-baselined. The configured
+CPU busy threshold SHALL be clamped to a usable band, and a NaN threshold
+(`cpu_percent = nan` loads with a warning) MUST fall back to the default 3%
+rather than disabling CPU-based busy detection.
+
+#### Scenario: A NaN CPU threshold falls back to the default
+
+- **WHEN** the activity CPU threshold is configured as `cpu_percent = nan`
+- **THEN** the busy threshold uses the default 3% and CPU advances still
+  register as busy
 
 #### Scenario: A short-lived command is invisible
 

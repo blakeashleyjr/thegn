@@ -23,6 +23,7 @@ use super::Config;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use unicode_width::UnicodeWidthStr;
 
 /// How a changed key reaches a running instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -534,7 +535,8 @@ fn collapsed_cols(label: &str, items: &[String]) -> usize {
     if items.is_empty() {
         return 0;
     }
-    format!(" · {label}: {} keys", items.len()).chars().count()
+    let collapsed = format!(" · {label}: {} keys", items.len());
+    UnicodeWidthStr::width(collapsed.as_str())
 }
 
 /// Append `label: a, b +N more` to `out` while it fits in `budget` columns.
@@ -548,15 +550,15 @@ fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) 
         let sep = if shown == 0 { "" } else { ", " };
         let rest = items.len() - shown - 1;
         let tail = if rest == 0 {
-            0
+            String::new()
         } else {
-            format!(" +{rest} more").chars().count()
+            format!(" +{rest} more")
         };
-        let need = out.chars().count()
-            + section.chars().count()
-            + sep.chars().count()
-            + item.chars().count()
-            + tail;
+        let need = UnicodeWidthStr::width(out.as_str())
+            + UnicodeWidthStr::width(section.as_str())
+            + UnicodeWidthStr::width(sep)
+            + UnicodeWidthStr::width(item.as_str())
+            + UnicodeWidthStr::width(tail.as_str());
         if need > budget {
             break;
         }
@@ -986,5 +988,20 @@ mod tests {
         assert!(text.contains(" · live: "), "{text}");
         assert!(text.contains(" · restart required: "), "{text}");
         assert!(text.contains(" · next use: "), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_in_display_columns_with_wide_map_keys() {
+        // A CJK map key occupies two columns per scalar value. Counting
+        // characters let it through as if it were half as wide.
+        let wide_key = format!("env.{}.data", "界".repeat(40));
+        let text = summary(&plan_keys(vec!["daemon.enabled".into(), wide_key]))
+            .expect("something changed");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(text.as_str()) <= SUMMARY_COLS,
+            "{text}"
+        );
+        assert!(text.contains("restart required: daemon.enabled"), "{text}");
+        assert!(text.contains("next use: 1 keys"), "{text}");
     }
 }
