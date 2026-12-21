@@ -152,16 +152,24 @@ impl CalendarConfig {
         Ok((from, to))
     }
 
-    /// Enabled accounts with a real provider.
-    pub fn active_accounts(&self) -> Vec<CalendarAccount> {
-        if !self.enabled {
-            return Vec::new();
-        }
+    /// Enabled accounts with a real provider, borrowed. The one definition of
+    /// "active"; the owning and counting accessors below all go through it.
+    fn active_account_refs(&self) -> impl Iterator<Item = &CalendarAccount> {
         self.accounts
             .iter()
-            .filter(|a| a.enabled && a.provider != CalendarProviderKind::None)
-            .cloned()
-            .collect()
+            .filter(|a| self.enabled && a.enabled && a.provider != CalendarProviderKind::None)
+    }
+
+    /// Enabled accounts with a real provider.
+    pub fn active_accounts(&self) -> Vec<CalendarAccount> {
+        self.active_account_refs().cloned().collect()
+    }
+
+    /// Whether any account is active, without cloning the account list (each
+    /// account owns its URL, command, headers and environment). Prefer this
+    /// over `active_accounts().is_empty()` on ticks and view builds.
+    pub fn has_active_accounts(&self) -> bool {
+        self.active_account_refs().next().is_some()
     }
 
     /// The typed per-account admission budget every calendar backend is
@@ -243,13 +251,11 @@ impl CalendarConfig {
     /// in which case the ticker emits no calendar slot at all and a user
     /// without a calendar pays nothing.
     pub fn poll_secs(&self) -> Option<u64> {
-        let accounts = self.active_accounts();
-        if accounts.is_empty() {
-            return None;
-        }
         // The ticker runs one pass for all accounts, so it must tick at the
-        // shortest interval any of them asks for.
-        accounts.iter().map(|a| a.refresh_secs(self)).min()
+        // shortest interval any of them asks for. No active account ⇒ `None`.
+        self.active_account_refs()
+            .map(|a| a.refresh_secs(self))
+            .min()
     }
 
     /// Configured week start, or `None` for `auto`.
@@ -607,20 +613,20 @@ pub fn validate_calendar(cfg: &CalendarConfig) -> Vec<String> {
             }
         }
     }
-    let mut seen: Vec<&str> = Vec::new();
+    // A set, not a scanned list: the account array may hold as many entries as
+    // the config budget admits, and a linear probe per account is quadratic.
+    let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for (i, a) in cfg.accounts.iter().enumerate() {
         if a.name.trim().is_empty() {
             out.push(format!(
                 "calendar.accounts[{i}].name: required (the cache key)"
             ));
-        } else if seen.contains(&a.name.as_str()) {
+        } else if !seen.insert(a.name.as_str()) {
             // Duplicates would silently share cache rows and clobber each other.
             out.push(format!(
                 "calendar.accounts[{i}].name: duplicate {:?} — names are cache keys and must be unique",
                 a.name
             ));
-        } else {
-            seen.push(&a.name);
         }
         match a.provider {
             CalendarProviderKind::Ics if a.path.trim().is_empty() => out.push(format!(

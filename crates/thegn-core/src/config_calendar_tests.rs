@@ -224,6 +224,70 @@ fn disabled_accounts_and_the_master_switch_both_silence_the_ticker() {
 }
 
 #[test]
+fn has_active_accounts_agrees_with_the_owning_accessor() {
+    let mut cfg = CalendarConfig {
+        accounts: vec![
+            CalendarAccount {
+                enabled: false,
+                ..account("off", CalendarProviderKind::Ics)
+            },
+            account("draft", CalendarProviderKind::None),
+        ],
+        ..CalendarConfig::default()
+    };
+    // Neither a disabled account nor a provider-less one is a source.
+    assert!(!cfg.has_active_accounts());
+    assert!(cfg.active_accounts().is_empty());
+    assert_eq!(cfg.poll_secs(), None);
+
+    cfg.accounts.push(CalendarAccount {
+        refresh_interval_secs: 900,
+        ..account("work", CalendarProviderKind::Ics)
+    });
+    assert!(cfg.has_active_accounts());
+    assert_eq!(cfg.active_accounts().len(), 1);
+    assert_eq!(cfg.active_accounts()[0].name, "work");
+    // Inactive accounts never set the cadence, however short their interval.
+    cfg.accounts[0].refresh_interval_secs = MIN_REFRESH_SECS;
+    assert_eq!(cfg.poll_secs(), Some(900));
+
+    cfg.enabled = false;
+    assert!(!cfg.has_active_accounts(), "master switch wins");
+    assert!(cfg.active_accounts().is_empty());
+    assert_eq!(cfg.poll_secs(), None);
+}
+
+#[test]
+fn duplicate_account_names_are_each_reported_once_at_the_repeat() {
+    // Every repeat is reported at its own index, the first use never is, and
+    // distinct names stay silent, across a list long enough that the lookup
+    // must not be a scan of everything seen so far.
+    let mut accounts: Vec<CalendarAccount> = (0..2_000)
+        .map(|i| CalendarAccount {
+            path: "/a.ics".into(),
+            ..account(&format!("acct-{i}"), CalendarProviderKind::Ics)
+        })
+        .collect();
+    for name in ["acct-0", "acct-1999", "acct-0"] {
+        accounts.push(CalendarAccount {
+            path: "/a.ics".into(),
+            ..account(name, CalendarProviderKind::Ics)
+        });
+    }
+    let cfg = CalendarConfig {
+        accounts,
+        ..CalendarConfig::default()
+    };
+    let errs = validate_calendar(&cfg);
+    let duplicates: Vec<&String> = errs.iter().filter(|e| e.contains("duplicate")).collect();
+    assert_eq!(duplicates.len(), 3, "{errs:?}");
+    assert!(duplicates[0].starts_with("calendar.accounts[2000].name: duplicate \"acct-0\""));
+    assert!(duplicates[1].starts_with("calendar.accounts[2001].name: duplicate \"acct-1999\""));
+    assert!(duplicates[2].starts_with("calendar.accounts[2002].name: duplicate \"acct-0\""));
+    assert_eq!(errs.len(), 3, "{errs:?}");
+}
+
+#[test]
 fn only_url_backed_providers_are_gated_offline() {
     // Unlike issues/PRs, a calendar account can be a local file or a
     // subprocess — those must keep syncing with the network down.

@@ -1429,7 +1429,7 @@ impl Drop for ReminderAck {
 }
 
 fn reminders_configured(cfg: &CalendarConfig) -> bool {
-    cfg.reminders_enabled && !cfg.active_accounts().is_empty()
+    cfg.reminders_enabled && cfg.has_active_accounts()
 }
 
 /// Due reminders from one evaluation, plus how many cached rows were unreadable.
