@@ -20,8 +20,8 @@
 //!   cancellation probe (`fold_cancel`), and teardown waits a bounded time for
 //!   running workers ([`wait_idle`]).
 //! - **Sweep cadence.** [`sweep_due`] rides the daemon's existing maintenance
-//!   tick: one read of the queue table, and git only for a repository that has
-//!   a landed worktree past its grace period. No timer of its own.
+//!   tick and only selects registered local landed rows past their grace
+//!   period. No timer of its own.
 //!
 //! The PR-queue driver is the fourth queue worker; it lives with the other
 //! leased producers (`producers::queues`).
@@ -121,10 +121,12 @@ pub(crate) fn start(
 /// The blocking body of [`start`]. **Blocking** (git, the database, and for a
 /// drain possibly a gate and a fixing agent): never call it on the runtime.
 pub(crate) fn run(ctx: &WorkerCtx, job: Job, any_path: &Path) -> Finished {
+    // Register before observing cancellation. Teardown can then never see an
+    // idle count between a worker's check and its admission.
+    let _active = ActiveGuard::enter();
     if ctx.shutdown.is_cancelled() {
         return Finished::Refused("the daemon is shutting down".into());
     }
-    let _active = ActiveGuard::enter();
     let shutdown = ctx.shutdown.clone();
     // The gate and fold paths poll this probe, so a daemon shutdown stops a
     // running gate instead of orphaning it.
@@ -330,6 +332,7 @@ pub(crate) fn sweep_due(ctx: &WorkerCtx) -> usize {
 /// [`sweep_due`] with the clock (unix seconds) that decides which grace
 /// periods are up passed in. The sweep itself re-checks against the real one.
 fn sweep_due_at(ctx: &WorkerCtx, now: i64) -> usize {
+    let _active = ActiveGuard::enter();
     let (rows, registry) = match Db::open().and_then(|db| {
         let rows = db.list_merge_queue()?;
         // No landed row, no registry read.
@@ -349,6 +352,7 @@ fn sweep_due_at(ctx: &WorkerCtx, now: i64) -> usize {
     let mut swept = 0;
     let repo_roots: HashMap<&str, &str> = registry
         .iter()
+        .filter(|known| known.location.trim().is_empty() || known.location.trim() == "local")
         .map(|known| (known.worktree.as_str(), known.repo_root.as_str()))
         .collect();
     for (root, entries) in
@@ -363,16 +367,18 @@ fn sweep_due_at(ctx: &WorkerCtx, now: i64) -> usize {
             continue;
         }
         let mq = ctx.cfg.repo_merge_queue(&root);
-        if mq.on_landed != OnLanded::Expire
-            || thegn_core::merge_sweep::due(&entries, now, mq.merged_ttl_secs).is_empty()
-        {
+        let due = thegn_core::merge_sweep::due(&entries, now, mq.merged_ttl_secs);
+        if mq.on_landed != OnLanded::Expire || due.is_empty() {
             continue;
         }
-        if matches!(
-            run(ctx, Job::Sweep { force: false }, &root),
-            Finished::Sweep { .. }
-        ) {
-            swept += 1;
+        if let Some(_slot) = RepoSlot::claim(&SWEEPS, &root) {
+            let due_entries = due.into_iter().cloned().collect::<Vec<_>>();
+            let report = crate::merge_sweep::sweep_selected(&ctx.cfg, &root, &due_entries, || {
+                ctx.shutdown.is_cancelled()
+            });
+            if !report.collected.is_empty() || report.is_incomplete() {
+                swept += 1;
+            }
         }
     }
     swept

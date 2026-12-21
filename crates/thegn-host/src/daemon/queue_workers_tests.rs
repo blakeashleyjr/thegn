@@ -112,19 +112,14 @@ fn the_merge_queue_driver_progresses_with_zero_subscribers() {
     let before = git(&root, &["rev-parse", "refs/heads/main"]);
     let ctx = unobserved(queue_config());
 
-    // Any path inside the repository names it, a linked worktree included.
-    let finished = run(&ctx, Job::Drive, &feature);
-
-    assert_eq!(
-        finished,
-        Finished::Drive {
-            landed: 1,
-            ready: 0,
-            held: 0
-        },
-        "{:?}",
-        queue_row(&feature)
-    );
+    // Enter through the production blocking-pool service entry, detach the
+    // requester immediately, and wait only by observing durable queue state.
+    drop(start(ctx.clone(), Job::Drive, feature.clone()));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while queue_row(&feature).status != "landed" {
+        assert!(Instant::now() < deadline, "the detached service job stalled");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(queue_row(&feature).status, "landed");
     let after = git(&root, &["rev-parse", "refs/heads/main"]);
     assert_ne!(after, before, "the target ref advanced");
@@ -192,22 +187,27 @@ fn the_sweep_runs_with_zero_subscribers_and_the_cadence_waits_for_the_grace_peri
     // Inside the grace period the cadence touches nothing.
     assert_eq!(sweep_due(&ctx), 0);
     assert!(feature.exists());
-    // Past it, the cadence sweeps this repository.
-    let later = thegn_core::util::now() + 3601;
-    assert_eq!(sweep_due_at(&ctx, later), 1);
-
-    // An explicit forced sweep collects it now.
-    let finished = run(&ctx, Job::Sweep { force: true }, &feature);
-    assert_eq!(
-        finished,
-        Finished::Sweep {
-            collected: 1,
-            incomplete: false
-        },
-        "{:?}",
-        notifications()
-    );
+    // Age the durable landed row, then exercise the periodic non-forced path
+    // itself. It must honor the real clock and perform cleanup without a UI.
+    let aged_at = thegn_core::util::now() - 3601;
+    Db::open()
+        .unwrap()
+        .conn_for_test()
+        .execute(
+            "UPDATE merge_queue SET updated_at = ?1 WHERE worktree = ?2",
+            rusqlite::params![aged_at, feature.to_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(sweep_due(&ctx), 1);
     assert!(!feature.exists(), "the merged worktree was collected");
+    assert!(!Db::open()
+        .unwrap()
+        .list_merge_queue()
+        .unwrap()
+        .iter()
+        .any(|row| row.worktree == feature.to_str().unwrap()));
+    assert!(wait_idle(Duration::from_secs(5)));
+    assert!(notifications().iter().any(|n| n.kind == NotificationKind::QueueLanded));
 }
 
 #[test]

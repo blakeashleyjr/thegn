@@ -197,6 +197,21 @@ pub(crate) fn record_headless_drain(
         else {
             continue;
         };
+        // The typed fact is part of the settled landing contract, independent
+        // of whether routing permits a human-facing inbox notification.
+        if step.status == MqStatus::Landed {
+            let origin = crate::automation_events::take_merge_origin(db, &step.worktree);
+            crate::automation_events::submit_fact(
+                thegn_core::automation::AutomationEventKind::MergeLanded,
+                format!("merge:{}", step.worktree),
+                Some(step.worktree.clone()),
+                Some(message.clone()),
+                crate::automation_events::EventFacts {
+                    origin,
+                    ..Default::default()
+                },
+            );
+        }
         let signature = hold_signature(step.status, &step.branch);
         let decision = notification_route::decide(
             kind,

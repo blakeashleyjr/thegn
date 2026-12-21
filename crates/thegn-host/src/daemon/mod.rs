@@ -1683,14 +1683,18 @@ fn direct_control_secret() -> Result<[u8; 32]> {
 /// owns the socket.
 pub(crate) fn run_blocking(cfg: &Config, socket_override: Option<PathBuf>) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, socket_override, None))
+    let result = rt.block_on(run(cfg, socket_override, None));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 /// Entry point for `thegn serve` (foreground): the daemon runtime + a TCP
 /// listener (HTTP/WS + gRPC, bearer-token auth) + a printed pairing URL.
 pub(crate) fn serve_blocking(cfg: &Config, opts: ServeOpts) -> Result<()> {
     let rt = daemon_runtime()?;
-    rt.block_on(run(cfg, None, Some(opts)))
+    let result = rt.block_on(run(cfg, None, Some(opts)));
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
 
 fn validate_startup_socket_path(
