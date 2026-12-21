@@ -43,6 +43,43 @@ fn text_scroll_is_clamped_to_wrapped_content_and_can_return_to_top() {
 }
 
 #[test]
+fn text_wrapped_line_count_is_cached_and_invalidated_by_width_and_view() {
+    let long_text = "x".repeat(80);
+    let view = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":1,
+        "root":{"kind":"text","id":"text","title":"Text","text":long_text}
+    }))
+    .unwrap();
+    let mut ui = UiEngine::new(Theme::prism());
+    ui.replace_view(view).unwrap();
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    assert_eq!(ui.wrapped_line_computations, 1);
+
+    ui.prepare(Rect::new(0, 0, 10, 5));
+    ui.input(InputEvent::key(Key::Down));
+    assert_eq!(ui.wrapped_line_computations, 1);
+
+    ui.input(InputEvent::key(Key::PageDown));
+    assert_eq!(ui.scroll.get("text"), Some(&7));
+    ui.prepare(Rect::new(0, 0, 20, 5));
+    assert_eq!(ui.wrapped_line_computations, 2);
+    assert_eq!(ui.scroll.get("text"), Some(&2));
+
+    let replacement = serde_json::from_value(json!({
+        "state_scope":"a",
+        "revision":2,
+        "root":{"kind":"text","id":"text","title":"Text","text":"short"}
+    }))
+    .unwrap();
+    ui.replace_view(replacement).unwrap();
+    ui.prepare(Rect::new(0, 0, 20, 5));
+    assert_eq!(ui.wrapped_line_computations, 3);
+    assert_eq!(ui.scroll.get("text"), Some(&0));
+    assert_eq!(ui.text_line_counts.len(), 1);
+}
+
+#[test]
 fn text_scroll_uses_renderer_wrapping_and_never_paints_a_blank_tail() {
     let view = serde_json::from_value(json!({
         "state_scope":"a",

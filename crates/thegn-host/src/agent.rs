@@ -1599,7 +1599,7 @@ fn prepare_sandbox_env_with_selection_on_host_os(
     // sandbox must halt with the existing actionable error instead of becoming a
     // host login shell, regardless of failover mode. A chain-listed host is only
     // a fallback preference; the floor admission below still applies.
-    if !degrade_allowed && !(placement.is_local() && auto_chain_names_host(&sb)) {
+    if !(degrade_allowed || placement.is_local() && auto_chain_names_host(&sb)) {
         let reachable =
             sandbox::placement_reachable(&exec_placement, explicit_backend, &sb.backend_chain);
         let mut reason = local_runtime_miss
