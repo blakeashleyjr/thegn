@@ -7695,3 +7695,62 @@ fn live_handles_count_until_dropped() {
     assert!(live_db_handles() >= 1);
     drop(db);
 }
+
+#[cfg(unix)]
+#[test]
+fn file_path_and_peer_survive_a_non_utf8_state_directory() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let dir = root
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"state-\xff\xfe"));
+    std::fs::create_dir(&dir).unwrap();
+    assert!(dir.to_str().is_none(), "fixture must be non-UTF-8");
+    let path = dir.join("thegn.db");
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("peer_probe", "/wt/p", "x").unwrap();
+
+    let reported = db
+        .file_path()
+        .expect("a file-backed database must report its path");
+    assert_eq!(
+        std::fs::canonicalize(&reported).unwrap(),
+        std::fs::canonicalize(&path).unwrap()
+    );
+    let peer = db.open_peer().expect("a peer must open on the same file");
+    assert_eq!(
+        peer.get_ui_state("peer_probe", "/wt/p").unwrap(),
+        Some("x".into())
+    );
+    assert_eq!(Db::open_memory().unwrap().file_path(), None);
+}
+
+#[test]
+fn write_and_compatible_opens_distinguish_absence_from_a_non_file_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent.db");
+    assert!(Db::open_existing_write_at(&absent).unwrap().is_none());
+    assert!(
+        Db::open_compatible_at(&absent, SchemaOperation::LandRemoteTargetGuard)
+            .unwrap()
+            .is_none()
+    );
+
+    let wrong_type = dir.path().join("thegn.db");
+    std::fs::create_dir(&wrong_type).unwrap();
+    let error = match Db::open_existing_write_at(&wrong_type) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    let error = match Db::open_compatible_at(&wrong_type, SchemaOperation::LandRemoteTargetGuard) {
+        Ok(_) => panic!("a directory at the database path must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    assert!(
+        !schema_lock_path(&wrong_type).exists(),
+        "a refused open must not leave a schema lease file"
+    );
+}
