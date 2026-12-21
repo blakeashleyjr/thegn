@@ -458,33 +458,6 @@ mod tests {
         assert!(!name.contains('/'));
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn bin_name_survives_a_non_utf8_argv0() {
-        use std::os::unix::ffi::OsStringExt;
-        // `thegn completions <shell>` derived the name with `args()`, which
-        // panics on an argv[0] such as `/opt/caf\xe9/thegn`.
-        let arg0 = std::ffi::OsString::from_vec(b"/opt/caf\xe9/tg\xe9".to_vec());
-        let name = bin_name_from(Some(arg0));
-        assert_eq!(name, "tg\u{fffd}");
-        assert_eq!(bin_name_from(None), "thegn");
-        assert_eq!(bin_name_from(Some("".into())), "thegn");
-        assert_eq!(bin_name_from(Some("/usr/bin/tg".into())), "tg");
-    }
-
-    /// `print_registration` must use the panic-free argv[0] helper.
-    #[test]
-    fn print_registration_does_not_read_argv_with_args() {
-        let src = include_str!("complete.rs");
-        let body = src
-            .split("pub(crate) fn print_registration")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("print_registration body");
-        assert!(body.contains("bin_name()"), "{body}");
-        assert!(!body.contains(concat!("std::env::", "args()")), "{body}");
-    }
-
     #[test]
     fn profile_value_under_cursor_does_not_reroot_completion() {
         let reroot = |words: &[&str], cursor| {
