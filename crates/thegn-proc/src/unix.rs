@@ -53,9 +53,11 @@ impl Drop for Guard {
         if !self.active {
             return;
         }
-        if self.generation_bound && !owner_identity_is_pinned(self) {
+        if self.generation_bound && self.reaped.is_none() && !owner_identity_is_pinned(self) {
             // The owner cannot prove this PID still pins its original PGID.
             // Suppress both the group signal and waitpid when identity is lost.
+            // A reaped leader never pins it; that case takes the confirmed
+            // post-reap path below instead (THE-3793).
             return;
         }
         if self.reaped.is_some() {
@@ -2013,6 +2015,63 @@ mod tests {
             other => panic!("leader status lost: {other:?}"),
         }
         guard.disarm();
+    }
+
+    /// THE-3793: a generation-bound guard whose leader was already reaped must
+    /// still kill confirmed survivors on drop instead of returning early.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn generation_bound_guard_with_reaped_leader_kills_confirmed_survivors_on_drop() {
+        let dir = Scripts::new();
+        let pid_file = dir.path().join("member.pid");
+        let script = dir.write(
+            "survivor.sh",
+            &format!(
+                "sleep 30 >/dev/null 2>&1 &\necho $! > '{}'\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        let mut cmd = command(&script);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let mut guard = Guard {
+            pid,
+            active: true,
+            generation_bound: false,
+            reaped: None,
+        };
+        let mut liveness = LivenessScan::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while guard.reaped.is_none() {
+            assert!(
+                own_group_live(&mut guard, &mut child, &mut liveness),
+                "the background member keeps the group live across the reap"
+            );
+            assert!(Instant::now() < deadline, "the leader was never reaped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            own_group_live(&mut guard, &mut child, &mut liveness),
+            "post-reap probe must still see the background member"
+        );
+        let member = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        assert!(!proc_state_gone_or_zombie(member).unwrap());
+        guard.generation_bound = true;
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while matches!(proc_state_gone_or_zombie(member), Ok(false)) && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let killed = proc_state_gone_or_zombie(member).unwrap();
+        if !killed {
+            send_group_signal(pid, Signal::SIGKILL);
+        }
+        assert!(killed, "drop must SIGKILL the confirmed post-reap group");
     }
 
     #[cfg(target_os = "linux")]
