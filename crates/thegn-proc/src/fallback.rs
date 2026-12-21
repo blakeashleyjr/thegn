@@ -864,12 +864,21 @@ fn run_inner(
     }
     thread::scope(|scope| {
     let mut feed_error = None;
+    let mut completed_empty_feed = None;
     let mut feed_worker = None;
     let feed_rx = if let Some(input) = input {
         let stdin = child.stdin.take();
         let (feed_tx, feed_rx) = mpsc::sync_channel(1);
         let written = Arc::new(AtomicU64::new(0));
         match stdin {
+            Some(stdin) if input.is_empty() => {
+                drop(stdin);
+                completed_empty_feed = Some(InputFeed {
+                    written: 0,
+                    complete: true,
+                    error: None,
+                });
+            }
             Some(mut stdin) => {
                 let worker_written = Arc::clone(&written);
                 let spawned = thread::Builder::new()
@@ -1125,7 +1134,9 @@ fn run_inner(
         limits.stderr,
         limits.aggregate_tail_cap,
     );
-    let feed = if let Some(kind) = feed_error {
+    let feed = if let Some(feed) = completed_empty_feed {
+        feed
+    } else if let Some(kind) = feed_error {
         InputFeed {
             written: 0,
             complete: false,
@@ -1636,6 +1647,29 @@ mod tests {
         assert_eq!(progress.load(Ordering::Acquire), 1);
         release_tx.send(()).unwrap();
         assert_eq!(worker.join().unwrap().0, 7);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_with_empty_input_reports_synchronous_eof_delivery() {
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "$b = New-Object byte[] 1; [Console]::OpenStandardInput().Read($b, 0, 1) | Out-Null",
+        ]);
+        let limits = Limits {
+            stdout: Stream::Null,
+            stderr: Stream::Null,
+            ..Limits::silent(Duration::from_secs(5))
+        };
+        let (run, feed) = run_with_input(&mut cmd, &limits, &[], &AtomicBool::new(false));
+        assert!(matches!(run.end, End::LeaderExited));
+        assert_eq!(feed, InputFeed {
+            written: 0,
+            complete: true,
+            error: None,
+        });
     }
 
     #[cfg(windows)]
