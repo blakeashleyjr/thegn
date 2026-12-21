@@ -2547,9 +2547,23 @@ fn accent_hex_is_always_six_lowercase_digits() {
 }
 
 #[test]
-fn log_dir_path_trims_before_expanding_tilde() {
+fn log_dir_path_keeps_a_nonblank_path_literal() {
+    // The default applies only to a whitespace-only value; a real path keeps
+    // its bytes, trailing whitespace included, so an existing destination does
+    // not change meaning after an upgrade.
     let mut c = Config::default();
-    c.log.dir = " ~/x ".into();
+    c.log.dir = "/tmp/my logs ".into();
+    assert_eq!(
+        c.log.dir_path(),
+        PathBuf::from("/tmp/my logs "),
+        "significant trailing whitespace is part of the directory name"
+    );
+    c.log.dir = "   ".into();
+    assert_eq!(
+        c.log.dir_path(),
+        crate::util::xdg_state_home().join("thegn/logs")
+    );
+    c.log.dir = "~/x".into();
     assert_eq!(c.log.dir_path(), crate::util::home().join("x"));
 }
 
@@ -2603,6 +2617,8 @@ fn env_overlay_rejects_counts_that_overflow_u32() {
     }
     let o = env_overlay(&env);
     assert_eq!(o.disk_idle_clean_days, Some(u32::MAX));
+    assert_eq!(o.disk_generation_min_age_days, Some(u32::MAX));
+    assert_eq!(o.disk_max_scan_per_round, Some(u32::MAX));
     assert_eq!(o.loc_max_scan_per_round, Some(u32::MAX));
 }
 

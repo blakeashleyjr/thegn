@@ -49,13 +49,9 @@ impl PathExpansionContext {
     }
 
     pub(crate) fn expand_tilde(&self, path: &str) -> String {
-        if path == "~" {
-            self.home.to_string_lossy().into_owned()
-        } else if let Some(rest) = path.strip_prefix("~/") {
-            self.home.join(rest).to_string_lossy().into_owned()
-        } else {
-            path.to_string()
-        }
+        util::expand_tilde_path_in(path, &self.home)
+            .to_string_lossy()
+            .into_owned()
     }
 }
 
@@ -1609,7 +1605,10 @@ impl Default for ReplayConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct RecordingConfig {
-    /// Where `.cast` files are written. Empty ⇒ the per-profile default
+    /// Where `.cast` files are written. A nonblank value is trimmed and used
+    /// as the directory, with a leading `~` or `~/` expanded against `$HOME`
+    /// and the remainder kept beneath it (`~//casts` is `$HOME/casts`). Empty
+    /// or whitespace-only ⇒ the per-profile default
     /// `$XDG_STATE_HOME/thegn/recordings` (directory `0700`, files `0600`).
     pub dir: String,
     /// Size cap per recording, in bytes. When a recording reaches this the
@@ -1629,16 +1628,18 @@ impl Default for RecordingConfig {
 
 impl RecordingConfig {
     /// The directory `.cast` files are written to: the configured `dir` if set,
-    /// (a leading `~` expanded, like `[log] dir`), else the per-profile default
-    /// `$XDG_STATE_HOME/thegn/recordings`. Shared by
-    /// the daemon recorder and the replay-ring export so both land in one place.
+    /// else the per-profile default `$XDG_STATE_HOME/thegn/recordings`. A
+    /// leading `~` / `~/` is expanded against `$HOME`, keeping the result
+    /// beneath it even when the value repeats separators (`~//casts`). Shared
+    /// by the daemon recorder and the replay-ring export so both land in one
+    /// place.
     pub fn resolved_dir(&self) -> std::path::PathBuf {
         if self.dir.trim().is_empty() {
             crate::util::xdg_state_home()
                 .join("thegn")
                 .join("recordings")
         } else {
-            std::path::PathBuf::from(crate::util::expand_tilde(self.dir.trim()))
+            crate::util::expand_tilde_path(self.dir.trim())
         }
     }
 }
@@ -1663,12 +1664,19 @@ mod recording_config_tests {
     #[test]
     fn resolved_dir_expands_a_leading_tilde() {
         // `dir = "~/casts"` used to become the literal relative path `~/casts`
-        // under the daemon's working directory.
-        let cfg = RecordingConfig {
-            dir: " ~/casts ".to_string(),
-            max_bytes: 0,
+        // under the daemon's working directory; repeated separators used to
+        // escape the home prefix (`~//casts` became the absolute `/casts`).
+        let home = crate::util::home();
+        let resolve = |raw: &str| {
+            let cfg = RecordingConfig {
+                dir: raw.to_string(),
+                max_bytes: 0,
+            };
+            cfg.resolved_dir()
         };
-        assert_eq!(cfg.resolved_dir(), crate::util::home().join("casts"));
+        assert_eq!(resolve(" ~/casts "), home.join("casts"));
+        assert_eq!(resolve(" ~//casts "), home.join("casts"));
+        assert_eq!(resolve(" ~///casts/z "), home.join("casts").join("z"));
     }
 }
 
@@ -4064,11 +4072,13 @@ impl Default for LogConfig {
 
 impl LogConfig {
     /// The resolved log directory (default under `$XDG_STATE_HOME/thegn`).
+    /// A nonblank `dir` is used literally, trailing whitespace included, so an
+    /// existing destination keeps naming the same directory.
     pub fn dir_path(&self) -> PathBuf {
         if self.dir.trim().is_empty() {
             util::xdg_state_home().join("thegn/logs")
         } else {
-            PathBuf::from(util::expand_tilde(self.dir.trim()))
+            PathBuf::from(util::expand_tilde(&self.dir))
         }
     }
 }
@@ -8458,18 +8468,10 @@ impl Config {
 
     /// The accent as "#rrggbb" (validated; falls back to the default teal).
     pub fn accent_hex(&self) -> String {
-        match parse_hex_rgb(&self.theme.accent) {
-            // Rebuild from the parsed channels: the raw spelling may be the
-            // `#rgb` shorthand or carry whitespace, neither of which is the
-            // `#rrggbb` consumers (the generated yazi theme) are promised.
-            Some(rgb) => rgb
-                .split(';')
-                .filter_map(|channel| channel.parse::<u8>().ok())
-                .fold(String::from("#"), |hex, channel| {
-                    format!("{hex}{channel:02x}")
-                }),
-            None => "#6ee7d8".into(),
-        }
+        // Rebuild from the parsed channels: the raw spelling may be the `#rgb`
+        // shorthand or carry whitespace, neither of which is the `#rrggbb`
+        // consumers (the generated yazi theme) are promised.
+        crate::theme_resolve::normalize_hex(&self.theme.accent).unwrap_or_else(|| "#6ee7d8".into())
     }
 
     /// Resolve the full chrome palette: built-in defaults overlaid with any

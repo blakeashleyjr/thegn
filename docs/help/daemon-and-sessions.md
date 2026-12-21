@@ -134,7 +134,8 @@ can't silently bug another session), and it needs a **write**-scoped token.
 
 Recordings are terminal output and can contain whatever secrets a tool printed,
 so files are written `0600` under a `0700` directory (`[recording] dir`, default
-`$XDG_STATE_HOME/thegn/recordings`), the API returns only the path — never the
+`$XDG_STATE_HOME/thegn/recordings`; a leading `~` or `~/` expands to `$HOME`,
+with the rest kept under it), the API returns only the path — never the
 contents — and a `[recording] max_bytes` cap finalizes a valid file instead of
 filling the disk. When the recording writer falls behind and its queue or the
 shared in-flight byte budget is full, recording drops output into marked gaps;

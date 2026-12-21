@@ -5366,7 +5366,10 @@ persist = false                 # mirror rings to $XDG_STATE_HOME/thegn/replay/<
 # files are written 0600 under an 0700 directory, the control API returns only
 # the path (never the contents), and the verb is not exposed on MCP/plugins.
 [recording]
-# Where .cast files go. Empty ⇒ $XDG_STATE_HOME/thegn/recordings (per profile).
+# Where .cast files go. Empty (or whitespace only) ⇒
+# $XDG_STATE_HOME/thegn/recordings (per profile). A nonblank value is trimmed;
+# a leading `~` or `~/` expands to $HOME and everything after it stays under
+# that home (`~//casts` is $HOME/casts, not /casts).
 dir = ""
 # Size cap per recording (bytes). At the cap the writer finalizes a valid file
 # rather than filling the disk; the session is unaffected. 0 ⇒ no cap. (256 MiB)
