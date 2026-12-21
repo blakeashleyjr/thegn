@@ -532,6 +532,15 @@ pub fn validate_diagnostics_with_policy(
         }));
         diagnostics.extend(
             cfg.placement
+                .autoscale_warnings()
+                .into_iter()
+                .map(|message| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message,
+                }),
+        );
+        diagnostics.extend(
+            cfg.placement
                 .fleet_budget_warnings()
                 .into_iter()
                 .map(|message| ValidationDiagnostic {
@@ -1351,6 +1360,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[placement.fleet_budget]` is a free-form provider map: refuse a
     // negative or non-finite limit (warnings ride `validate_diagnostics`).
     batch!(cfg.placement.fleet_budget_errors());
+    // The spend cap and the price table are money too: a negative or `nan`
+    // value would silently uncap spend or meter a paid host at $0.
+    batch!(cfg.placement.spend_errors());
     errs
 }
 
