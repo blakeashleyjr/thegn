@@ -23,9 +23,9 @@ impl AccountStore for Db {
         Ok(r)
     }
 
-    /// Every readable account for a provider, as `(name, dir, managed)`. A
-    /// row that fails to decode is logged and skipped; other rows remain
-    /// available for ownership checks.
+    /// Every account row for a provider, as `(name, dir, managed)`. A row
+    /// that fails to decode is an error (as in `account_dir`), never dropped,
+    /// so an incomplete owner scan fails closed.
     fn list_accounts(&self, provider: &str) -> Result<Vec<(String, String, bool)>> {
         let mut stmt = self.conn().prepare(
             "SELECT name, dir, managed FROM accounts WHERE provider=?1 \
