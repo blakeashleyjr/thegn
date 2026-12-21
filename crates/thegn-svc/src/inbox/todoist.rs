@@ -17,6 +17,7 @@ use super::{InboxBackend, InboxCaps, InboxError};
 use futures_util::future::BoxFuture;
 use serde::Deserialize;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 use std::time::Duration;
 use thegn_core::config::InboxAccount;
 use thegn_core::inbox::{InboxItem, InboxPage, PageMode};
@@ -69,16 +70,7 @@ impl TodoistBackend {
         )
         .filter(|t| !t.trim().is_empty())
         .ok_or_else(|| InboxError::Auth("token could not be resolved".into()))?;
-        let client = crate::reqwest_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .no_gzip()
-            .no_brotli()
-            .no_deflate()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|_| InboxError::Network("http client configuration failed".into()))?;
+        let client = shared_client()?;
         let mut items = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut truncated = false;
@@ -157,6 +149,29 @@ impl TodoistBackend {
             truncated,
         })
     }
+}
+
+/// The HTTP client every Todoist fetch uses, built once per process. Its
+/// settings do not depend on the account (the token goes on each request), so
+/// polls share one TLS configuration and one connection pool instead of
+/// building both again for every fetch.
+fn shared_client() -> Result<reqwest::Client, InboxError> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            crate::reqwest_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .ok()
+        })
+        .clone()
+        .ok_or_else(|| InboxError::Network("http client configuration failed".into()))
 }
 
 fn classify_send_error(error: reqwest::Error) -> InboxError {

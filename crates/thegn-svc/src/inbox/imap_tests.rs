@@ -589,3 +589,15 @@ fn from_account_and_probe_need_host_username_and_a_password_ref() {
     assert_eq!(backend.kind(), "imap");
     assert!(!backend.caps().mark_read);
 }
+
+/// HUNT2-perf-svc-23: the TLS configuration (root store, session cache) is
+/// built once per process, not once per poll.
+#[test]
+fn tls_config_is_built_once_and_shared() {
+    let first = tls_config().expect("the ring configuration builds");
+    let second = tls_config().expect("the ring configuration builds");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "every connection must share one ClientConfig"
+    );
+}

@@ -122,6 +122,18 @@ fn literal_len(digits: &[u8]) -> Result<usize, ProtoError> {
     Ok(n as usize)
 }
 
+/// Where an incomplete [`parse_response_resume`] stopped. The next call over
+/// the same buffer (with more bytes appended) carries on from here, so a
+/// reply that arrives in many small reads is scanned once, not once per read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resume {
+    /// Where the segment being scanned starts: past every literal already
+    /// announced, so it may lie beyond the bytes buffered so far.
+    pos: usize,
+    /// No CRLF starts before this offset of the current segment.
+    scanned: usize,
+}
+
 /// Read one complete response from the front of `buf`. `Ok(None)` when more
 /// bytes are needed; on success, the response and the bytes it used.
 ///
@@ -129,18 +141,40 @@ fn literal_len(digits: &[u8]) -> Result<usize, ProtoError> {
 /// buffered: a segment longer than [`MAX_LINE`] with no CRLF yet, a literal
 /// announced larger than [`MAX_LITERAL`], or a response past [`MAX_RESPONSE`].
 pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoError> {
-    let mut pos = 0usize;
+    parse_response_resume(buf, &mut Resume::default())
+}
+
+/// [`parse_response`] for a buffer that grows between calls. `resume` must be
+/// the state the previous call left for the same bytes (more may have been
+/// appended, none removed); it is reset when a response is returned.
+pub fn parse_response_resume(
+    buf: &[u8],
+    resume: &mut Resume,
+) -> Result<Option<(Response, usize)>, ProtoError> {
+    let mut pos = resume.pos;
+    let mut scanned = resume.scanned.max(pos);
     loop {
-        let Some(rel) = find_crlf(&buf[pos..]) else {
+        if buf.len() < pos {
+            // Still inside an announced literal: nothing to scan yet.
+            *resume = Resume { pos, scanned: pos };
+            return Ok(None);
+        }
+        let from = scanned.min(buf.len());
+        let Some(found) = find_crlf(&buf[from..]) else {
             if buf.len() - pos > MAX_LINE {
                 return Err(ProtoError::BodyLimit("line"));
             }
+            // The last byte may be the CR of a CRLF split across reads.
+            *resume = Resume {
+                pos,
+                scanned: buf.len().saturating_sub(1).max(pos),
+            };
             return Ok(None);
         };
-        if rel > MAX_LINE {
+        let seg_end = from + found;
+        if seg_end - pos > MAX_LINE {
             return Err(ProtoError::BodyLimit("line"));
         }
-        let seg_end = pos + rel;
         if seg_end + 2 > MAX_RESPONSE {
             return Err(ProtoError::BodyLimit("response"));
         }
@@ -149,6 +183,7 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
         // not to `+` continuation text (RFC 3501 section 9).
         if pos == 0 && buf[pos..seg_end].starts_with(b"+") {
             let response = split_tag(&buf[..seg_end])?;
+            *resume = Resume::default();
             return Ok(Some((response, seg_end + 2)));
         }
         match trailing_literal(&buf[pos..seg_end])? {
@@ -157,13 +192,12 @@ pub fn parse_response(buf: &[u8]) -> Result<Option<(Response, usize)>, ProtoErro
                 if next > MAX_RESPONSE {
                     return Err(ProtoError::BodyLimit("response"));
                 }
-                if buf.len() < next {
-                    return Ok(None);
-                }
                 pos = next;
+                scanned = next;
             }
             None => {
                 let response = split_tag(&buf[..seg_end])?;
+                *resume = Resume::default();
                 return Ok(Some((response, seg_end + 2)));
             }
         }
