@@ -254,8 +254,9 @@ alongside `limit`, `project` and `query`. The list follows provider pages up
 to the requested limit; a provider safety cap is reported in `incomplete`.
 When several labels are supplied, an issue matching any one of them is
 included. A configured team pin is a ceiling: a request cannot select a
-different team. Cursor continuation is currently rejected by the daemon;
-the response reports provider and aggregate truncation through `incomplete`.
+different team. A team key is matched without regard to letter case, so
+`the` selects team `THE`. Cursor continuation is currently rejected by the
+daemon; the response reports provider and aggregate truncation through `incomplete`.
 For example, `thegn api call issues.list --params
 '{"team":"THE","state":"backlog,todo","label":"Dogfood","limit":2000}'`
 lists matching issues from the THE team.

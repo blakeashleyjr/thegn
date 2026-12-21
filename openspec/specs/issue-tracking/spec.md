@@ -61,6 +61,13 @@ as partial.
 - **AND** a conflicting request is rejected before the tracker is queried
 - **AND** the requested states, labels, project and query still apply
 
+#### Scenario: A team key is matched without regard to letter case
+
+- **WHEN** a caller supplies a team key in a different letter case than Linear
+  stores, such as `the` for team `THE`
+- **THEN** the pin check and the listing both match that team, so an accepted
+  request never lists nothing because of case alone
+
 Multiple supplied labels use any-match semantics: an issue is included when it
 has at least one of the requested label names.
 
@@ -353,6 +360,9 @@ closed and is never sent as a literal bearer token.
 Linear issue reads SHALL follow attachment cursors so `integration_urls`
 includes links past the first attachment page, and SHALL fail a read when
 attachment pagination metadata is missing or a follow-up page cannot be read.
+This applies to listings, including the cursor-paged listing, as well as to
+single-issue reads; a paged listing that has already completed earlier rows
+returns those rows as a partial list instead.
 A status update SHALL request the issue's team workflow states at Linear's page
 maximum and SHALL fail with a clear error, without writing, when Linear reports
 more states than one page holds or omits the pagination metadata.

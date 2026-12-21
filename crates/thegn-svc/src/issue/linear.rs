@@ -839,12 +839,16 @@ fn build_list_page_query(
 
     if let Some(team_id) = filter.team.as_deref().or(team_id) {
         let team_id = escape_graphql_str(team_id);
-        let field = if is_uuid(team_id.as_str()) {
-            "id"
+        // A key is matched like the pin check (`TEAM_KEY_QUERY`): Linear's `eq`
+        // is case-sensitive, so `the` would pass the pin and then list nothing.
+        let (field, comparator) = if is_uuid(team_id.as_str()) {
+            ("id", "eq")
         } else {
-            "key"
+            ("key", "eqIgnoreCase")
         };
-        conditions.push(format!(r#"team: {{ {field}: {{ eq: "{team_id}" }} }}"#));
+        conditions.push(format!(
+            r#"team: {{ {field}: {{ {comparator}: "{team_id}" }} }}"#
+        ));
     }
 
     // Join the arguments rather than splicing a possibly-empty filter block:
@@ -877,6 +881,21 @@ fn is_uuid(value: &str) -> bool {
             .iter()
             .enumerate()
             .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
+}
+
+/// Bound every caller-supplied filter value spliced into the list document,
+/// as `search` bounds its query text.
+fn ensure_list_filter_inputs(filter: &IssueFilter) -> Result<(), IssueError> {
+    if let Some(project) = filter.project_id.as_deref() {
+        ensure_dynamic_input(project)?;
+    }
+    if let Some(query) = filter.query.as_deref() {
+        ensure_dynamic_input(query)?;
+    }
+    for label in &filter.labels {
+        ensure_dynamic_input(label)?;
+    }
+    Ok(())
 }
 
 fn team_pin_requires_lookup(requested: Option<&str>, configured: Option<&str>) -> bool {
@@ -1348,6 +1367,7 @@ impl IssueBackend for LinearBackend {
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
+            ensure_list_filter_inputs(filter)?;
             if let Some(requested) = filter.team.as_deref()
                 && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
                 && !self.has_team_key(requested).await?
@@ -1389,6 +1409,7 @@ impl IssueBackend for LinearBackend {
             if filter.repo.is_some() {
                 return Err(IssueError::unsupported("Linear repository issue filter"));
             }
+            ensure_list_filter_inputs(filter)?;
             if let Some(requested) = filter.team.as_deref()
                 && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
                 && !self.has_team_key(requested).await?
@@ -1443,6 +1464,20 @@ impl IssueBackend for LinearBackend {
                         }
                         Err(error) => return Err(error),
                     };
+                // Same completeness rule as the unpaged listing and the detail
+                // read: `integration_urls` is never built from a first
+                // attachment page alone.
+                if let Err(error) = complete_attachment_pages(&mut op, &mut issue).await {
+                    if issues.is_empty() {
+                        return Err(error);
+                    }
+                    let reason = match &error {
+                        IssueError::BodyLimit(_) => LIST_REASONS.byte_cap,
+                        IssueError::Parse(_) => "Linear attachment pagination incomplete",
+                        _ => return Err(error),
+                    };
+                    return Err(IssueError::PartialList { issues, reason });
+                }
                 match linear_issue_to_domain(issue) {
                     Ok(issue) => issues.push(issue),
                     Err(error) => return Err(error),
@@ -2137,7 +2172,10 @@ mod tests {
             },
             None,
         );
-        assert!(query.contains(r#"team: { key: { eq: "THE" } }"#), "{query}");
+        assert!(
+            query.contains(r#"team: { key: { eqIgnoreCase: "THE" } }"#),
+            "{query}"
+        );
         assert!(
             query.contains(r#"labels: { some: { name: { in: ["Dogfood"] } } }"#),
             "{query}"
@@ -2164,6 +2202,22 @@ mod tests {
             query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
             "{query}"
         );
+    }
+
+    #[test]
+    fn list_query_matches_a_team_key_case_insensitively_like_the_pin_check() {
+        let query = build_list_query(
+            &IssueFilter {
+                team: Some("the".into()),
+                ..Default::default()
+            },
+            Some("00000000-0000-0000-0000-000000000001"),
+        );
+        assert!(
+            query.contains(r#"team: { key: { eqIgnoreCase: "the" } }"#),
+            "{query}"
+        );
+        assert!(!query.contains(r#"key: { eq:"#), "{query}");
     }
 
     #[test]
@@ -2906,7 +2960,7 @@ mod tests {
                         .contains(r#"labels: { some: { name: { in: ["Dogfood", "priority"] } } }"#)
                 );
                 assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
-                assert!(query.contains(r#"team: { key: { eq: "THE" } }"#));
+                assert!(query.contains(r#"team: { key: { eqIgnoreCase: "THE" } }"#));
             }
             assert!(queries[1].contains(r#"after: "cursor-0""#));
             assert!(queries[2].contains(r#"after: "cursor-1""#));
@@ -3013,6 +3067,115 @@ mod tests {
         assert_eq!(page.issues.len(), 1);
         assert_eq!(page.next_cursor.as_deref(), Some("next-page"));
         assert!(queries[0].contains("first: 100"));
+    }
+
+    #[tokio::test]
+    async fn paged_listing_follows_attachment_cursors() {
+        let mut issue = list_item(1);
+        issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/1"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let responses = vec![
+            json!({"data":{"issues":{"nodes":[issue],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+            json!({"data":{"issue":{"attachments":{
+                "nodes":[{"url":"https://github.com/acme/repo/pull/2"}],
+                "pageInfo":{"hasNextPage":false,"endCursor":null}
+            }}}}),
+        ];
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            responses,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let page = result.unwrap();
+        assert_eq!(
+            page.issues[0].integration_urls,
+            [
+                "https://github.com/acme/repo/pull/1",
+                "https://github.com/acme/repo/pull/2"
+            ]
+        );
+        assert_eq!(queries.len(), 2);
+        assert!(
+            queries[1].contains(r#"after: "attachment-1""#),
+            "{}",
+            queries[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_listing_attachment_page_without_metadata_is_never_a_complete_row() {
+        let mut broken = list_item(2);
+        broken["attachments"] = json!({"nodes": []});
+        let alone = json!({"data":{"issues":{"nodes":[broken.clone()],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, _) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![alone],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::Parse(_))));
+
+        let after_good_row = json!({"data":{"issues":{"nodes":[list_item(1),broken],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![after_good_row],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear attachment pagination incomplete"
+        ));
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_list_filter_text_is_refused_before_any_request() {
+        let oversized = "x".repeat(MAX_DYNAMIC_INPUT_BYTES + 1);
+        let filters = [
+            IssueFilter {
+                query: Some(oversized.clone()),
+                ..Default::default()
+            },
+            IssueFilter {
+                project_id: Some(oversized.clone()),
+                ..Default::default()
+            },
+            IssueFilter {
+                labels: vec!["Dogfood".into(), oversized],
+                ..Default::default()
+            },
+        ];
+        let response = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        for filter in filters {
+            let (result, queries) = run_list_page(
+                filter.clone(),
+                None,
+                vec![response.clone()],
+                Arc::new(TrackerHttpBudget::with_permits(1)),
+            )
+            .await;
+            assert!(matches!(result, Err(IssueError::BodyLimit(_))));
+            assert!(queries.is_empty(), "{queries:?}");
+
+            let (result, queries) = run_list_with_filter(
+                filter,
+                vec![response.clone()],
+                Arc::new(TrackerHttpBudget::with_permits(1)),
+            )
+            .await;
+            assert!(matches!(result, Err(IssueError::BodyLimit(_))));
+            assert!(queries.is_empty(), "{queries:?}");
+        }
     }
 
     #[tokio::test]
