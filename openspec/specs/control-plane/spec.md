@@ -900,8 +900,12 @@ Resizes are recorded as asciicast resize events. Files live under the
 per-profile recordings directory (directory 0700, files 0600), bounded by a
 configured `[recording] max_bytes` cap that finalizes the file rather than
 filling the disk, and the control API returns recording status and path —
-never file content. A session being recorded MUST show a recording indicator
-in any attached UI.
+never file content. A configured `[recording] dir` that starts with `~` SHALL
+expand against a real absolute home in native path bytes, keep a
+slash-prefixed suffix under that home instead of replacing it, and fall back to
+the per-profile directory when no usable home is available — rather than
+selecting a filesystem root or an unrelated absolute path. A session being
+recorded MUST show a recording indicator in any attached UI.
 
 #### Scenario: Recording survives detach
 
@@ -909,6 +913,17 @@ in any attached UI.
   detaches while the process keeps writing
 - **THEN** the daemon keeps appending output events to the cast file, and the
   file finalizes when recording is stopped or the session exits
+
+#### Scenario: A recording directory stays under home
+
+- **WHEN** `[recording] dir = "~//tmp"` and HOME is a normal absolute path
+- **THEN** casts are written under that home, not under `/tmp`
+
+#### Scenario: A tilde without a usable home falls back
+
+- **WHEN** `[recording] dir` starts with `~` but HOME is empty, unset or a
+  filesystem root
+- **THEN** casts are written under the per-profile recordings directory
 
 #### Scenario: Off means free
 
