@@ -132,8 +132,9 @@ pub enum SessionAction {
         #[arg(long)]
         adopt: bool,
         /// Track this plain session in the dispatch roster using the supplied
-        /// issue id (`linear:THE-1976`). Requires `--worktree`; unlike
-        /// `--stage --issue`, this opens the session before creating the row.
+        /// issue id (`linear:THE-1976`). Requires `--worktree`; reserves the
+        /// row before opening the session, then publishes the session id onto
+        /// it after the open.
         #[arg(
             long,
             requires = "worktree",
@@ -721,8 +722,7 @@ fn resolve_open_prompt(cfg: &Config, action: &SessionAction) -> Result<Option<St
     else {
         return Ok(None);
     };
-    let rendered =
-        crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
+    let rendered = crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
     let worktree = crate::cmd::resolve_worktree(worktree.clone());
     Ok(Some(crate::cmd::scrub::scrub_outgoing(
         cfg, &worktree, "brief", &rendered,
@@ -1375,9 +1375,12 @@ pub(crate) struct PlainOpen<'a> {
 }
 
 /// Publish the daemon session identity on a tracked reservation. Publishing
-/// can fail if the row was moved concurrently or no longer accepts a session;
-/// the opened process then has no roster owner, so tear it down and close the
-/// still-owned reservation, preserving any concurrent verdict.
+/// can fail if the row was moved concurrently, no longer accepts a session, or
+/// was already bound to another run; the opened process then has no roster
+/// owner, so tear down only the session this open created and fail only the
+/// still-owned run (fenced on its session id and launch generation). Any
+/// concurrent verdict or competing session binding is preserved, and the
+/// refusal reports the row, validated session id, and actual teardown outcome.
 async fn publish_tracked_open(
     db: &Db,
     client: &ControlClient,
@@ -1385,28 +1388,109 @@ async fn publish_tracked_open(
     session_id: &str,
 ) -> Result<()> {
     let published = crate::cmd::session_track::publish_reserved(db, row_id, session_id);
-    let publish_error = match published {
+    let mut diagnostic = match published {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    let kill = client.kill(session_id).await;
-    let note = if kill.is_ok() {
+    tracing::warn!(
+        row_id,
+        session = %session_id,
+        error = %format!("{diagnostic:#}"),
+        "tracked session publication failed"
+    );
+    let teardown_ok = match client.kill(session_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                row_id,
+                session = %session_id,
+                error = %format!("{error:#}"),
+                "tracked session teardown failed after publication refusal"
+            );
+            diagnostic = diagnostic.context(format!("session teardown failed: {error:#}"));
+            false
+        }
+    };
+    let note = if teardown_ok {
         "tracked session publish failed; launch was torn down"
     } else {
         "tracked session publish failed; launch teardown failed"
     };
-    let teardown = match &kill {
-        Ok(()) => "session teardown succeeded".to_string(),
-        Err(error) => format!("session teardown failed: {error:#}"),
+    let reservation = match fail_owned_tracked_reservation(db, row_id, session_id, note) {
+        Ok(true) => "the reservation was closed failed",
+        Ok(false) => "the concurrent reservation state was preserved",
+        Err(error) => {
+            tracing::warn!(
+                row_id,
+                error = %format!("{error:#}"),
+                "tracked reservation reconciliation failed after publication refusal"
+            );
+            diagnostic =
+                diagnostic.context(format!("reservation reconciliation failed: {error:#}"));
+            "the reservation state could not be reconciled"
+        }
     };
-    let row_detail = match fail_reserved_row(db, row_id, note) {
-        Ok(_) => "reservation reconciled".to_string(),
-        Err(error) => format!("row reconciliation failed: {error:#}"),
+    let public = tracked_publish_message(row_id, session_id, teardown_ok, reservation);
+    Err(diagnostic.context(crate::PublicRefusal(public)))
+}
+
+/// Fail a tracked reservation only while it is still ours: an unbound run or
+/// the exact run that bound this open's session id. A competing binding or a
+/// concurrent verdict is left untouched.
+fn fail_owned_tracked_reservation(
+    db: &Db,
+    row_id: i64,
+    session_id: &str,
+    note: &str,
+) -> Result<bool> {
+    let Some(run) = db.dispatch_run_ref(row_id)? else {
+        return Ok(false);
     };
-    Err(publish_error.context(format!(
-        "tracked session {} could not be published on dispatch {row_id}: {teardown}; {row_detail}",
-        display_cell(session_id)
-    )))
+    if !run.session_id.is_empty() && run.session_id != session_id {
+        return Ok(false);
+    }
+    for expected in [AgentDispatchStatus::Queued, AgentDispatchStatus::Spawning] {
+        if db.compare_and_set_dispatch_status_run(
+            &run,
+            expected,
+            AgentDispatchStatus::Failed,
+            Some(note),
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// A daemon-minted session id is named publicly only when it is plainly
+/// terminal-safe and bounded.
+fn safe_daemon_session_name(session: &str) -> Option<&str> {
+    (!session.is_empty()
+        && session.len() <= 128
+        && session
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')))
+    .then_some(session)
+}
+
+fn tracked_publish_message(
+    row_id: i64,
+    session_id: &str,
+    teardown_ok: bool,
+    reservation: &str,
+) -> String {
+    let who = match safe_daemon_session_name(session_id) {
+        Some(session) => format!("session {session}"),
+        None => "the new session".to_string(),
+    };
+    let teardown = if teardown_ok {
+        format!("{who} was stopped")
+    } else {
+        format!(
+            "teardown failed and {who} may still be running: inspect dispatch {row_id} and stop it"
+        )
+    };
+    format!("dispatch {row_id} tracked publish failed: {teardown}; {reservation}")
 }
 
 /// A plain open (THE-57) — optionally with a stage layered over the agent:
@@ -1487,27 +1571,24 @@ pub(crate) async fn open_plain(
         pane_request_id: None,
     };
     // Claim the issue before spawning. The database transaction makes a
-    // concurrent same-issue launch observe this reservation and refuse.
-    let tracked_row = match track {
+    // concurrent same-issue launch observe this reservation and refuse. Keep
+    // this connection through the open, publication and any compensation so a
+    // reopen failure can never strand the opened session.
+    let tracked = match track {
         Some(track_issue) => {
             let db = Db::open()?;
-            Some(crate::cmd::session_track::reserve_track(
-                &db,
-                track_issue,
-                &wt,
-                &agent,
-            )?)
+            let row_id = crate::cmd::session_track::reserve_track(&db, track_issue, &wt, &agent)?;
+            Some((db, row_id))
         }
         None => None,
     };
     let info = match client.open(&spec).await {
         Ok(info) => info,
         Err(error) => {
-            if let Some(row_id) = tracked_row {
-                let db = Db::open()?;
+            if let Some((db, row_id)) = &tracked {
                 match crate::cmd::session_track::fail_reservation(
-                    &db,
-                    row_id,
+                    db,
+                    *row_id,
                     "daemon refused to open the reserved tracked session",
                 ) {
                     Ok(()) => return Err(error),
@@ -1521,15 +1602,14 @@ pub(crate) async fn open_plain(
             return Err(error);
         }
     };
-    if let Some(row_id) = tracked_row {
-        let db = Db::open()?;
-        publish_tracked_open(&db, client, row_id, &info.id).await?;
+    if let Some((db, row_id)) = &tracked {
+        publish_tracked_open(db, client, *row_id, &info.id).await?;
     }
     // Preserve the daemon's returned identity before consulting its roster.
     // Native opens can briefly be absent from that snapshot; for tracked runs
     // the durable dispatch row prevents a retry from opening duplicate work.
     confirm_opened(client, &info.id).await?;
-    Ok((info, tracked_row))
+    Ok((info, tracked.map(|(_, row_id)| row_id)))
 }
 
 /// The `session open` refusals that are answerable before `connect` — both are
@@ -1738,29 +1818,95 @@ fn resolve_lookup(
 }
 
 /// A fully validated issue snapshot staged in a random temp file beside its
-/// destination. Publishing it is one rename, so a dispatch refused at admission
-/// leaves the previous snapshot untouched.
+/// destination. Publication is a directory-relative rename through the pinned
+/// maintenance directory, and cleanup uses the same held handle, so a path
+/// swap after preparation cannot move or delete anything outside the checkout.
 struct PreparedIssueSnapshot {
-    tmp: tempfile::NamedTempFile,
+    root: thegn_core::fsperm::RootedDir,
+    thegn: thegn_core::fsperm::RootedDir,
+    dir: thegn_core::fsperm::RootedDir,
+    name: Option<String>,
+    dest: String,
     path: std::path::PathBuf,
 }
 
 impl PreparedIssueSnapshot {
-    fn persist(self) -> Result<()> {
-        let Self { tmp, path } = self;
-        tmp.persist(&path).map(|_| ()).map_err(|e| {
+    fn verify_pinned(&self, action: &str) -> Result<()> {
+        for pin in [&self.root, &self.thegn, &self.dir] {
+            let same = pin.same_dir_as(pin.path()).map_err(|error| {
+                anyhow::anyhow!(
+                    "cannot verify {} while {} the issue snapshot: {error}",
+                    pin.path().display(),
+                    action
+                )
+            })?;
+            if !same {
+                anyhow::bail!(
+                    "refusing to write the issue snapshot: {} changed before {}",
+                    pin.path().display(),
+                    action
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn persist(mut self) -> Result<()> {
+        self.verify_pinned("publishing")?;
+        let name = self
+            .name
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("issue snapshot was already published"))?;
+        self.dir.rename_child(name, &self.dest).map_err(|error| {
             anyhow::anyhow!(
-                "cannot write issue snapshot {}: {}",
-                path.display(),
-                e.error
+                "cannot write issue snapshot {}: {error}",
+                self.path.display()
+            )
+        })?;
+        self.name = None;
+        Ok(())
+    }
+}
+
+impl Drop for PreparedIssueSnapshot {
+    fn drop(&mut self) {
+        if let Some(name) = self.name.take()
+            && let Err(error) = self.dir.remove_file(&name)
+        {
+            tracing::debug!(
+                path = %self.path.display(),
+                %error,
+                "could not remove staged issue snapshot temp"
+            );
+        }
+    }
+}
+
+fn snapshot_dir_pin(
+    parent: &thegn_core::fsperm::RootedDir,
+    name: &str,
+    path: &Path,
+) -> Result<thegn_core::fsperm::RootedDir> {
+    parent
+        .open_child_dir(name)
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "cannot open {} for the issue snapshot: {error}",
+                path.display()
+            )
+        })?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing to write the issue snapshot: {} disappeared",
+                path.display()
             )
         })
-    }
 }
 
 /// Stage the fetched issue snapshot for `<worktree>/.thegn/maintenance/issue.json`
 /// without replacing the destination yet. Refuses a symlinked `.thegn` or
-/// `.thegn/maintenance`.
+/// `.thegn/maintenance`, and rejects a destination that is not a regular file,
+/// before any roster row is claimed.
 fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSnapshot> {
     let path = thegn_core::issue_snapshot::path_for(worktree);
     let dir = path
@@ -1792,12 +1938,39 @@ fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSn
             Err(e) => anyhow::bail!("cannot inspect {}: {e}", part.display()),
         }
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
-        && meta.file_type().is_symlink()
-    {
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            anyhow::bail!(
+                "refusing to write the issue snapshot: {} is a symlink",
+                path.display()
+            );
+        }
+        Ok(meta) if !meta.is_file() => {
+            anyhow::bail!(
+                "refusing to write the issue snapshot: {} is not a regular file",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => anyhow::bail!("cannot inspect {}: {e}", path.display()),
+    }
+    let root = thegn_core::fsperm::open_rooted_dir_for_publication(worktree).map_err(|error| {
+        anyhow::anyhow!(
+            "cannot open {} for the issue snapshot: {error}",
+            worktree.display()
+        )
+    })?;
+    let thegn = snapshot_dir_pin(&root, ".thegn", &worktree.join(".thegn"))?;
+    let dir_pin = snapshot_dir_pin(&thegn, "maintenance", dir)?;
+    let root_canon = std::fs::canonicalize(worktree)
+        .map_err(|e| anyhow::anyhow!("cannot canonicalize {}: {e}", worktree.display()))?;
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| anyhow::anyhow!("cannot canonicalize {}: {e}", dir.display()))?;
+    if !canon_dir.starts_with(&root_canon) {
         anyhow::bail!(
-            "refusing to write the issue snapshot: {} is a symlink",
-            path.display()
+            "refusing to write the issue snapshot: {} resolves outside the worktree",
+            dir.display()
         );
     }
     // Random O_EXCL temp name (never a predictable, plantable path).
@@ -1807,7 +1980,18 @@ fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSn
             dir.display()
         )
     })?;
-    // Re-verify AFTER the temp exists: a swap of either directory between the
+    {
+        use std::io::Write as _;
+        tmp.write_all(text.as_bytes())
+            .and_then(|()| tmp.flush())
+            .map_err(|e| anyhow::anyhow!("cannot write issue snapshot {}: {e}", path.display()))?;
+    }
+    let dest = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("issue snapshot path has no file name"))?
+        .to_string();
+    // Re-verify AFTER the temp exists: a swap of any directory between the
     // checks above and now must not let the write escape the worktree.
     for part in [worktree.join(".thegn"), dir.to_path_buf()] {
         match std::fs::symlink_metadata(&part) {
@@ -1818,28 +2002,56 @@ fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSn
             ),
         }
     }
-    let root = std::fs::canonicalize(worktree)
+    let root_after = std::fs::canonicalize(worktree)
         .map_err(|e| anyhow::anyhow!("cannot canonicalize {}: {e}", worktree.display()))?;
-    let canon_dir = std::fs::canonicalize(dir)
+    let dir_after = std::fs::canonicalize(dir)
         .map_err(|e| anyhow::anyhow!("cannot canonicalize {}: {e}", dir.display()))?;
-    if !canon_dir.starts_with(&root) {
+    if root_after != root_canon || dir_after != canon_dir || !dir_after.starts_with(&root_canon) {
         anyhow::bail!(
-            "refusing to write the issue snapshot: {} resolves outside the worktree",
+            "refusing to write the issue snapshot: {} changed during the write",
             dir.display()
         );
     }
-    {
-        use std::io::Write as _;
-        tmp.write_all(text.as_bytes())
-            .and_then(|()| tmp.flush())
-            .map_err(|e| anyhow::anyhow!("cannot write issue snapshot {}: {e}", path.display()))?;
+    let name = tmp
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow::anyhow!("issue snapshot temp path has no file name"))?
+        .to_string();
+    let (file, kept_path) = tmp.keep().map_err(|error| {
+        anyhow::anyhow!(
+            "cannot stage issue snapshot {}: {}",
+            path.display(),
+            error.error
+        )
+    })?;
+    drop(file);
+    if kept_path.file_name().and_then(|name| name.to_str()) != Some(name.as_str()) {
+        if let Err(error) = dir_pin.remove_file(&name) {
+            tracing::debug!(
+                path = %path.display(),
+                %error,
+                "could not remove mismatched issue snapshot temp"
+            );
+        }
+        anyhow::bail!("issue snapshot temp path changed while staging");
     }
-    Ok(PreparedIssueSnapshot { tmp, path })
+    let prepared = PreparedIssueSnapshot {
+        root,
+        thegn,
+        dir: dir_pin,
+        name: Some(name),
+        dest,
+        path,
+    };
+    prepared.verify_pinned("staging")?;
+    Ok(prepared)
 }
 
 /// Write the fetched issue to `<worktree>/.thegn/maintenance/issue.json`
 /// (always overwriting, atomically) so a worker can never read a stale
 /// snapshot. Refuses a symlinked `.thegn` or `.thegn/maintenance`.
+#[cfg(test)]
 fn write_issue_snapshot(worktree: &Path, text: &str) -> Result<()> {
     prepare_issue_snapshot(worktree, text)?.persist()
 }
@@ -2263,7 +2475,7 @@ pub(crate) async fn open_stage_dispatch(
     };
     // 7. Read the artifact identity admission stamped in the same transaction
     // as this row. Any missing identity closes the reservation.
-    let handoff = (|| -> Result<(String, String)> {
+    let handoff = (|| -> Result<(String, String, String)> {
         let row = db
             .get_dispatch(row_id)?
             .ok_or_else(|| anyhow::anyhow!("dispatch {row_id} disappeared after claim"))?;
@@ -2280,9 +2492,9 @@ pub(crate) async fn open_stage_dispatch(
                 .unwrap_or_default(),
             None => String::new(),
         };
-        Ok((artifact, parent_artifact))
+        Ok((row.issue_id, artifact, parent_artifact))
     })();
-    let (artifact, parent_artifact) = match handoff {
+    let (admitted_issue, artifact, parent_artifact) = match handoff {
         Ok(handoff) => handoff,
         Err(error) => {
             return match fail_reserved_row(&db, row_id, "stage artifact path was not stamped") {
@@ -2293,15 +2505,36 @@ pub(crate) async fn open_stage_dispatch(
             };
         }
     };
+    // Admission recomputes the issue spelling under its write lock. If another
+    // claimant inserted an alias while the snapshot was prepared, close the
+    // reservation instead of persisting facts under the stale spelling.
+    if admitted_issue != issue {
+        tracing::warn!(
+            row_id,
+            prepared = %issue,
+            admitted = %admitted_issue,
+            "stage admission changed the issue spelling after snapshot preparation"
+        );
+        let closed =
+            match fail_reserved_row(&db, row_id, "admission changed the prepared issue spelling") {
+                Ok(_) => true,
+                Err(close_error) => {
+                    tracing::warn!(
+                        row_id,
+                        error = %format!("{close_error:#}"),
+                        "stage reservation reconciliation failed after issue spelling change"
+                    );
+                    false
+                }
+            };
+        return Err(stage_issue_spelling_refusal(row_id, closed));
+    }
     // Publish the staged snapshot only now that the row is admitted; a
     // refused claim leaves the active worker's snapshot untouched.
     if let Err(error) = prepared_snapshot.persist() {
-        return match fail_reserved_row(&db, row_id, "issue snapshot could not be published") {
-            Ok(_) => Err(error),
-            Err(close_error) => Err(error.context(format!(
-                "dispatch {row_id} failed; row reconciliation failed: {close_error:#}"
-            ))),
-        };
+        return Err(handle_issue_snapshot_publication_failure(
+            &db, row_id, &error,
+        ));
     }
     // 8–11. Render, refuse an empty prompt, open. Any failure from here on
     //    must leave the row `failed`: a row stuck `queued` reads as "not yet
@@ -2408,13 +2641,70 @@ pub(crate) async fn open_stage_dispatch(
 }
 
 /// The safe refusal for a stage prompt that could not be rendered (for example
-/// a template that renders empty). Names the stage and dispatch row so the CLI
-/// shows the real configuration problem instead of the generic open refusal.
-fn stage_prompt_refusal(row_id: i64, stage: &str, error: &anyhow::Error) -> anyhow::Error {
+/// a template that renders empty). Names the dispatch row and a validated stage
+/// name, and uses only a bounded typed reason: raw template diagnostics (which
+/// can contain an arbitrary placeholder name) stay in the log, never in the
+/// public refusal or the row-closing note.
+fn stage_prompt_refusal(
+    row_id: i64,
+    stage: &str,
+    error: &crate::stage_prompt::StagePromptError,
+) -> anyhow::Error {
+    tracing::warn!(row_id, stage = %stage, error = %error, "stage prompt could not be rendered");
+    let stage_label = if thegn_core::config_pipeline::stage_name_problem(stage).is_none() {
+        format!(" {stage}")
+    } else {
+        String::new()
+    };
     crate::public_refusal(format!(
-        "dispatch {row_id} stage {} prompt could not be rendered: {}",
-        display_cell(stage),
-        display_cell(&error.to_string())
+        "dispatch {row_id} stage{stage_label} prompt could not be rendered: {}",
+        error.public_reason()
+    ))
+}
+
+/// Handle a late issue-snapshot publication failure after the reservation was
+/// admitted: close that reservation and return a bounded public refusal naming
+/// it, while the filesystem error stays in diagnostics.
+fn handle_issue_snapshot_publication_failure(
+    db: &Db,
+    row_id: i64,
+    error: &anyhow::Error,
+) -> anyhow::Error {
+    tracing::warn!(
+        row_id,
+        error = %format!("{error:#}"),
+        "issue snapshot could not be published after admission"
+    );
+    let closed = match fail_reserved_row(db, row_id, "issue snapshot could not be published") {
+        Ok(_) => true,
+        Err(close_error) => {
+            tracing::warn!(
+                row_id,
+                error = %format!("{close_error:#}"),
+                "stage reservation reconciliation failed after snapshot publication failure"
+            );
+            false
+        }
+    };
+    let reservation = if closed {
+        "the reservation was closed failed"
+    } else {
+        "the reservation could not be closed; inspect the row status"
+    };
+    crate::public_refusal(format!(
+        "dispatch {row_id} issue snapshot could not be published after admission; {reservation}"
+    ))
+}
+
+fn stage_issue_spelling_refusal(row_id: i64, closed: bool) -> anyhow::Error {
+    let reservation = if closed {
+        "the reservation was closed failed"
+    } else {
+        "the reservation could not be closed; inspect the row status"
+    };
+    crate::public_refusal(format!(
+        "dispatch {row_id} admission changed the issue spelling after the snapshot was prepared; \
+         {reservation}; retry the dispatch"
     ))
 }
 
@@ -3026,15 +3316,9 @@ pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
 /// session id is daemon-minted; it is named only when it is plainly
 /// terminal-safe, otherwise the clause stays generic.
 pub(crate) fn stage_open_teardown_failed_refusal(row_id: i64, session: &str) -> anyhow::Error {
-    let safe = !session.is_empty()
-        && session.len() <= 128
-        && session
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
-    let who = if safe {
-        format!("bound session {session}")
-    } else {
-        "its bound session".to_string()
+    let who = match safe_daemon_session_name(session) {
+        Some(session) => format!("bound session {session}"),
+        None => "its bound session".to_string(),
     };
     crate::public_refusal(format!(
         "dispatch {row_id} session open did not complete and teardown failed for {who}; \
@@ -4878,7 +5162,14 @@ mod fail_reserved_row_tests {
             .await
             .expect_err("publication against a retired row must fail");
 
-        assert!(error.to_string().contains("could not be published"), "{error:#}");
+        let message = crate::user_error_message(&error);
+        assert!(message.contains(&format!("dispatch {row}")), "{message}");
+        assert!(message.contains("s-orphan"), "{message}");
+        assert!(message.contains("was stopped"), "{message}");
+        assert!(
+            !message.contains("tracked dispatch reservation"),
+            "{message}"
+        );
         let lines = server.await.unwrap();
         assert_eq!(lines.len(), 1);
         assert!(
@@ -4892,26 +5183,72 @@ mod fail_reserved_row_tests {
     }
 
     #[tokio::test]
-    async fn failed_open_preserves_a_prompt_render_refusal() {
+    async fn tracked_open_failed_teardown_reports_safe_refusal_without_daemon_body() {
         let db = Db::open_memory().expect("memory db");
         let row = staged_row(&db);
-        let (client, server) = scripted_daemon("200 OK", 0).await;
-        let refusal = super::stage_prompt_refusal(
-            row,
-            "code",
-            &anyhow::anyhow!("stage 'code' rendered an empty prompt"),
-        );
+        db.update_dispatch_status(row, AgentDispatchStatus::Abandoned)
+            .expect("simulate a concurrent verdict");
+        let (client, server) = scripted_daemon("500 Internal Server Error", 1).await;
 
-        let error = reconcile_failed_stage_open(&db, &client, row, refusal).await;
+        let error = super::publish_tracked_open(&db, &client, row, "s-orphan")
+            .await
+            .expect_err("publication against a retired row must fail");
 
-        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
-        let message = error.to_string();
-        assert!(message.contains("stage 'code' rendered an empty prompt"), "{message}");
+        let message = crate::user_error_message(&error);
+        assert!(message.contains(&format!("dispatch {row}")), "{message}");
+        assert!(message.contains("s-orphan"), "{message}");
+        assert!(message.contains("may still be running"), "{message}");
+        assert!(message.contains("stop it"), "{message}");
+        assert!(!message.contains("kill refused"), "{message}");
         assert_eq!(
             db.get_dispatch(row).expect("read row").unwrap().status,
-            AgentDispatchStatus::Failed
+            AgentDispatchStatus::Abandoned
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tracked_publish_failure_preserves_a_competing_session_binding() {
+        let db = Db::open_memory().expect("memory db");
+        let row = db
+            .put_agent_dispatch(NewDispatch::new("linear:THE-78", "/wt/78", "claude"))
+            .expect("insert plain row");
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Spawning,
+            None,
+        )
+        .expect("reserve spawning row");
+        assert!(
+            db.bind_dispatch_session(row, "s-competing")
+                .expect("bind competing session")
+        );
+        let before = db
+            .dispatch_run_ref(row)
+            .expect("read run")
+            .expect("run exists");
+        let (client, server) = scripted_daemon("200 OK", 1).await;
+
+        let error = super::publish_tracked_open(&db, &client, row, "s-ours")
+            .await
+            .expect_err("publication must refuse a competing binding");
+
+        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
+        let row_now = db.get_dispatch(row).expect("read row").unwrap();
+        assert_eq!(row_now.status, AgentDispatchStatus::Spawning);
+        assert_eq!(row_now.session_id.as_deref(), Some("s-competing"));
+        let after = db
+            .dispatch_run_ref(row)
+            .expect("read run")
+            .expect("run exists");
+        assert_eq!(after.session_id, "s-competing");
+        assert_eq!(after.run_gen, before.run_gen);
+        let lines = server.await.unwrap();
+        assert!(
+            lines[0].starts_with("DELETE /v1/sessions/s-ours "),
+            "{lines:?}"
+        );
     }
 }
 
@@ -5571,25 +5908,125 @@ mod hunt_host_36_tests {
     }
 }
 
-
 #[cfg(test)]
 mod hunt2_host_36_tests {
     use super::{
-        SessionAction, StageOpenRequest, StageRefused, admitted_stage_issue_id, open_stage_dispatch,
-        prepare_issue_snapshot, resolve_open_prompt,
+        PlainOpen, SessionAction, StageOpenRequest, StageRefused, admitted_stage_issue_id,
+        open_plain, open_stage_dispatch, prepare_issue_snapshot, resolve_open_prompt,
     };
     use thegn_core::config::Config;
     use thegn_core::config_pipeline::PipelineStage;
     use thegn_core::db::Db;
-    use thegn_core::issue::NewDispatch;
+    use thegn_core::issue::{AgentDispatchStatus, IssueDetail, NewDispatch};
     use thegn_core::store::NotificationStore as _;
+    use thegn_svc::control::SessionInfo;
     use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "client closed before sending request");
+            request.extend_from_slice(&chunk[..n]);
+            if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break end + 4;
+            }
+        };
+        let content_length = String::from_utf8_lossy(&request[..header_end])
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "client closed before sending request body");
+            request.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn write_http_response(stream: &mut tokio::net::TcpStream, status: &str, body: &str) {
+        use tokio::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+
+    fn git_worktree() -> (tempfile::TempDir, String) {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Test fixture: a one-shot synchronous `git init`, no event loop.
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let wt = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        (t, wt)
+    }
+
+    fn code_stage_cfg(prompt: &str) -> Config {
+        let mut cfg = Config::default();
+        cfg.pipeline.stages.push(PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: prompt.into(),
+            ..Default::default()
+        });
+        cfg
+    }
+
+    /// Serve issue GETs with a default issue and record any session-open
+    /// attempt instead of hanging, so render-failure tests can prove the
+    /// daemon was never asked to open a worker.
+    async fn recording_stage_daemon(listener: tokio::net::TcpListener) -> Vec<String> {
+        let issue_body = serde_json::to_string(&IssueDetail::default()).unwrap();
+        let session_body = serde_json::to_string(&SessionInfo {
+            id: "s-unexpected".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut lines = Vec::new();
+        loop {
+            let accepted =
+                tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                    .await;
+            let Ok(Ok((mut stream, _))) = accepted else {
+                break;
+            };
+            let request = read_http_request(&mut stream).await;
+            let request_line = request.lines().next().unwrap_or_default().to_string();
+            let body = if request_line.starts_with("GET /v1/issues/") {
+                issue_body.as_str()
+            } else {
+                session_body.as_str()
+            };
+            write_http_response(&mut stream, "200 OK", body).await;
+            lines.push(request_line);
+        }
+        lines
+    }
 
     #[test]
     fn admitted_stage_issue_uses_the_stored_alias_spelling() {
         let db = Db::open_memory().unwrap();
         db.put_agent_dispatch(NewDispatch {
-            stage: Some("code".into()),
+            stage: Some("code"),
             ..NewDispatch::new("linear:THE-9", "/wt/alias", "claude")
         })
         .unwrap();
@@ -5614,40 +6051,108 @@ mod hunt2_host_36_tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
     }
 
+    #[test]
+    fn prepared_issue_snapshot_refuses_when_directory_is_swapped_for_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("wt");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let prepared = prepare_issue_snapshot(&worktree, "fresh").unwrap();
+        let maintenance = worktree.join(".thegn/maintenance");
+        let moved = dir.path().join("moved-maintenance");
+        std::fs::rename(&maintenance, &moved).unwrap();
+        std::fs::write(moved.join("issue.json"), "outside").unwrap();
+        crate::platform::symlink_dir_for_test(&moved, &maintenance).unwrap();
+
+        let error = prepared.persist().unwrap_err();
+
+        assert!(
+            error.to_string().contains("changed before publishing"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(moved.join("issue.json")).unwrap(),
+            "outside"
+        );
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn late_snapshot_publication_failure_returns_safe_refusal_and_closes_row() {
+        let db = Db::open_memory().unwrap();
+        let row = db
+            .put_agent_dispatch(NewDispatch {
+                stage: Some("code"),
+                ..NewDispatch::new("linear:THE-1", "/wt/1", "claude")
+            })
+            .unwrap();
+        db.set_dispatch_status_checked(
+            row,
+            AgentDispatchStatus::Queued,
+            AgentDispatchStatus::Spawning,
+            None,
+        )
+        .unwrap();
+
+        let error = super::handle_issue_snapshot_publication_failure(
+            &db,
+            row,
+            &anyhow::anyhow!("private filesystem detail"),
+        );
+
+        let message = crate::user_error_message(&error);
+        assert!(message.contains(&format!("dispatch {row}")), "{message}");
+        assert!(
+            message.contains("issue snapshot could not be published"),
+            "{message}"
+        );
+        assert!(!message.contains("private filesystem detail"), "{message}");
+        assert_eq!(
+            db.get_dispatch(row).unwrap().unwrap().status,
+            AgentDispatchStatus::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_issue_snapshot_directory_is_refused_before_claim() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (temp, wt) = git_worktree();
+        let snapshot = thegn_core::issue_snapshot::path_for(std::path::Path::new(&wt));
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let cfg = code_stage_cfg("implement {issue_number}");
+        let client = ControlClient::new(ControlAddr::Unix(temp.path().join("absent.sock")));
+
+        let error = open_stage_dispatch(
+            &cfg,
+            &client,
+            StageOpenRequest::fresh("code", "linear:THE-1", &wt),
+        )
+        .await
+        .expect_err("an issue.json directory must refuse before admission");
+
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:#}"
+        );
+        let db = Db::open().unwrap();
+        assert!(db.list_dispatches().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn refused_stage_claim_leaves_the_active_issue_snapshot_untouched() {
         let _state = crate::testenv::IsolatedState::new();
-        let t = tempfile::tempdir().unwrap();
-        let repo = t.path().join("wt");
-        std::fs::create_dir_all(&repo).unwrap();
-        #[expect(clippy::disallowed_methods)]
-        let out = thegn_core::util::git_cmd(&repo)
-            .args(["-c", "commit.gpgsign=false", "init", "-q"])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let wt = std::fs::canonicalize(&repo)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        let (temp, wt) = git_worktree();
         let snapshot = thegn_core::issue_snapshot::path_for(std::path::Path::new(&wt));
         std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
         std::fs::write(&snapshot, "active-worker-task").unwrap();
         let db = Db::open().unwrap();
         db.put_agent_dispatch(NewDispatch {
-            stage: Some("code".into()),
+            stage: Some("code"),
             ..NewDispatch::new("linear:THE-1", &wt, "claude")
         })
         .unwrap();
         drop(db);
-        let mut cfg = Config::default();
-        cfg.pipeline.stages.push(PipelineStage {
-            name: "code".into(),
-            agent: "claude".into(),
-            prompt: "implement {issue_number}".into(),
-            ..Default::default()
-        });
-        let client = ControlClient::new(ControlAddr::Unix(t.path().join("absent.sock")));
+        let cfg = code_stage_cfg("implement {issue_number}");
+        let client = ControlClient::new(ControlAddr::Unix(temp.path().join("absent.sock")));
 
         let error = open_stage_dispatch(
             &cfg,
@@ -5664,12 +6169,182 @@ mod hunt2_host_36_tests {
         );
     }
 
+    #[tokio::test]
+    async fn alias_inserted_between_resolution_and_admission_refuses_without_snapshot_or_launch() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_temp, wt) = git_worktree();
+        let snapshot = thegn_core::issue_snapshot::path_for(std::path::Path::new(&wt));
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, "prepared-before-alias").unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            lines.push(request.lines().next().unwrap_or_default().to_string());
+            let db = Db::open().unwrap();
+            let alias = db
+                .put_agent_dispatch(NewDispatch::new("linear:THE-9", "/wt/alias", "claude"))
+                .unwrap();
+            db.update_dispatch_status(alias, AgentDispatchStatus::Done)
+                .unwrap();
+            drop(db);
+            let body = serde_json::to_string(&IssueDetail::default()).unwrap();
+            write_http_response(&mut stream, "200 OK", &body).await;
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "test-token".into(),
+        });
+        let cfg = code_stage_cfg("implement {issue_number}");
+
+        let error = open_stage_dispatch(
+            &cfg,
+            &client,
+            StageOpenRequest::fresh("code", "linear:the-9", &wt),
+        )
+        .await
+        .expect_err("alias admission must not persist the stale snapshot");
+
+        let message = crate::user_error_message(&error);
+        assert!(
+            message.contains("admission changed the issue spelling"),
+            "{message}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&snapshot).unwrap(),
+            "prepared-before-alias"
+        );
+        let db = Db::open().unwrap();
+        let rows = db.list_dispatches().unwrap();
+        let admitted = rows
+            .iter()
+            .find(|row| row.worktree_path == wt)
+            .expect("admitted row");
+        assert_eq!(admitted.issue_id, "linear:THE-9");
+        assert_eq!(admitted.status, AgentDispatchStatus::Failed);
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("GET /v1/issues/"), "{lines:?}");
+    }
+
+    #[tokio::test]
+    async fn stage_open_empty_prompt_refuses_safely_and_fails_row_without_daemon_open() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_temp, wt) = git_worktree();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(recording_stage_daemon(listener));
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "test-token".into(),
+        });
+        let cfg = code_stage_cfg("   ");
+
+        let error = open_stage_dispatch(
+            &cfg,
+            &client,
+            StageOpenRequest::fresh("code", "linear:THE-1", &wt),
+        )
+        .await
+        .expect_err("an empty rendered prompt must refuse");
+
+        let message = crate::user_error_message(&error);
+        assert!(
+            error.downcast_ref::<crate::PublicRefusal>().is_some(),
+            "{error:#}"
+        );
+        assert!(message.contains("stage code"), "{message}");
+        assert!(message.contains("could not be rendered"), "{message}");
+        assert!(message.contains("rendered an empty prompt"), "{message}");
+        let db = Db::open().unwrap();
+        let rows = db.list_dispatches().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(
+            message.contains(&format!("dispatch {}", row.id)),
+            "{message}"
+        );
+        assert_eq!(row.status, AgentDispatchStatus::Failed);
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert!(
+            notes.iter().any(|note| {
+                note.text.contains("could not be rendered") && note.text.len() < 4096
+            }),
+            "{notes:?}"
+        );
+        let lines = server.await.unwrap();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("POST /v1/sessions")),
+            "render failure must not ask the daemon to open a session: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_open_invalid_template_keeps_raw_diagnostics_out_of_refusal_and_note() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_temp, wt) = git_worktree();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(recording_stage_daemon(listener));
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "test-token".into(),
+        });
+        let hostile = format!("{{{}}}", "A".repeat(5_000));
+        let cfg = code_stage_cfg(&hostile);
+
+        let error = open_stage_dispatch(
+            &cfg,
+            &client,
+            StageOpenRequest::fresh("code", "linear:THE-1", &wt),
+        )
+        .await
+        .expect_err("an invalid template must refuse");
+
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("could not be rendered"), "{message}");
+        assert!(message.len() < 300, "{}: {message}", message.len());
+        assert!(!message.contains("AAAA"), "{message}");
+        let db = Db::open().unwrap();
+        let rows = db.list_dispatches().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, AgentDispatchStatus::Failed);
+        let notes = db.dispatch_notes(row.id, None, 0).unwrap();
+        assert!(
+            notes
+                .iter()
+                .all(|note| { note.text.len() < 4096 && !note.text.contains("AAAA") }),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.text.contains("could not be rendered")),
+            "{notes:?}"
+        );
+        let lines = server.await.unwrap();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.starts_with("POST /v1/sessions")),
+            "render failure must not ask the daemon to open a session: {lines:?}"
+        );
+    }
+
     #[test]
     fn brief_scrub_uses_the_explicit_worktree_root() {
         let target = tempfile::tempdir().unwrap();
         let target_path = target.path().join("wt").to_string_lossy().into_owned();
-        let mut cfg = Config::default();
-        cfg.worktrees_dir = "/nonexistent-worktrees-dir".into();
+        let cfg = Config {
+            worktrees_dir: "/nonexistent-worktrees-dir".into(),
+            ..Default::default()
+        };
         let action = SessionAction::Open {
             agent: Some("claude".into()),
             worktree: Some(target_path.clone()),
@@ -5698,5 +6373,84 @@ mod hunt2_host_36_tests {
         let rendered = resolve_open_prompt(&cfg, &action).unwrap().unwrap();
 
         assert_eq!(rendered, "edit <worktree>/src/lib.rs");
+    }
+
+    #[tokio::test]
+    async fn tracked_open_path_tears_down_when_state_reopen_would_fail() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_temp, wt) = git_worktree();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_http_request(&mut stream).await;
+            lines.push(request.lines().next().unwrap_or_default().to_string());
+            let db = Db::open().unwrap();
+            let rows = db.list_dispatches().unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.issue_id == "linear:THE-77")
+                .expect("reserved row");
+            db.update_dispatch_status(row.id, AgentDispatchStatus::Abandoned)
+                .unwrap();
+            drop(db);
+            // Break any post-open `Db::open()` while the reservation's own
+            // connection is still alive, the exact exit that used to skip
+            // teardown.
+            let db_path = thegn_core::db::state_db_path();
+            std::fs::remove_file(&db_path).unwrap();
+            std::fs::create_dir(&db_path).unwrap();
+            let info = SessionInfo {
+                id: "s-orphan".into(),
+                ..Default::default()
+            };
+            let body = serde_json::to_string(&info).unwrap();
+            write_http_response(&mut stream, "200 OK", &body).await;
+            let kill =
+                tokio::time::timeout(std::time::Duration::from_secs(2), listener.accept()).await;
+            if let Ok(Ok((mut stream, _))) = kill {
+                let request = read_http_request(&mut stream).await;
+                lines.push(request.lines().next().unwrap_or_default().to_string());
+                write_http_response(&mut stream, "200 OK", "{}").await;
+            }
+            lines
+        });
+        let client = ControlClient::new(ControlAddr::HttpOrigin {
+            origin: format!("http://{addr}"),
+            token: "test-token".into(),
+        });
+        let cfg = Config::default();
+
+        let error = open_plain(
+            &cfg,
+            &client,
+            PlainOpen {
+                agent: Some("claude".into()),
+                backend: None,
+                stage: None,
+                worktree: Some(wt),
+                prompt: "do the work".into(),
+                headless: true,
+                bind: false,
+                adopt: false,
+                track: Some("linear:THE-77"),
+                permissions: Vec::new(),
+                widen_permissions: false,
+            },
+        )
+        .await
+        .expect_err("an abandoned reservation must refuse publication");
+
+        let message = crate::user_error_message(&error);
+        assert!(message.contains("s-orphan"), "{message}");
+        assert!(message.contains("was stopped"), "{message}");
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("POST /v1/sessions "), "{lines:?}");
+        assert!(
+            lines[1].starts_with("DELETE /v1/sessions/s-orphan "),
+            "{lines:?}"
+        );
     }
 }
