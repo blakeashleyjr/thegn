@@ -642,12 +642,15 @@ pub fn parse_headers(raw: &[u8]) -> Headers {
             *slot = Some(value.trim().to_owned());
         }
     }
-    out.message_id = out.message_id.map(|id| {
+    out.message_id = out.message_id.and_then(|id| {
         let id = id.trim();
-        match (id.find('<'), id.find('>')) {
-            (Some(open), Some(close)) if open < close => id[open + 1..close].trim().to_owned(),
-            _ => id.to_owned(),
-        }
+        let inner = if let Some(open) = id.find('<') {
+            let close = id[open + 1..].find('>')?;
+            id[open + 1..open + 1 + close].trim()
+        } else {
+            id
+        };
+        (!inner.is_empty()).then(|| inner.to_owned())
     });
     out
 }
@@ -1103,8 +1106,10 @@ pub fn cmd_uid_search_since(tag: &str, since: chrono::NaiveDate) -> Zeroizing<Ve
 /// [`MAX_RESPONSE`], and fail every poll that names it.
 pub const FETCH_HEADER_BYTES: usize = 8 * 1024;
 
-// One partial header fits a literal, and a full batch (each response with
-// room for its UID, FLAGS and INTERNALDATE) fits one command's reply.
+// One partial header fits a literal. A full MAX_UIDS batch of header
+// literals plus 1 KiB reserved per response for the fixed FETCH fields (UID,
+// short FLAGS, INTERNALDATE) fits one command's reply; longer FLAGS or many
+// unsolicited responses can still reach MAX_RESPONSE.
 const _: () = assert!(FETCH_HEADER_BYTES <= MAX_LITERAL);
 const _: () = assert!(MAX_UIDS * (FETCH_HEADER_BYTES + 1024) <= MAX_RESPONSE);
 

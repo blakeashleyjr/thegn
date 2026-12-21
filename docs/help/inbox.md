@@ -85,7 +85,9 @@ unseen_only = true
 ```
 
 Only the `From`, `Subject` and `Message-ID` headers are read, and at most the
-first 8 KiB of them per message, so one oversized header cannot fail a poll.
+first 8 KiB of them per message, so one oversized header cannot fail a poll. A
+`Subject` or `From` cut by that limit keeps its available prefix; a cut
+`Message-ID` is treated as absent instead of producing a link.
 
 A `mailbox` name with non-ASCII characters is sent in modified UTF-7 for you;
 an all-ASCII name (including one you already wrote in modified UTF-7) is sent

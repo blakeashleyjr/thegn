@@ -205,6 +205,14 @@ fn fetch_parses_a_partial_header_reply() {
 }
 
 #[test]
+fn message_id_cut_by_a_partial_header_is_unavailable() {
+    let cut = parse_headers(b"Subject: long\r\nMessage-ID: <abcdef");
+    assert_eq!(cut.message_id, None);
+    let complete = parse_headers(b"Subject: long\r\nMessage-ID: <abcdef@example.org>\r\n\r\n");
+    assert_eq!(complete.message_id.as_deref(), Some("abcdef@example.org"));
+}
+
+#[test]
 fn internal_date_rejects_junk() {
     assert_eq!(
         parse_internal_date("17-Jul-1996 02:44:25 +0000"),
@@ -371,7 +379,9 @@ fn builders_emit_only_read_only_commands() {
         "A5 UID FETCH 1,2 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]<0.8192>)\r\n"
     );
     // The header is fetched in part, so a sender cannot push one message's
-    // literal past MAX_LITERAL or a full batch past MAX_RESPONSE.
+    // literal past MAX_LITERAL; a full batch fits MAX_RESPONSE with the
+    // reserved per-response overhead, though long FLAGS or unsolicited
+    // responses can still exhaust it.
     assert!(FETCH_ITEMS.ends_with(&format!("]<0.{FETCH_HEADER_BYTES}>)")));
     assert_eq!(
         String::from_utf8(cmd_authenticate_plain("A2", "me", "pw").unwrap().to_vec()).unwrap(),
