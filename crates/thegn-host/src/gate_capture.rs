@@ -370,7 +370,7 @@ where
     }
     if !cancelled
         && !timed_out
-        && !deadline.is_some_and(|end| Instant::now() >= end)
+        && deadline.is_none_or(|end| Instant::now() < end)
         && crate::fold_cancel::requested()
     {
         cancelled = true;
