@@ -329,7 +329,7 @@ fn push_event(inbox: &mut Inbox, event: Incoming) {
 /// capacity. Returns true when the total would exceed the bounded request
 /// budget, so the caller closes the session instead of letting a flooding
 /// plugin grow memory without limit across pumps.
-fn enqueue_denials(pending: &mut VecDeque<u64>, requests: Vec<u64>) -> bool {
+fn enqueue_denials(pending: &mut VecDeque<u64>, requests: VecDeque<u64>) -> bool {
     if pending.len().saturating_add(requests.len()) > MAX_PENDING_EVENTS {
         return true;
     }
@@ -1284,7 +1284,7 @@ raise SystemExit(3)
             (0..MAX_PENDING_EVENTS as u64).collect()
         ));
         assert_eq!(pending.len(), MAX_PENDING_EVENTS);
-        assert!(enqueue_denials(&mut pending, vec![9_999]));
+        assert!(enqueue_denials(&mut pending, VecDeque::from_iter([9_999])));
         assert_eq!(pending.len(), MAX_PENDING_EVENTS);
     }
 

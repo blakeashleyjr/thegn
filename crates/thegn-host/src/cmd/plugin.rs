@@ -210,17 +210,23 @@ fn negotiation_status(decision: &PluginDecision) -> String {
 }
 
 fn list_text_line(row: &PluginListRow, source: &str) -> String {
-    safe_output_text(&format!(
+    let gated_by = row
+        .gated_by
+        .iter()
+        .map(|gate| safe_output_text(gate))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
         "{:<20} {:<10} {:<18} {:<22} {:<30} gated by [{}] {} | {}",
-        row.id,
+        safe_output_text(&row.id),
         format!("{:?}", row.mode).to_lowercase(),
         row.health.state.as_str(),
         row.trust,
-        row.status,
-        row.gated_by.join(", "),
-        source,
+        safe_output_text(&row.status),
+        gated_by,
+        safe_output_text(source),
         human_health(&row.health),
-    ))
+    )
 }
 
 fn list_row(admitted: &AdmittedPlugin) -> PluginListRow {
@@ -297,21 +303,20 @@ fn config_dir(config_path: &Path) -> PathBuf {
 }
 
 fn inspection_lines(admitted: &AdmittedPlugin) -> Vec<String> {
-    inspection_lines_raw(admitted)
-        .into_iter()
-        .map(|line| safe_output_text(&line))
-        .collect()
-}
-
-fn inspection_lines_raw(admitted: &AdmittedPlugin) -> Vec<String> {
     let plugin = &admitted.plugin;
-    let id = plugin.spec.manifest.id.as_str();
-    let gated_by = plugin.spec.gated_by();
+    let id = safe_output_text(plugin.spec.manifest.id.as_str());
+    let gated_by = plugin
+        .spec
+        .gated_by()
+        .into_iter()
+        .map(|gate| safe_output_text(&gate))
+        .collect::<Vec<_>>()
+        .join(", ");
     let verdict = trust_token(admitted);
     let mut native_line = format!(
         "  native: trusted_native={}; gated by [{}]; {verdict}",
         plugin.spec.trusted_native,
-        gated_by.join(", ")
+        gated_by
     );
     if plugin.trusted_native_ignored {
         native_line.push_str("; trusted_native in plugin.toml ignored");
@@ -325,11 +330,12 @@ fn inspection_lines_raw(admitted: &AdmittedPlugin) -> Vec<String> {
             ];
         }
         PluginDecision::RefusedUntrusted(problem) => {
+            let problem_text = safe_output_text(&problem.problem);
             match thegn_svc::plugin::loader::negotiate(&plugin.spec) {
-                Ok(negotiated) => (negotiated, Some(problem.problem.as_str())),
+                Ok(negotiated) => (negotiated, Some(problem_text)),
                 Err(_) => {
                     return vec![
-                        format!("plugin {id}: {}", problem.problem),
+                        format!("plugin {id}: {problem_text}"),
                         native_line,
                         containment_line(admitted),
                     ];
@@ -339,7 +345,12 @@ fn inspection_lines_raw(admitted: &AdmittedPlugin) -> Vec<String> {
         PluginDecision::Invalid(problems) => {
             let mut lines = problems
                 .iter()
-                .map(|problem| format!("plugin {id}: refused: {}", problem.problem))
+                .map(|problem| {
+                    format!(
+                        "plugin {id}: refused: {}",
+                        safe_output_text(&problem.problem)
+                    )
+                })
                 .collect::<Vec<_>>();
             lines.push(native_line);
             lines.push(containment_line(admitted));
@@ -376,15 +387,15 @@ fn inspection_lines_raw(admitted: &AdmittedPlugin) -> Vec<String> {
     for contribution in &negotiated.accepted_contributions {
         lines.push(format!(
             "  contribution {}: accepted {}",
-            contribution.id.as_str(),
+            safe_output_text(contribution.id.as_str()),
             contribution.extension_point.wire_name()
         ));
     }
     for rejected in &negotiated.rejected_contributions {
         lines.push(format!(
             "  contribution {}: rejected {}",
-            rejected.contribution.id.as_str(),
-            rejected.reason
+            safe_output_text(rejected.contribution.id.as_str()),
+            safe_output_text(&rejected.reason)
         ));
     }
     if let Some(refusal) = refusal_line {
@@ -405,13 +416,16 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
                 return Ok(());
             }
             if admitted.plugins.is_empty() {
-                let line = format!(
-                    "no plugins configured (add [[plugins]] or {}/plugins/<dir>/plugin.toml)",
-                    dir.display()
+                let source = safe_output_text(&dir.display().to_string());
+                outln!(
+                    "no plugins configured (add [[plugins]] or {source}/plugins/<dir>/plugin.toml)"
                 );
-                outln!("{}", safe_output_text(&line));
                 for problem in &admitted.set_problems {
-                    outln!("{}", safe_output_text(&format!("set: {problem}")));
+                    outln!(
+                        "set: {}: {}",
+                        safe_output_text(&problem.plugin),
+                        safe_output_text(&problem.problem)
+                    );
                 }
                 return Ok(());
             }
@@ -427,7 +441,11 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
             }
             outln!("{}", list_containment_note());
             for problem in &admitted.set_problems {
-                outln!("{}", safe_output_text(&format!("set: {problem}")));
+                outln!(
+                    "set: {}: {}",
+                    safe_output_text(&problem.plugin),
+                    safe_output_text(&problem.problem)
+                );
             }
             Ok(())
         }
@@ -448,7 +466,11 @@ pub fn run(cfg: &Config, action: Action, config_path: &Path) -> Result<()> {
                 return Ok(());
             }
             for p in &problems {
-                outln!("{}", safe_output_text(&p.to_string()));
+                outln!(
+                    "{}: {}",
+                    safe_output_text(&p.plugin),
+                    safe_output_text(&p.problem)
+                );
             }
             anyhow::bail!("{} plugin problem(s)", problems.len());
         }
@@ -493,9 +515,9 @@ fn status_lines(reply: &thegn_svc::control::PluginsStatusReply) -> Vec<String> {
             .into(),
     ];
     for row in &reply.rows {
-        lines.push(safe_output_text(&format!(
+        lines.push(format!(
             "{}  {}  {}  {}  {}  {}  {}  {}  {}/{}/{}/{}/{}",
-            row.plugin,
+            safe_output_text(&row.plugin),
             row.in_flight,
             row.rejected,
             row.timed_out,
@@ -508,7 +530,7 @@ fn status_lines(reply: &thegn_svc::control::PluginsStatusReply) -> Vec<String> {
             row.bridge.late_replies,
             row.bridge.malformed,
             row.bridge.closed_wakeups,
-        )));
+        ));
     }
     lines.push(format!(
         "live: {} (pid {})",
@@ -834,9 +856,14 @@ mod tests {
         };
         assert!(!sensitive(&line), "{line:?}");
         assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+        assert!(!line.contains("supersecret"), "{line:?}");
 
-        let inspected = inspection_lines(&admitted).join("\n");
-        assert!(!sensitive(&inspected), "{inspected:?}");
+        let lines = inspection_lines(&admitted);
+        assert!(lines.iter().all(|line| !sensitive(line)), "{lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.contains("supersecret")),
+            "{lines:?}"
+        );
 
         let reply = thegn_svc::control::PluginsStatusReply {
             published: true,
@@ -850,6 +877,41 @@ mod tests {
         };
         let lines = status_lines(&reply);
         assert!(lines[1..].iter().all(|line| !sensitive(line)));
+    }
+
+    #[test]
+    fn sensitive_looking_plugin_ids_keep_diagnostic_wording() {
+        let mut plugin = inspected_plugin(ExtensionPoint::PaletteAction, &["surface:palette"]);
+        plugin.spec.manifest.id = PluginId::new("cookie");
+        plugin.spec.enabled = false;
+        let admitted = admitted_plugin(plugin);
+        let lines = inspection_lines(&admitted);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "plugin cookie: disabled (not negotiated)"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.contains(thegn_core::log_redact::REDACTED)),
+            "{lines:?}"
+        );
+
+        let reply = thegn_svc::control::PluginsStatusReply {
+            published: true,
+            live: true,
+            pid: Some(7),
+            published_at_ms: Some(1),
+            rows: vec![thegn_core::plugin_status::PluginStatusRow {
+                plugin: "cookie".into(),
+                ..Default::default()
+            }],
+        };
+        let lines = status_lines(&reply);
+        assert!(lines[1].starts_with("cookie  0"), "{lines:?}");
+        assert!(!lines[1].contains(thegn_core::log_redact::REDACTED), "{lines:?}");
     }
 
     #[test]

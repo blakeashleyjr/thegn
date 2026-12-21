@@ -1795,7 +1795,19 @@ existing control router with implicit local administration disabled. Pairing
 SHALL redeem the existing expiring single-use code and every later request
 SHALL verify the resulting scoped token against the existing revocation store.
 The direct control transport SHALL remain separate from sandbox `ExecReq`
-transport and existing SSH/dumbpipe host behavior.
+transport and existing SSH/dumbpipe host behavior. A direct pairing redeem reply
+SHALL be refused before storage or display when its token is malformed, is a
+pairing code rather than a control token, or has an id that does not match
+`pairing_id`, or when its `scopes` are not a canonical list from the protocol
+scope vocabulary. Direct pairing output SHALL redact credential-shaped tokens
+echoed in peer metadata on both human and JSON paths.
+
+#### Scenario: A malformed direct pairing reply is refused
+
+- **WHEN** a peer returns a redeem reply whose token is malformed, is a pairing
+  code, or has an id that does not match `pairing_id`, or whose scopes are
+  outside the protocol scope vocabulary
+- **THEN** redeem refuses the reply without storing or printing its token
 
 #### Scenario: A direct invitation is redeemed and reused
 
@@ -1817,6 +1829,14 @@ transport and existing SSH/dumbpipe host behavior.
   endpoint, or a redeemed token is revoked
 - **THEN** the normal pairing/authentication path refuses it and does not grant
   broader local administrator authority
+
+#### Scenario: Direct pairing does not echo a bearer credential
+
+- **WHEN** a direct peer echoes its bearer token in a pairing reply or `/v1/me`
+  metadata field
+- **THEN** both human-readable and JSON output replace the credential-shaped
+  token instead of printing it, while legitimate metadata stays parseable with
+  its original value
 
 #### Scenario: No direct IP path exists
 

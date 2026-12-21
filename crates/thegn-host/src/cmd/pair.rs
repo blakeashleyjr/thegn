@@ -123,11 +123,41 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Redact secret-shaped values and neutralize terminal controls and
-/// bidi/invisible format characters in text from a peer or the state DB.
+/// Redact secret-shaped values and credential tokens, then neutralize terminal
+/// controls and bidi/invisible format characters in text from a peer or the
+/// state DB.
 fn safe_terminal_text(text: &str) -> String {
     let redacted = thegn_core::log_redact::redact_text_line(text);
-    thegn_core::terminal_text::display_text(&redacted).into_owned()
+    let credentials = thegn_core::lead_confine::redact_credentials(&redacted);
+    thegn_core::terminal_text::display_text(&credentials).into_owned()
+}
+
+/// Replace credential-shaped strings anywhere in a peer JSON reply before
+/// emission. Legitimate metadata is unchanged; a token echoed into a value or
+/// key is replaced with the fixed marker instead of reaching stdout.
+#[cfg(feature = "iroh")]
+fn redact_json_credentials(value: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => {
+            Value::String(thegn_core::lead_confine::redact_credentials(&text).into_owned())
+        }
+        Value::Array(items) => {
+            Value::Array(items.into_iter().map(redact_json_credentials).collect())
+        }
+        Value::Object(entries) => Value::Object(
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    (
+                        thegn_core::lead_confine::redact_credentials(&key).into_owned(),
+                        redact_json_credentials(value),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 /// One JSON document for terminal display with control and format characters
@@ -504,6 +534,7 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 .and_then(serde_json::Value::as_str)
                 .context("pair response omitted scopes")?;
             validate_pair_token(token, pairing_id)?;
+            validate_pair_scopes(scopes)?;
             let secret_name = format!("thegn-iroh-{pairing_id}");
             let token_ref = crate::secret::store(&secret_name, token)
                 .context("store direct peer token in the OS keyring or owner-only secret file")?;
@@ -543,7 +574,8 @@ fn run_direct(action: DirectAction) -> Result<()> {
                 .build()?
                 .block_on(client.me_with_path())?;
             if json {
-                super::emit_json(&me_json(reply.me, reply.path.as_ref())?)?;
+                let value = redact_json_credentials(me_json(reply.me, reply.path.as_ref())?);
+                super::emit_json(&value)?;
                 return Ok(());
             }
             let line = direct_peer_line(
@@ -570,6 +602,16 @@ fn validate_pair_token(token: &str, pairing_id: &str) -> Result<()> {
     anyhow::ensure!(
         parts.id == pairing_id,
         "pair response pairing id does not match its token"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "iroh")]
+fn validate_pair_scopes(scopes: &str) -> Result<()> {
+    let parsed = ScopeSet::parse(scopes);
+    anyhow::ensure!(
+        !parsed.is_empty() && parsed.to_csv() == scopes,
+        "pair response scopes are not a canonical control scope list"
     );
     Ok(())
 }
@@ -678,11 +720,30 @@ mod direct_tests {
         assert!(validate_pair_token(&token, "76543210").is_err());
         assert!(validate_pair_token(&token, "bad\u{1b}[2Jid").is_err());
         assert!(validate_pair_token("not-a-token", "01234567").is_err());
+        let code = format!("tgp1_01234567_{secret}");
+        assert!(validate_pair_token(&code, "01234567").is_err());
+    }
+
+    #[test]
+    fn direct_pair_reply_scopes_use_the_protocol_vocabulary() {
+        validate_pair_scopes("read").unwrap();
+        validate_pair_scopes("read,git").unwrap();
+        validate_pair_scopes("read,write,git,merge_add,exec,admin").unwrap();
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        assert!(validate_pair_scopes(&token).is_err());
+        assert!(validate_pair_scopes("read,unknown").is_err());
+        assert!(validate_pair_scopes("read,git").is_ok());
+        assert!(validate_pair_scopes("git,read").is_err());
+        assert!(validate_pair_scopes("").is_err());
     }
 
     #[test]
     fn direct_pair_summaries_neutralize_remote_text() {
         let hostile = "scope\u{1b}[31m\u{202e} --token supersecret";
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        let echoed = format!("label {token} --token supersecret");
         let sensitive = |line: &str| {
             line.chars()
                 .any(thegn_core::terminal_text::is_terminal_sensitive)
@@ -690,10 +751,44 @@ mod direct_tests {
         for line in [
             direct_redeem_line("home", "peer-id", hostile),
             direct_peer_line("peer-id", hostile, hostile),
+            direct_peer_line("peer-id", "01234567", &echoed),
         ] {
             assert!(!sensitive(&line), "{line:?}");
             assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+            assert!(!line.contains("supersecret"), "{line:?}");
+            assert!(!line.contains(&token), "{line:?}");
         }
+        let token_line = direct_redeem_line("home", "peer-id", &token);
+        assert!(!token_line.contains(&token), "{token_line:?}");
+        assert!(
+            token_line.contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
+            "{token_line:?}"
+        );
+    }
+
+    #[test]
+    fn direct_me_json_redacts_credential_tokens_but_keeps_metadata() {
+        let secret = "a".repeat(thegn_core::control::TOKEN_SECRET_HEX);
+        let token = format!("tgc1_01234567_{secret}");
+        let value = serde_json::json!({
+            "pairing_id": "01234567",
+            "label": format!("phone {token}"),
+            "scopes": "read"
+        });
+        let redacted = redact_json_credentials(value);
+        assert_eq!(redacted["pairing_id"], "01234567");
+        assert_eq!(redacted["scopes"], "read");
+        assert!(!redacted["label"].as_str().unwrap().contains(&token));
+        assert!(redacted["label"]
+            .as_str()
+            .unwrap()
+            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL));
+
+        let me_line = safe_terminal_text(
+            &serde_json::to_string(&serde_json::json!({"label": format!("phone {token}")}))
+                .unwrap(),
+        );
+        assert!(!me_line.contains(&token), "{me_line:?}");
     }
 
     #[test]
@@ -942,10 +1037,17 @@ mod tests {
         };
         assert!(!sensitive(&line), "{line:?}");
         assert!(line.contains(thegn_core::log_redact::REDACTED), "{line:?}");
+        assert!(!line.contains("supersecret"), "{line:?}");
 
         let value = serde_json::json!({"label": p.label.clone(), "scope": "read\u{202e}"});
         let json = terminal_safe_json_pretty(&value).unwrap();
-        assert!(!sensitive(&json), "{json:?}");
+        let json_sensitive = |text: &str| {
+            text.chars()
+                .any(|ch| ch != '\n' && thegn_core::terminal_text::is_terminal_sensitive(ch))
+        };
+        assert!(!json_sensitive(&json), "{json:?}");
+        assert!(!json.contains('\u{202e}'), "{json:?}");
+        assert!(json.contains("\\u202e"), "{json:?}");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, value);
     }
