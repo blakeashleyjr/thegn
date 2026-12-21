@@ -59,8 +59,15 @@ fn serve(
     profile: &str,
 ) -> Result<(&'static str, ProfileEnvReply), ControlError> {
     preauthorize(caller)?;
-    let fresh = current()
-        .map_err(|error| ControlError::Unavailable(format!("configuration refused: {error}")))?;
+    let fresh = current().map_err(|error| {
+        if caller.admin {
+            // Operators see the located admission diagnostic.
+            ControlError::Unavailable(format!("configuration refused: {error}"))
+        } else {
+            // A confined Lead gets no host paths or unrelated config details.
+            ControlError::Unavailable("configuration refused".into())
+        }
+    })?;
     let cfg = match fresh {
         Some(fresh) => with_fresh_profile_sections(boot, fresh),
         None => boot.clone(),
@@ -326,6 +333,42 @@ mod tests {
             "lead",
         );
         assert!(matches!(result, Err(ControlError::Unavailable(_))));
+    }
+
+    #[test]
+    fn profile_env_reload_failure_withholds_operator_diagnostics_from_the_lead() {
+        let boot = cfg_serving("lead", "old");
+        let detail = "configuration admission failed: config file: /home/test/thegn.toml: \
+            unknown grant kind at mcp_servers.git.grants[0].kind";
+        let unavailable = |caller: &ProfileEnvCaller| match serve(
+            &boot,
+            || Err(detail.into()),
+            caller,
+            "lead",
+        ) {
+            Err(ControlError::Unavailable(message)) => message,
+            other => panic!("expected Unavailable, got {other:?}"),
+        };
+
+        let lead = unavailable(&caller(Some("lead"), false));
+        assert!(
+            !lead.contains("mcp_servers.git"),
+            "the confined Lead must not learn unrelated config names: {lead}"
+        );
+        assert!(
+            !lead.contains("/home/test/thegn.toml"),
+            "the confined Lead must not learn the host config path: {lead}"
+        );
+
+        let admin = unavailable(&caller(None, true));
+        assert!(
+            admin.contains("mcp_servers.git"),
+            "an admin keeps the operator diagnostic: {admin}"
+        );
+        assert!(
+            admin.contains("/home/test/thegn.toml"),
+            "an admin keeps the source path: {admin}"
+        );
     }
 
     #[test]
