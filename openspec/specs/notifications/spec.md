@@ -132,6 +132,13 @@ MAY override the effective priority, restrict the delivery channels, mute the
 ephemeral channels, drop the notification entirely, or set a sound. Rules with
 no matching selector are wildcards; evaluation MUST stop after a rule marked
 `stop`.
+A rule's `min_priority` and `set_priority` SHALL each be `info`, `notice`, or
+`alert`, matched case-insensitively with surrounding whitespace trimmed (the
+`Priority::parse` contract); any other value MUST fail config validation for
+global, profile, and repo-overlay rules, because an unparsed `min_priority`
+selector would otherwise match every priority. A tolerant loader SHALL treat a
+present but unparseable `min_priority` as a non-match rather than a wildcard,
+so an invalid rule never silently widens to every priority.
 
 #### Scenario: Mute by worktree
 
@@ -143,6 +150,12 @@ no matching selector are wildcards; evaluation MUST stop after a rule marked
 
 - **WHEN** a rule matches a `message` regex with `drop = true`
 - **THEN** the matching notification is neither recorded nor delivered
+
+#### Scenario: Misspelled rule priority
+
+- **WHEN** a rule sets `min_priority = "allert"` with `drop = true`
+- **THEN** config validation reports the rule index and the value; the rule
+  does not silently apply to every priority
 
 #### Scenario: Rule promotes priority
 
@@ -603,6 +616,9 @@ file. Bare pack names, relative paths, and commands SHALL be rejected for
 per-kind values. `always_kinds` and `per_kind` selectors SHALL exactly match
 catalog names; padded, unknown, or otherwise invalid names SHALL fail
 validation, with a did-you-mean suggestion for unknown names when applicable.
+`per_priority` keys SHALL exactly match `info`, `notice`, or `alert`; any
+other key SHALL fail validation because command-mode routing would never
+select it.
 
 #### Scenario: Two kinds, two sounds
 

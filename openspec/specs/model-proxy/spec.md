@@ -371,8 +371,10 @@ compute correlation SHALL remain separate from this model proxy ledger.
 Provider `api_key` and `api_keys` values MUST be SecretRefs with non-empty
 operands (`env:VAR` or `file:PATH`). A raw literal key or empty-operand SecretRef
 MUST fail `thegn config validate` and MUST prevent proxy start with a diagnostic
-naming the offending provider. An Azure OpenAI provider MUST have at least one
-configured key reference with a non-empty operand. Resolved key material SHALL exist
+naming the offending provider. A `keyring:` reference MUST fail the same way:
+the proxy process resolves only `env:` and `file:` references, so it would
+otherwise run the provider with no key. An Azure OpenAI provider MUST have at
+least one configured `env:` or `file:` key reference with a non-empty operand. Resolved key material SHALL exist
 only in the proxy process's memory: it MUST NOT be written to the state DB,
 logs, status output, or debug formatting, and the host MUST pass providers to
 the daemon by reference, resolving SecretRefs inside the proxy process.
@@ -396,6 +398,12 @@ or silently replace it.
 - **THEN** validation fails, the proxy does not start, and the diagnostic names
   the provider; an Azure OpenAI provider with only empty-operand key references
   also fails its required-key check
+
+#### Scenario: A keyring reference is refused
+
+- **WHEN** a provider sets `api_key = "keyring:work-key"`
+- **THEN** validation fails, the proxy does not start, and the diagnostic names
+  the provider and the accepted `env:VAR` / `file:PATH` forms
 
 #### Scenario: Status output never leaks a key
 
