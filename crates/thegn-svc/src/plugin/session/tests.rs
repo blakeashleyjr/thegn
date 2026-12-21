@@ -682,6 +682,55 @@ fn nonblocking_release_admission_observes_replacement_after_probe() {
 }
 
 #[test]
+fn release_probe_borrows_the_outcome_without_cloning_its_stderr_tail() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+    let shared = Shared::new();
+    shared.close(
+        CloseReason::Requested,
+        Instant::now() + Duration::from_secs(30),
+    );
+    shared.outcome.send_replace(Some(SessionOutcome {
+        reason: CloseReason::Requested,
+        leader_reaped: false,
+        code: None,
+        pipes_settled: false,
+        tree: TreeGuarantee::Unproven,
+        termination_requested: false,
+        errors: Vec::new(),
+        stderr_tail: vec![b'x'; MAX_STDERR_TAIL_BYTES],
+        stderr_bytes: MAX_STDERR_TAIL_BYTES as u64,
+        stderr_lines: 0,
+        stderr_dropped_lines: 0,
+        stderr_truncated_lines: 0,
+    }));
+    supervisor.0.registry.lock().unwrap().entries.insert(
+        "borrowed".into(),
+        Entry {
+            shared,
+            task: Arc::new(tokio::sync::Mutex::new(TaskState {
+                handle: None,
+                joined: None,
+                failures: Vec::new(),
+            })),
+            held: Arc::new(Mutex::new(None)),
+        },
+    );
+    let (result, counts) =
+        crate::bridge::test_alloc::measure(|| supervisor.try_wait_for_release("borrowed"));
+    assert!(result.is_err());
+    assert!(
+        counts.requested_bytes < 1024,
+        "release probe allocated {} bytes for a {MAX_STDERR_TAIL_BYTES}-byte outcome",
+        counts.requested_bytes
+    );
+}
+
+#[test]
 fn resident_owner_abort_before_first_poll_retains_custody_for_cleanup() {
     // A current-thread runtime is deliberately not driven until after abort.
     let runtime = tokio::runtime::Builder::new_current_thread()
