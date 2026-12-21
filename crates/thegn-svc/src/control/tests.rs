@@ -2177,7 +2177,9 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
     }
 
     fn sweep_body(path: &str) -> &'static str {
-        if path.ends_with("/sessions/fork") {
+        if path.ends_with("/sessions/wait") {
+            r#"{"condition":{"kind":"exited"},"timeout_ms":1000}"#
+        } else if path.ends_with("/sessions/fork") {
             r#"{"session":"s1"}"#
         } else if path.ends_with("/layout/apply") {
             r#"{"session_id":"s1","expected_epoch":"e","base_revision":0,"operation_id":"o","operations":[]}"#
@@ -2262,15 +2264,16 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                 match tokio_tungstenite::connect_async(request).await {
                     Ok((mut stream, response)) => {
                         let _ = stream.close(None).await;
-                        (response.status().as_u16(), String::new())
+                        (response.status().as_u16(), (String::new(), None))
                     }
                     Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                         let error = response
                             .body()
                             .as_deref()
                             .and_then(|b| serde_json::from_slice::<super::ErrorBody>(b).ok())
-                            .map(|e| e.error)
-                            .unwrap_or_default();
+                            .map_or((String::new(), None), |e| {
+                                (e.error, Some(e.code))
+                            });
                         (response.status().as_u16(), error)
                     }
                     Err(e) => panic!("{cap}: websocket handshake failed: {e}"),
@@ -2294,30 +2297,46 @@ async fn device_token_route_sweep_allows_exactly_the_policy() {
                 ));
                 let response = router(r.state.clone()).oneshot(req).await.unwrap();
                 let status = response.status().as_u16();
-                let error = if status == 403 {
+                let error = if status >= 400 {
                     let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
                         .await
                         .unwrap();
                     serde_json::from_slice::<super::ErrorBody>(&body)
-                        .map(|e| e.error)
-                        .unwrap_or_default()
+                        .map_or((String::new(), None), |e| (e.error, Some(e.code)))
                 } else {
-                    String::new()
+                    (String::new(), None)
                 };
                 (status, error)
             };
             table.push((cap, method, path.clone(), status));
             if allowed {
-                if status == 403 {
-                    bad.push(format!(
-                        "{cap} {method} {path}: allowed by policy but got 403 ({error})"
-                    ));
-                } else {
+                let reached_handler = match *cap {
+                    "overview.get" => {
+                        status == 501
+                            && error.1 == Some(super::ControlErrorCode::Unimplemented)
+                    }
+                    "me"
+                    | "sessions.list"
+                    | "sessions.snapshot"
+                    | "sessions.wait"
+                    | "sessions.input" =>
+                    {
+                        (200..300).contains(&status)
+                    }
+                    _ => false,
+                };
+                if reached_handler {
                     passed.insert(cap);
+                } else {
+                    bad.push(format!(
+                        "{cap} {method} {path}: allowed request did not reach its expected handler response, got {status} ({:?})",
+                        error.0
+                    ));
                 }
-            } else if status != 403 || !error.starts_with(REFUSAL_PREFIX) {
+            } else if status != 403 || !error.0.starts_with(REFUSAL_PREFIX) {
                 bad.push(format!(
-                    "{cap} {method} {path}: refused by policy but got {status} ({error:?})"
+                    "{cap} {method} {path}: refused by policy but got {status} ({:?})",
+                    error.0
                 ));
             }
         }
