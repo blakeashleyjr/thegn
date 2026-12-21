@@ -362,43 +362,53 @@ mod tests {
         assert!(text.contains('\u{fffd}'));
     }
 
+    fn raw_window(label: &str, used_percent: f32) -> UsageWindow {
+        UsageWindow {
+            used_percent,
+            ..UsageWindow::new(label, 0.0, None)
+        }
+    }
+
     #[test]
     fn table_renders_non_finite_percentages_as_unknown_and_clamps_range() {
         let accounts = vec![
+            AccountUsage::ok("claude", "nan", None, vec![raw_window("5h", f32::NAN)]),
             AccountUsage::ok(
                 "claude",
-                "nan",
+                "pos",
                 None,
-                vec![UsageWindow::new("5h", f32::NAN, None)],
+                vec![raw_window("5h", f32::INFINITY)],
             ),
             AccountUsage::ok(
                 "claude",
-                "high",
+                "neg",
                 None,
-                vec![UsageWindow::new("5h", 150.0, None)],
+                vec![raw_window("5h", f32::NEG_INFINITY)],
             ),
-            AccountUsage::ok(
-                "claude",
-                "negative",
-                None,
-                vec![UsageWindow::new("5h", -3.0, None)],
-            ),
+            AccountUsage::ok("claude", "high", None, vec![raw_window("5h", 150.0)]),
+            AccountUsage::ok("claude", "low", None, vec![raw_window("5h", -3.0)]),
         ];
         let text = render_table(&accounts, 0);
         assert!(!text.contains("NaN"), "{text}");
         assert!(!text.contains("inf"), "{text}");
-        let nan_line = text.lines().find(|line| line.contains("nan")).unwrap();
-        assert_eq!(nan_line.split_whitespace().last(), Some("-"), "{nan_line}");
-        let high_line = text
-            .lines()
-            .find(|line| line.contains("high"))
-            .unwrap();
-        assert!(high_line.contains("100%"), "{high_line}");
-        let negative_line = text
-            .lines()
-            .find(|line| line.contains("negative"))
-            .unwrap();
-        assert!(negative_line.contains("0%"), "{negative_line}");
+        let lines: Vec<&str> = text.lines().collect();
+        let used_col = lines[0].find("USED").unwrap();
+        let used = |label: &str| -> String {
+            let line = lines
+                .iter()
+                .find(|line| line.split_whitespace().nth(1) == Some(label))
+                .unwrap_or_else(|| panic!("no row for {label}"));
+            line[used_col..]
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(used("nan"), "-");
+        assert_eq!(used("pos"), "-");
+        assert_eq!(used("neg"), "-");
+        assert_eq!(used("high"), "100%");
+        assert_eq!(used("low"), "0%");
     }
 
     #[test]
