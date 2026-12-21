@@ -4,6 +4,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use thegn_core::config::{Config, VoiceConfig, VoiceKind};
+use thegn_core::secretref::{BareAs, SecretRef};
 use thegn_core::{msg, outln};
 use thegn_svc::voice_models as models;
 
@@ -115,6 +116,12 @@ fn readiness(cfg: &VoiceConfig, facts: &Facts) -> Option<String> {
                     "invalid endpoint ({error}); run `thegn voice setup --kind http --endpoint URL`"
                 ));
             }
+            if invalid_credential_reference(cfg.credential.as_deref()) {
+                return Some(
+                    "credential reference is empty; run `thegn voice setup --kind http --endpoint URL --credential env:NAME`"
+                        .into(),
+                );
+            }
             if let Err(error) = cfg.validate_credential_transport() {
                 return Some(format!(
                     "credential transport rejected ({error}); run `thegn voice setup --kind http --endpoint URL`"
@@ -204,6 +211,13 @@ fn validate_credential_reference(reference: &str) -> Result<()> {
         "credential must be an env:, file:, or keyring: reference"
     );
     Ok(())
+}
+
+/// Whether an inherited credential names nothing once parsed by the broker.
+fn invalid_credential_reference(credential: Option<&str>) -> bool {
+    credential.is_some_and(|reference| {
+        !SecretRef::parse(reference, BareAs::EnvName).is_configured()
+    })
 }
 
 /// Model used when `voice setup` gets no `--model`; `None` means prompt.
@@ -358,7 +372,6 @@ fn run_with_current_dir(
                     )?,
                 },
             };
-            anyhow::ensure!(!selected.trim().is_empty(), "model name must not be empty");
             let provider = match kind.as_str() {
                 "embedded" => VoiceKind::Embedded,
                 "http" => VoiceKind::Http,
@@ -406,6 +419,10 @@ fn run_with_current_dir(
                     }
                 }
                 VoiceKind::Http => {
+                    anyhow::ensure!(
+                        !voice.model.trim().is_empty(),
+                        "model name must not be empty"
+                    );
                     if voice.endpoint.is_empty() {
                         voice.endpoint = prompt(
                             "Full HTTP transcription endpoint",
@@ -413,6 +430,10 @@ fn run_with_current_dir(
                         )?;
                     }
                     thegn_svc::voice_http::validate_endpoint(&voice.endpoint)?;
+                    anyhow::ensure!(
+                        !invalid_credential_reference(voice.credential.as_deref()),
+                        "credential reference is empty; pass --credential env:NAME or remove [voice] credential"
+                    );
                     voice
                         .validate_credential_transport()
                         .map_err(anyhow::Error::msg)?;
@@ -528,6 +549,20 @@ mod tests {
         assert!(validate_credential_reference("keyring:").is_err());
         assert!(thegn_svc::voice_http::validate_endpoint("http://127.0.0.1:8000/stt").is_ok());
         assert!(thegn_svc::voice_http::validate_endpoint("file:///tmp/audio").is_err());
+    }
+
+    #[test]
+    fn inherited_credential_reference_uses_broker_parsing() {
+        assert!(!invalid_credential_reference(None));
+        assert!(!invalid_credential_reference(Some("env:STT_TOKEN")));
+        assert!(!invalid_credential_reference(Some("file:/tmp/token")));
+        assert!(!invalid_credential_reference(Some("keyring:voice")));
+        // The broker parses bare voice references as env-var names.
+        assert!(!invalid_credential_reference(Some("STT_TOKEN")));
+        assert!(invalid_credential_reference(Some("env:")));
+        assert!(invalid_credential_reference(Some("file:  ")));
+        assert!(invalid_credential_reference(Some("keyring:")));
+        assert!(invalid_credential_reference(Some("   ")));
     }
 
     #[test]
@@ -687,24 +722,120 @@ mod tests {
         let config_path = state.root().join("config.toml");
         let mut cfg = Config::default();
         cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
-        let result = run_with_current_dir(
+        for model in ["", "  "] {
+            let result = run_with_current_dir(
+                &cfg,
+                Action::Setup {
+                    language: Some("en".into()),
+                    model: Some(model.into()),
+                    kind: "http".into(),
+                    endpoint: Some("https://build-host-1/stt".into()),
+                    credential: None,
+                    model_path: None,
+                    final_only: true,
+                    yes: true,
+                },
+                config_path.clone(),
+                || Ok(state.root().to_path_buf()),
+            );
+
+            assert!(result.unwrap_err().to_string().contains("model"));
+            assert!(!config_path.exists());
+        }
+    }
+
+    #[test]
+    fn setup_command_rerun_preserves_whitespace_model() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.kind = VoiceKind::Command;
+        cfg.voice.model = "  ".into();
+        cfg.voice.command = vec!["transcribe".into(), "{wav}".into()];
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        run_with_current_dir(
             &cfg,
             Action::Setup {
                 language: Some("en".into()),
-                model: Some("  ".into()),
-                kind: "http".into(),
-                endpoint: Some("https://build-host-1/stt".into()),
+                model: None,
+                kind: "command".into(),
+                endpoint: None,
                 credential: None,
                 model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
+        )
+        .unwrap();
+        let saved: Config =
+            toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        assert_eq!(saved.voice.model, "  ");
+    }
+
+    #[cfg(voice_native)]
+    #[test]
+    fn setup_embedded_local_model_accepts_empty_catalogue_name() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let model_file = state.root().join("local.bin");
+        std::fs::write(&model_file, b"local model").unwrap();
+        let config_path = state.root().join("config.toml");
+        run_with_current_dir(
+            &Config::default(),
+            Action::Setup {
+                language: Some("en".into()),
+                model: Some(String::new()),
+                kind: "embedded".into(),
+                endpoint: None,
+                credential: None,
+                model_path: Some(model_file.clone()),
                 final_only: true,
                 yes: true,
             },
             config_path.clone(),
             || Ok(state.root().to_path_buf()),
+        )
+        .unwrap();
+        let saved: Config =
+            toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+        assert_eq!(saved.voice.model, "");
+        assert_eq!(saved.voice.model_path.as_deref(), model_file.to_str());
+    }
+
+    #[test]
+    fn setup_rejects_inherited_empty_http_credential_without_writing_config() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let config_path = state.root().join("config.toml");
+        let mut cfg = Config::default();
+        cfg.voice.enabled = true;
+        cfg.voice.kind = VoiceKind::Http;
+        cfg.voice.model = "server-model".into();
+        cfg.voice.endpoint = "https://build-host-1/stt".into();
+        cfg.voice.capture_command = vec!["capture-audio".into(), "--wav".into()];
+        cfg.voice.credential = Some("env:".into());
+        let original = toml::to_string(&cfg).unwrap();
+        std::fs::write(&config_path, &original).unwrap();
+
+        let result = run_with_current_dir(
+            &cfg,
+            Action::Setup {
+                language: Some("en".into()),
+                model: None,
+                kind: "http".into(),
+                endpoint: None,
+                credential: None,
+                model_path: None,
+                final_only: true,
+                yes: false,
+            },
+            config_path.clone(),
+            || Ok(state.root().to_path_buf()),
         );
 
-        assert!(result.unwrap_err().to_string().contains("model"));
-        assert!(!config_path.exists());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("credential"), "{error}");
+        assert_eq!(std::fs::read_to_string(config_path).unwrap(), original);
     }
 
     #[test]
@@ -922,6 +1053,30 @@ mod tests {
         assert!(step.contains("model"), "{step}");
         cfg.model = "server-model".into();
         assert_eq!(readiness(&cfg, &facts(true, true, false)), None);
+    }
+
+    #[test]
+    fn readiness_rejects_inherited_empty_http_credential() {
+        let mut cfg = VoiceConfig {
+            enabled: true,
+            kind: VoiceKind::Http,
+            endpoint: "https://build-host-1/stt".into(),
+            model: "server-model".into(),
+            ..VoiceConfig::default()
+        };
+        for credential in ["env:STT_TOKEN", "file:/tmp/token", "keyring:voice", "STT_TOKEN"] {
+            cfg.credential = Some(credential.into());
+            assert_eq!(
+                readiness(&cfg, &facts(true, true, false)),
+                None,
+                "credential {credential}"
+            );
+        }
+        for credential in ["env:", "file:  ", "keyring:", "   "] {
+            cfg.credential = Some(credential.into());
+            let step = readiness(&cfg, &facts(true, true, false)).unwrap();
+            assert!(step.contains("credential"), "{credential}: {step}");
+        }
     }
 
     #[test]
