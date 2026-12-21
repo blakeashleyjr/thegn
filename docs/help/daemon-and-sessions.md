@@ -80,7 +80,7 @@ daemon-backed; select it for the full session rollup. See [[bars]].
 
 ## Live sessions from any shell
 
-Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`.
+Scripts that use `api call sessions.open` should confirm the returned id with `thegn session list`. When an open requests a security-relevant field such as `secret_env_file_path`, the client requires the daemon to echo it in `honoured`; a daemon that predates the field is refused with `daemon-skew` and the fresh session is killed rather than reported as established.
 
 `thegn session list` shows what the daemon is holding. Each row has an id
 the other verbs take:
