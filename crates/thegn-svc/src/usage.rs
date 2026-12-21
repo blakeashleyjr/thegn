@@ -150,7 +150,7 @@ fn gather_enabled_at(
                 row.stale = false;
             } else if row
                 .observed_at
-                .is_some_and(|at| now.saturating_sub(at) > cfg.poll_interval_secs as i64 * 2)
+                .is_some_and(|at| now.saturating_sub(at) > stale_after_secs(cfg))
             {
                 row.stale = true;
             }
@@ -161,6 +161,14 @@ fn gather_enabled_at(
         log_gathered_row(row);
     }
     rows
+}
+
+/// How old a local Codex snapshot may be before its row is marked stale: two
+/// of the polls that actually run. The cadence is floored at 60 s
+/// ([`UsageConfig::effective_poll_secs`]), so a configured `0` must not make
+/// every snapshot stale the moment it is read.
+fn stale_after_secs(cfg: &UsageConfig) -> i64 {
+    i64::try_from(cfg.effective_poll_secs().saturating_mul(2)).unwrap_or(i64::MAX)
 }
 
 /// Run `fetch` for each home, at most `FETCH_CONCURRENCY` at a time, keeping
@@ -277,8 +285,20 @@ pub fn token_rollup(cfg: &UsageConfig) -> Option<RollupResult> {
             .and_then(|p| p.file_name())
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        let Ok(file) = std::fs::File::open(path) else {
-            continue;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                // A transcript that was listed but cannot be read is omitted
+                // data: the totals are a floor and must say so.
+                skipped += 1;
+                tracing::debug!(
+                    target: "thegn::usage",
+                    path = %path.display(),
+                    %error,
+                    "token rollup could not open transcript"
+                );
+                continue;
+            }
         };
         // The transcript token fold is Claude's `TOKENS` seam op; it
         // delegates to the same `usage_tokens::fold_transcript` as before.
@@ -322,7 +342,8 @@ const TRANSCRIPT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// Feed `reader` to `fold` as chunks of whole lines, each chunk roughly
 /// `chunk_bytes` long, never buffering a line past `line_cap`. Over-cap lines
 /// and invalid UTF-8 records are skipped; return their count. A read error ends
-/// the stream, keeping what was already folded.
+/// the stream, keeping what was already folded, and counts as one more
+/// incomplete line: the rest of the file was never read.
 fn stream_transcript_chunks(
     reader: &mut impl std::io::BufRead,
     line_cap: usize,
@@ -354,7 +375,11 @@ fn stream_transcript_chunks(
                     break;
                 }
             }
-            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::Eof) => break,
+            Err(_) => {
+                incomplete += 1;
+                break;
+            }
         }
     }
     if !chunk.is_empty() {
@@ -1290,8 +1315,15 @@ fn antigravity_usage_at(
 
 fn antigravity_home_row(home: &UsageHome, mut row: AccountUsage) -> AccountUsage {
     row = row.with_home(home.dir.clone());
-    if let Some(label) = &home.label {
-        row.account_label.clone_from(label);
+    // A configured label reaches the chrome as text: filter it like every
+    // other provider's label, and keep the generic one if nothing is left.
+    if let Some(label) = home
+        .label
+        .as_deref()
+        .map(thegn_core::usage::sanitize_usage_label)
+        .filter(|label| !label.is_empty())
+    {
+        row.account_label = label;
     }
     row
 }
@@ -2804,6 +2836,99 @@ mod tests {
             chunks.concat(),
             b"first line\nsecond line\nunterminated tail\n".to_vec()
         );
+    }
+
+    #[test]
+    fn transcript_stream_counts_a_read_error_as_incomplete() {
+        // One good line, then the reader fails: the folded line is kept, but
+        // the rest of the file was never read, so the transcript is
+        // incomplete. The old code broke out silently and reported 0, which
+        // let the rollup present a partial total as complete.
+        struct FailAfter {
+            data: &'static [u8],
+        }
+        impl std::io::Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.data.is_empty() {
+                    return Err(std::io::Error::other("disk went away"));
+                }
+                let n = buf.len().min(self.data.len());
+                buf[..n].copy_from_slice(&self.data[..n]);
+                self.data = &self.data[n..];
+                Ok(n)
+            }
+        }
+        let mut reader = std::io::BufReader::new(FailAfter {
+            data: b"first line\n",
+        });
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let incomplete =
+            stream_transcript_chunks(&mut reader, 64, 1024, |c| chunks.push(c.to_vec()));
+        assert_eq!(
+            incomplete, 1,
+            "a read error must mark the transcript incomplete"
+        );
+        assert_eq!(chunks.concat(), b"first line\n".to_vec());
+    }
+
+    #[test]
+    fn codex_snapshot_is_not_stale_under_the_floored_poll_interval() {
+        // `poll_interval_secs = 0` polls every 60 s (the floor), so a snapshot
+        // observed 30 s ago is fresh. The staleness check used the raw `0`
+        // and marked every local Codex row stale as soon as it was read.
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let now = thegn_core::util::now();
+        std::fs::write(
+            sessions.join("rollout-1.jsonl"),
+            format!(
+                r#"{{"timestamp":{},"payload":{{"type":"token_count","rate_limits":{{"primary":{{"used_percent":12.5,"window_minutes":300,"resets_at":{}}}}}}}}}"#,
+                now - 30,
+                now + 3600
+            ),
+        )
+        .unwrap();
+        let cfg = UsageConfig {
+            poll_interval_secs: 0,
+            accounts: vec![thegn_core::usage::UsageAccount {
+                name: "codex-fixture".into(),
+                provider: "codex".into(),
+                dir: root.path().display().to_string(),
+                ..Default::default()
+            }],
+            ..hermetic(&["codex"])
+        };
+        let rows = gather_enabled_at(&cfg, &[], "http://127.0.0.1:9/");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].state, thegn_core::usage::UsageState::Ok, "{rows:?}");
+        assert!(
+            !rows[0].stale,
+            "a 30 s old snapshot is fresh at a 60 s cadence"
+        );
+        assert_eq!(stale_after_secs(&cfg), 120);
+    }
+
+    #[test]
+    fn antigravity_configured_label_is_sanitized() {
+        // Every other provider filters a configured label before it reaches
+        // the chrome; Antigravity copied it raw, escape sequences included.
+        let dir = tempfile::tempdir().unwrap();
+        let mut home = UsageHome {
+            provider: "antigravity".into(),
+            dir: dir.path().to_path_buf(),
+            origin: HomeOrigin::Configured,
+            label: Some("\u{1b}[31mwork\u{7}".into()),
+        };
+        let cfg = hermetic(&["antigravity"]);
+        let row = antigravity_usage_at_with(&cfg, None, &home, 0, "http://127.0.0.1:9/", |_| None);
+        assert_eq!(row.account_label, "[31mwork");
+        assert!(!row.account_label.chars().any(char::is_control));
+
+        // A label that filters to nothing keeps the generic name.
+        home.label = Some("\u{1b}\u{7}".into());
+        let row = antigravity_usage_at_with(&cfg, None, &home, 0, "http://127.0.0.1:9/", |_| None);
+        assert_eq!(row.account_label, "Antigravity");
     }
 
     #[test]
