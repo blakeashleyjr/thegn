@@ -1286,10 +1286,12 @@ and resolve or copy its files manually before retrying. A refresh or close push
 also refuses a working copy that is missing, a symlink, or not owned by you.
 
 SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, reject
-a destination host that is empty, begins with `-`, or contains whitespace or
-control characters before any mountpoint or manifest side effect. They have
-deadlines and bounded, terminal-control-neutralized error output. A transport is
-refused on platforms where thegn cannot terminate its whole process tree safely.
+a destination that is not a `[user@]host` name, or whose user or host begins
+with `-` or contains whitespace, control characters, path or operand
+separators, before any mountpoint or manifest side effect; valid IPv6 literals
+are accepted bare or bracketed. They have deadlines and bounded,
+terminal-control-neutralized error output. A transport is refused on platforms
+where thegn cannot terminate its whole process tree safely.
 
 SSHFS and sync projections use separate local working copies for differently
 named environments, even when those environments target the same SSH host and

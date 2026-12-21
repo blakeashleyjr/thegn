@@ -656,9 +656,11 @@ drained bounded diagnostics, and process-tree termination on timeout or
 cancellation. Transport diagnostics SHALL neutralize terminal control and
 format characters before reaching errors or logs. Projection transport commands
 SHALL refuse to start on platforms where the runner cannot terminate the whole
-process tree. An SSH projection destination that is empty, begins with `-`, or
-contains whitespace or control characters SHALL be refused before any manifest
-or mountpoint side effect.
+process tree. An SSH projection destination SHALL be a `[user@]host` name whose user and
+host components do not begin with `-` and contain no whitespace, control
+characters, path or operand separators; a colon or brackets are allowed only in
+a valid IPv6 literal (bare or bracketed). A destination that does not match
+this grammar SHALL be refused before any manifest or mountpoint side effect.
 
 ### Requirement: Staged sync pulls preserve displaced working copies
 

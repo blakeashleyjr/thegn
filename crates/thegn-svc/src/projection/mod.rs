@@ -95,18 +95,66 @@ impl ProjectionBackend for BuiltinProjection<'_> {
     }
 }
 
-/// Reject an SSH destination that could be parsed as an option or split a
-/// diagnostic/argv word. IPv6 literals and `user@host` remain valid.
+/// Reject an SSH destination (`[user@]host`) that could be parsed as an
+/// option, split a diagnostic/argv word, or change the file-transfer operand
+/// grammar. IPv6 literals (bracketed or bare) and `user@host` remain valid.
 fn validate_transport_host(host: &str) -> Result<()> {
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
-    {
+    if !valid_transport_destination(host) {
         bail!(
-            "ssh projection host {host:?} must not be empty, start with '-', or contain whitespace or control characters"
+            "ssh projection host {host:?} must be a [user@]host destination without whitespace, control, path, or operand separators"
         );
     }
     Ok(())
+}
+
+fn valid_transport_destination(host: &str) -> bool {
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return false;
+    }
+    let (user, host_part) = match host.split_once('@') {
+        Some((user, host_part)) => (Some(user), host_part),
+        None => (None, host),
+    };
+    if host_part.is_empty() || host_part.contains('@') {
+        return false;
+    }
+    if let Some(user) = user
+        && (user.is_empty()
+            || user.starts_with('-')
+            || user.chars().any(transport_operand_separator))
+    {
+        return false;
+    }
+    if host_part.starts_with('-') {
+        return false;
+    }
+    if host_part.starts_with('[') || host_part.ends_with(']') {
+        let Some(inner) = host_part
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+        else {
+            return false;
+        };
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    if host_part
+        .chars()
+        .any(|ch| matches!(ch, '/' | '\\' | '[' | ']' | '@'))
+    {
+        return false;
+    }
+    if host_part.contains(':') {
+        return host_part.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    true
+}
+
+fn transport_operand_separator(ch: char) -> bool {
+    matches!(ch, ':' | '/' | '\\' | '[' | ']' | '@')
 }
 
 fn mount_sshfs(spec: &ProjectionSpec) -> Result<Mounted> {
@@ -430,15 +478,15 @@ fn run_bounded_with(
 }
 
 /// Keep remote transport diagnostics single-line and terminal-safe: invalid
-/// UTF-8 is replaced by the lossy decoder, whitespace controls become spaces,
-/// and every other control or format character is replaced with U+FFFD.
+/// UTF-8 is replaced by the lossy decoder and every control or format
+/// character (including newlines and tabs) becomes U+FFFD. Replacing controls
+/// with a non-space also stops sanitized text from manufacturing a rollback
+/// classification phrase such as `not mounted`.
 fn diagnostic_stderr_tail(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
     for ch in text.trim().chars() {
-        if matches!(ch, '\n' | '\r' | '\t') {
-            out.push(' ');
-        } else if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
+        if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
             out.push('\u{fffd}');
         } else {
             out.push(ch);
@@ -773,10 +821,16 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
             return Ok(());
         }
         for entry in std::fs::read_dir(dir).map_err(|error| {
-            anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
+            anyhow::anyhow!(
+                "could not inspect sync working copy {}: {error}",
+                format_projection_path(dir)
+            )
         })? {
             let entry = entry.map_err(|error| {
-                anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
+                anyhow::anyhow!(
+                    "could not inspect sync working copy {}: {error}",
+                    format_projection_path(dir)
+                )
             })?;
             if paths.len() >= MAX_PROJECTION_WALK_PATHS {
                 break;
@@ -789,7 +843,7 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
             let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
                 anyhow::anyhow!(
                     "could not inspect sync working-copy path {}: {error}",
-                    path.display()
+                    format_projection_path(&path)
                 )
             })?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
@@ -803,6 +857,34 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
     collect(root, root, 0, &mut paths)?;
     paths.sort();
     Ok(paths)
+}
+
+fn push_terminal_safe(out: &mut String, ch: char) {
+    if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
+        out.push('\u{fffd}');
+    } else {
+        out.push(ch);
+    }
+}
+
+/// Render one remote-derived path for a bounded, terminal-safe diagnostic.
+fn format_projection_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for ch in text.chars() {
+        if chars >= MAX_PROJECTION_LISTED_CHARS {
+            truncated = true;
+            break;
+        }
+        push_terminal_safe(&mut out, ch);
+        chars += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
 }
 
 /// Render a bounded, terminal-safe list of working-copy paths for a refusal
@@ -829,11 +911,7 @@ fn format_projection_paths(paths: &[String]) -> String {
                 truncated = true;
                 break;
             }
-            if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
-                out.push('\u{fffd}');
-            } else {
-                out.push(ch);
-            }
+            push_terminal_safe(&mut out, ch);
             chars += 1;
         }
         if truncated {
@@ -2203,6 +2281,32 @@ mod tests {
         assert!(rollback_means_not_mounted(&error));
     }
 
+    #[test]
+    fn transport_error_newline_split_not_mounted_is_not_not_mounted() {
+        let sanitized = diagnostic_stderr_tail(b"operation not\nmounted files are busy\n");
+        assert!(!not_mounted_text(&sanitized), "{sanitized:?}");
+        if !crate::plugin::proc::bounded_group_termination_supported() {
+            return;
+        }
+        let Err(error) = run_unmount_with_timeout(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "printf 'operation not\\nmounted files are busy\\n' >&2; exit 1".into(),
+            ],
+            std::time::Duration::from_secs(2),
+        ) else {
+            panic!("a nonzero unmount must fail");
+        };
+        assert!(matches!(
+            error
+                .downcast_ref::<TransportError>()
+                .map(|error| &error.error),
+            Some(thegn_proc::ProcError::NonZero(_))
+        ));
+        assert!(!rollback_means_not_mounted(&error));
+    }
+
     // Each shell leader stays blocked in `wait` after recording its direct
     // descendant, and both inherit the owned process group. The 2 s timeout
     // leaves time to write the pid file; each retry uses a separate private
@@ -2255,6 +2359,17 @@ mod tests {
 
     #[test]
     fn transport_error_neutralizes_terminal_controls_in_stderr_tail() {
+        let sanitized = diagnostic_stderr_tail("forged\u{1b}[31m\u{7}\u{202e}\n".as_bytes());
+        assert!(sanitized.contains("forged"), "{sanitized:?}");
+        assert!(
+            !sanitized
+                .chars()
+                .any(|ch| ch.is_control() || thegn_core::pipeline_report::is_format_control(ch)),
+            "{sanitized:?}"
+        );
+        if !crate::plugin::proc::bounded_group_termination_supported() {
+            return;
+        }
         let result = run_bounded(
             &[
                 "sh".into(),
@@ -2285,10 +2400,26 @@ mod tests {
             "user@dev-box",
             "me@[2001:db8::7]",
             "me@2001:db8::7",
+            "[2001:db8::7]",
+            "2001:db8::7",
         ] {
             assert!(validate_transport_host(host).is_ok(), "{host:?}");
         }
-        for host in ["", "-oProxyCommand=id", "host\nname", "host name"] {
+        for host in [
+            "",
+            "-oProxyCommand=id",
+            "host\nname",
+            "host name",
+            "dev-box:/other",
+            "dev-box:",
+            "dev-box/other",
+            "dev-box:22",
+            "user@-oProxyCommand=id",
+            "user@",
+            "@dev-box",
+            "a@b@c",
+            "user@[2001:db8::7",
+        ] {
             assert!(validate_transport_host(host).is_err(), "{host:?}");
         }
     }
@@ -2301,27 +2432,28 @@ mod tests {
             Placement::Ssh(placement) => placement,
             _ => unreachable!(),
         };
-        placement.host = "-oProxyCommand=noop".into();
-        for mode in [DataMode::Sshfs, DataMode::Sync] {
-            let mut projection = spec(mode, Placement::Ssh(placement.clone()));
-            projection.mountpoint = temp
-                .path()
-                .join(format!("mount-{mode:?}"))
-                .to_string_lossy()
-                .into_owned();
-            let error = for_data_mode(&projection).mount(&projection).unwrap_err();
-            assert!(error.to_string().contains("host"), "{error}");
-            assert!(
-                !std::path::Path::new(&projection.mountpoint).exists(),
-                "{mode:?} created a mountpoint"
-            );
-            assert!(
-                !std::path::Path::new(&format!(
-                    "{}.thegn-projection",
-                    projection.mountpoint
-                ))
-                .exists()
-            );
+        for invalid_host in [
+            "-oProxyCommand=noop",
+            "dev-box:/other",
+            "dev-box:",
+            "user@-oProxyCommand=id",
+        ] {
+            placement.host = invalid_host.into();
+            for mode in [DataMode::Sshfs, DataMode::Sync] {
+                let mut projection = spec(mode, Placement::Ssh(placement.clone()));
+                projection.mountpoint = temp
+                    .path()
+                    .join(format!("mount-{mode:?}"))
+                    .to_string_lossy()
+                    .into_owned();
+                let error = for_data_mode(&projection).mount(&projection).unwrap_err();
+                assert!(error.to_string().contains("host"), "{error}");
+                assert!(
+                    !std::path::Path::new(&projection.mountpoint).exists(),
+                    "{mode:?} created a mountpoint"
+                );
+                assert!(!manifest::manifest_path(&projection).exists());
+            }
         }
     }
 
@@ -2371,8 +2503,42 @@ mod tests {
     }
 
     #[test]
+    fn sync_push_refuses_invalid_destination_before_transport() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        for (index, invalid_host) in [
+            "dev-box:/other",
+            "dev-box:",
+            "user@-oProxyCommand=id",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut projection = spec(DataMode::Sync, ssh());
+            projection.mountpoint = temp
+                .path()
+                .join(format!("mount-{index}"))
+                .to_string_lossy()
+                .into_owned();
+            manifest::claim_or_verify(&projection).unwrap();
+            if let Placement::Ssh(placement) = &mut projection.placement {
+                placement.host = invalid_host.into();
+            }
+            let ran = std::cell::Cell::new(false);
+            let result = push_sync_with(&projection, |_| {
+                ran.set(true);
+                Ok(())
+            });
+            assert!(result.is_err(), "{invalid_host:?}");
+            assert!(!ran.get(), "{invalid_host:?}");
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("host"), "{message}");
+        }
+    }
+
+    #[test]
     fn projection_path_diagnostics_escape_controls_and_stay_bounded() {
-        let hostile = vec![
+        let hostile = [
             "bad\u{1b}[31mname".to_string(),
             "bidi\u{202e}name".to_string(),
         ];
@@ -2385,9 +2551,7 @@ mod tests {
             "{rendered:?}"
         );
 
-        let many = (0..1_000)
-            .map(|index| format!("path-{index}"))
-            .collect::<Vec<_>>();
+        let many: [String; 1_000] = std::array::from_fn(|index| format!("path-{index}"));
         let rendered = format_projection_paths(&many);
         assert!(
             rendered.chars().count() <= MAX_PROJECTION_LISTED_CHARS + 5,
@@ -2396,7 +2560,7 @@ mod tests {
         );
         assert!(rendered.ends_with("..."), "{rendered:?}");
 
-        let long = vec!["x".repeat(MAX_PROJECTION_LISTED_CHARS + 100)];
+        let long = ["x".repeat(MAX_PROJECTION_LISTED_CHARS + 100)];
         let rendered = format_projection_paths(&long);
         assert!(
             rendered.chars().count() <= MAX_PROJECTION_LISTED_CHARS + 5,
@@ -2416,5 +2580,29 @@ mod tests {
 
         let paths = projection_paths(temp.path()).unwrap();
         assert_eq!(paths.len(), MAX_PROJECTION_WALK_PATHS);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_paths_inspection_error_escapes_controls() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::ipc::effective_uid() == Some(0) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let hostile = temp.path().join("bad\u{1b}[31m\u{202e}locked");
+        std::fs::create_dir(&hostile).unwrap();
+        std::fs::set_permissions(&hostile, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = projection_paths(temp.path());
+        std::fs::set_permissions(&hostile, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rendered = result.unwrap_err().to_string();
+        assert!(rendered.contains("bad"), "{rendered:?}");
+        assert!(
+            !rendered
+                .chars()
+                .any(|ch| ch.is_control() || thegn_core::pipeline_report::is_format_control(ch)),
+            "{rendered:?}"
+        );
     }
 }
