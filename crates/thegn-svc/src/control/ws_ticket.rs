@@ -240,8 +240,10 @@ pub struct WsTicketStore(Mutex<TicketBook>);
 
 /// Tickets may cross from HTTP to a WebSocket listener, so only a stored
 /// pairing identity can be carried; local transport authority must stay local.
+/// A paired device never mints one: a ticket carries no peer, so redeeming it
+/// would skip the THE-3149 Iroh peer binding and the device hard cap.
 pub fn may_mint_ticket(ctx: &AuthCtx) -> bool {
-    !ctx.is_local()
+    !ctx.is_local() && ctx.device.is_none()
 }
 
 impl Default for WsTicketStore {
@@ -308,6 +310,16 @@ mod tests {
         local.ctx = AuthCtx::local_admin();
         assert!(!may_mint_ticket(&local.ctx));
         assert!(may_mint_ticket(&grant("read").ctx));
+    }
+
+    #[test]
+    fn a_paired_device_cannot_mint_a_ticket() {
+        let mut device = grant("read");
+        device.ctx.device = Some(crate::control::auth::DeviceCtx {
+            policy: thegn_core::device_policy::DevicePolicy::phone_default(["/work"]),
+            bound_peer: Some("peer".into()),
+        });
+        assert!(!may_mint_ticket(&device.ctx));
     }
 
     fn mint_at(book: &mut TicketBook, scopes: &str, now: i64, seed: u8) -> MintedTicket {
