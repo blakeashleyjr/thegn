@@ -1661,6 +1661,19 @@ continue as a silent best-effort downgrade.
 - **THEN** it refuses or disables implicit local Admin and reports the exact
   remediation
 
+#### Scenario: Owner-owned parent lacks read permission
+
+- **WHEN** a Unix control parent is owned by the daemon user with mode `0300`
+- **THEN** startup hardens it to `0700` through a pinned no-follow descriptor
+  and verifies the resulting mode
+
+#### Scenario: Owner-owned parent cannot be safely repaired
+
+- **WHEN** a Unix control parent cannot be hardened through a held no-follow
+  descriptor, such as an owner-unsearchable directory on macOS
+- **THEN** startup refuses the directory instead of chmodding through a
+  pathname and reports the exact remediation
+
 ### Requirement: Private daemon fallback reclamation probes are bounded
 
 When first-launch startup reclaims private temporary daemon-runtime directories,

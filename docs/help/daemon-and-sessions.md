@@ -546,11 +546,16 @@ For token-only setups (`[serve] local_admin = false`) with a custom
 Keep it out of shared or sandbox-mounted directories. At startup the daemon
 tightens a parent you own to `0700`, which removes any other user's access to
 that directory, and refuses a symlinked parent or one it cannot chmod or
-verify, such as a directory owned by another user. These Unix mode rules are
-Unix-only; Windows uses a named pipe secured by its DACL instead, and the
-Windows client checks that the pipe's server runs as the same user before it
-sends a token. `[daemon] socket` must be an absolute UTF-8 path; the daemon
-refuses to start on a relative or non-UTF-8 value and names it.
+verify, such as a directory owned by another user. An owned parent that lacks
+owner read permission (such as mode `0300`) is still repaired to `0700` through
+a pinned no-follow descriptor. A parent that also lacks owner search permission
+is refused on macOS rather than chmodded through a pathname; on Linux it is
+repaired through the held descriptor's procfs magic link when procfs is
+available and refused otherwise. These Unix mode rules are Unix-only; Windows
+uses a named pipe secured by its DACL instead, and the Windows client checks
+that the pipe's server runs as the same user before it sends a token.
+`[daemon] socket` must be an absolute UTF-8 path; the daemon refuses to start
+on a relative or non-UTF-8 value and names it.
 
 The receiving binary event decoder limits each event payload to 1 MiB.
 Truncated, malformed, and oversized binary messages close that client stream;
