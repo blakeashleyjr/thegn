@@ -4916,7 +4916,8 @@ mod tests {
                 .err
                 .as_deref()
                 .is_some_and(|e| e.contains("total deadline")),
-            "unexpected response: {response:?}"
+            "unexpected response error: {:?}",
+            response.err.as_deref()
         );
     }
 
@@ -5044,7 +5045,8 @@ mod tests {
                 .err
                 .as_deref()
                 .is_some_and(|e| e.contains("total deadline")),
-            "unexpected response: {response:?}"
+            "unexpected response error: {:?}",
+            response.err.as_deref()
         );
         assert!(
             !marker.exists(),
