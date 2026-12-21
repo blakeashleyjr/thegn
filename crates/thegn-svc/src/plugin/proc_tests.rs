@@ -497,6 +497,50 @@ fn runner_reports_an_exit_observation_error_as_protocol() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn leader_exit_observation_retries_after_eintr() {
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !leader_exited_nowait(pid).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "child did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    inject_test_run_fault(TestRunFault::LeaderExitInterrupted);
+    let observed = leader_exited_nowait(pid);
+    child.wait().unwrap();
+    assert!(observed.unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_group_scan_tolerates_non_utf8_process_names() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_dir = root.path().join("4242");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    let mut stat = b"4242 (bad".to_vec();
+    stat.push(0xff);
+    stat.extend_from_slice(
+        b"name) S 1 4242 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123 0 0\n",
+    );
+    std::fs::write(pid_dir.join("stat"), stat).unwrap();
+    assert!(process_group_has_live_members_in(root.path(), 4242).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_group_scan_ignores_malformed_stat_without_closing_parenthesis() {
+    let root = tempfile::tempdir().unwrap();
+    let pid_dir = root.path().join("4242");
+    std::fs::create_dir_all(&pid_dir).unwrap();
+    std::fs::write(pid_dir.join("stat"), b"4242 S 1 1 0 0 0\n").unwrap();
+    assert!(!process_group_has_live_members_in(root.path(), 1).unwrap());
+}
+
 /// THE-3341: a pipe reader that misses its receive margin is a timeout only
 /// when the run's own deadline expired.
 #[test]
@@ -647,6 +691,42 @@ fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
     assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
     assert_eq!(lines.0[1], "after");
     assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[test]
+fn blank_lines_at_the_line_limit_are_not_truncation() {
+    #[derive(Default)]
+    struct Count(usize);
+
+    impl NdjsonSink for Count {
+        fn line(&mut self, _text: &str) -> bool {
+            self.0 += 1;
+            true
+        }
+    }
+
+    let line = "{\"method\":\"x\"}\n";
+    let messages = line.repeat(MAX_LINES);
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"\n   \n");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(!truncated, "ignored blank lines are not extra output");
+
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"{\"method\":\"y\"}\n");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(truncated, "a real line past the limit is truncation");
+
+    let mut framer = OutputFramer::new(Count::default());
+    framer.push(messages.as_bytes());
+    framer.push(b"   ");
+    let (sink, truncated) = framer.finish(true);
+    assert_eq!(sink.0, MAX_LINES);
+    assert!(!truncated, "trailing whitespace at EOF is not a record");
 }
 
 #[test]

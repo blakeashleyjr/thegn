@@ -102,9 +102,11 @@ admitted with.
   100 ms are rejected; intervals from 100 through 999 ms are raised to 1 second
   when the plugin loads, with a warning naming the plugin. Each tick of a
   one-shot plugin spawns a process, so choose the longest cadence that is useful.
-  Output still unread at the reader deadline is discarded; messages already read are kept. Each run accepts at most 20,000
-  lines, 1 MiB per line, 8 MiB of retained stdout, and keeps up to 8 KiB of
-  stderr.
+  Output still unread at the reader deadline is discarded; messages already read
+  are kept. Each run accepts at most 20,000 non-blank records (blank lines are
+  ignored and do not count toward the limit), 1 MiB per record, 8 MiB of retained
+  stdout, and keeps up to 8 KiB of stderr. Extra non-blank records and oversized
+  records mark the output truncated.
   At most four one-shot runs, scheduled or started from the palette,
   run at once across all plugins. Each plugin's first one-shot run uses the
   same limit: if the cap is full, it stays pending until a later scheduler

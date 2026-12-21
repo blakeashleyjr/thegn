@@ -148,6 +148,11 @@ Resident plugins SHALL run as one long-lived process each, spoken to over NDJSON
 - **WHEN** the operation that observes a one-shot plugin's exit status returns an error before the run deadline
 - **THEN** the run is reported as a protocol error, not as a timeout
 
+#### Scenario: An interrupted exit observation is retried
+
+- **WHEN** observing a one-shot plugin's exit status is interrupted by a signal (`EINTR`) before the run deadline
+- **THEN** the observation is retried without failing the run
+
 #### Scenario: A one-shot run deadline expires
 
 - **WHEN** the run deadline expires before the plugin's exit status is observed
@@ -159,6 +164,11 @@ when the delimiter is split across reads. A record whose payload exceeds the
 limit SHALL be discarded through its delimiter, and framing SHALL resume at
 the next record.
 
+Each one-shot run SHALL accept at most 20,000 non-blank records. Blank or
+whitespace-only records SHALL NOT consume that budget and SHALL NOT set
+truncation at the cap or at EOF. A non-blank record past the 20,000-record
+budget, or an oversized record, SHALL be discarded and SHALL set truncation.
+
 #### Scenario: Resident output wakes the loop
 
 - **WHEN** a resident plugin writes an `update` message while the loop is blocked
@@ -168,6 +178,16 @@ the next record.
 
 - **WHEN** a one-shot plugin writes a 1 MiB record followed by LF or CRLF, including a delimiter split across reads
 - **THEN** the record is accepted, while a record with a payload one byte larger is discarded and the next record is parsed
+
+#### Scenario: Blank records at the record cap are not truncation
+
+- **WHEN** a one-shot plugin has written exactly 20,000 non-blank records and then writes only blank or whitespace-only records, including trailing whitespace at EOF
+- **THEN** blank records do not consume the budget and the run does not report truncation
+
+#### Scenario: Extra non-blank and oversized records are truncation
+
+- **WHEN** a one-shot plugin writes a non-blank record past the 20,000-record budget, or writes a record whose payload exceeds 1 MiB
+- **THEN** the excess record is discarded and the run reports truncation
 
 #### Scenario: A crashed resident restarts with backoff
 
