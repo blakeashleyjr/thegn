@@ -400,7 +400,21 @@ impl ArchiveBuilder {
 /// each (a single member larger than `cap` still gets its own archive). Entries
 /// the tar writer refuses (over-long or unconfined paths) are returned by index
 /// as leftovers for the per-file path. Pure — unit-tested with a small `cap`.
+#[cfg(test)]
 fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<usize>) {
+    let (archives, leftover, _) = pack_batches_until(entries, cap, None);
+    (archives, leftover)
+}
+
+/// `pack_batches` bounded by `deadline`. On expiry it stops before the next
+/// entry, returns the not-yet-packed remaining indices in `leftover`, and
+/// reports `true` as incomplete so the caller neither uploads a partial set nor
+/// publishes a complete-set marker.
+fn pack_batches_until(
+    entries: &[PackEntry],
+    cap: usize,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<PackedArchive>, Vec<usize>, bool) {
     fn close(b: ArchiveBuilder, archives: &mut Vec<PackedArchive>, leftover: &mut Vec<usize>) {
         if b.members.is_empty() {
             return;
@@ -413,8 +427,14 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
     }
     let mut archives = Vec::new();
     let mut leftover = Vec::new();
+    let mut incomplete = false;
     let mut cur = ArchiveBuilder::new();
     for (i, (rel, data, exec)) in entries.iter().enumerate() {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            incomplete = true;
+            leftover.extend(i..entries.len());
+            break;
+        }
         if ustar_header(rel, data.len(), *exec).is_err() {
             leftover.push(i);
             continue;
@@ -439,12 +459,27 @@ fn pack_batches(entries: &[PackEntry], cap: usize) -> (Vec<PackedArchive>, Vec<u
     }
     close(cur, &mut archives, &mut leftover);
     leftover.sort_unstable();
-    (archives, leftover)
+    (archives, leftover, incomplete)
 }
 
 /// Stable hex sha256 over the Phase 2 set: sorted `(rel, exec, bytes)`, each
 /// field length-prefixed, under a format tag so a scheme change re-syncs.
+#[cfg(test)]
 fn content_hash(entries: &[PackEntry]) -> String {
+    match content_hash_until(entries, None) {
+        Some(hash) => hash,
+        // No deadline means `None` is unreachable; keep the return total.
+        None => String::new(),
+    }
+}
+
+/// `content_hash` bounded by `deadline`: `None` when the deadline expires while
+/// hashing, meaning the set is incomplete and must not be published as a
+/// complete-set marker.
+fn content_hash_until(
+    entries: &[PackEntry],
+    deadline: Option<std::time::Instant>,
+) -> Option<String> {
     use sha2::{Digest, Sha256};
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut order: Vec<&PackEntry> = entries.iter().collect();
@@ -454,21 +489,26 @@ fn content_hash(entries: &[PackEntry]) -> String {
     // 0644 copies, so its marker must not short-circuit the re-sync.
     h.update(b"thegn-agent-configs-v2\0");
     for (rel, data, exec) in order {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            return None;
+        }
         h.update((rel.len() as u64).to_le_bytes());
         h.update(rel.as_bytes());
         h.update([u8::from(*exec)]);
         h.update((data.len() as u64).to_le_bytes());
         h.update(data);
     }
-    h.finalize()
-        .iter()
-        .flat_map(|b| {
-            [
-                HEX[usize::from(b >> 4)] as char,
-                HEX[usize::from(b & 0x0f)] as char,
-            ]
-        })
-        .collect()
+    Some(
+        h.finalize()
+            .iter()
+            .flat_map(|b| {
+                [
+                    HEX[usize::from(b >> 4)] as char,
+                    HEX[usize::from(b & 0x0f)] as char,
+                ]
+            })
+            .collect(),
+    )
 }
 
 /// The remote script that extracts `archive` into `base` and always removes
@@ -568,10 +608,23 @@ fn collect_agent_config_files_for(
     dir: &Path,
     allow_plugins: bool,
 ) -> Vec<(std::path::PathBuf, String, bool)> {
+    collect_agent_config_files_until(dir, allow_plugins, None).0
+}
+
+/// `collect_agent_config_files_for` bounded by `deadline`: stops before the
+/// next directory entry once it expires and reports `true` as incomplete.
+fn collect_agent_config_files_until(
+    dir: &Path,
+    allow_plugins: bool,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<(std::path::PathBuf, String, bool)>, bool) {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut seen: std::collections::HashSet<std::path::PathBuf> = std::collections::HashSet::new();
     while let Some(cur) = stack.pop() {
+        if deadline.is_some_and(|d| remaining(d).is_none()) {
+            return (out, true);
+        }
         // Cycle guard for followed symlinked dirs: skip a dir we've already walked
         // (by resolved identity). A canonicalize failure just means we walk it once.
         if let Ok(canon) = std::fs::canonicalize(&cur)
@@ -583,6 +636,9 @@ fn collect_agent_config_files_for(
             continue;
         };
         for entry in entries.flatten() {
+            if deadline.is_some_and(|d| remaining(d).is_none()) {
+                return (out, true);
+            }
             let path = entry.path();
             // Resolve THROUGH symlinks (unlike `entry.file_type()`), so a config
             // file/dir symlinked into the nix store is classified by its target.
@@ -608,7 +664,7 @@ fn collect_agent_config_files_for(
             }
         }
     }
-    out
+    (out, false)
 }
 
 /// `rel` as a `/`-separated sandbox path. Only a `\`-separator host (Windows)
@@ -629,17 +685,30 @@ pub(crate) fn collect_agent_config_files(dir: &Path) -> Vec<(std::path::PathBuf,
 
 /// `collect_agent_config_files` filtered through `phase2_allowed`; returns
 /// `(allowed, total_walked)`.
+#[cfg(test)]
 fn collect_allowed_agent_files(
     agent: &str,
     dir: &Path,
 ) -> (Vec<(std::path::PathBuf, String, bool)>, usize) {
-    let all = collect_agent_config_files_for(dir, agent.trim() == "hermes");
+    let (kept, total, _) = collect_allowed_agent_files_until(agent, dir, None);
+    (kept, total)
+}
+
+/// `collect_allowed_agent_files` bounded by `deadline`, returning `(kept,
+/// walked, incomplete)`.
+fn collect_allowed_agent_files_until(
+    agent: &str,
+    dir: &Path,
+    deadline: Option<std::time::Instant>,
+) -> (Vec<(std::path::PathBuf, String, bool)>, usize, bool) {
+    let (all, incomplete) =
+        collect_agent_config_files_until(dir, agent.trim() == "hermes", deadline);
     let total = all.len();
     let kept = all
         .into_iter()
         .filter(|(_, rel, _)| phase2_allowed(agent, rel))
         .collect();
-    (kept, total)
+    (kept, total, incomplete)
 }
 
 /// Whether `phase2_allowed` has an explicit arm for this agent.
@@ -1329,6 +1398,127 @@ pub(crate) fn resync_agent_auth(
     Ok(())
 }
 
+/// Phase 2 host preparation: read the selected files and hash the set, every
+/// step bounded by `deadline`. Returns `(uploads, hash, expired)`; on expiry the
+/// set is partial, `hash` is empty and the caller must not publish a marker.
+fn prepare_phase2(
+    sources: &[(String, LoginSource)],
+    host_home: &str,
+    already_uploaded: &std::collections::HashSet<String>,
+    deadline: std::time::Instant,
+    warn: &mut dyn FnMut(&str),
+) -> (Vec<PackEntry>, String, bool) {
+    let expired = || remaining(deadline).is_none();
+    // `rel` is relative to the sandbox `$HOME` (`base`): packing and the
+    // per-file fallback both join it to `base` themselves.
+    let mut all_uploads: Vec<PackEntry> = Vec::new();
+    let mut unknown_cap_warnings = std::collections::HashSet::new();
+    for (agent, source) in sources {
+        let (files, dirs) = thegn_core::envplan::agent_config_paths(agent);
+        let mut agent_uploads = Vec::new();
+        for f in files {
+            if already_uploaded.contains(&f) {
+                continue;
+            }
+            let Some(src) = agent_source_path(host_home, &f, source) else {
+                continue;
+            };
+            if expired() {
+                return (all_uploads, String::new(), true);
+            }
+            let Some((data, exec)) = read_host_file(&src) else {
+                continue;
+            };
+            let data = strip_sandbox_hooks(&f, data);
+            agent_uploads.push((f, data, exec));
+        }
+        for d in dirs {
+            let Some(src) = agent_source_path(host_home, &d, source) else {
+                continue;
+            };
+            if !src.is_dir() {
+                continue;
+            }
+            let (mut collected, walked, walk_expired) =
+                collect_allowed_agent_files_until(agent, &src, Some(deadline));
+            if walk_expired {
+                return (all_uploads, String::new(), true);
+            }
+            let warning_key = agent.trim().to_owned();
+            cap_unknown_agent_files(agent, &mut collected, &mut |message| {
+                if unknown_cap_warnings.insert(warning_key.clone()) {
+                    warn(message);
+                }
+            });
+            tracing::info!(
+                target: "thegn::startup",
+                agent = %agent,
+                dir = %d,
+                allowlisted = collected.len(),
+                total = walked,
+                "agent-config phase 2: allowlisted vs total files"
+            );
+            for (abs, rel, exec) in collected {
+                let host_rel = format!("{d}/{rel}");
+                if already_uploaded.contains(&host_rel) {
+                    continue;
+                }
+                if expired() {
+                    return (all_uploads, String::new(), true);
+                }
+                let Ok(data) = std::fs::read(&abs) else {
+                    continue;
+                };
+                let data = strip_sandbox_hooks(&host_rel, data);
+                agent_uploads.push((host_rel, data, exec));
+            }
+        }
+        all_uploads.extend(agent_uploads);
+    }
+
+    match content_hash_until(&all_uploads, Some(deadline)) {
+        Some(hash) => (all_uploads, hash, false),
+        None => (all_uploads, String::new(), true),
+    }
+}
+
+/// `prepare_phase2` on a worker thread, waited on until `deadline`, so a stalled
+/// filesystem call (hung mount, slow symlink target) cannot hold provisioning
+/// past the budget. On timeout the worker is abandoned (it stops at its next
+/// deadline check) and preparation reports expiry.
+fn prepare_phase2_bounded(
+    sources: &[(String, LoginSource)],
+    host_home: &str,
+    already_uploaded: &std::collections::HashSet<String>,
+    deadline: std::time::Instant,
+) -> (Vec<PackEntry>, String, bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sources = sources.to_vec();
+    let host_home = host_home.to_owned();
+    let already_uploaded = already_uploaded.clone();
+    let spawned = std::thread::Builder::new()
+        .name("agent-config-prep".into())
+        .spawn(move || {
+            let out = prepare_phase2(
+                &sources,
+                &host_home,
+                &already_uploaded,
+                deadline,
+                &mut |message| thegn_core::msg::warn(message),
+            );
+            // The receiver is gone only after the budget expired.
+            if tx.send(out).is_err() {
+                tracing::debug!(target: "thegn::startup", "agent-config prep result dropped");
+            }
+        });
+    if spawned.is_err() {
+        return (Vec::new(), String::new(), true);
+    }
+    let wait = deadline.saturating_duration_since(std::time::Instant::now());
+    rx.recv_timeout(wait)
+        .unwrap_or_else(|_| (Vec::new(), String::new(), true))
+}
+
 /// Upload coding agents' host config/credential dirs into the sandbox `$HOME`
 /// (`/root`) so the agent (claude code, codex, custom) is logged-in there.
 ///
@@ -1395,73 +1585,29 @@ pub(crate) fn upload_agent_configs(
         }
     }
 
-    // `rel` is relative to the sandbox `$HOME` (`base`): packing and the
-    // per-file fallback both join it to `base` themselves.
-    let mut all_uploads: Vec<PackEntry> = Vec::new();
-    let mut unknown_cap_warnings = std::collections::HashSet::new();
-    for (agent, source) in &sources {
-        let (files, dirs) = thegn_core::envplan::agent_config_paths(agent);
-        let mut agent_uploads = Vec::new();
-        for f in files {
-            if already_uploaded.contains(&f) {
-                continue;
-            }
-            let Some(src) = agent_source_path(&host_home, &f, source) else {
-                continue;
-            };
-            let Some((data, exec)) = read_host_file(&src) else {
-                continue;
-            };
-            let data = strip_sandbox_hooks(&f, data);
-            agent_uploads.push((f, data, exec));
-        }
-        for d in dirs {
-            let Some(src) = agent_source_path(&host_home, &d, source) else {
-                continue;
-            };
-            if !src.is_dir() {
-                continue;
-            }
-            let (mut collected, walked) = collect_allowed_agent_files(agent, &src);
-            let warning_key = agent.trim().to_owned();
-            cap_unknown_agent_files(agent, &mut collected, &mut |message| {
-                if unknown_cap_warnings.insert(warning_key.clone()) {
-                    thegn_core::msg::warn(message);
-                }
-            });
-            tracing::info!(
-                target: "thegn::startup",
-                agent = %agent,
-                dir = %d,
-                allowlisted = collected.len(),
-                total = walked,
-                "agent-config phase 2: allowlisted vs total files"
-            );
-            for (abs, rel, exec) in collected {
-                let host_rel = format!("{d}/{rel}");
-                if already_uploaded.contains(&host_rel) {
-                    continue;
-                }
-                let Ok(data) = std::fs::read(&abs) else {
-                    continue;
-                };
-                let data = strip_sandbox_hooks(&host_rel, data);
-                agent_uploads.push((host_rel, data, exec));
-            }
-        }
-        all_uploads.extend(agent_uploads);
-    }
-
-    let total_phase2 = all_uploads.len();
+    // The Phase 2 budget starts before host preparation (walk, read, hash) so a
+    // huge or slow config tree cannot delay the first upload past the cap.
     let started = std::time::Instant::now();
     let deadline = started + AGENT_CONFIG_STEP_BUDGET;
-    let hash = content_hash(&all_uploads);
+    let (all_uploads, hash, prep_expired) =
+        prepare_phase2_bounded(&sources, &host_home, &already_uploaded, deadline);
+    let total_phase2 = all_uploads.len();
     let marker = format!("{base}/{AGENT_CONFIGS_MARKER}");
 
     // One tokio runtime for the whole phase: the marker probe, the archive
     // shipments and the per-file fallback all share it.
     let (p2_ok, p2_failed, p2_skipped) = block_on_provider(|| async {
         use futures::future::join_all;
+        if prep_expired {
+            // Preparation outran the budget: nothing was shipped and no
+            // complete-set marker is written, so the next run re-syncs.
+            tracing::warn!(
+                target: "thegn::startup",
+                files = total_phase2,
+                "agent-config phase 2 preparation hit its budget; not synced"
+            );
+            return Ok((0, 0, total_phase2.max(1)));
+        }
         if total_phase2 == 0 {
             return Ok((0, 0, 0));
         }
@@ -1486,7 +1632,8 @@ pub(crate) fn upload_agent_configs(
         // and extract each in one exec (THE-2056: ~800 per-file round-trips
         // took minutes). Entries the packer refuses, plus every member of an
         // archive that fails to ship, go through the per-file fallback.
-        let (archives, mut per_file) = pack_batches(&all_uploads, AGENT_CONFIG_ARCHIVE_CAP);
+        let (archives, mut per_file, pack_expired) =
+            pack_batches_until(&all_uploads, AGENT_CONFIG_ARCHIVE_CAP, Some(deadline));
         let packed_bytes: usize = archives.iter().map(|a| a.bytes.len()).sum();
         let mut ok = 0usize;
         let mut failed = 0usize;
@@ -1567,7 +1714,7 @@ pub(crate) fn upload_agent_configs(
             }
         }
 
-        if failed == 0 && skipped == 0 {
+        if failed == 0 && skipped == 0 && !pack_expired {
             // best-effort: the marker only lets the next `env up` skip an
             // identical sync; a missing marker just re-syncs.
             let _ = tokio::time::timeout(
@@ -3415,6 +3562,57 @@ mod tests {
         }
         assert!(rel_is_confined(".claude/..hidden/x"));
         assert_eq!(tar.finish().len(), 2 * TAR_BLOCK);
+    }
+
+    #[test]
+    fn phase2_preparation_stops_when_budget_is_expired() {
+        let home = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            touch(home.path(), &format!(".claude/skills/s{i}/SKILL.md"));
+        }
+        let sources = vec![("claude".to_string(), LoginSource::Live)];
+        let none = std::collections::HashSet::new();
+        let host_home = home.path().to_string_lossy().into_owned();
+
+        // A budget that has already run out: nothing is read, no hash exists
+        // to publish as a complete-set marker.
+        let expired = std::time::Instant::now();
+        let (uploads, hash, incomplete) =
+            prepare_phase2(&sources, &host_home, &none, expired, &mut |_| {});
+        assert!(incomplete);
+        assert!(uploads.is_empty(), "stopped before the tree");
+        assert!(hash.is_empty());
+        let (uploads, hash, incomplete) =
+            prepare_phase2_bounded(&sources, &host_home, &none, expired);
+        assert!(incomplete && uploads.is_empty() && hash.is_empty());
+
+        // A live budget prepares the whole tree and hashes it.
+        let live = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let (uploads, hash, incomplete) =
+            prepare_phase2(&sources, &host_home, &none, live, &mut |_| {});
+        assert!(!incomplete);
+        assert_eq!(uploads.len(), 5);
+        assert_eq!(hash.len(), 64);
+    }
+
+    #[test]
+    fn expired_budget_stops_collect_hash_and_pack() {
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), "skills/x/SKILL.md");
+        let expired = std::time::Instant::now();
+        let (files, _, incomplete) =
+            collect_allowed_agent_files_until("claude", root.path(), Some(expired));
+        assert!(incomplete && files.is_empty());
+
+        let entries: Vec<PackEntry> = vec![
+            (".claude/a".into(), b"1".to_vec(), false),
+            (".claude/b".into(), b"2".to_vec(), false),
+        ];
+        assert!(content_hash_until(&entries, Some(expired)).is_none());
+        let (archives, leftover, incomplete) =
+            pack_batches_until(&entries, AGENT_CONFIG_ARCHIVE_CAP, Some(expired));
+        assert!(incomplete && archives.is_empty());
+        assert_eq!(leftover, vec![0, 1]);
     }
 
     #[test]
