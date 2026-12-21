@@ -1426,6 +1426,7 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(result.containment, Containment::ProcessGroup);
     }
 
     #[test]
