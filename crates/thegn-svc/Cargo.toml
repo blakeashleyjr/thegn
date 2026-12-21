@@ -146,3 +146,8 @@ tracing-subscriber.workspace = true
 [[bench]]
 name = "git_hot"
 harness = false
+
+# SCRATCH (THE-2117): mux transport spike; removed with the bench.
+[[bench]]
+name = "mux_spike"
+harness = false
