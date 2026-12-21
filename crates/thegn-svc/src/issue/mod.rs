@@ -1369,7 +1369,9 @@ impl IssueRouter {
         let mut matches = Vec::new();
         let mut failed = Vec::new();
         // One team lookup per account is a network round trip: overlap them
-        // under the same bound and deadline as the list and search fan-outs.
+        // under the same bound as the list and search fan-outs, but let each
+        // lookup keep its own provider operation deadline instead of imposing
+        // an aggregate cutoff on accounts queued behind the first four.
         let lookups = backends
             .into_iter()
             .map(|backend| {
@@ -1379,8 +1381,8 @@ impl IssueRouter {
                 )
             })
             .collect();
-        for (backend, result) in fan_out_until(lookups, FANOUT_DEADLINE).await {
-            match result.unwrap_or_else(Err) {
+        for (backend, result) in fan_out_ordered(lookups).await {
+            match result {
                 Ok(true) => matches.push(backend.account.clone()),
                 Ok(false) => {}
                 Err(error) => failed.push((backend.account.clone(), error.to_string())),
@@ -1849,7 +1851,11 @@ fn legacy_page(
     }
     let end = offset.saturating_add(limit).min(total);
     let next_cursor = (end < total).then(|| format!("legacy-offset:{end}"));
-    let page = valid.into_iter().skip(offset).take(end - offset).collect();
+    let page_len = end - offset;
+    // Collect into a page-sized allocation: reusing the full listing's Vec
+    // buffer would retain all rows' storage for a small or empty page.
+    let mut page: Vec<Issue> = Vec::with_capacity(page_len);
+    page.extend(valid.into_iter().skip(offset).take(page_len));
     Ok((page, next_cursor))
 }
 
@@ -1877,6 +1883,22 @@ where
     .buffered(MAX_CONCURRENT_ACCOUNTS)
     .collect()
     .await
+}
+
+/// Overlap reads with the shared account bound in input order, without an
+/// aggregate deadline. Callers whose backend operation already owns a
+/// deadline use this so queued accounts are not cancelled by elapsed time.
+async fn fan_out_ordered<M, T, Fut>(futures: Vec<(M, Fut)>) -> Vec<(M, T)>
+where
+    Fut: Future<Output = T>,
+{
+    let futures = futures
+        .into_iter()
+        .map(|(metadata, future)| async move { (metadata, future.await) });
+    stream::iter(futures)
+        .buffered(MAX_CONCURRENT_ACCOUNTS)
+        .collect()
+        .await
 }
 
 /// Interleave account-ranked rows fairly, retaining the first row for each
@@ -3718,6 +3740,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_page_releases_full_list_capacity() {
+        let rows: Vec<Issue> = (0..2000)
+            .map(|index| fixed_issue(&format!("ABC-{index}")))
+            .collect();
+        let (page, next) = legacy_page(rows, 1999, 1).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(next, None);
+        assert!(
+            page.capacity() <= 1,
+            "one-row page retained full-list capacity: {}",
+            page.capacity()
+        );
+
+        let rows: Vec<Issue> = (0..2000)
+            .map(|index| fixed_issue(&format!("ABC-{index}")))
+            .collect();
+        let (page, next) = legacy_page(rows, 2000, 1).unwrap();
+        assert!(page.is_empty());
+        assert_eq!(next, None);
+        assert_eq!(page.capacity(), 0);
+    }
+
+    #[test]
     fn search_caps_dedups_and_interleaves_accounts() {
         let router = fixed_router(vec![
             (
@@ -4664,6 +4709,64 @@ mod tests {
         }
     }
 
+    struct DelayedTeamBackend {
+        issue: Issue,
+        found: bool,
+        delay: Duration,
+    }
+
+    impl IssueBackend for DelayedTeamBackend {
+        fn provider_id(&self) -> &str {
+            "linear"
+        }
+        fn caps(&self) -> IssueCaps {
+            IssueCaps::default()
+        }
+        fn list_issues<'a>(
+            &'a self,
+            _filter: &'a IssueFilter,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn get_issue<'a>(&'a self, _id: &'a str) -> BoxFuture<'a, Result<IssueDetail, IssueError>> {
+            let issue = self.issue.clone();
+            Box::pin(async move {
+                Ok(IssueDetail {
+                    issue,
+                    ..Default::default()
+                })
+            })
+        }
+        fn create_issue<'a>(
+            &'a self,
+            _draft: &'a IssueDraft,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn update_issue<'a>(
+            &'a self,
+            _id: &'a str,
+            _patch: &'a IssuePatch,
+        ) -> BoxFuture<'a, Result<Issue, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn search<'a>(
+            &'a self,
+            _query: &'a str,
+            _limit: usize,
+        ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
+            Box::pin(async { Err(IssueError::Api("not used".into())) })
+        }
+        fn has_team_key<'a>(&'a self, _key: &'a str) -> BoxFuture<'a, Result<bool, IssueError>> {
+            let found = self.found;
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(found)
+            })
+        }
+    }
+
     fn ref_router(
         order: &[&str],
         id: &str,
@@ -4753,6 +4856,28 @@ mod tests {
             .block_on(router.get_issue_for_unique_team("linear:THE-1", "THE"))
             .unwrap();
         assert_eq!(detail.issue.account.as_deref(), Some("work"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_team_lookups_keep_their_own_operation_budget() {
+        let mut router = IssueRouter::from_config(&IssuesConfig::default());
+        for index in 0..5 {
+            router
+                .push_backend(
+                    format!("account-{index}"),
+                    Box::new(DelayedTeamBackend {
+                        issue: fixed_issue("THE-1"),
+                        found: index == 4,
+                        delay: Duration::from_secs(16),
+                    }),
+                )
+                .unwrap();
+        }
+        let detail = router
+            .get_issue_for_unique_team("linear:THE-1", "THE")
+            .await
+            .unwrap();
+        assert_eq!(detail.issue.account.as_deref(), Some("account-4"));
     }
 
     #[test]
