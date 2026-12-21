@@ -463,6 +463,39 @@ unfocused MUST NOT reposition the window.
   cursor-relative key first re-anchors the cursor into the visible window so no
   action can target an off-screen row
 
+### Requirement: Native sidebar virtualization preserves daemon-backed rows
+
+The native sidebar SHALL build hit regions only for rows in the viewport and
+its bounded overscan window, while keeping every row in the full daemon-backed
+sidebar model. Scrolling SHALL preserve the selected stable `RowKey` and the
+worktree roster and sidebar detail supplied by the daemon. A context-menu
+pointer event SHALL target the row beneath the pointer after the virtualized
+window moves. The accessibility tree SHALL expose off-window rows beneath its
+tree root; focusing one SHALL select and reveal it, and activating it SHALL
+select it without losing its stable identity.
+
+#### Scenario: A long roster scroll replaces a bounded row window
+
+- **WHEN** the user wheels a long registered-worktree list far enough to move
+  beyond the current overscan window
+- **THEN** the native sidebar builds a new viewport and overscan window with a
+  bounded number of hit regions, while the selected `RowKey`, daemon worktree
+  roster, and daemon sidebar detail remain unchanged
+
+#### Scenario: A context menu follows the scrolled row
+
+- **WHEN** the user right-clicks a worktree row after scrolling the virtualized
+  window
+- **THEN** the row under the pointer becomes selected and its context menu
+  contains actions for that worktree
+
+#### Scenario: Off-window worktrees remain accessible
+
+- **WHEN** an accessibility client focuses or activates a worktree outside the
+  currently built row window
+- **THEN** the row remains reachable from the accessibility tree, keeps its
+  stable key, and is selected and revealed without requiring pointer scrolling
+
 ### Requirement: Truncation is never silent
 
 WHEN the sidebar viewport cannot show every row, it SHALL indicate this — a

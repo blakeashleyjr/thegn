@@ -281,6 +281,14 @@ mod tests {
             [0x03]
         );
         assert_eq!(
+            encode_keys(&[parse_key("ctrl+d").unwrap()], false).unwrap(),
+            [0x04]
+        );
+        assert_eq!(
+            encode_keys(&[parse_key("esc").unwrap()], false).unwrap(),
+            b"\x1b"
+        );
+        assert_eq!(
             encode_keys(&[parse_key("shift+tab").unwrap()], false).unwrap(),
             b"\x1b[Z"
         );

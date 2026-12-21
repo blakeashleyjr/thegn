@@ -2084,7 +2084,10 @@ pub(crate) fn apply_diff_view_delivery(view: Option<&mut DiffView>, data: DiffVi
 }
 
 /// Pager argv for the raw log. Build structured argv so the path remains one
-/// literal argument regardless of the host shell's quoting rules.
+/// literal argument regardless of the host shell's quoting rules. A relative
+/// path that starts with `-` or `+` is anchored with `./` so pagers that parse
+/// option/command arguments (less treats `+cmd` as a startup command) cannot
+/// interpret a configured log path as an option.
 fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
     let mut argv: Vec<String> = pager
         .filter(|value| !value.trim().is_empty())
@@ -2092,8 +2095,14 @@ fn log_pager_argv(pager: Option<&str>, path: &std::path::Path) -> Vec<String> {
         .split_ascii_whitespace()
         .map(str::to_owned)
         .collect();
+    let path = path.to_string_lossy();
+    let path = if path.starts_with('-') || path.starts_with('+') {
+        format!("./{path}")
+    } else {
+        path.into_owned()
+    };
     argv.push("+G".to_owned());
-    argv.push(path.to_string_lossy().into_owned());
+    argv.push(path);
     argv
 }
 
@@ -2485,7 +2494,7 @@ impl CiActionCtx<'_> {
         .map(|run| (*run).clone())
         {
             *overlay = Some(crate::detail::overlay_for_run(&run));
-            self.drill_ci_detail(run.clone(), overlay.as_mut());
+            self.drill_ci_detail(run, overlay.as_mut());
         }
     }
 
@@ -2621,6 +2630,15 @@ mod tests {
                     .collect::<Vec<_>>(),
                 ["less", "+G", "/tmp/log dir/thegn.log"]
             );
+        }
+    }
+
+    #[test]
+    fn log_pager_argv_anchors_relative_option_like_paths() {
+        for raw in ["-o/tmp/pwn.log", "+!/tmp/pwn.log"] {
+            let argv = log_pager_argv(Some("less"), std::path::Path::new(raw));
+            let expected = format!("./{raw}");
+            assert_eq!(argv, vec!["less".to_string(), "+G".to_string(), expected]);
         }
     }
 
@@ -3011,6 +3029,24 @@ mod tests {
             Some(DetailAction::CiTrigger {
                 workflow: "build.yml".into()
             })
+        );
+    }
+
+    /// THE-3817: `open_view_at` hands the owned run to `drill_ci_detail`
+    /// instead of cloning it again after building the overlay from a borrow.
+    #[test]
+    fn open_view_at_moves_the_selected_ci_run_into_drill_ci_detail() {
+        let production = include_str!("actions.rs")
+            .split_once("\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap();
+        assert!(
+            production.contains("self.drill_ci_detail(run, overlay.as_mut())"),
+            "open_view_at should move the selected run into drill_ci_detail"
+        );
+        assert!(
+            !production.contains("self.drill_ci_detail(run.clone(), overlay.as_mut())"),
+            "open_view_at must not clone the selected run a second time"
         );
     }
 

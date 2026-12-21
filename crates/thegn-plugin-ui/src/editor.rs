@@ -64,7 +64,9 @@ impl Editor {
         if self.undo.pop_front().is_some() {
             true
         } else {
-            self.redo.pop().is_some()
+            let had_redo = !self.redo.is_empty();
+            self.redo.clear();
+            had_redo
         }
     }
     pub fn replace_external(&mut self, text: String) {
@@ -130,12 +132,15 @@ impl Editor {
         self.text.replace_range(range.clone(), inserted);
         // An inserted combining sequence can merge with its preceding grapheme.
         let raw_cursor = range.start + inserted.len();
-        self.cursor = self
-            .text
-            .grapheme_indices(true)
-            .map(|(i, g)| i + g.len())
-            .find(|i| *i >= raw_cursor)
-            .unwrap_or(self.text.len());
+        self.cursor = if raw_cursor == 0 {
+            0
+        } else {
+            self.text
+                .grapheme_indices(true)
+                .map(|(i, g)| i + g.len())
+                .find(|i| *i >= raw_cursor)
+                .unwrap_or(self.text.len())
+        };
         self.anchor = None;
         self.preferred_column = None;
         self.undo.push_back(Edit {
@@ -209,7 +214,9 @@ impl Editor {
             .map_or(self.text.len(), |p| target + p);
         let mut offset = target;
         let mut width = 0;
-        for (i, g) in self.text[target..line_end].grapheme_indices(true) {
+        for (i, raw) in self.text[target..line_end].grapheme_indices(true) {
+            let clean = crate::display_safe(raw);
+            let g = clean.as_ref();
             let w = if g == "\t" {
                 4 - width % 4
             } else {
@@ -219,7 +226,7 @@ impl Editor {
                 break;
             }
             width += w;
-            offset = target + i + g.len();
+            offset = target + i + raw.len();
         }
         self.move_cursor(offset, selecting);
     }
@@ -229,26 +236,27 @@ impl Editor {
             Key::Char(c) if mods.ctrl => Key::Char(c.to_ascii_lowercase()),
             other => other,
         };
-        let before = (self.text.clone(), self.cursor, self.anchor);
+        let before = (self.cursor, self.anchor);
+        let mut text_changed = false;
         match key {
             Key::Char('a') if mods.ctrl => {
                 self.anchor = Some(0);
                 self.cursor = self.text.len();
             }
             Key::Char('z') if mods.ctrl && mods.shift => {
-                self.redo();
+                text_changed |= self.redo();
             }
             Key::Char('z') if mods.ctrl => {
-                self.undo();
+                text_changed |= self.undo();
             }
             Key::Char('y') if mods.ctrl => {
-                self.redo();
+                text_changed |= self.redo();
             }
             Key::Char(c) if !mods.ctrl && !mods.alt && !c.is_control() => {
-                self.insert(&c.to_string());
+                text_changed |= self.insert(&c.to_string());
             }
             Key::Enter if multiline && !mods.ctrl => {
-                self.insert("\n");
+                text_changed |= self.insert("\n");
             }
             Key::Left => {
                 let to = if !mods.shift {
@@ -314,10 +322,11 @@ impl Editor {
                 }
                 if self.insert("") {
                     if let Some(edit) = self.undo.back_mut() {
-                        edit.before = (before.1, before.2);
+                        edit.before = before;
                     }
+                    text_changed = true;
                 } else {
-                    self.anchor = before.2;
+                    self.anchor = before.1;
                 }
             }
             Key::Delete => {
@@ -330,15 +339,16 @@ impl Editor {
                 }
                 if self.insert("") {
                     if let Some(edit) = self.undo.back_mut() {
-                        edit.before = (before.1, before.2);
+                        edit.before = before;
                     }
+                    text_changed = true;
                 } else {
-                    self.anchor = before.2;
+                    self.anchor = before.1;
                 }
             }
             _ => {}
         }
-        before != (self.text.clone(), self.cursor, self.anchor)
+        text_changed || (self.cursor, self.anchor) != before
     }
     pub fn line_column(&self) -> (usize, usize) {
         let before = &self.text[..self.cursor];
@@ -426,6 +436,23 @@ mod tests {
         assert_eq!(e.text(), "AB界");
     }
     #[test]
+    fn deleting_at_start_keeps_caret_at_start() {
+        let mut e = Editor::new("ab".into());
+        e.key(Key::Home, Modifiers::NONE, false);
+        e.key(Key::Delete, Modifiers::NONE, false);
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+        assert!(e.undo());
+        assert_eq!(e.text(), "ab");
+        assert_eq!(e.cursor(), 0);
+        assert!(e.redo());
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+        e.key(Key::Backspace, Modifiers::NONE, false);
+        assert_eq!(e.text(), "b");
+        assert_eq!(e.cursor(), 0);
+    }
+    #[test]
     fn rejected_paste_preserves_text_selection_and_history() {
         let mut e = Editor::new("abc".into());
         e.key(Key::Home, Modifiers::NONE, false);
@@ -452,6 +479,15 @@ mod tests {
         assert_eq!((e.scroll_line, e.scroll_column), (1, 1));
     }
     #[test]
+    fn format_controls_use_rendered_columns_for_vertical_movement_and_scroll() {
+        let mut e = Editor::new("wxyz\na\u{200b}b".into());
+        e.key(Key::Up, Modifiers::NONE, true);
+        assert_eq!(&e.text()[..e.cursor()], "wxy");
+        assert_eq!(e.line_column(), (0, 3));
+        e.follow_caret(3, 1);
+        assert_eq!((e.scroll_line, e.scroll_column), (0, 1));
+    }
+    #[test]
     fn bounded_history_keeps_latest_transactions() {
         let mut e = Editor::new(String::new());
         for _ in 0..100 {
@@ -461,6 +497,47 @@ mod tests {
             e.undo();
         }
         assert_eq!(e.text().len(), 36);
+    }
+    #[test]
+    fn dropping_oldest_history_in_redo_never_leaves_a_broken_redo_chain() {
+        let mut e = Editor::new(String::new());
+        assert!(e.insert("a"));
+        assert!(e.insert("b"));
+        assert!(e.insert("c"));
+        assert!(e.undo());
+        assert!(e.undo());
+        assert!(e.undo());
+        assert_eq!(e.text(), "");
+        assert!(e.drop_oldest_history());
+        assert_eq!(e.history_bytes(), 0);
+        assert!(!e.redo());
+        assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn key_change_detection_tracks_text_cursor_and_anchor_without_false_changes() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        let mut e = Editor::new(String::new());
+        assert!(!e.key(Key::Backspace, Modifiers::NONE, false));
+        assert_eq!(e.selection(), None);
+        assert!(!e.key(Key::Delete, Modifiers::NONE, false));
+        assert!(!e.key(Key::Left, Modifiers::NONE, false));
+        assert!(!e.key(Key::Right, Modifiers::NONE, false));
+        assert!(!e.key(Key::Char('z'), ctrl, false));
+        assert!(e.key(Key::Char('a'), Modifiers::NONE, false));
+        assert_eq!(e.text(), "a");
+        assert!(e.key(Key::Backspace, Modifiers::NONE, false));
+        assert_eq!(e.text(), "");
+        assert!(!e.key(Key::Backspace, Modifiers::NONE, false));
+        assert!(e.key(Key::Char('z'), ctrl, false));
+        assert_eq!(e.text(), "a");
+        assert!(e.key(Key::Char('z'), ctrl, false));
+        assert_eq!(e.text(), "");
+        assert!(e.key(Key::Char('y'), ctrl, false));
+        assert_eq!(e.text(), "a");
     }
 }
 
@@ -495,10 +572,12 @@ mod joined_grapheme_test {
 pub(crate) fn display_width(text: &str) -> usize {
     let mut column = 0;
     for grapheme in text.graphemes(true) {
-        column += if grapheme == "\t" {
+        let clean = crate::display_safe(grapheme);
+        let g = clean.as_ref();
+        column += if g == "\t" {
             4 - column % 4
         } else {
-            UnicodeWidthStr::width(grapheme)
+            UnicodeWidthStr::width(g)
         };
     }
     column
