@@ -2432,6 +2432,55 @@ async fn the_reconciler_cleans_a_pending_row_and_never_reruns_an_unknown_dispatc
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forged_ledger_row_never_steers_the_recursive_delete_or_the_kill() {
+    let mock = start_mock(vec![kill_reply(0), kill_reply(0)]);
+    let (_dir, store) = store();
+    // A traversing key would aim the kill's control file and the recursive
+    // deletes of the home and control file outside the attempt directories.
+    let mut traversing = seeded(&store, 1, AttemptState::TimedOut, Cleanup::Pending, 0);
+    traversing.key = "../../../..".to_owned();
+    store.mark(&traversing).unwrap();
+    // A recorded checkout that is not the key's own would be deleted
+    // recursively as it stands.
+    let mut rooted = seeded(&store, 2, AttemptState::Rejected, Cleanup::Pending, 0);
+    rooted.checkout = "/".to_owned();
+    store.mark(&rooted).unwrap();
+    let runner = runner(&mock, store.clone(), AttemptOptions::default());
+
+    let touched = runner
+        .reconcile_pending_at(1_000_000_000_000)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        touched,
+        vec![
+            Reconciled {
+                attempt: 1,
+                outcome: ReconcileOutcome::StillPending
+            },
+            Reconciled {
+                attempt: 2,
+                outcome: ReconcileOutcome::StillPending
+            },
+        ]
+    );
+    assert!(
+        mock.deletes.lock().unwrap().is_empty(),
+        "{:?}",
+        mock.deletes.lock().unwrap()
+    );
+    let (jobs, kills) = execs_of(&mock);
+    assert!(jobs.is_empty());
+    assert!(kills.is_empty());
+    for attempt in [1, 2] {
+        let row = store.read(attempt).unwrap().unwrap();
+        assert_eq!(row.cleanup, Cleanup::Pending);
+        assert!(!row.checkout_removed);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unconfirmed_reconcile_stays_pending_until_a_later_pass_confirms() {
     let mock = start_mock(vec![kill_reply(3), kill_reply(0)]);
     let (_dir, store) = store();
