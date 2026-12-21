@@ -187,12 +187,21 @@ the typed supplied-value signal rather than detected from warning prose. A
 selected repo overlay that fails to parse SHALL be warned about with its path,
 the line and column when the parser provides them, and a fixed error class
 (syntax or schema); the parser's message and rendered source snippet MUST NOT
-appear in the warning.
+appear in the warning. Repo-overlay validation diagnostics and the public
+repo-overlay parse-error result SHALL likewise carry only a fixed error class
+and optional line/column, never parser messages or source snippets.
 
 #### Scenario: Malformed repo overlay holds a token
 
 - **WHEN** a repository's `.thegn.toml` contains a malformed line holding an unquoted token
 - **THEN** the runtime warning names the file, line and column and does not contain the token
+
+#### Scenario: Validation and parse-error results omit a malformed token
+
+- **WHEN** `validate_repo_overlay` or `repo_overlay_parse_error` inspects a
+  malformed `.thegn.toml` holding an unquoted token
+- **THEN** the diagnostic carries the line and column and does not contain the
+  token
 
 #### Scenario: Invalid environment value
 

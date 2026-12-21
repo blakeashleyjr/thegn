@@ -92,8 +92,9 @@ Delivery is best-effort and off-loop: queue overflow, provider rate limits, and
 bounded retry failures are dropped or dead-lettered without affecting the
 durable inbox row. Each sink has its own bounded queue and worker, so a slow or
 rate-limited sink never delays another. A sink whose `env:`/`file:` secret
-cannot be resolved is logged by name (never by URL) and its messages count as
-dead letters. Notification text can include branch names, issue titles,
+(including an ntfy `token`) cannot be resolved is logged by name (never by URL)
+and its messages count as dead letters; an empty ntfy token remains a public
+topic for ordinary notifications only. Notification text can include branch names, issue titles,
 and log fragments, so route chat sinks with care. Generic webhook text escapes
 CommonMark HTML and entity syntax, and Discord text escapes masked-link syntax
 such as `[label](url)`. `thegn doctor` performs an

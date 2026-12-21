@@ -1272,7 +1272,16 @@ shell command. Canonical JSON SHALL sort object keys recursively so equivalent
 parameter objects produce the same signed bytes regardless of insertion order.
 Failed verification, replays, and refused capabilities SHALL
 be dropped with counters visible to doctor/logs; replies to an optional reply
-topic MUST be truncated to a fixed size cap.
+topic MUST be truncated to a fixed size cap and SHALL publish to the configured
+outbound ntfy server and token on `reply_topic` explicitly, independently of
+any named outbound sinks.
+
+#### Scenario: Replies ignore named outbound sinks
+
+- **WHEN** the inbox has `reply_topic` set and outbound push configures named
+  sinks
+- **THEN** command replies target the explicit reply topic on the outbound
+  ntfy server and token, not a named sink
 
 #### Scenario: A signed, allowlisted read command executes
 
