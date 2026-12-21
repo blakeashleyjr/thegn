@@ -897,11 +897,23 @@ actor, so it MUST continue while no client is attached and MUST stop
 (finalizing the file) when the session exits. When no recording is active
 the tee MUST cost a single null check per output event — no allocation.
 Resizes are recorded as asciicast resize events. Files live under the
-per-profile recordings directory (directory 0700, files 0600), bounded by a
+per-profile recordings directory (directory 0700, files 0600) unless
+`[recording] dir` is nonblank, in which case it is the destination: the value
+is trimmed and a leading `~` or `~/` SHALL expand to `$HOME`, with the
+remainder always resolved beneath that home, so repeated separators after the
+`~/` cannot escape it. Files are bounded by a
 configured `[recording] max_bytes` cap that finalizes the file rather than
 filling the disk, and the control API returns recording status and path —
 never file content. A session being recorded MUST show a recording indicator
 in any attached UI.
+
+#### Scenario: A configured directory overrides the profile default
+
+- **WHEN** `[recording] dir` is set to a nonblank path, including a leading
+  `~` or `~/`, and a recording starts
+- **THEN** the cast file is written there (still 0600 under an 0700
+  directory) and the reported path names that directory, not the per-profile
+  default
 
 #### Scenario: Recording survives detach
 

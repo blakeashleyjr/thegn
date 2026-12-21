@@ -166,18 +166,36 @@ pub fn expand_tilde(p: &str) -> String {
 /// Pure form of [`expand_tilde`]: expand a leading `~` / `~/` against `home`.
 /// `~user/x` and absolute paths are returned unchanged.
 pub fn expand_tilde_in(p: &str, home: &Path) -> String {
+    expand_tilde_path_in(p, home).to_string_lossy().into_owned()
+}
+
+/// Path form of [`expand_tilde`], for callers that create the directory: the
+/// home prefix is kept as raw OS bytes (a non-UTF-8 `$HOME` stays exact) and
+/// never handed a value that `Path::join` would read as an absolute path.
+pub fn expand_tilde_path(p: &str) -> PathBuf {
+    expand_tilde_path_in(p, &home())
+}
+
+/// Pure form of [`expand_tilde_path`]: `~` and `~/` resolve beneath `home`,
+/// so `~//x` is `$HOME/x` rather than the absolute `/x` that
+/// `home.join("/x")` would select. Separators after the `~/` are collapsed.
+/// `~user/x` and absolute paths are returned unchanged.
+pub fn expand_tilde_path_in(p: &str, home: &Path) -> PathBuf {
     if p == "~" {
-        home.to_string_lossy().into_owned()
+        home.to_path_buf()
     } else if let Some(rest) = p.strip_prefix("~/") {
-        home.join(rest).to_string_lossy().into_owned()
+        match rest.trim_start_matches(std::path::is_separator) {
+            "" => home.to_path_buf(),
+            rest => home.join(rest),
+        }
     } else {
-        p.to_string()
+        PathBuf::from(p)
     }
 }
 
 #[cfg(test)]
 mod expand_tilde_in_tests {
-    use super::expand_tilde_in;
+    use super::{expand_tilde_in, expand_tilde_path_in};
     use std::path::Path;
 
     #[test]
@@ -187,6 +205,29 @@ mod expand_tilde_in_tests {
         assert_eq!(expand_tilde_in("~/x/y", h), "/acct/x/y");
         assert_eq!(expand_tilde_in("~user/x", h), "~user/x");
         assert_eq!(expand_tilde_in("/abs/~/x", h), "/abs/~/x");
+    }
+
+    #[test]
+    fn repeated_separators_stay_beneath_home() {
+        // `home.join(rest)` with rest = "/casts" replaces the home prefix on
+        // Unix, escaping to the filesystem root instead of `$HOME/casts`.
+        let h = Path::new("/acct");
+        assert_eq!(expand_tilde_path_in("~//casts", h), Path::new("/acct/casts"));
+        assert_eq!(expand_tilde_path_in("~///x/y", h), Path::new("/acct/x/y"));
+        assert_eq!(expand_tilde_path_in("~/x/y", h), Path::new("/acct/x/y"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_a_non_utf8_home_exact() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // `to_string_lossy` would fold 0xff to U+FFFD, naming a different
+        // directory than the one the caller meant to record into.
+        let home = Path::new(OsStr::from_bytes(b"/acct/\xff"));
+        assert!(home.to_str().is_none(), "precondition: home is not UTF-8");
+        assert_eq!(expand_tilde_path_in("~/casts", home), home.join("casts"));
     }
 }
 
