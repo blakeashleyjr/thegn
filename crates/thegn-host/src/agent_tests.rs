@@ -4980,6 +4980,38 @@ fn auto_provision_sandbox_reads_location_and_pool_through_one_handle() {
 }
 
 #[test]
+fn late_sandbox_selection_reads_repo_root_and_profile_through_one_handle() {
+    // THE-3822: after ensure_exists_with_object, the repo-root lookup and the
+    // sandbox profile selection used to open the state DB separately. They now
+    // share one handle, released before the egress API calls.
+    use thegn_core::config::SandboxProfile;
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let wt = dir.path().join("wt");
+    let repo_text = repo.to_string_lossy().into_owned();
+    let wt_text = wt.to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &repo_text, &wt_text, "main", None, None)
+        .unwrap();
+    db.set_worktree_sandbox_profile(&wt_text, Some(SandboxProfile::Sealed))
+        .unwrap();
+    drop(db);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let (repo_root, selection) = late_sandbox_selection(&wt_text, "cloud");
+    let opens = thegn_core::db_open_stats::total_opens() - before;
+
+    assert_eq!(opens, 1, "the repo root and profile share one open");
+    assert_eq!(repo_root, PathBuf::from(&repo_text));
+    let selection = selection.expect("the stored profile selection resolves");
+    assert_eq!(selection.name.as_deref(), Some("cloud"));
+    assert_eq!(selection.profile, Some(SandboxProfile::Sealed));
+}
+
+#[test]
 fn provision_provider_env_named_refuses_an_unreadable_provider_location() {
     use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;
