@@ -64,14 +64,16 @@ pub(crate) fn insert_and_start(
         worktree_path,
         agent_name,
         session_id,
-        |db, row_id| {
-            db.set_dispatch_status_checked(
-                row_id,
-                AgentDispatchStatus::Queued,
-                AgentDispatchStatus::Running,
-                None,
-            )
-        },
+        start_plain_dispatch,
+    )
+}
+
+fn start_plain_dispatch(db: &Db, row_id: i64) -> Result<()> {
+    db.set_dispatch_status_checked(
+        row_id,
+        AgentDispatchStatus::Queued,
+        AgentDispatchStatus::Running,
+        None,
     )
 }
 
@@ -112,12 +114,13 @@ pub(crate) fn track_integration(
     let row_id = if let Some(row) = active {
         row.id
     } else {
-        insert_and_start(
+        insert_and_start_canonical(
             db,
             &issue_id,
             &canonical_worktree,
             agent_name,
             &format!("{agent_name}-{}", std::process::id()),
+            start_plain_dispatch,
         )?
     };
     let current = db
@@ -163,7 +166,7 @@ fn refuse_active_issue(db: &Db, issue_id: &str, limit: usize) -> Result<()> {
         AgentDispatchStatus::WaitingHuman,
         AgentDispatchStatus::PrOpen,
     ];
-    let (rows, truncated) = db.list_dispatches_with_status(&ACTIVE, limit)?;
+    let (rows, truncated) = db.list_roster_dispatches_with_status(&ACTIVE, limit)?;
     if let Some(row) = rows
         .iter()
         .find(|row| thegn_core::pipeline_identity::same_issue(&row.issue_id, issue_id))
@@ -288,14 +291,35 @@ fn insert_and_start_with_status(
 ) -> Result<i64> {
     let (issue_id, worktree_path) =
         crate::cmd::dispatch::dispatch_identity(issue_id, worktree_path)?;
+    insert_and_start_canonical(
+        db,
+        &issue_id,
+        &worktree_path,
+        agent_name,
+        session_id,
+        start,
+    )
+}
+
+/// Insert a plain row whose issue id and worktree path already came from
+/// `crate::cmd::dispatch::dispatch_identity`, avoiding a second canonicalize
+/// and Git toplevel probe.
+fn insert_and_start_canonical(
+    db: &Db,
+    issue_id: &str,
+    worktree_path: &str,
+    agent_name: &str,
+    session_id: &str,
+    start: impl FnOnce(&Db, i64) -> Result<()>,
+) -> Result<i64> {
     let row_id = db
         .put_plain_dispatch_if_issue_inactive(track_row(
-            &issue_id,
-            &worktree_path,
+            issue_id,
+            worktree_path,
             agent_name,
             session_id,
         ))?
-        .ok_or_else(|| duplicate_track_refusal(db, &issue_id))?;
+        .ok_or_else(|| duplicate_track_refusal(db, issue_id))?;
     // A headless agent can exit before this insert finishes. The daemon's
     // session-id exit lookup retries for only 500 ms, so that race may leave
     // the row unstamped; the failure cleanup below still makes it terminal.
@@ -644,6 +668,44 @@ mod tests {
         assert_eq!(rows[0].issue_id, "local:tracked");
         assert_eq!(rows[0].status, AgentDispatchStatus::Landed);
         assert_eq!(rows[0].agent_name, "land");
+    }
+
+    #[test]
+    fn track_integration_canonicalizes_the_worktree_once() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let before = thegn_core::util::core_git_spawn_count();
+        track_integration(&db, path, "tracked", "land", IntegrationOutcome::Landed)
+            .expect("land row");
+        assert_eq!(thegn_core::util::core_git_spawn_count() - before, 1);
+    }
+
+    #[test]
+    fn duplicate_track_gate_ignores_dispatch_report_bodies() {
+        let state = crate::testenv::IsolatedState::new();
+        let (_repo_dir, worktree) = git_repo();
+        let db = db(&state);
+        let path = worktree.to_str().expect("utf8 worktree");
+        let row_id = insert_and_start(&db, "linear:THE-3069", path, "coder", "session-a")
+            .expect("first tracked run");
+        let raw = rusqlite::Connection::open(state.state_home().join("track.db"))
+            .expect("raw database connection");
+        raw.execute(
+            "UPDATE agent_dispatches SET report = X'ff' WHERE id = ?1",
+            rusqlite::params![row_id],
+        )
+        .expect("corrupt report body");
+
+        let error = super::refuse_duplicate_track(&db, "linear:THE-3069", path)
+            .expect_err("active tracked run is rejected");
+        assert!(
+            error
+                .downcast_ref::<super::ActiveDispatchDuplicate>()
+                .is_some(),
+            "the duplicate gate must not decode report bodies: {error:#}"
+        );
     }
 
     #[test]

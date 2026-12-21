@@ -339,7 +339,13 @@ fn source_migration_guard(
 }
 
 fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, history: HistoryPolicy) {
-    let imported = thegn_core::session_migration::imported_bundle(bundle, history);
+    // `imported_bundle(bundle, history)` copies the whole bundle (including
+    // scrollback) only to clear `notes` under Drop; count the kept note rows
+    // directly so the preflight audit never copies opaque payloads.
+    let dispatch_notes = match history {
+        HistoryPolicy::Include => bundle.notes.len(),
+        HistoryPolicy::Drop => 0,
+    };
     audit.groups = bundle
         .groups
         .iter()
@@ -351,7 +357,7 @@ fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, histo
         group_tabs: bundle.groups.iter().map(|group| group.tabs.len()).sum(),
         ui_state: bundle.ui_state.len(),
         dispatches: bundle.dispatches.len(),
-        dispatch_notes: imported.notes.len(),
+        dispatch_notes,
         attention: 0,
     };
 }
