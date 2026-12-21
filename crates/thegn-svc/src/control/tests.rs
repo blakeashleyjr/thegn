@@ -13917,6 +13917,89 @@ async fn invoke_action_as(rig: &Rig, bearer: &str, id: &str) -> StatusCode {
         .status()
 }
 
+/// fint-16 review (A): `actions.invoke` authenticates outside `authed_with`,
+/// so it must apply the device policy itself. A device token with every scope
+/// is refused (403, `device-policy:`) both directly and through the durable
+/// idempotency middleware, and never reaches the action.
+#[tokio::test]
+async fn device_tokens_cannot_invoke_actions_directly_or_through_idempotency() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write,git,exec,admin", Some(&policy));
+    let body = r#"{"id":"apply-layout"}"#;
+
+    let direct =
+        device_call_response(&r, "POST", "/v1/actions/invoke", Some(&phone), Some(body)).await;
+    assert_eq!(direct.status(), StatusCode::FORBIDDEN);
+    let bytes = direct.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    let records = captured.records();
+    assert!(
+        records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("apply-layout")
+        }),
+        "{records:?}"
+    );
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("authorization", format!("Bearer {phone}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "device-action-1")
+        .body(Body::from(body))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    let before = captured.records().len();
+    let keyed = router(r.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(keyed.status(), StatusCode::FORBIDDEN);
+    // The middleware refuses before claiming the key, so the handler (which
+    // audits against the action id) never runs.
+    let keyed_records: Vec<_> = captured.records().into_iter().skip(before).collect();
+    assert!(
+        keyed_records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("/v1/actions/invoke")
+        }),
+        "{keyed_records:?}"
+    );
+    assert!(
+        !keyed_records
+            .iter()
+            .any(|record| record.get("resource").map(String::as_str) == Some("apply-layout")),
+        "the handler must not run behind the idempotency middleware: {keyed_records:?}"
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("invoke_action:")),
+        "a device token must never reach the action"
+    );
+
+    // A non-device token with the same scopes still invokes the action.
+    let owner = token(&r, "read,write,git,exec,admin");
+    assert_eq!(
+        invoke_action_as(&r, &owner, "apply-layout").await,
+        StatusCode::OK
+    );
+}
+
 /// An action needs write plus its mapped capability scope independently:
 /// scopes are not an ordering, so Git alone cannot satisfy Write.
 #[tokio::test]

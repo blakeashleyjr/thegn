@@ -1229,6 +1229,20 @@ fn device_refusal(
     )
 }
 
+/// `actions.invoke` authenticates without [`authed_with`] (its scope is decided
+/// by [`super::action_authz`]), so it applies the device policy here: a device
+/// caller is held to [`thegn_core::device_policy::check`] for the verb, with
+/// the same refusal shape and audit record as every other route. The default
+/// phone policy does not grant `actions.invoke`.
+#[allow(clippy::result_large_err)]
+pub(super) fn device_actions_invoke_gate(ctx: &AuthCtx, target: &str) -> Result<(), Response> {
+    let Some(device) = &ctx.device else {
+        return Ok(());
+    };
+    thegn_core::device_policy::check(&device.policy, Verb::ActionsInvoke, &RequestShape::Opaque)
+        .map_err(|refusal| device_refusal(ctx, Verb::ActionsInvoke, target, &refusal))
+}
+
 /// M-POL-6: resolve a device caller's target session and fence it to the
 /// worktrees (and agent panes for input) in the device policy. Non-device
 /// callers take the existing path without a session-facts lookup.
@@ -2101,6 +2115,9 @@ pub(super) async fn actions_invoke(
             ControlErrorCode::NoScope,
             "actions cannot be invoked through in-process dispatch",
         );
+    }
+    if let Err(response) = device_actions_invoke_gate(&ctx, &req.id) {
+        return response;
     }
     // Authenticate -> Lead confinement -> the action's effective scope. The
     // verb is Refuse for a Lead, so a Lead never reaches the target action.
