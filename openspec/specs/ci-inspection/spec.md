@@ -245,7 +245,10 @@ it MUST resolve run detail before the cache lookup; failed or incomplete
 identity resolution is a cache miss, and the detail and log fetch MUST use the
 same provider and context snapshot. A cache miss for an in-flight or uncached
 job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
-MUST evict oldest-run logs per worktree so the table stays bounded.
+MUST evict oldest-run logs per worktree so the table stays bounded. Completed
+ingestion state SHALL be scoped to the worktree's provider context and
+invalidated when a context switch purges its cached logs, so one provider
+context never suppresses ingestion for another or for an unknown context.
 
 #### Scenario: A run fails and its log is cached once
 
@@ -266,6 +269,13 @@ MUST evict oldest-run logs per worktree so the table stays bounded.
 - **WHEN** logs for more than `log_cache_runs` failed runs of one worktree
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
+
+#### Scenario: A provider-context switch reopens completed ingestion
+
+- **WHEN** a failed run's logs were fully ingested under one provider context
+  and a later run-cache write for a different context purges those logs
+- **THEN** a subsequent refresh fetches and caches the failing job logs under
+  the new context, including when the context later switches back
 
 ### Requirement: CI detail log drills report bounded results honestly
 

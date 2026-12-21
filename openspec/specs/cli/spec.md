@@ -243,16 +243,17 @@ current command role cannot retrieve.
 
 ### Requirement: Top-level help renders commands in semantic groups
 
-`thegn --help` SHALL render non-hidden commands grouped (Workspace, Forge,
-Environments, Session, Meta) with names and descriptions sourced from the live
-clap definitions. A unit test MUST fail when a non-hidden command is not
-assigned to exactly one group. Subcommand help (`thegn wt --help`) MUST be
-unaffected by the grouping template.
+`thegn --help` SHALL render non-hidden commands grouped (Projects & worktrees,
+Forge, Environments, Session, Control plane, Meta) with names and descriptions
+sourced from the live clap definitions. A unit test MUST fail when a non-hidden
+command is not assigned to exactly one group. Subcommand help
+(`thegn wt --help`) MUST be unaffected by the grouping template.
 
 #### Scenario: Grouped help
 
 - **WHEN** `thegn --help` is rendered
-- **THEN** the Workspace and Forge headings appear and hidden commands do not
+- **THEN** the Projects & worktrees, Forge, Session, and Control plane headings
+  appear and hidden commands do not
 
 #### Scenario: Ungrouped command fails CI
 
