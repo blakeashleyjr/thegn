@@ -765,6 +765,31 @@ Isolation SHALL be configurable per worktree and MUST NOT be a single global set
 - **AND** when no `[zone.*]` policy is configured, membership need not be read
   and this guard does not block launch
 
+### Requirement: Forge tokens are withheld from sandboxes by default
+
+Sandbox environment passthrough, local launches, remote sandboxes, and
+provider provisioning SHALL withhold host forge token variables (`GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
+`GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, `GL_TOKEN`, and glab's `OAUTH_TOKEN`
+alias) unless the sandbox git policy is `mode = "full"` with an explicit
+`credential = "repo-token"` or `"user-token"` grant. Other environment
+variables SHALL remain unaffected.
+
+#### Scenario: GitLab token aliases are withheld by default
+
+- **WHEN** a sandbox has the default `credential = "none"` and its
+  `env_passthrough` lists `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, or
+  `OAUTH_TOKEN` while those variables are exported on the host
+- **THEN** none of those variables is forwarded into local launches, remote
+  sandboxes, or provider provisioning
+
+#### Scenario: Full mode with token credential admits forge tokens
+
+- **WHEN** `[sandbox.git]` sets `mode = "full"` with `credential = "repo-token"`
+  or `"user-token"`
+- **THEN** the listed forge token variables are admitted for local and remote
+  sandbox environment passthrough
+
 ### Requirement: Shared .git/config is mounted read-only inside the sandbox
 
 A sandboxed worktree process SHALL see the shared `<git-common>/config` mounted read-only while objects, refs, index, and the per-worktree `worktrees/<name>/config` stay writable, so commits work but no sandboxed process can pollute the shared config.

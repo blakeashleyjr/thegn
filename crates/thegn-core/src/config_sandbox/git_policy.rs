@@ -1484,14 +1484,21 @@ mod tests {
 
     #[test]
     fn git_token_withheld_unless_full_with_token_credential() {
+        let tokens = [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+        ];
         let default = SandboxGitConfig::default();
         assert!(!default.admits_git_token());
-        assert!(!default.admits_env("GH_TOKEN") && !default.admits_env("GITHUB_TOKEN"));
         assert!(default.admits_env("ANTHROPIC_API_KEY") && default.admits_env("TERM"));
-        // HUNT2-bug-core-23: `glab` takes its token from GITLAB_ACCESS_TOKEN
-        // as well as GITLAB_TOKEN, so both spellings are withheld.
-        assert!(!default.admits_env("GITLAB_TOKEN"));
-        assert!(!default.admits_env("GITLAB_ACCESS_TOKEN"));
+        // HUNT2-bug-core-23: `glab` takes its token from GITLAB_TOKEN,
+        // GITLAB_ACCESS_TOKEN or OAUTH_TOKEN, so every alias is withheld.
+        for key in tokens {
+            assert!(!default.admits_env(key), "{key} withheld by default");
+        }
         // A token credential outside `full`, or `full` without one, still withholds.
         for (mode, credential) in [
             (SandboxGitMode::PushLane, GitCredential::RepoToken),
@@ -1504,7 +1511,9 @@ mod tests {
                 credential,
                 ..SandboxGitConfig::default()
             };
-            assert!(!cfg.admits_env("GH_TOKEN"), "{mode} {credential}");
+            for key in tokens {
+                assert!(!cfg.admits_env(key), "{mode} {credential} {key}");
+            }
         }
         for credential in [GitCredential::RepoToken, GitCredential::UserToken] {
             let cfg = SandboxGitConfig {
@@ -1513,7 +1522,9 @@ mod tests {
                 ..SandboxGitConfig::default()
             };
             assert!(cfg.admits_git_token(), "{credential}");
-            assert!(cfg.admits_env("GH_TOKEN") && cfg.admits_env("GITHUB_TOKEN"));
+            for key in tokens {
+                assert!(cfg.admits_env(key), "{credential} {key}");
+            }
         }
     }
 
