@@ -1187,6 +1187,8 @@ impl Default for MergeQueueConfig {
 /// resolved (normally none). A dead network mount could block that stat; the
 /// probe is therefore never run just to display something.
 fn live_main_checkout(path: &str) -> Option<String> {
+    #[cfg(test)]
+    LIVE_CHECKOUT_PROBES.with(|probes| probes.set(probes.get() + 1));
     let path = Path::new(path);
     let git_dir = path.join(".git");
     if git_dir.is_dir() {
@@ -7042,7 +7044,11 @@ impl Config {
             config_warn(diagnostic);
         }
         let mut cfg: Config = toml::from_str(&normalized.body).map_err(|e| format!("{e}"))?;
-        if let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body) {
+        // The marker only ever lands on a parsed `[env.<name>]`, so a file
+        // with none skips this second full parse of the body.
+        if !cfg.env.is_empty()
+            && let Ok(raw) = toml::from_str::<serde_json::Value>(&normalized.body)
+        {
             crate::config_env_tables::mark_model_credentials_explicit(&mut cfg, &raw);
         }
         for diagnostic in crate::config_duration::errors_for_base(&cfg, &normalized.body) {
@@ -7324,7 +7330,6 @@ impl Config {
             }
         }
 
-        let assigned_tree = tree.clone();
         let mut new_cfg: Config =
             serde_json::from_value(tree).map_err(|e| format!("Type error on {}: {}", key, e))?;
         crate::config_workflow::preserve_internal_pipeline(cfg, &mut new_cfg, &key);
@@ -7335,17 +7340,15 @@ impl Config {
         // segments were already validated against the pre-image above.
         let check = serde_json::to_value(&new_cfg).map_err(|e| e.to_string())?;
         let mut cur = &check;
-        let mut assigned = &assigned_tree;
         for part in &parts {
-            assigned = assigned
-                .get(part)
-                .ok_or_else(|| format!("Invalid path: {}", key))?;
             match cur.get(part) {
                 Some(v) => cur = v,
                 None => return Err(format!("Invalid path: {}", key)),
             }
         }
-        if !assigned.is_null() && cur.is_null() {
+        // `value` is exactly what was written at the path above, so the
+        // assigned side needs no copy of the whole pre-image tree.
+        if !value.is_null() && cur.is_null() {
             return Err(format!(
                 "Invalid value for {}: it cannot be represented by the config field",
                 key
@@ -7931,12 +7934,27 @@ impl Config {
     /// (GitHub is auto-scoped to the repo's remote). `repo_root` is `None`
     /// outside a workspace, in which case the global config is returned verbatim.
     pub fn repo_issues(&self, repo_root: Option<&std::path::Path>) -> IssuesConfig {
+        match repo_root {
+            Some(root) => {
+                let overlay = load_repo_overlay(root).map(|overlay| overlay.issues);
+                self.repo_issues_with_overlay(root, overlay)
+            }
+            None => self.issues.clone(),
+        }
+    }
+
+    /// [`Self::repo_issues`] for an overlay the caller already loaded, so one
+    /// resolution reads and parses the repo's `.thegn.*` file once.
+    fn repo_issues_with_overlay(
+        &self,
+        root: &std::path::Path,
+        overlay: Option<crate::config_issues::IssuesOverlay>,
+    ) -> IssuesConfig {
         let mut issues = self.issues.clone();
-        if let Some(root) = repo_root
-            && let Some(overlay) = load_repo_overlay(root)
-            && !overlay.issues.is_empty()
+        if let Some(overlay) = overlay
+            && !overlay.is_empty()
         {
-            let refused = overlay.issues.apply(&mut issues);
+            let refused = overlay.apply(&mut issues);
             crate::config_issues::warn_refusals_once(root, &refused);
         }
         issues
@@ -7945,9 +7963,14 @@ impl Config {
     /// Whether this repo supplies an explicit tracker scope, which takes
     /// precedence over scope inferred from branch and issue-link history.
     pub fn repo_has_explicit_issue_scope(&self, repo_root: &std::path::Path) -> bool {
-        self.repo_has_explicit_issue_selection(repo_root)
+        // One overlay read answers both halves of the question.
+        let Some(overlay) = load_repo_overlay(repo_root) else {
+            return false;
+        };
+        overlay.issues.accounts.is_some()
+            || overlay.issues.providers.is_some()
             || !self
-                .repo_explicit_issue_scope_accounts(repo_root)
+                .explicit_issue_scope_accounts(repo_root, overlay.issues)
                 .is_empty()
     }
 
@@ -7967,8 +7990,18 @@ impl Config {
         let Some(overlay) = load_repo_overlay(repo_root) else {
             return std::collections::HashSet::new();
         };
-        let scope = overlay.issues;
-        let effective = self.repo_issues(Some(repo_root));
+        self.explicit_issue_scope_accounts(repo_root, overlay.issues)
+    }
+
+    /// [`Self::repo_explicit_issue_scope_accounts`] for an overlay the caller
+    /// already loaded. Resolving the effective accounts reuses that overlay
+    /// instead of reading the repo file a second time.
+    fn explicit_issue_scope_accounts(
+        &self,
+        repo_root: &std::path::Path,
+        scope: crate::config_issues::IssuesOverlay,
+    ) -> std::collections::HashSet<String> {
+        let effective = self.repo_issues_with_overlay(repo_root, Some(scope.clone()));
         effective
             .active_accounts()
             .into_iter()
@@ -8151,15 +8184,24 @@ impl Config {
                 repo_path: path.to_string(),
             });
         }
+        // Every bound block is compared against the same registered root, so
+        // probe that root at most once instead of once per block; a root that
+        // is not a live main checkout can match nothing, so the block's own
+        // probe is skipped too. Still lazy: no bound block, no stat.
+        let root_identity = std::cell::OnceCell::new();
         let same = |bound: &Path, root: &Path| {
-            crate::workspace_overlay::lexical_same_path(bound, root)
-                || matches!(
-                    (
-                        bound.to_str().and_then(live_main_checkout),
-                        root.to_str().and_then(live_main_checkout)
-                    ),
-                    (Some(a), Some(b)) if a == b
-                )
+            if crate::workspace_overlay::lexical_same_path(bound, root) {
+                return true;
+            }
+            let Some(root_identity) =
+                root_identity.get_or_init(|| root.to_str().and_then(live_main_checkout))
+            else {
+                return false;
+            };
+            bound
+                .to_str()
+                .and_then(live_main_checkout)
+                .is_some_and(|bound_identity| &bound_identity == root_identity)
         };
         let base =
             crate::workspace_overlay::resolve_for_root(&self.workspace, Path::new(path), same);
@@ -8720,7 +8762,20 @@ fn repo_overlay_with_automations(repo_root: &std::path::Path) -> Option<PathBuf>
 /// candidates are refused; parse errors warn and are ignored so a malformed
 /// repo file never blocks opening a worktree.
 pub(crate) fn load_repo_overlay(repo_root: &std::path::Path) -> Option<RepoConfigFile> {
+    #[cfg(test)]
+    REPO_OVERLAY_LOADS.with(|loads| loads.set(loads.get() + 1));
     crate::config_repo::load_repo_overlay(repo_root)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Repo overlay loads made on this thread through the `Config` accessors,
+    /// so a test can pin how many disk reads one resolution costs.
+    pub(crate) static REPO_OVERLAY_LOADS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Filesystem probes made by the tab-slug resolver on this thread.
+    pub(crate) static LIVE_CHECKOUT_PROBES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// Load only the lifecycle-hook portion of a repo overlay for the host
