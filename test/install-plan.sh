@@ -518,6 +518,12 @@ PATH="$fakebin:$PATH" HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HO
   echo "reinstall did not retain installer ownership markers" >&2
   exit 1
 }
+[[ $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_CONTEXT=development'* &&
+  $(<"$tmp/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/bin/thegn"* &&
+  $(<"$tmp/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL=./install.sh'* ]] || {
+  echo "source installer wrapper did not identify its development context and recovery command" >&2
+  exit 1
+}
 
 # Existing installation identity comes from its wrapper, not a possibly stale
 # staged release binary (which may differ after a build or target reclaim).
@@ -832,6 +838,7 @@ import sys
 binary = pathlib.Path(sys.argv[1])
 pathlib.Path(sys.argv[2]).write_text(json.dumps({
     "schema_version": 1,
+    "context": "release",
     "tag": "v1.2.3",
     "target": "x86_64-unknown-linux-gnu",
     "binary": "thegn",
@@ -891,6 +898,25 @@ EOF
   [[ -f $tmp/verified-data/thegn/release-metadata.json &&
     $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
     echo "verified-binary install did not persist release metadata for doctor" >&2
+    exit 1
+  }
+  [[ $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_CONTEXT=release'* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/verified-install/bin/thegn"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_RELEASE_METADATA=$tmp/verified-data/thegn/release-metadata.json"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="nix run github:blakeashleyjr/thegn#batteries"'* ]] || {
+    echo "verified installer wrapper did not persist the runtime discovery contract" >&2
+    exit 1
+  }
+  rm "$tmp/verified-data/thegn/release-metadata.json"
+  [[ $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_RELEASE_METADATA=$tmp/verified-data/thegn/release-metadata.json"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="nix run github:blakeashleyjr/thegn#batteries"'* ]] || {
+    echo "installer wrapper lost recovery information when release metadata was removed" >&2
+    exit 1
+  }
+  rm "$tmp/verified-install/bin/thegn"
+  [[ $(<"$tmp/verified-install/bin/tg-tui") == *"THEGN_BATTERIES_BINARY=$tmp/verified-install/bin/thegn"* &&
+    $(<"$tmp/verified-install/bin/tg-tui") == *'THEGN_BATTERIES_REINSTALL="nix run github:blakeashleyjr/thegn#batteries"'* ]] || {
+    echo "installer wrapper lost executable discovery or recovery information after binary removal" >&2
     exit 1
   }
 

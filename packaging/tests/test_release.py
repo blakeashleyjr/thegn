@@ -419,9 +419,15 @@ class ReleaseRendererTests(unittest.TestCase):
         flake = (ROOT / "flake.nix").read_text(encoding="utf-8")
         self.assertIn('sha256sum ${verifiedBinary}', release_entry)
         self.assertIn('test "$actual_digest" = "${metadata.binary_sha256}"', release_entry)
+        self.assertIn('metadata.context == "release"', release_entry)
         self.assertIn('release-metadata.json', release_entry)
         self.assertIn("THEGN_BATTERIES_RELEASE_METADATA", batteries)
+        self.assertIn('THEGN_BATTERIES_CONTEXT="${context}"', batteries)
+        self.assertIn('THEGN_BATTERIES_BINARY="${thegn}/bin/thegn"', batteries)
+        self.assertIn('THEGN_BATTERIES_REINSTALL="${reinstallCommand}"', batteries)
+        self.assertIn('context ? "development"', batteries)
         self.assertIn("batteries = import ./nix/batteries.nix", flake)
+        self.assertIn('context = "development"', flake)
         self.assertIn("inherit pkgs thegn;", flake)
 
 
@@ -994,6 +1000,8 @@ class StagedPayloadTests(unittest.TestCase):
             run_id="12345",
         )
         self.assertEqual(release._sha256(output / "thegn"), metadata["binary_sha256"])
+        self.assertEqual("release", metadata["context"])
+        self.assertEqual(1, metadata["schema_version"])
         self.assertEqual(metadata, json.loads(metadata_path.read_text(encoding="utf-8")))
 
     def test_stage_verified_binary_refuses_missing_attestation_before_staging(self) -> None:

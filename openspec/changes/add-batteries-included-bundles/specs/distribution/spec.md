@@ -59,6 +59,15 @@ manifest, and stage the binary with its release identity and SHA-256 metadata.
 It MUST NOT expose a binary when attestation, release identity, target archive,
 archive size, or archive digest verification fails.
 
+The staged release metadata SHALL use schema version 1 and identify its context
+as `release`. Linux installer and Nix batteries launchers SHALL expose the
+installed executable path, release metadata path when available, context, and
+reinstall command through `THEGN_BATTERIES_BINARY`,
+`THEGN_BATTERIES_RELEASE_METADATA`, `THEGN_BATTERIES_CONTEXT`, and
+`THEGN_BATTERIES_REINSTALL`. These launcher values SHALL remain available when
+the executable or metadata file is missing. Source-built Nix batteries SHALL
+identify their context as `development`.
+
 #### Scenario: A packaging consumer stages only the verified target binary
 
 - **WHEN** a consumer requests a target using a pinned repository, workflow,
