@@ -16,6 +16,7 @@
 //! totals, which removes a subprocess from a lane that was already logging
 //! "background lane full — deferring round".
 
+use std::io::Read;
 use std::path::Path;
 
 /// Bytes used by a worktree: the whole checkout and its `target/` subtree, plus
@@ -187,6 +188,10 @@ pub fn measure_tree(path: &Path) -> DiskUsage {
 /// once the owner is provably gone. A bare lane without it stays `unknown`.
 pub const LANE_OWNER_FILE: &str = ".thegn-lane-owner";
 
+/// Largest owner marker accepted for parsing. A real marker is a few hundred
+/// bytes; the cap keeps a corrupt or hostile file from being read whole.
+const MAX_LANE_OWNER_BYTES: u64 = 64 * 1024;
+
 /// Who created a bare build lane, and when it was last used.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaneOwner {
@@ -206,17 +211,24 @@ pub struct LaneOwner {
 /// be read as a regular file or parsed, which callers must treat as no proof.
 pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
     let path = lane.join(LANE_OWNER_FILE);
-    match std::fs::symlink_metadata(&path) {
+    let file = match crate::fsperm::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("{}: {err}", path.display())),
-        Ok(meta) if !meta.is_file() => {
-            return Err(format!("{} is not a regular file", path.display()));
-        }
-        Ok(_) => {}
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LANE_OWNER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if bytes.len() as u64 > MAX_LANE_OWNER_BYTES {
+        return Err(format!(
+            "{} exceeds the {MAX_LANE_OWNER_BYTES}-byte limit",
+            path.display()
+        ));
     }
-    let text =
-        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-    serde_json::from_str(&text)
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    serde_json::from_str::<LaneOwner>(text)
         .map(Some)
         .map_err(|err| format!("{}: {err}", path.display()))
 }
@@ -361,7 +373,7 @@ pub fn net_root_bytes(root: &Path, root_total: u64, children: &[(&Path, u64)]) -
         .iter()
         .filter(|(p, _)| is_under(root, p))
         .map(|(_, b)| *b)
-        .sum();
+        .fold(0u64, |sum, bytes| sum.saturating_add(bytes));
     root_total.saturating_sub(nested)
 }
 
@@ -577,6 +589,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn read_lane_owner_rejects_an_oversized_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_lane_owner(dir.path()).unwrap(), None);
+        let owner = LaneOwner {
+            creator_path: "/repo/.worktrees/feat".into(),
+            worktree_id: "/repo/.worktrees/feat".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        let mut oversized = serde_json::to_string(&owner).unwrap();
+        oversized.push_str(&" ".repeat(MAX_LANE_OWNER_BYTES as usize));
+        std::fs::write(dir.path().join(LANE_OWNER_FILE), oversized).unwrap();
+        let error = read_lane_owner(dir.path()).unwrap_err();
+        assert!(error.contains("limit"), "{error}");
+
+        std::fs::write(
+            dir.path().join(LANE_OWNER_FILE),
+            serde_json::to_string(&owner).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read_lane_owner(dir.path()).unwrap(), Some(owner));
+    }
+
     fn p(s: &str) -> &Path {
         Path::new(s)
     }
@@ -604,6 +640,15 @@ mod tests {
     #[test]
     fn net_root_bytes_saturates_on_a_stale_child() {
         let children = [(p("/repo/.worktrees/feat"), 9_000u64)];
+        assert_eq!(net_root_bytes(p("/repo"), 1000, &children), 0);
+    }
+
+    #[test]
+    fn net_root_bytes_saturates_when_nested_sums_overflow() {
+        let children = [
+            (p("/repo/.worktrees/a"), u64::MAX),
+            (p("/repo/.worktrees/b"), 1),
+        ];
         assert_eq!(net_root_bytes(p("/repo"), 1000, &children), 0);
     }
 

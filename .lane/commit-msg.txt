@@ -1,1 +1,10 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(core): redact backtraces, bound lane markers, reject non-finite disk ETAs
+
+Harden four edge cases found in the thegn-core bug hunt: crash-report
+rendering now redacts backtrace text like the panic and ring sections;
+lane owner markers are opened no-follow with a 64 KiB read cap instead of
+a raced lstat plus unbounded read; disk-fill projection rejects overflowed
+span/slope/decline/hours instead of returning a NaN ETA; and nested worktree
+byte sums in net_root_bytes saturate like the existing subtraction guard.
+
+Refs: HUNT2-bug-core-45
