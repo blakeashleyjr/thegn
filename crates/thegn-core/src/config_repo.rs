@@ -548,13 +548,71 @@ fn overlay_precedence(path: &Path) -> usize {
     }
 }
 
-/// Best-effort extraction of a top-level `env = "VALUE"` or `env: VALUE`
-/// selector from malformed overlay text.
+/// Best-effort extraction of a top-level `"env": "VALUE"` selector from
+/// malformed JSON overlay text: the first string member named `env` of the
+/// root object. Members of nested objects and arrays are not the selector.
+fn lenient_json_env_selector(text: &str) -> String {
+    let mut depth = 0usize;
+    // The last root-level string, and the root-level key a `:` just followed.
+    let mut last_string: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let mut string = String::new();
+                let mut closed = false;
+                while let Some(c) = chars.next() {
+                    match c {
+                        '"' => {
+                            closed = true;
+                            break;
+                        }
+                        '\\' => string.extend(chars.next()),
+                        _ => string.push(c),
+                    }
+                }
+                if !closed {
+                    return String::new();
+                }
+                if depth != 1 {
+                    continue;
+                }
+                if key.take().as_deref() == Some("env") {
+                    let value = string.trim();
+                    if !value.is_empty() {
+                        return value.to_string();
+                    }
+                }
+                last_string = Some(string);
+            }
+            ':' if depth == 1 => key = last_string.take(),
+            c if c.is_whitespace() => {}
+            _ => {
+                match c {
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                last_string = None;
+                key = None;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Best-effort extraction of a top-level `env = "VALUE"`, `env: VALUE` or
+/// JSON `"env": "VALUE"` selector from malformed overlay text.
 ///
 /// Only top-level keys count: a TOML `env =` after the first `[table]`
-/// header, or a YAML `env:` more indented than the document's root mapping,
-/// belongs to a nested table. A trailing `# comment` is not part of the value.
+/// header, a YAML `env:` more indented than the document's root mapping, or a
+/// JSON `"env"` member of a nested object belongs to a nested table. A
+/// trailing `# comment` is not part of the value.
 pub(crate) fn lenient_env_selector(text: &str, format: OverlayFormat) -> String {
+    if format == OverlayFormat::Json {
+        return lenient_json_env_selector(text);
+    }
     let mut in_toml_table = false;
     let yaml_root_indent = (format == OverlayFormat::Yaml)
         .then(|| {
@@ -1121,6 +1179,43 @@ mod tests {
             ),
             "sprites"
         );
+    }
+
+    #[test]
+    fn lenient_env_selector_recovers_a_top_level_json_env() {
+        for (body, expected) in [
+            (r#"{"env":"sprites","sandbox":}"#, "sprites"),
+            (
+                "{\n  \"sandbox\": {\"env\": \"nested\"},\n  \"env\" : \"bigbox\",\n",
+                "bigbox",
+            ),
+            // Nested members, array elements and string values are not the selector.
+            (r#"{"sandbox":{"env":"nested"},"hooks":}"#, ""),
+            (r#"[{"env":"nested"}"#, ""),
+            (r#"{"devcontainer":"env","x":"y" "#, ""),
+            (r#"{"env":{"sprites":{}},"sandbox":}"#, ""),
+            (r#"{"env":"unterminated"#, ""),
+        ] {
+            assert_eq!(
+                lenient_env_selector(body, OverlayFormat::Json),
+                expected,
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_the_env_of_a_malformed_json_overlay() {
+        // A malformed `.thegn.json` used to report an empty `selected_env`, so
+        // the host never halted on the dropped non-local env selection.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            r#"{"env": "sprites", "sandbox": }"#,
+        )
+        .unwrap();
+        let error = repo_overlay_parse_error(dir.path()).expect("a malformed overlay");
+        assert_eq!(error.selected_env, "sprites");
     }
 
     #[test]
