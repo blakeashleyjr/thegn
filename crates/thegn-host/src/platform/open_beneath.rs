@@ -55,8 +55,9 @@ pub(crate) fn select_regular_beneath(root: &Path, rel: &Path) -> io::Result<Sele
 /// Open a regular file beneath `root`, refusing absolute paths and traversal.
 ///
 /// Linux uses one `openat2` lookup with beneath-root and no-symlink resolution.
-/// Other platforms fail closed because this module cannot bind a path lookup
-/// to the verified directory handle there.
+/// Other Unix platforms pin the root and walk each component with `openat`,
+/// refusing symlinks without blocking. Remaining platforms fail closed because
+/// this module cannot bind a path lookup to the verified directory handle there.
 pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> {
     validate_relative(rel)?;
     let root = open_root(root)?;
@@ -92,7 +93,11 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
     {
         open_linux(_root, _rel)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        open_unix_walk(_root, _rel)
+    }
+    #[cfg(not(unix))]
     {
         // This platform has no supported beneath-root resolution primitive in
         // this module. Fail closed rather than use a rename-racy component walk.
@@ -101,6 +106,47 @@ fn open_from_root(_root: &File, _rel: &Path) -> io::Result<File> {
             "cannot verify root-relative file identity on this platform",
         ))
     }
+}
+
+/// Open every component relative to the pinned root directory, refusing a
+/// symlink or non-directory in each parent and a non-regular final file.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn open_unix_walk(root: &File, rel: &Path) -> io::Result<File> {
+    let parts: Vec<Component<'_>> = rel.components().collect();
+    let Some((Component::Normal(name), parents)) = parts.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path must contain only normal relative components",
+        ));
+    };
+    let mut dir = root.try_clone()?;
+    for component in parents {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must contain only normal relative components",
+            ));
+        };
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK;
+        dir = openat_unix(&dir, name, flags, 0)?;
+    }
+    let flags = libc::O_RDONLY
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_NOCTTY
+        | libc::O_CLOEXEC;
+    let file = openat_unix(&dir, name, flags, 0)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn validate_relative(rel: &Path) -> io::Result<()> {

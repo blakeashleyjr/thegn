@@ -209,6 +209,12 @@ fn build_graph_with_loc_and_file_persist_hook(
     cancel: &CancelToken,
     mut after_file_persist: impl FnMut(),
 ) -> Option<bool> {
+    // The diff's changed paths name files on the location's machine; joining
+    // them to the host-side root would read unrelated local source. A remote
+    // or provider worktree completes as an empty graph pass.
+    if !matches!(loc, GitLoc::Local(_)) {
+        return Some(false);
+    }
     let root_s = root.to_string_lossy().into_owned();
     let diff = head_diff_text(loc)?;
     let files = thegn_core::patch::parse_patch(&diff);
@@ -519,6 +525,7 @@ fn head_diff_text(loc: &GitLoc) -> Option<String> {
             "diff",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
             "--no-renames",
             "-U3",
             "HEAD",
@@ -559,19 +566,48 @@ const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 /// `None`, so nothing outside the worktree is parsed, persisted or sent to the
 /// language server and one path cannot exhaust memory or block the build.
 fn read_worktree_source(root: &Path, abs: &Path, max_bytes: u64) -> Option<String> {
-    use std::io::Read;
+    read_worktree_source_with(root, abs, max_bytes, || {})
+}
+
+fn read_worktree_source_with(
+    root: &Path,
+    abs: &Path,
+    max_bytes: u64,
+    before_open: impl FnOnce(),
+) -> Option<String> {
+    let rel = abs.strip_prefix(root).ok()?;
+    before_open();
+    let file = match crate::platform::open_beneath::open_regular_beneath(root, rel) {
+        Ok(file) => file,
+        // Non-Unix targets have no pinned beneath-root lookup yet; keep local
+        // graph reads working with the canonical containment check and the
+        // nonblocking final-component open.
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            return read_worktree_source_path_fallback(root, abs, max_bytes);
+        }
+        Err(_) => return None,
+    };
+    read_source_file(file, max_bytes)
+}
+
+fn read_worktree_source_path_fallback(
+    root: &Path,
+    abs: &Path,
+    max_bytes: u64,
+) -> Option<String> {
     let canonical_root = std::fs::canonicalize(root).ok()?;
     let canonical_file = std::fs::canonicalize(abs).ok()?;
     if !canonical_file.starts_with(&canonical_root) {
         return None;
     }
-    // Checked before the open: opening a FIFO would block until a writer came.
-    if !std::fs::metadata(&canonical_file).ok()?.is_file() {
-        return None;
-    }
-    let file = std::fs::File::open(&canonical_file).ok()?;
-    // Re-checked on the handle, so a swap after the check above cannot turn the
-    // read into an endless one.
+    let file = crate::platform::open_read_nonblocking_nofollow(&canonical_file).ok()?;
+    read_source_file(file, max_bytes)
+}
+
+fn read_source_file(file: std::fs::File, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    // Checked on the opened handle, so a swap cannot turn the read into an
+    // endless or oversized one.
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -946,6 +982,56 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_source_rejects_a_file_swapped_after_the_path_check() {
+        let worktree = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("outside.rs");
+        std::fs::write(&outside_file, "pub fn outside() {}\n").unwrap();
+        let file = worktree.path().join("a.rs");
+        std::fs::write(&file, "pub fn inside() {}\n").unwrap();
+        let swapped = read_worktree_source_with(worktree.path(), &file, 64, || {
+            std::fs::remove_file(&file).unwrap();
+            std::os::unix::fs::symlink(&outside_file, &file).unwrap();
+        });
+        assert_eq!(swapped, None);
+
+        let dir = worktree.path().join("src");
+        std::fs::create_dir(&dir).unwrap();
+        let nested = dir.join("b.rs");
+        std::fs::write(&nested, "pub fn nested() {}\n").unwrap();
+        let outside_dir = outside.path().join("src");
+        std::fs::create_dir(&outside_dir).unwrap();
+        std::fs::write(outside_dir.join("b.rs"), "pub fn outside() {}\n").unwrap();
+        let ancestor_swapped = read_worktree_source_with(worktree.path(), &nested, 64, || {
+            std::fs::rename(&dir, worktree.path().join("src.orig")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, &dir).unwrap();
+        });
+        assert_eq!(ancestor_swapped, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_worktree_source_does_not_block_on_a_fifo_swapped_after_the_path_check() {
+        let worktree = tempfile::tempdir().unwrap();
+        let file = worktree.path().join("pipe.rs");
+        std::fs::write(&file, "pub fn a() {}\n").unwrap();
+        let root = worktree.path().to_path_buf();
+        let target = file.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = read_worktree_source_with(&root, &target, 64, || {
+                std::fs::remove_file(&target).unwrap();
+                nix::unistd::mkfifo(&target, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                    .unwrap();
+            });
+            let _ = tx.send(result);
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(result.ok(), Some(None), "a FIFO open must not block the read");
+    }
+
     /// Regression: `x.rs -> /dev/zero` in a diff was read without a bound.
     #[cfg(unix)]
     #[test]
@@ -1110,6 +1196,83 @@ mod tests {
             &["-c", "commit.gpgsign=false", "commit", "-qm", "seed"],
         );
         repo
+    }
+
+    #[test]
+    fn head_diff_text_never_runs_a_repository_textconv() {
+        let repo = committed_repo(&[
+            ("sample.rs", "pub fn before() {}\n"),
+            (".gitattributes", "*.rs diff=canary\n"),
+        ]);
+        let marker = repo.path().join("textconv-ran");
+        let driver = repo.path().join("textconv.sh");
+        std::fs::write(
+            &driver,
+            format!("#!/bin/sh\ntouch '{}'\ncat \"$1\"\n", marker.display()),
+        )
+        .unwrap();
+        let textconv = format!("sh '{}'", driver.display());
+        fixture_git(repo.path(), &["config", "diff.canary.textconv", &textconv]);
+        std::fs::write(repo.path().join("sample.rs"), "pub fn after() {}\n").unwrap();
+
+        fixture_git(repo.path(), &["diff", "--textconv", "HEAD"]);
+        assert!(marker.exists(), "explicit textconv is the positive control");
+        std::fs::remove_file(&marker).unwrap();
+
+        let diff = head_diff_text(&GitLoc::Local(repo.path().to_path_buf())).expect("diff");
+        assert!(diff.contains("pub fn after"), "{diff}");
+        assert!(!marker.exists(), "head_diff_text must disable textconv");
+    }
+
+    #[test]
+    fn a_provider_diff_does_not_index_a_host_file_at_the_same_path() {
+        let env_repo = committed_repo(&[("src/lib.rs", "pub fn env_before() {}\n")]);
+        std::fs::write(
+            env_repo.path().join("src/lib.rs"),
+            "pub fn env_after() {}\n",
+        )
+        .unwrap();
+        let host_dir = tempfile::tempdir().unwrap();
+        let host_source = host_dir.path().join("src/lib.rs");
+        std::fs::create_dir_all(host_source.parent().unwrap()).unwrap();
+        std::fs::write(&host_source, "pub fn host_only() {}\n").unwrap();
+        let env_git = env_repo.path().join(".git");
+        let loc = GitLoc::provider(
+            vec![
+                "env".into(),
+                format!("GIT_DIR={}", env_git.display()),
+                format!("GIT_WORK_TREE={}", env_repo.path().display()),
+                "GIT_CONFIG_GLOBAL=/dev/null".into(),
+                "GIT_CONFIG_SYSTEM=/dev/null".into(),
+            ],
+            host_dir.path().to_string_lossy().into_owned(),
+        );
+        let config = thegn_core::config::Config {
+            lsp: thegn_core::config::LspConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let supervisor = crate::lsp::LspSupervisor::from_config(&config);
+        let lsp = supervisor.handle();
+        let db = Db::open_memory().unwrap();
+        assert_eq!(
+            build_graph_with_loc_and_file_persist_hook(
+                host_dir.path(),
+                &loc,
+                &lsp,
+                &db,
+                &CancelToken::new(),
+                || {},
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            db.file_source_hash(&host_source.to_string_lossy()).unwrap(),
+            None,
+            "a remote diff must not read the host's same-named file"
+        );
     }
 
     /// Regression (THE-3373): a `git diff HEAD` over the 2 MiB probe bound used

@@ -9,7 +9,6 @@
 use termwiz::cell::AttributeChange;
 use termwiz::color::ColorAttribute;
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::UnicodeWidthStr;
 
 use crate::center::PaneId;
 use crate::compositor::Rect;
@@ -73,8 +72,8 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
     if avail < 4 {
         return None;
     }
-    Some(if UnicodeWidthStr::width(title) > avail {
-        let mut t: String = crate::seg::take_cols(title, avail - 1).to_string();
+    Some(if crate::chrome_text::painted_cells(title) > avail {
+        let mut t: String = crate::chrome_text::take_painted_cols(title, avail - 1).to_string();
         t.push('…');
         t
     } else {
@@ -407,6 +406,39 @@ mod tests {
                 "control reached row {y}: {row:?}"
             );
         }
+    }
+
+    #[test]
+    fn card_title_hostile_width_never_wraps_into_the_body() {
+        let mut s = Surface::new(40, 4);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 4,
+        };
+        let title = "لا".repeat(34);
+        draw_card(
+            &mut s,
+            r,
+            &title,
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        let top = row_text(&mut s, 0);
+        assert!(top.starts_with("╭─ "), "{top:?}");
+        assert!(top.ends_with("─╮"), "the border corner survives: {top:?}");
+        for y in 1..3 {
+            assert_eq!(
+                row_text(&mut s, y),
+                format!("│{}│", " ".repeat(38)),
+                "title wrapped into row {y}"
+            );
+        }
+        assert_eq!(row_text(&mut s, 3), format!("╰{}╯", "─".repeat(38)));
     }
 
     #[test]

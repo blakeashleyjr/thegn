@@ -105,6 +105,34 @@ re-parsed, and entities that vanished from a re-parsed file MUST be removed.
 - **THEN** the graph pass completes with no edges written and is recorded as
   done, so later refreshes do not re-run the same oversized diff
 
+### Requirement: Source reads are bounded regular files inside the local worktree
+
+The blast-radius builder SHALL read changed and caller files only for a local
+worktree, opening each path relative to the pinned worktree root through a
+nonblocking, symlink-refusing lookup that resolves every component beneath that
+root. A file MUST be a regular file of at most 8 MiB; a path that is absolute or
+escapes the root, a symlink or concurrent swap to one, a FIFO, device, or other
+non-regular file, or a file over 8 MiB MUST be rejected. A rejected path MUST be
+skipped without parsing, persisting a source hash, or sending its contents to a
+language server, while the remaining eligible changed files still build so the
+footer degrades gracefully to the intra-diff summary. A diff from a remote or
+managed-provider worktree MUST complete as an empty graph pass before running
+the diff, with no local source read against the host-side worktree path.
+
+#### Scenario: A hostile or oversized changed path is skipped
+
+- **WHEN** a diff names a path outside the local worktree, a symlink or FIFO,
+  a file larger than 8 MiB, or a path replaced by one after validation
+- **THEN** the builder does not parse, persist, or query that file and indexes
+  the other eligible changed files
+
+#### Scenario: A remote or provider diff does no local source read
+
+- **WHEN** the worktree location is SSH or managed-provider and a changed path
+  names an existing file under the host-side worktree path
+- **THEN** the graph pass completes with no edges and that host file is not read
+  or indexed
+
 ### Requirement: Blast-radius, coverage, and risk are computed by pure tested logic
 
 thegn SHALL compute the blast-radius summary — caller count, distinct caller
