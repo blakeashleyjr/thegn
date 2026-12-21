@@ -347,6 +347,10 @@ fn count_excluding(
 }
 
 pub(crate) fn cli(loc: &GitLoc, base: Option<&str>, detached: bool) -> Result<BranchMeta> {
+    // The base is read from repository state (the `origin/HEAD` symref), so
+    // an option-shaped name is treated as "no base" instead of reaching
+    // git's argv: `rev-list --output=<path>...HEAD` creates that file.
+    let base = base.filter(|base| thegn_core::git_operand::revision(base).is_ok());
     let mut rev_parse_args = vec!["rev-parse", "HEAD"];
     if let Some(base) = base {
         rev_parse_args.push(base);
@@ -676,6 +680,25 @@ mod tests {
         let h = r.rev_parse_single("feature").unwrap().detach();
         let m = r.rev_parse_single("main").unwrap().detach();
         assert_eq!(count_excluding(&r, h, m, 2).unwrap(), 2);
+    }
+
+    /// HUNT2-sec-svc-16: the base comes from the `origin/HEAD` symref, and an
+    /// option-shaped one reached `git rev-list`, where `--output=` creates a
+    /// file.
+    #[test]
+    fn cli_meta_never_passes_an_option_shaped_base_to_git() {
+        let repo = super::super::testutil::TestRepo::new("branch-meta-option-base");
+        repo.commit_file("main-1", "1", "main 1");
+
+        let meta = cli(&repo.loc(), Some("--output=pwned"), false).unwrap();
+
+        assert_eq!(meta.ahead_base, None);
+        assert_eq!(meta.behind_base, None);
+        assert!(meta.last_commit_unix.is_some());
+        assert!(
+            !repo.dir.join("pwned...HEAD").exists(),
+            "the base must not be parsed as a git option"
+        );
     }
 
     /// A rebase finishes with the branch at the commit HEAD was detached on;
