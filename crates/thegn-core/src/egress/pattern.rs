@@ -358,22 +358,27 @@ impl HostRules {
     /// Whether `host` on `port` passes the rules. `default_ports` is the
     /// policy's own `ports` list, used by entries without a port suffix.
     pub fn allows(&self, host: &str, port: u16, default_ports: &[u16]) -> bool {
+        // Canonicalise the query once (trim, lowercase, IDNA) rather than once
+        // per pattern: `HostPattern::matches` would redo it for every entry of
+        // both lists. `None` is a malformed name, which only `*` matches.
+        let canonical = normalize_query(host);
+        let hit = |pattern: &HostPattern, ports: &[u16]| {
+            pattern.ports.allows(port, ports)
+                && (pattern.kind == PatternKind::Any
+                    || canonical
+                        .as_deref()
+                        .is_some_and(|host| pattern.matches_canonical(host)))
+        };
         // A block entry without a port suffix blocks every port: the policy's
         // default ports only narrow what an allow entry grants, never a deny.
         // (The WS04-P1-03 evaluator must keep this rule.)
-        if self
-            .block
-            .iter()
-            .any(|pattern| pattern.matches(host, port, &[]))
-        {
+        if self.block.iter().any(|pattern| hit(pattern, &[])) {
             return false;
         }
         if self.allow.is_empty() {
             return true;
         }
-        self.allow
-            .iter()
-            .any(|pattern| pattern.matches(host, port, default_ports))
+        self.allow.iter().any(|pattern| hit(pattern, default_ports))
     }
 }
 
@@ -535,6 +540,8 @@ pub(crate) fn norm(value: &str) -> Option<String> {
 /// pattern gets, so both sides of a comparison are A-labels. `None` when the
 /// name is malformed; only `*` matches a malformed name.
 fn normalize_query(host: &str) -> Option<String> {
+    #[cfg(test)]
+    tests::NORMALIZE_QUERY_CALLS.with(|calls| calls.set(calls.get() + 1));
     let normalized = norm(host)?;
     match url::Host::parse(&normalized) {
         Ok(url::Host::Domain(domain)) => Some(domain),
@@ -547,6 +554,12 @@ fn normalize_query(host: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often `normalize_query` ran on this test thread.
+        pub(super) static NORMALIZE_QUERY_CALLS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     fn pattern(raw: &str) -> HostPattern {
         HostPattern::parse(raw).expect("pattern parses")
@@ -634,6 +647,41 @@ mod tests {
     fn block_wins_over_allow() {
         assert!(!rules(&["example.com"], &["example.com"]).allows("example.com", 443, &[]));
         assert!(!rules(&["example.com"], &["*"]).allows("sub.example.com", 443, &[]));
+    }
+
+    /// Regression: `HostRules::allows` canonicalised (lowercase + IDNA) the
+    /// query host once per pattern in both lists; it must do it once per call
+    /// and still decide exactly as the per-pattern `matches` does.
+    #[test]
+    fn allows_canonicalises_the_query_once() {
+        let set = rules(
+            &["a.example", "*.b.example", "=c.example", "d.example:8443"],
+            &["x.example", "*.y.example", "=z.example"],
+        );
+        for (host, port) in [
+            ("Deep.B.Example.", 443),
+            ("c.example", 443),
+            ("d.example", 8443),
+            ("d.example", 443),
+            ("q.y.example", 443),
+            ("unrelated.test", 443),
+            ("a..b", 443),
+            ("B\u{fc}cher.a.example", 443),
+        ] {
+            NORMALIZE_QUERY_CALLS.with(|calls| calls.set(0));
+            let got = set.allows(host, port, &[443]);
+            assert_eq!(
+                NORMALIZE_QUERY_CALLS.with(std::cell::Cell::get),
+                1,
+                "{host:?} canonicalised more than once"
+            );
+            let blocked = set.block.iter().any(|p| p.matches(host, port, &[]));
+            let allowed = set.allow.iter().any(|p| p.matches(host, port, &[443]));
+            assert_eq!(got, !blocked && allowed, "{host:?}:{port}");
+        }
+        // `*` still matches a malformed name, on both sides.
+        assert!(!rules(&["example.com"], &["*"]).allows("a..b", 443, &[]));
+        assert!(rules(&["*"], &[]).allows("a..b", 443, &[]));
     }
 
     #[test]
