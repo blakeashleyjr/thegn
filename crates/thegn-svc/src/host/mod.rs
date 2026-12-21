@@ -123,8 +123,9 @@ pub struct IrohTunnel {
 
 impl Drop for IrohTunnel {
     fn drop(&mut self) {
-        let _ = self.child.kill(); // best-effort: child may already have exited
-        let _ = self.child.wait(); // best-effort: reap-or-not is terminal here
+        // The tunnel was spawned as its own process group; kill the whole
+        // group so a dumbpipe helper cannot outlive the runner.
+        kill_exec_tree(&mut self.child, true);
     }
 }
 
@@ -176,10 +177,17 @@ fn lower_iroh_with(
          tail: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>| {
             let ticket = ticket.clone();
             thegn_core::thread_name::spawn_named("thegn-pipe-scan", move || {
-                let reader = std::io::BufReader::new(r);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(idx) = line.find("127.0.0.1:") {
-                        let rest = &line[idx + "127.0.0.1:".len()..];
+                let mut reader = std::io::BufReader::new(r);
+                let mut line = Vec::new();
+                loop {
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let text = String::from_utf8_lossy(&line);
+                    if let Some(idx) = text.find("127.0.0.1:") {
+                        let rest = &text[idx + "127.0.0.1:".len()..];
                         let digits: String =
                             rest.chars().take_while(|c| c.is_ascii_digit()).collect();
                         if let Ok(p) = digits.parse::<u16>()
@@ -188,10 +196,20 @@ fn lower_iroh_with(
                             if tx.send(p).is_err() {
                                 tracing::debug!(target: "thegn::host", "iroh: port found after the waiter gave up");
                             }
+                            // Keep draining after reporting the port: dropping
+                            // the read end would make the live tunnel's next
+                            // write fail (EPIPE/SIGPIPE).
+                            if let Err(error) = std::io::copy(&mut reader, &mut std::io::sink()) {
+                                tracing::debug!(
+                                    target: "thegn::host",
+                                    %error,
+                                    "iroh: post-port drain failed"
+                                );
+                            }
                             return;
                         }
                     }
-                    let clean = line
+                    let clean = text
                         .chars()
                         .filter(|ch| !ch.is_control())
                         .collect::<String>();
@@ -2227,6 +2245,29 @@ mod tests {
         panic!("fake dumbpipe never became runnable");
     }
 
+    /// `lower_fake`'s success half: retry the fake-script spawn race until the
+    /// fake dumbpipe yields its tunnel placement.
+    fn lower_fake_ok(
+        bin: &str,
+        wait: Duration,
+    ) -> (IrohTunnel, thegn_core::placement::SshPlacement) {
+        let reach = IrohReach {
+            ticket: "not-a-ticket".into(),
+            ssh_port: 22,
+            user: "dev".into(),
+        };
+        for _ in 0..50 {
+            match lower_iroh_with(bin, &reach, wait) {
+                Ok(pair) => return pair,
+                Err(e) if e.contains("not runnable") => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("fake dumbpipe failed: {e}"),
+            }
+        }
+        panic!("fake dumbpipe never became runnable");
+    }
+
     #[test]
     fn lower_iroh_reports_an_immediate_dumbpipe_exit_with_its_stderr() {
         // Regression (HUNT-svc-22): an immediate exit (bad ticket) closed both
@@ -2264,6 +2305,62 @@ mod tests {
         let error = lower_fake(&bin, Duration::from_secs(1));
 
         assert!(error.contains("within 1s"), "{error}");
+    }
+
+    #[test]
+    fn lower_iroh_keeps_draining_after_reporting_the_port() {
+        // Regression: the scanner returned as soon as it sent the port,
+        // dropping the read end so dumbpipe's next write on that stream hit
+        // EPIPE/SIGPIPE and could kill the live tunnel.
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("post-port-write");
+        let body = format!(
+            "printf 'Listening on 127.0.0.1:41001\\n'\n\
+             sleep 0.2\n\
+             printf 'still running\\n' || exit 7\n\
+             : > {}\n\
+             exec sleep 30",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let bin = fake_dumbpipe(dir.path(), &body);
+        let (tunnel, placement) = lower_fake_ok(&bin, Duration::from_secs(5));
+        assert_eq!(placement.port, 41001);
+
+        let started = Instant::now();
+        while !marker.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "dumbpipe's post-port write failed; the scanner closed the stream"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(tunnel);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn iroh_tunnel_drop_kills_dumbpipe_process_group() {
+        // Regression: IrohTunnel::drop killed only the direct dumbpipe child,
+        // leaving any helper it spawned in the new process group alive.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let body = format!(
+            "printf 'Listening on 127.0.0.1:41002\\n'\n\
+             sleep 30 &\n\
+             echo $! > {}\n\
+             wait",
+            thegn_core::util::sh_quote(&pid_file.to_string_lossy())
+        );
+        let bin = fake_dumbpipe(dir.path(), &body);
+        let (tunnel, _) = lower_fake_ok(&bin, Duration::from_secs(5));
+        let helper = wait_pid_file(&pid_file);
+
+        drop(tunnel);
+
+        assert!(
+            !outlives_kill(helper),
+            "a dumbpipe helper survived the tunnel drop"
+        );
     }
 
     #[test]
