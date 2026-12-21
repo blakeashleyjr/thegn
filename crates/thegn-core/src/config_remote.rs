@@ -73,7 +73,9 @@ pub struct RemoteConfig {
     /// ssh `ConnectTimeout` (seconds).
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub connect_timeout_secs: u32,
-    /// ssh `ControlPersist` — idle ControlMaster lifetime (seconds).
+    /// ssh `ControlPersist` — idle ControlMaster lifetime (seconds). `0` is
+    /// clamped to `1` because ssh treats `ControlPersist=0` as indefinite
+    /// persistence.
     #[schemars(range(max = "crate::time_policy::MAX_DURATION_SECS"))]
     pub control_persist_secs: u32,
     /// Kernel-level `TCPKeepAlive` alongside the application probes.

@@ -3662,7 +3662,7 @@ on_floor_miss = "fail"
 # keepalive_interval_secs = 15   # ssh ServerAliveInterval (0 = off)
 # keepalive_count_max = 4        # ssh ServerAliveCountMax (~60s to declare dead)
 # connect_timeout_secs = 10      # ssh ConnectTimeout
-# control_persist_secs = 300     # idle ControlMaster lifetime
+# control_persist_secs = 300     # idle ControlMaster lifetime (0 = 1s; ssh treats 0 as indefinite)
 # tcp_keepalive = true           # kernel-level probes alongside ServerAlive
 # retry_attempts = 4             # transient retries per bring-up step
 # retry_base_delay_ms = 1000     # first backoff; doubles per attempt…

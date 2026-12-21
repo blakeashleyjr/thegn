@@ -529,11 +529,11 @@ pub fn repo_overlay_parse_error(repo_root: &Path) -> Option<RepoOverlayParseErro
         });
     }
     let candidate = discovery.selected()?;
-    parse_repo_config(&candidate.body, candidate.format)
+    parse_repo_config_located(&candidate.body, candidate.format)
         .err()
-        .map(|error| RepoOverlayParseError {
+        .map(|failure| RepoOverlayParseError {
             path: candidate.path.clone(),
-            error,
+            error: failure.to_string(),
             selected_env: lenient_env_selector(&candidate.body, candidate.format),
         })
 }
@@ -548,55 +548,128 @@ fn overlay_precedence(path: &Path) -> usize {
     }
 }
 
+/// Consume a JSON string token after its opening quote and return the raw
+/// quoted substring, or `None` when the token is unterminated.
+fn json_string_token(chars: &mut std::str::Chars<'_>) -> Option<String> {
+    let mut raw = String::from("\"");
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                raw.push('"');
+                return Some(raw);
+            }
+            '\\' => {
+                raw.push('\\');
+                match chars.next() {
+                    Some(escaped) => raw.push(escaped),
+                    None => return None,
+                }
+            }
+            _ => raw.push(c),
+        }
+    }
+    None
+}
+
 /// Best-effort extraction of a top-level `"env": "VALUE"` selector from
 /// malformed JSON overlay text: the first string member named `env` of the
 /// root object. Members of nested objects and arrays are not the selector.
 fn lenient_json_env_selector(text: &str) -> String {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Start,
+        Key,
+        Colon,
+        Value,
+        AfterValue,
+        Closed,
+    }
+
+    let mut state = State::Start;
     let mut depth = 0usize;
-    // The last root-level string, and the root-level key a `:` just followed.
-    let mut last_string: Option<String> = None;
-    let mut key: Option<String> = None;
+    // Whether the root member whose value is being read is named `env`.
+    let mut key_is_env = false;
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                let mut string = String::new();
-                let mut closed = false;
-                while let Some(c) = chars.next() {
-                    match c {
-                        '"' => {
-                            closed = true;
-                            break;
+        if state == State::Closed {
+            break;
+        }
+        if depth > 1 {
+            match c {
+                '"' => {
+                    if json_string_token(&mut chars).is_none() {
+                        return String::new();
+                    }
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 1 {
+                        state = State::AfterValue;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match state {
+            State::Start => {
+                if !c.is_whitespace() {
+                    if c != '{' {
+                        return String::new();
+                    }
+                    depth = 1;
+                    state = State::Key;
+                }
+            }
+            State::Key => match c {
+                c if c.is_whitespace() || c == ',' => {}
+                '}' => state = State::Closed,
+                '"' => {
+                    let Some(raw) = json_string_token(&mut chars) else {
+                        return String::new();
+                    };
+                    let decoded: String = serde_json::from_str(&raw).unwrap_or_default();
+                    key_is_env = decoded == "env";
+                    state = State::Colon;
+                }
+                _ => {}
+            },
+            State::Colon => match c {
+                c if c.is_whitespace() => {}
+                ':' => state = State::Value,
+                _ => {}
+            },
+            State::Value => match c {
+                c if c.is_whitespace() => {}
+                '"' => {
+                    let Some(raw) = json_string_token(&mut chars) else {
+                        return String::new();
+                    };
+                    let decoded: String = serde_json::from_str(&raw).unwrap_or_default();
+                    if key_is_env {
+                        let value = decoded.trim();
+                        if !value.is_empty() {
+                            return value.to_string();
                         }
-                        '\\' => string.extend(chars.next()),
-                        _ => string.push(c),
                     }
+                    key_is_env = false;
+                    state = State::AfterValue;
                 }
-                if !closed {
-                    return String::new();
+                '{' | '[' => depth += 1,
+                '}' => state = State::Closed,
+                _ => state = State::AfterValue,
+            },
+            State::AfterValue => match c {
+                c if c.is_whitespace() => {}
+                ',' => {
+                    key_is_env = false;
+                    state = State::Key;
                 }
-                if depth != 1 {
-                    continue;
-                }
-                if key.take().as_deref() == Some("env") {
-                    let value = string.trim();
-                    if !value.is_empty() {
-                        return value.to_string();
-                    }
-                }
-                last_string = Some(string);
-            }
-            ':' if depth == 1 => key = last_string.take(),
-            c if c.is_whitespace() => {}
-            _ => {
-                match c {
-                    '{' | '[' => depth += 1,
-                    '}' | ']' => depth = depth.saturating_sub(1),
-                    _ => {}
-                }
-                last_string = None;
-                key = None;
-            }
+                '}' => state = State::Closed,
+                _ => {}
+            },
+            State::Closed => {}
         }
     }
     String::new()
@@ -1192,7 +1265,9 @@ mod tests {
             // Nested members, array elements and string values are not the selector.
             (r#"{"sandbox":{"env":"nested"},"hooks":}"#, ""),
             (r#"[{"env":"nested"}"#, ""),
+            (r#" ["env":"sprites"] "#, ""),
             (r#"{"devcontainer":"env","x":"y" "#, ""),
+            (r#"{"devcontainer":"env": "sprites"}"#, ""),
             (r#"{"env":{"sprites":{}},"sandbox":}"#, ""),
             (r#"{"env":"unterminated"#, ""),
         ] {
@@ -1216,6 +1291,35 @@ mod tests {
         .unwrap();
         let error = repo_overlay_parse_error(dir.path()).expect("a malformed overlay");
         assert_eq!(error.selected_env, "sprites");
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_recovers_escaped_json_env_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.json");
+        for body in [
+            r#"{"\u0065nv":"sprites","sandbox":}"#,
+            r#"{"env":"spr\u0069tes","sandbox":}"#,
+        ] {
+            std::fs::write(&path, body).unwrap();
+            let error = repo_overlay_parse_error(dir.path()).expect("a malformed overlay");
+            assert_eq!(error.selected_env, "sprites", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn repo_overlay_parse_error_keeps_a_schema_error_value_free() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".thegn.json"),
+            r#"{"env":"sprites","sandbox":"SECRET_SENTINEL"}"#,
+        )
+        .unwrap();
+        let error = repo_overlay_parse_error(dir.path()).expect("a schema-invalid overlay");
+        assert_eq!(error.selected_env, "sprites");
+        assert!(error.error.contains("schema error"), "{}", error.error);
+        assert!(error.error.contains("line 1, column"), "{}", error.error);
+        assert!(!error.error.contains("SECRET_SENTINEL"), "{}", error.error);
     }
 
     #[test]
