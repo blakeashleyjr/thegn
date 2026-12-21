@@ -63,6 +63,127 @@ pub(crate) fn open_regular_beneath(root: &Path, rel: &Path) -> io::Result<File> 
     open_from_root(&root, rel)
 }
 
+/// Whether this platform resolves a root-relative path under a held root
+/// descriptor. Where it does not, every beneath-root open fails closed.
+#[cfg_attr(not(test), allow(dead_code))] // tests skip unsupported platforms
+pub(crate) const BENEATH_RESOLUTION_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Open `root` as a directory handle without following a final symlink, for
+/// callers that keep the root pinned across many later opens.
+pub(crate) fn open_root_dir(root: &Path) -> io::Result<File> {
+    open_root(root)
+}
+
+/// Open a regular file beneath an already-held root directory handle. With
+/// `same_mount`, resolution also refuses to cross a mount point (including a
+/// bind mount), so the file stays on the root's filesystem.
+pub(crate) fn open_regular_beneath_dir(
+    _root: &File,
+    rel: &Path,
+    _same_mount: bool,
+) -> io::Result<File> {
+    validate_relative(rel)?;
+    #[cfg(target_os = "linux")]
+    {
+        // RESOLVE_NO_XDEV.
+        open_linux_with(_root, rel, if _same_mount { 0x01 } else { 0 })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot verify root-relative file identity on this platform",
+        ))
+    }
+}
+
+/// Why a beneath-root lookup refused a path, when the refusal is one of the
+/// resolution guards rather than a missing or unreadable entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BeneathRefusal {
+    /// A symlink or magic link in some component.
+    Link,
+    /// The lookup would leave the root or cross a mount point.
+    CrossesRoot,
+}
+
+/// Classify an error from [`open_regular_beneath_dir`].
+pub(crate) fn beneath_refusal(_error: &io::Error) -> Option<BeneathRefusal> {
+    #[cfg(unix)]
+    {
+        match _error.raw_os_error() {
+            Some(libc::ELOOP) => Some(BeneathRefusal::Link),
+            Some(libc::EXDEV) => Some(BeneathRefusal::CrossesRoot),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// The metadata that identifies one version of an open file: which inode it
+/// is, and the size and change times that move on every content write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
+    pub(crate) len: u64,
+    pub(crate) mtime_ns: i128,
+    pub(crate) ctime_ns: i128,
+    pub(crate) nlink: u64,
+}
+
+/// Read the [`FileStamp`] of an open file through its descriptor.
+pub(crate) fn file_stamp(file: &File) -> io::Result<FileStamp> {
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(FileStamp {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            len: metadata.len(),
+            mtime_ns: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+            ctime_ns: i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+            nlink: metadata.nlink(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime_ns = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |duration| duration.as_nanos() as i128);
+        Ok(FileStamp {
+            dev: 0,
+            ino: 0,
+            len: metadata.len(),
+            mtime_ns,
+            ctime_ns: mtime_ns,
+            nlink: 1,
+        })
+    }
+}
+
+/// Positional read that leaves the descriptor's cursor alone.
+pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+}
+
 fn open_root(root: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
@@ -148,6 +269,11 @@ fn validate_relative(rel: &Path) -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
+    open_linux_with(root, rel, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn open_linux_with(root: &File, rel: &Path, extra_resolve: u64) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -166,7 +292,7 @@ fn open_linux(root: &File, rel: &Path) -> io::Result<File> {
             | libc::O_CLOEXEC) as u64,
         mode: 0,
         // RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH.
-        resolve: 0x02 | 0x04 | 0x08,
+        resolve: 0x02 | 0x04 | 0x08 | extra_resolve,
     };
     // SAFETY: the root descriptor is live, path is NUL-terminated, and `how`
     // matches the Linux open_how ABI. openat2 performs the entire lookup under
