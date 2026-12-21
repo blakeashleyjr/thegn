@@ -95,10 +95,25 @@ impl ProjectionBackend for BuiltinProjection<'_> {
     }
 }
 
+/// Reject an SSH destination that could be parsed as an option or split a
+/// diagnostic/argv word. IPv6 literals and `user@host` remain valid.
+fn validate_transport_host(host: &str) -> Result<()> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        bail!(
+            "ssh projection host {host:?} must not be empty, start with '-', or contain whitespace or control characters"
+        );
+    }
+    Ok(())
+}
+
 fn mount_sshfs(spec: &ProjectionSpec) -> Result<Mounted> {
     let Placement::Ssh(s) = &spec.placement else {
         bail!("sshfs projection requires an ssh placement");
     };
+    validate_transport_host(&s.host)?;
     if !s.extra_args.is_empty() {
         bail!("sshfs projection does not support ssh extra_args");
     }
@@ -125,6 +140,7 @@ fn unmount_sshfs(spec: &ProjectionSpec) -> Result<()> {
     let Placement::Ssh(ssh) = &spec.placement else {
         bail!("sshfs projection requires an ssh placement");
     };
+    validate_transport_host(&ssh.host)?;
     manifest::verify(spec)?;
     let candidates = spec.legacy_mountpoints();
     let slug_legacy_path = thegn_core::projection::legacy_mountpoint(&ssh.host, &spec.remote_dir);
@@ -404,15 +420,31 @@ fn run_bounded_with(
     let Some(error) = run.error() else {
         return Ok(());
     };
-    let stderr_tail = String::from_utf8_lossy(&run.stderr.bytes)
-        .trim()
-        .to_string();
+    let stderr_tail = diagnostic_stderr_tail(&run.stderr.bytes);
     Err(anyhow::Error::new(TransportError {
         program: argv[0].clone(),
         error,
         timeout,
         stderr_tail,
     }))
+}
+
+/// Keep remote transport diagnostics single-line and terminal-safe: invalid
+/// UTF-8 is replaced by the lossy decoder, whitespace controls become spaces,
+/// and every other control or format character is replaced with U+FFFD.
+fn diagnostic_stderr_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    for ch in text.trim().chars() {
+        if matches!(ch, '\n' | '\r' | '\t') {
+            out.push(' ');
+        } else if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
+            out.push('\u{fffd}');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Planner value for a slow ssh handshake plus FUSE setup, not a measured ceiling.
@@ -457,9 +489,7 @@ fn run_mount_bounded_with(
         ..thegn_proc::Limits::silent(timeout)
     };
     let run = thegn_proc::run(&mut command, &limits, cancel);
-    let stderr_tail = String::from_utf8_lossy(&run.stderr.bytes)
-        .trim()
-        .to_string();
+    let stderr_tail = diagnostic_stderr_tail(&run.stderr.bytes);
     let Some(error) = run.error() else {
         return Ok(());
     };
@@ -587,6 +617,7 @@ fn mount_sync_with(
     let Placement::Ssh(s) = &spec.placement else {
         bail!("sync projection requires an ssh placement");
     };
+    validate_transport_host(&s.host)?;
     let was_claimed = std::fs::symlink_metadata(manifest::manifest_path(spec)).is_ok();
     manifest::claim_or_verify(spec)?;
 
@@ -602,7 +633,7 @@ fn mount_sync_with(
         let listed_paths = if paths.is_empty() {
             "(working copy is empty; concurrent writes cannot be excluded)".to_owned()
         } else {
-            paths.join(", ")
+            format_projection_paths(&paths)
         };
         bail!(
             "refusing to re-pull sync projection {} because its working copy cannot be verified safely; local paths: {listed_paths}",
@@ -614,7 +645,7 @@ fn mount_sync_with(
         let listed_paths = if paths.is_empty() {
             "(working copy changed during inspection)".to_owned()
         } else {
-            paths.join(", ")
+            format_projection_paths(&paths)
         };
         bail!(
             "refusing to pull sync projection {} into a non-empty working copy; local paths: {listed_paths}",
@@ -726,18 +757,30 @@ fn mount_sync_with(
     })
 }
 
+const MAX_PROJECTION_WALK_PATHS: usize = 64;
+const MAX_PROJECTION_WALK_DEPTH: usize = 32;
+const MAX_PROJECTION_LISTED_PATHS: usize = 16;
+const MAX_PROJECTION_LISTED_CHARS: usize = 512;
+
 fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
     fn collect(
         root: &std::path::Path,
         dir: &std::path::Path,
+        depth: usize,
         paths: &mut Vec<String>,
     ) -> Result<()> {
+        if depth > MAX_PROJECTION_WALK_DEPTH || paths.len() >= MAX_PROJECTION_WALK_PATHS {
+            return Ok(());
+        }
         for entry in std::fs::read_dir(dir).map_err(|error| {
             anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
         })? {
             let entry = entry.map_err(|error| {
                 anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
             })?;
+            if paths.len() >= MAX_PROJECTION_WALK_PATHS {
+                break;
+            }
             let path = entry.path();
             let relative = path.strip_prefix(root).map_err(|error| {
                 anyhow::anyhow!("could not make sync working-copy path relative: {error}")
@@ -750,16 +793,57 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
                 )
             })?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                collect(root, &path, paths)?;
+                collect(root, &path, depth + 1, paths)?;
             }
         }
         Ok(())
     }
 
     let mut paths = Vec::new();
-    collect(root, root, &mut paths)?;
+    collect(root, root, 0, &mut paths)?;
     paths.sort();
     Ok(paths)
+}
+
+/// Render a bounded, terminal-safe list of working-copy paths for a refusal
+/// diagnostic; path names come from a remote tree and can carry controls.
+fn format_projection_paths(paths: &[String]) -> String {
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for (index, path) in paths.iter().enumerate() {
+        if index >= MAX_PROJECTION_LISTED_PATHS {
+            truncated = true;
+            break;
+        }
+        if index > 0 {
+            if chars + 2 > MAX_PROJECTION_LISTED_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push_str(", ");
+            chars += 2;
+        }
+        for ch in path.chars() {
+            if chars >= MAX_PROJECTION_LISTED_CHARS {
+                truncated = true;
+                break;
+            }
+            if ch.is_control() || thegn_core::pipeline_report::is_format_control(ch) {
+                out.push('\u{fffd}');
+            } else {
+                out.push(ch);
+            }
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if truncated {
+        out.push_str(", ...");
+    }
+    out
 }
 
 fn cleanup_projection_dir(path: &std::path::Path, description: &str) {
@@ -771,15 +855,45 @@ fn cleanup_projection_dir(path: &std::path::Path, description: &str) {
 /// Push the local working copy back to the remote (no `--delete`: never reaches
 /// in and removes remote files the local copy lacks).
 fn push_sync(spec: &ProjectionSpec) -> Result<()> {
+    push_sync_with(spec, run_rsync_push)
+}
+
+fn push_sync_with(
+    spec: &ProjectionSpec,
+    run: impl FnOnce(&[String]) -> Result<()>,
+) -> Result<()> {
     let Placement::Ssh(s) = &spec.placement else {
         bail!("sync projection requires an ssh placement");
     };
+    validate_transport_host(&s.host)?;
     manifest::verify(spec)?;
+    ensure_pushable_working_copy(spec)?;
     let mut argv = vec!["rsync".into(), "-az".into()];
     argv.extend(rsync_ssh_opt(s));
     argv.push(local_dir(&spec.mountpoint));
     argv.push(rsync_remote(s, &spec.remote_dir));
-    run_rsync_push(&argv)
+    run(&argv)
+}
+
+fn ensure_pushable_working_copy(spec: &ProjectionSpec) -> Result<()> {
+    let mountpoint = std::path::Path::new(&spec.mountpoint);
+    match std::fs::symlink_metadata(mountpoint) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && !metadata.file_type().is_symlink()
+                && thegn_core::fsperm::owned_by_current_user(&metadata) =>
+        {
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "refusing to push projection {}: working copy is not a real directory owned by the current user",
+            mountpoint.display()
+        ),
+        Err(error) => bail!(
+            "refusing to push projection {}: working copy cannot be inspected: {error}",
+            mountpoint.display()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2137,5 +2251,170 @@ mod tests {
             }
             assert!(gone, "timed-out retry {attempt} left a live descendant");
         }
+    }
+
+    #[test]
+    fn transport_error_neutralizes_terminal_controls_in_stderr_tail() {
+        let result = run_bounded(
+            &[
+                "sh".into(),
+                "-c".into(),
+                "printf '\\033[31mforged\\007\\n' >&2; exit 3".into(),
+            ],
+            std::time::Duration::from_secs(5),
+        );
+        let error = result.expect_err("nonzero stderr must fail");
+        let transport = error
+            .downcast_ref::<TransportError>()
+            .expect("typed transport error");
+        assert!(transport.stderr_tail.contains("forged"), "{transport:?}");
+        assert!(
+            !transport
+                .stderr_tail
+                .chars()
+                .any(|ch| ch.is_control() || thegn_core::pipeline_report::is_format_control(ch)),
+            "{:?}",
+            transport.stderr_tail
+        );
+    }
+
+    #[test]
+    fn transport_host_validation_accepts_ipv6_and_rejects_option_words() {
+        for host in [
+            "dev-box",
+            "user@dev-box",
+            "me@[2001:db8::7]",
+            "me@2001:db8::7",
+        ] {
+            assert!(validate_transport_host(host).is_ok(), "{host:?}");
+        }
+        for host in ["", "-oProxyCommand=id", "host\nname", "host name"] {
+            assert!(validate_transport_host(host).is_err(), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_ssh_host_refuses_projection_before_creating_mountpoint() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut placement = match ssh() {
+            Placement::Ssh(placement) => placement,
+            _ => unreachable!(),
+        };
+        placement.host = "-oProxyCommand=noop".into();
+        for mode in [DataMode::Sshfs, DataMode::Sync] {
+            let mut projection = spec(mode, Placement::Ssh(placement.clone()));
+            projection.mountpoint = temp
+                .path()
+                .join(format!("mount-{mode:?}"))
+                .to_string_lossy()
+                .into_owned();
+            let error = for_data_mode(&projection).mount(&projection).unwrap_err();
+            assert!(error.to_string().contains("host"), "{error}");
+            assert!(
+                !std::path::Path::new(&projection.mountpoint).exists(),
+                "{mode:?} created a mountpoint"
+            );
+            assert!(
+                !std::path::Path::new(&format!(
+                    "{}.thegn-projection",
+                    projection.mountpoint
+                ))
+                .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn sync_push_refuses_symlinked_working_copy_before_transport() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        manifest::claim_or_verify(&projection).unwrap();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+        std::fs::remove_dir(&mountpoint).unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("secret"), b"do not push").unwrap();
+        if thegn_core::fsperm::create_symlink(&target, &mountpoint, true).is_err() {
+            return;
+        }
+
+        let ran = std::cell::Cell::new(false);
+        let result = push_sync_with(&projection, |_| {
+            ran.set(true);
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!ran.get(), "rsync ran against a symlinked working copy");
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("not a real directory"), "{message}");
+    }
+
+    #[test]
+    fn sync_push_accepts_owned_real_working_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        manifest::claim_or_verify(&projection).unwrap();
+
+        let ran = std::cell::Cell::new(false);
+        push_sync_with(&projection, |argv| {
+            ran.set(true);
+            assert!(!argv.is_empty());
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran.get());
+    }
+
+    #[test]
+    fn projection_path_diagnostics_escape_controls_and_stay_bounded() {
+        let hostile = vec![
+            "bad\u{1b}[31mname".to_string(),
+            "bidi\u{202e}name".to_string(),
+        ];
+        let rendered = format_projection_paths(&hostile);
+        assert!(rendered.contains("bad"), "{rendered:?}");
+        assert!(
+            !rendered
+                .chars()
+                .any(|ch| ch.is_control() || thegn_core::pipeline_report::is_format_control(ch)),
+            "{rendered:?}"
+        );
+
+        let many = (0..1_000)
+            .map(|index| format!("path-{index}"))
+            .collect::<Vec<_>>();
+        let rendered = format_projection_paths(&many);
+        assert!(
+            rendered.chars().count() <= MAX_PROJECTION_LISTED_CHARS + 5,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.ends_with("..."), "{rendered:?}");
+
+        let long = vec!["x".repeat(MAX_PROJECTION_LISTED_CHARS + 100)];
+        let rendered = format_projection_paths(&long);
+        assert!(
+            rendered.chars().count() <= MAX_PROJECTION_LISTED_CHARS + 5,
+            "{}",
+            rendered.chars().count()
+        );
+        assert!(rendered.ends_with("..."), "{rendered:?}");
+    }
+
+    #[test]
+    fn projection_paths_bounds_large_working_copy() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        for index in 0..(MAX_PROJECTION_WALK_PATHS + 10) {
+            std::fs::write(temp.path().join(format!("file-{index:03}")), b"x").unwrap();
+        }
+
+        let paths = projection_paths(temp.path()).unwrap();
+        assert_eq!(paths.len(), MAX_PROJECTION_WALK_PATHS);
     }
 }

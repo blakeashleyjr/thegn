@@ -1280,12 +1280,16 @@ An SSH `sync` projection pulls the remote tree on its initial mount and pushes
 local changes on refresh and close. A later mount refuses to pull into an
 existing working copy because the projection has no durable baseline to tell
 unchanged cached files from local edits, and an open pane could save during a
-transfer. The error lists the paths it found and leaves both trees untouched.
-Keep the working copy and resolve or copy its files manually before retrying.
+transfer. The error lists the local paths it found, bounded and with terminal
+controls neutralized, and leaves both trees untouched. Keep the working copy
+and resolve or copy its files manually before retrying. A refresh or close push
+also refuses a working copy that is missing, a symlink, or not owned by you.
 
-SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, have
-deadlines and bounded error output. A transport is refused on platforms where
-thegn cannot terminate its whole process tree safely.
+SSHFS mount and unmount, and the rsync transfers used by `data = "sync"`, reject
+a destination host that is empty, begins with `-`, or contains whitespace or
+control characters before any mountpoint or manifest side effect. They have
+deadlines and bounded, terminal-control-neutralized error output. A transport is
+refused on platforms where thegn cannot terminate its whole process tree safely.
 
 SSHFS and sync projections use separate local working copies for differently
 named environments, even when those environments target the same SSH host and

@@ -653,8 +653,12 @@ running while closing only the supervisor's stdin writer.
 SSHFS mount and unmount commands and remote sync transports SHALL run through
 the shared bounded subprocess runner, with a finite deadline, concurrently
 drained bounded diagnostics, and process-tree termination on timeout or
-cancellation. Projection transport commands SHALL refuse to start on platforms
-where the runner cannot terminate the whole process tree.
+cancellation. Transport diagnostics SHALL neutralize terminal control and
+format characters before reaching errors or logs. Projection transport commands
+SHALL refuse to start on platforms where the runner cannot terminate the whole
+process tree. An SSH projection destination that is empty, begins with `-`, or
+contains whitespace or control characters SHALL be refused before any manifest
+or mountpoint side effect.
 
 ### Requirement: Staged sync pulls preserve displaced working copies
 
@@ -688,8 +692,10 @@ A `sync` projection SHALL stage its initial pull before replacing the empty
 local working copy. It SHALL refuse to pull into a working copy that already
 exists, including a claimed working copy, because it has no durable baseline to
 distinguish unchanged cached files from local edits and cannot exclude writes
-from an already-open pane during a transfer. The refusal SHALL list the local
-paths found and SHALL leave the local and remote trees untouched.
+from an already-open pane during a transfer. The refusal SHALL list a bounded,
+terminal-safe subset of the local paths found and SHALL leave the local and
+remote trees untouched. Before pushing on refresh or close, it SHALL refuse a
+working copy that is missing, a symlink, or not owned by the current user.
 
 #### Scenario: A cached file was deleted remotely
 
