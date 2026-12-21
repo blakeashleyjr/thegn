@@ -237,6 +237,7 @@ impl DaemonService {
         require_absolute(&req.worktree, "shares.start")?;
         let port = port_arg(req.port, "shares.start")?;
         self.confine_worktree(&req.worktree).await?;
+        let worktree = self.canonical_worktree(&req.worktree).await?;
         let reach = req
             .reach
             .as_deref()
@@ -246,20 +247,20 @@ impl DaemonService {
         // A record this service does not supervise belongs to another owner
         // (a terminal UI, `thegn share start`) or is a leftover: starting over
         // it would run a second tunnel that no row describes.
-        let worktree = req.worktree.clone();
+        let worktree_key = worktree.clone();
         let recorded = self
             .with_db(move |db| {
                 Ok(db
                     .list_shares()?
                     .into_iter()
-                    .find(|row| row.worktree == worktree && row.local_port == port))
+                    .find(|row| row.worktree == worktree_key && row.local_port == port))
             })
             .await?;
         let started = {
             let mut shares = lock(&self.shares.shared.shares);
             let supervised = shares
                 .supervisor
-                .views(&req.worktree)
+                .views(&worktree)
                 .iter()
                 .any(|view| view.port == port);
             if let Some(row) = &recorded
@@ -273,11 +274,11 @@ impl DaemonService {
             let events = self.shares.events(&mut shares, &self.db, &self.views);
             shares
                 .supervisor
-                .start_headless(&self.config.share, &req.worktree, port, reach, &events)
+                .start_headless(&self.config.share, &worktree, port, reach, &events)
                 .map(|()| {
                     shares
                         .supervisor
-                        .views(&req.worktree)
+                        .views(&worktree)
                         .into_iter()
                         .find(|view| view.port == port && !view.stopping)
                 })
@@ -287,7 +288,7 @@ impl DaemonService {
         self.views.poke(&TopicId::Shares);
         let (provider, public) = view.map_or(("", false), |view| (view.provider, view.public));
         Ok(ShareStartReply {
-            worktree: req.worktree,
+            worktree,
             port,
             provider: provider.to_owned(),
             public,
@@ -305,9 +306,10 @@ impl DaemonService {
             port_arg(port, "shares.stop")?;
         }
         self.confine_worktree(&req.worktree).await?;
+        let worktree = self.canonical_worktree(&req.worktree).await?;
         let stopped = lock(&self.shares.shared.shares)
             .supervisor
-            .stop(&req.worktree, req.port);
+            .stop(&worktree, req.port);
         let message = crate::share::stop_status(&stopped, req.port);
         let reply = ShareStopReply {
             stopped: stopped.removed.iter().map(|(port, _)| *port).collect(),
@@ -316,7 +318,7 @@ impl DaemonService {
             message,
         };
         if !stopped.removed.is_empty() || !stopped.failed.is_empty() {
-            let worktree = req.worktree.clone();
+            let worktree = worktree.clone();
             self.with_db(move |db| {
                 for (port, generation) in stopped.removed {
                     if let Err(error) = db.delete_share_generation(&worktree, port, generation) {
@@ -346,13 +348,14 @@ impl DaemonService {
         require_absolute(&req.worktree, "forwards.add")?;
         let container_port = port_arg(req.container_port, "forwards.add")?;
         self.confine_worktree(&req.worktree).await?;
-        if lock(&self.shares.shared.forwards).has(&req.worktree, container_port) {
+        let worktree = self.canonical_worktree(&req.worktree).await?;
+        if lock(&self.shares.shared.forwards).has(&worktree, container_port) {
             return Err(ControlError::Conflict(format!(
                 "already forwarding port {container_port}"
             )));
         }
         let container = thegn_core::sandbox::container_name_with_profile(
-            &req.worktree,
+            &worktree,
             Some(&thegn_core::profile::name()),
         );
         let runtime = tokio::task::spawn_blocking(move || {
@@ -369,25 +372,25 @@ impl DaemonService {
         let started = lock(&self.shares.shared.forwards)
             .start(
                 &self.config.forward,
-                &req.worktree,
+                &worktree,
                 container_port,
                 &runtime,
             )
             .map_err(|error| ControlError::FailedPrecondition(format!("forwards.add: {error}")))?;
-        let (worktree, url, host_port) =
-            (req.worktree.clone(), started.url.clone(), started.host_port);
+        let (worktree_key, url, host_port) =
+            (worktree.clone(), started.url.clone(), started.host_port);
         let recorded = self
-            .with_db(move |db| db.upsert_forward(&worktree, container_port, host_port, &url))
+            .with_db(move |db| db.upsert_forward(&worktree_key, container_port, host_port, &url))
             .await;
         if let Err(error) = recorded {
             // No record means no client could see or remove it: do not leave
             // an unlisted listener behind.
-            lock(&self.shares.shared.forwards).stop(&req.worktree, container_port);
+            lock(&self.shares.shared.forwards).stop(&worktree, container_port);
             return Err(error);
         }
         self.views.poke(&TopicId::Shares);
         Ok(ForwardAddReply {
-            worktree: req.worktree,
+            worktree,
             container_port,
             host_port: started.host_port,
             url: started.url,
@@ -403,9 +406,10 @@ impl DaemonService {
         require_absolute(&req.worktree, "forwards.remove")?;
         let container_port = port_arg(req.container_port, "forwards.remove")?;
         self.confine_worktree(&req.worktree).await?;
-        let removed = lock(&self.shares.shared.forwards).stop(&req.worktree, container_port);
+        let worktree = self.canonical_worktree(&req.worktree).await?;
+        let removed = lock(&self.shares.shared.forwards).stop(&worktree, container_port);
         if removed {
-            let worktree = req.worktree.clone();
+            let worktree = worktree.clone();
             self.with_db(move |db| db.delete_forward(&worktree, container_port))
                 .await?;
             self.views.poke(&TopicId::Shares);

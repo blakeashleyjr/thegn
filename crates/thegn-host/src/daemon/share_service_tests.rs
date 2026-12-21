@@ -177,6 +177,29 @@ async fn a_daemon_with_no_share_is_still_idle() {
     assert!(crate::daemon::close_admission_if_idle(&svc, 0).await);
 }
 
+#[tokio::test]
+async fn local_worktree_alias_resolves_to_the_registered_service_key() {
+    let (svc, profile) = service();
+    let registered = profile.path().join("registered");
+    std::fs::create_dir(&registered).expect("create registered worktree fixture");
+    let registered = registered.to_string_lossy().into_owned();
+    svc.with_db({
+        let registered = registered.clone();
+        move |db| {
+            db.put_worktree("alias", "/srv/repos", &registered, "main", None, None)?;
+            Ok(())
+        }
+    })
+    .await
+    .expect("register fixture worktree");
+    let alias = format!("{registered}/");
+
+    assert_eq!(
+        svc.canonical_worktree(&alias).await.expect("resolve alias"),
+        registered
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_starting_service_share_is_on_the_topic_before_it_has_a_row() {
     let (svc, _profile) = service();

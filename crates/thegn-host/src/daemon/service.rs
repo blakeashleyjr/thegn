@@ -2112,6 +2112,21 @@ impl DaemonService {
         }
     }
 
+    /// Resolve an accepted local worktree alias to its registered key. Remote
+    /// identifiers stay opaque and are returned unchanged.
+    pub(crate) async fn canonical_worktree(&self, wt: &str) -> ControlResult<String> {
+        let requested = wt.to_owned();
+        self.with_db(move |db| {
+            use thegn_core::store::WorkspaceStore;
+            let rows = db.worktrees()?;
+            Ok(registered_local_worktree(&rows, &requested, |path| {
+                std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path))
+            }))
+        })
+        .await
+        .map(|resolved| resolved.unwrap_or_else(|| wt.to_owned()))
+    }
+
     /// The tree id of `worktree`'s staged index, for the panel's git section
     /// (`GitStatusView::index_tree`): what a guarded commit must be handed to
     /// land on this index. `None` when git cannot say. The caller has already

@@ -141,7 +141,6 @@ impl ForwardSupervisor {
             .any(|i| i.worktree == worktree && i.container_port == container_port)
     }
 
-    /// Render-facing snapshot of all forwards for `worktree` (panel + badge).
     /// Whether no forward is running.
     pub(crate) fn is_empty(&self) -> bool {
         self.instances.is_empty()
@@ -161,6 +160,7 @@ impl ForwardSupervisor {
             .collect()
     }
 
+    /// Render-facing snapshot of all forwards for `worktree` (panel + badge).
     pub fn views(&self, worktree: &str) -> Vec<ForwardView> {
         self.instances
             .iter()

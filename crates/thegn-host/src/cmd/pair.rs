@@ -189,7 +189,7 @@ pub fn run(cfg: &Config, action: PairAction) -> Result<()> {
             for topic in &allow_topics {
                 if !is_user_view_topic_allowed(topic) {
                     anyhow::bail!(
-                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, calendar:<yyyy-mm>)"
+                        "unknown user-level view topic {topic:?} (allowed: config, weather, usage, notifications, shares, plugins, calendar:<yyyy-mm>)"
                     );
                 }
             }

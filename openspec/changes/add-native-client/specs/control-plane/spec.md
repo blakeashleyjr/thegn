@@ -267,14 +267,17 @@ state, provider and whether the service owns it.
 
 ### Requirement: Plugin status segments are published as a view topic
 
-The service SHALL publish a `plugins` topic (`plugins.v1`) carrying the plugin
-runtime's per-plugin counters and its status-bar segments in drawing order. The
-plugin runtime SHALL publish its segments in the same bounded snapshot as its
-counters; the snapshot SHALL stay within its byte bound by dropping segments
-before counters. The topic SHALL report whether the publishing runtime is live
-and SHALL carry no segments once it is not. The topic SHALL be user-level, and
-its body SHALL NOT change with the runtime's heartbeat alone. Nothing SHALL
-watch the snapshot until the topic has a subscriber.
+The service SHALL own the resident plugin runtime and publish a `plugins`
+topic (`plugins.v1`) carrying the runtime's per-plugin counters and status-bar
+segments in drawing order. The runtime SHALL start from service configuration,
+continue while UI clients disconnect, and stop only with service shutdown or a
+service configuration restart. It SHALL publish segments in the same bounded
+snapshot as counters; the snapshot SHALL stay within its byte bound by
+dropping segments before counters. The topic SHALL report whether the
+publishing runtime is live and SHALL carry no segments once it is not. The
+topic SHALL be user-level, its body SHALL NOT change with the runtime's
+heartbeat alone, and its filesystem watcher SHALL exist only while at least
+one topic subscriber is attached.
 
 #### Scenario: A plugin updates its status-bar segment
 
@@ -282,9 +285,16 @@ watch the snapshot until the topic has a subscriber.
   the `plugins` topic
 - **THEN** the client receives a new body with that segment's text
 
-#### Scenario: The publishing runtime has stopped
+#### Scenario: Plugins start before any UI attaches
 
-- **WHEN** the terminal UI that ran the plugins has exited
+- **WHEN** the daemon starts with a resident plugin configured and no UI has
+  subscribed to `plugins`
+- **THEN** the service starts the plugin, publishes its status segment, and
+  continues to publish segment changes after all UI clients disconnect
+
+#### Scenario: The service shuts down
+
+- **WHEN** the service shuts down
 - **THEN** the topic reports `live: false`, keeps the last counters and carries
   no segments
 

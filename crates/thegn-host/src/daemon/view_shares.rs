@@ -72,20 +72,31 @@ fn items(
         })
         .collect();
     share_items.extend(shares.into_iter().map(|row| {
-        let service_owned = owned.contains(&(row.worktree.clone(), row.local_port));
-        let error = service_shares
+        let service_view = service_shares
             .iter()
-            .find(|view| view.worktree == row.worktree && view.port == row.local_port)
+            .find(|view| view.worktree == row.worktree && view.port == row.local_port);
+        let service_owned = service_view.is_some();
+        let error = service_view
             .and_then(|view| view.error.clone())
             .unwrap_or_default();
         ShareViewItem {
             kind: "share".to_owned(),
             target: row.local_port.to_string(),
-            url: row.public_url,
+            url: service_view.map_or(row.public_url, |view| view.url.clone()),
             expires_at_ms: None,
             worktree: row.worktree,
-            state: row.state,
-            provider: row.provider,
+            state: service_view.map_or(row.state, |view| {
+                if view.failed {
+                    "failed".to_owned()
+                } else if view.stopping {
+                    "stopping".to_owned()
+                } else if view.url.is_some() {
+                    "up".to_owned()
+                } else {
+                    "starting".to_owned()
+                }
+            }),
+            provider: service_view.map_or(row.provider, |view| view.provider.to_owned()),
             service_owned,
             error,
         }
@@ -210,6 +221,22 @@ mod tests {
         assert!(items[0].service_owned);
         assert_eq!(items[1].state, "failed");
         assert_eq!(items[1].error, "no URL within 30s");
+    }
+
+    #[test]
+    fn live_service_state_overrides_a_stale_up_row() {
+        let mut stopping = service_view("/wt/a", 3000);
+        stopping.url = Some("https://share.invalid/new".into());
+        stopping.stopping = true;
+        let (items, _) = items(
+            vec![share_row("/wt/a", 3000, "up")],
+            Vec::new(),
+            &[stopping],
+            &[],
+        );
+        assert_eq!(items[0].state, "stopping");
+        assert_eq!(items[0].url.as_deref(), Some("https://share.invalid/new"));
+        assert!(items[0].service_owned);
     }
 
     #[test]

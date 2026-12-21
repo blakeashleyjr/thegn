@@ -773,18 +773,17 @@ supervise. A service does not restore its shares when it starts: the rows that
 were `up` stay recorded when it stops, and the next terminal UI restores them
 as its own.
 
-`plugins` (`plugins.v1`) is the plugin runtime's published state:
+`plugins` (`plugins.v1`) is the service-owned plugin runtime's published state:
 `{published, live, rows, segments, truncated}`. `rows` are the per-plugin
 counters `plugins.status` answers; `segments` are the status-bar segments the
 plugins contribute, as `{plugin, label, text}` in drawing order (at most 32,
-each text at most 160 bytes). The plugin runtime runs in the terminal UI, not
-in the service: it publishes a bounded snapshot file that the service reads, so
-the topic has content only while a terminal UI is running. `live` is false, and
-`segments` is empty, once that runtime has stopped; the last counters are kept.
-The service watches the snapshot's directory while the topic is held and
-re-reads it on a 30 s timer so a runtime that died without clearing its
-snapshot is noticed. Segment text is whatever a plugin chose to show, so the
-topic is user-level.
+each text at most 160 bytes). The service starts the runtime from its plugin
+configuration and owns it until service shutdown, independent of UI clients.
+`live` is false, and `segments` is empty, once that runtime has stopped; the
+last counters are kept. While the topic has subscribers, the service watches
+the snapshot directory and re-reads it on a 30 s timer so a runtime that died
+without clearing its snapshot is noticed. Segment text is whatever a plugin
+chose to show, so the topic is user-level.
 
 Both topics are **event-driven; neither has a timer**. Their bodies are pure
 functions of database rows, so the only thing that makes one stale is a write.
