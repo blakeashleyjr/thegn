@@ -1644,7 +1644,8 @@ impl IssueRouter {
         }
         let mut draft = draft.clone();
         draft.project_id = Some(project_id.to_owned());
-        let issue = backend.create_issue(&draft).await?;
+        let prepared = prepare_issue_draft(&draft)?;
+        let issue = backend.create_issue(&prepared).await?;
         validate_issue_identity(&issue)?;
         if issue.provider != "kaneo" || issue.project_ids.iter().all(|id| id != project_id) {
             return Err(IssueError::Policy(
@@ -1679,6 +1680,9 @@ impl IssueRouter {
         label: &str,
         remove: bool,
     ) -> Result<(), IssueError> {
+        if label.trim().is_empty() {
+            return Err(IssueError::Parse("label is empty".into()));
+        }
         self.verify_kaneo_task(account, project_id, task_id).await?;
         let issue_ref = IssueRef::new("kaneo", account, format!("kaneo:{task_id}"))
             .map_err(|error| IssueError::Parse(error.to_string()))?;
@@ -1888,12 +1892,24 @@ fn validate_issues(issues: Vec<Issue>, account: &str, provider: &str) -> (Vec<Is
     let mut dropped = false;
     let valid = issues
         .into_iter()
-        .filter(|issue| match validate_issue_identity(issue) {
-            Ok(()) => true,
-            Err(error) => {
+        .filter(|issue| {
+            if issue.provider != provider {
                 dropped = true;
-                tracing::warn!(account, provider, error = %error, "issue identity rejected");
-                false
+                tracing::warn!(
+                    account,
+                    provider,
+                    returned_provider = %issue.provider,
+                    "issue provider identity rejected"
+                );
+                return false;
+            }
+            match validate_issue_identity(issue) {
+                Ok(()) => true,
+                Err(error) => {
+                    dropped = true;
+                    tracing::warn!(account, provider, error = %error, "issue identity rejected");
+                    false
+                }
             }
         })
         .collect();
@@ -4916,6 +4932,56 @@ mod tests {
         assert!(matches!(&empty[0].2, Ok(issues) if issues.is_empty()));
     }
 
+    #[test]
+    fn listings_reject_rows_from_a_foreign_provider() {
+        let mut foreign = fixed_issue("THE-1");
+        foreign.id = "github:owner/repo#7".into();
+        foreign.number = "7".into();
+        foreign.provider = "github".into();
+        foreign.url = "https://github.com/owner/repo/issues/7".into();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = |issues: &[Issue]| issues.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+
+        let only_foreign = fixed_router(vec![("work", vec![foreign.clone()])]);
+        assert!(
+            runtime
+                .block_on(only_foreign.list_issues(&IssueFilter::default()))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            runtime
+                .block_on(only_foreign.search("q", 10))
+                .unwrap()
+                .is_empty()
+        );
+        let per_provider =
+            runtime.block_on(only_foreign.list_per_provider(&IssueFilter::default()));
+        assert!(matches!(
+            &per_provider[0].2,
+            Err(IssueError::Policy(
+                "tracker returned no issues with valid identity"
+            ))
+        ));
+
+        let mixed = fixed_router(vec![("work", vec![fixed_issue("THE-1"), foreign])]);
+        let listed = runtime
+            .block_on(mixed.list_issues(&IssueFilter::default()))
+            .unwrap();
+        assert_eq!(ids(&listed), ["linear:THE-1"]);
+        let searched = runtime.block_on(mixed.search("q", 10)).unwrap();
+        assert_eq!(ids(&searched), ["linear:THE-1"]);
+        let per_provider = runtime.block_on(mixed.list_per_provider(&IssueFilter::default()));
+        let Err(IssueError::PartialList { issues, reason }) = &per_provider[0].2 else {
+            panic!("expected a partial listing, got {:?}", per_provider[0].2);
+        };
+        assert_eq!(ids(issues), ["linear:THE-1"]);
+        assert_eq!(*reason, "tracker rows failed identity validation");
+    }
+
     #[tokio::test]
     async fn configured_kaneo_router_defers_stored_token_lookup_until_first_request() {
         use axum::Router;
@@ -5011,6 +5077,135 @@ mod tests {
             seen.iter()
                 .all(|header| header == "Bearer stored-fixture-token"),
             "{seen:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kaneo_create_prepares_draft_before_write() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::{HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_posts = Arc::clone(&posts);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_posts = Arc::clone(&route_posts);
+                async move {
+                    if request.method().as_str() == "POST" {
+                        route_posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let response = match request.uri().path() {
+                        "/api/project" => (
+                            StatusCode::OK,
+                            Body::from(r#"[{"id":"project-1","name":"Project","slug":"project"}]"#),
+                        ),
+                        "/api/task/tasks/project-1" => (
+                            StatusCode::OK,
+                            Body::from(
+                                r#"{"data":{"columns":[{"slug":"to-do","name":"To Do","isFinal":false}],"workspaceId":"ws-1"}}"#,
+                            ),
+                        ),
+                        _ => (
+                            StatusCode::OK,
+                            Body::from(
+                                r#"{"id":"task-1","number":1,"title":"ok","projectId":"project-1","status":"to-do"}"#,
+                            ),
+                        ),
+                    };
+                    let mut response = response.into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let router = IssueRouter::from_config(&IssuesConfig {
+            issue_accounts: vec![IssueAccount {
+                name: "work".into(),
+                provider: IssueProviderKind::Kaneo,
+                token: "fixture-token".into(),
+                base_url: base,
+                workspace_id: "ws-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let result = router
+            .kaneo_create_for_account("work", "project-1", &IssueDraft::default())
+            .await;
+        assert!(matches!(result, Err(IssueError::Parse(message)) if message.contains("title")));
+        assert_eq!(
+            posts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a rejected draft must not reach the create endpoint"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn kaneo_label_rejects_empty_name_before_provider_call() {
+        use axum::Router;
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::{HeaderValue, StatusCode};
+        use axum::response::IntoResponse;
+        use axum::routing::any;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let base = format!("http://{address}");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |_request: Request| {
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut response = (StatusCode::OK, Body::from("[]")).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let router = IssueRouter::from_config(&IssuesConfig {
+            issue_accounts: vec![IssueAccount {
+                name: "work".into(),
+                provider: IssueProviderKind::Kaneo,
+                token: "fixture-token".into(),
+                base_url: base,
+                workspace_id: "ws-1".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let result = router
+            .kaneo_label_for_account("work", "project-1", "task-1", " ", true)
+            .await;
+        assert!(
+            matches!(&result, Err(IssueError::Parse(message)) if message == "label is empty"),
+            "{result:?}"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an empty label must be rejected before any provider request"
         );
         server.abort();
     }
