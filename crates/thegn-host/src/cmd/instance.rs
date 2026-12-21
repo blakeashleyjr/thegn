@@ -64,13 +64,17 @@ pub fn take_selector(
     let mut late_selector = false;
     while index < args.len() {
         let Some(text) = args[index].to_str() else {
+            command_seen = true;
             index += 1;
             continue;
         };
         if text == "--" {
             break;
         }
-        if matches!(text, "--config" | "--log-level" | "--profile" | "--set") {
+        if matches!(
+            text,
+            "--config" | "--log-level" | "--profile" | "--set" | "--connect"
+        ) {
             index = (index + 2).min(args.len());
             continue;
         }
@@ -519,6 +523,45 @@ mod tests {
         );
         let args = ["thegn", "api", "call", "--", "--instance=stable"].map(OsString::from);
         assert!(take_selector(args).unwrap().is_none());
+        let args = [
+            "thegn",
+            "--connect",
+            "https://daemon.example.invalid",
+            "--instance",
+            "dev",
+            "api",
+            "call",
+        ]
+        .map(OsString::from);
+        let (instance, forwarded) = take_selector(args).unwrap().unwrap();
+        assert_eq!(instance, Instance::Dev);
+        assert_eq!(
+            forwarded,
+            [
+                "--connect",
+                "https://daemon.example.invalid",
+                "api",
+                "call"
+            ]
+            .map(OsString::from)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_operand_before_the_selector_counts_as_the_command() {
+        use std::os::unix::ffi::OsStringExt;
+        let args = vec![
+            OsString::from("thegn"),
+            OsString::from_vec(vec![b'w', b't', 0xff]),
+            OsString::from("--instance"),
+            OsString::from("dev"),
+        ];
+        let error = take_selector(args).unwrap_err().to_string();
+        assert!(
+            error.contains("--instance must appear before the command"),
+            "{error}"
+        );
     }
 
     #[test]
