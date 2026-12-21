@@ -141,6 +141,13 @@ pub(crate) fn spawn_graph_build(
         return;
     };
     tokio::task::spawn_blocking(move || {
+        // Released on unwind too: a panicking build must not leave its live
+        // token in `BUILD_CANCEL`, which would refuse every later build of
+        // this root.
+        let _slot = BuildSlot {
+            root: root.clone(),
+            generation,
+        };
         if let Ok(db) = Db::open() {
             // `None` = the diff could not be read: not a completed pass, so it is
             // not recorded and the next tick retries.
@@ -151,8 +158,19 @@ pub(crate) fn spawn_graph_build(
                 }
             }
         }
-        finish_build(&root, generation);
     });
+}
+
+/// One spawned build's claim on `BUILD_CANCEL`; dropping it finishes the build.
+struct BuildSlot {
+    root: std::path::PathBuf,
+    generation: u64,
+}
+
+impl Drop for BuildSlot {
+    fn drop(&mut self) {
+        finish_build(&self.root, self.generation);
+    }
 }
 
 fn invalidate_file_hash(db: &Db, root: &str, file: &str, entities: &[Entity]) {
@@ -707,8 +725,16 @@ fn symbol_pos(
 mod tests {
     use super::*;
 
+    fn build_slot_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_same_root_build_does_not_cancel_an_in_flight_build() {
+        let _lock = build_slot_test_lock();
         let root = Path::new("/wt/same-root");
         let (previous, generation) = supersede_build(root).unwrap();
         assert!(supersede_build(root).is_none());
@@ -718,6 +744,7 @@ mod tests {
 
     #[test]
     fn a_different_root_build_cancels_the_previous_token() {
+        let _lock = build_slot_test_lock();
         let previous_root = Path::new("/wt/previous-root");
         let current_root = Path::new("/wt/current-root");
         let (previous, _) = supersede_build(previous_root).unwrap();
@@ -725,6 +752,25 @@ mod tests {
         assert!(previous.is_cancelled());
         assert!(!current.is_cancelled());
         finish_build(current_root, generation);
+    }
+
+    /// Regression: a build that panicked never reached `finish_build`, so its
+    /// un-cancelled token stayed current and no build of that root ran again.
+    #[test]
+    fn a_panicking_build_releases_its_root_for_the_next_build() {
+        let _lock = build_slot_test_lock();
+        let root = Path::new("/wt/panicking-root");
+        let (_token, generation) = supersede_build(root).unwrap();
+        let unwound = std::panic::catch_unwind(|| {
+            let _slot = BuildSlot {
+                root: root.to_path_buf(),
+                generation,
+            };
+            panic!("injected build panic");
+        });
+        assert!(unwound.is_err());
+        let (_next, generation) = supersede_build(root).expect("the root is buildable again");
+        finish_build(root, generation);
     }
 
     #[test]
