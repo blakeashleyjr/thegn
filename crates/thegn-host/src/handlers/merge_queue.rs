@@ -725,7 +725,10 @@ fn notify_queue(ctx: &mut DrainCtx, kind: NotificationKind, worktree: &str, mess
             worktree_path: worktree.to_string(),
         };
         ctx.event_bus.publish_with_notification(
-            &thegn_core::event_bus::Event::NotificationReceived { notification: n },
+            &thegn_core::event_bus::Event::NotificationReceived {
+                notification: n,
+                priority: dec.effective_priority,
+            },
         );
     }
     let (kind, wt, msg) = (kind.as_str(), worktree.to_string(), message);
@@ -931,6 +934,7 @@ fn deliver_persistence_transient(
         };
         event_bus.publish_with_notification(&thegn_core::event_bus::Event::NotificationReceived {
             notification,
+            priority: decision.effective_priority,
         });
     }
 }

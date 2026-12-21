@@ -198,9 +198,11 @@ pub fn ambiguous_yazi_command(cfg: &Config) -> bool {
     matches!(cfg.drawer.kind, Some(DrawerKind::Yazi)) && !cfg.drawer.command.trim().is_empty()
 }
 
-/// Resolve the file manager the drawer runs for this config. A reserved kind
-/// is retained by the loader and falls back to yazi here, so this always yields
-/// a runnable provider.
+/// Resolve the file manager the drawer runs for this config: the provider for
+/// [`effective_kind`], always runnable. A reserved kind is retained by the
+/// lenient loader and diagnosed by the provider probe; at runtime it resolves to
+/// the `custom` provider when a nonblank `[drawer] command` is set, and to
+/// `yazi` otherwise.
 pub fn file_manager_for(cfg: &Config) -> Box<dyn FileManager> {
     file_manager_for_kind(effective_kind(cfg), cfg).unwrap_or_else(|| Box::new(Yazi::from_cfg(cfg)))
 }
@@ -561,13 +563,14 @@ mod tests {
     #[test]
     fn reserved_kind_with_command_runs_the_command_as_custom() {
         for kind in [DrawerKind::Lf, DrawerKind::Broot] {
-            let cfg = cfg_with(Some(kind), "lf -command 'set hidden'");
+            let cfg = cfg_with(Some(kind), "lf -x");
             assert_eq!(effective_kind(&cfg), DrawerKind::Custom, "{kind:?}");
             let fm = file_manager_for(&cfg);
             assert_eq!(fm.id(), "custom", "{kind:?}");
             assert_eq!(fm.caps(), FileManagerCaps::default(), "{kind:?}");
             let spawn = fm.spawn_spec(Path::new("/tmp/wt"));
-            assert_eq!(spawn.argv.first().map(String::as_str), Some("lf"));
+            assert_eq!(spawn.argv, vec!["lf".to_string(), "-x".to_string()]);
+            assert_eq!(spawn.cwd, Some(PathBuf::from("/tmp/wt")));
             assert!(spawn.env.is_empty(), "{kind:?}: {:?}", spawn.env);
             // Without a command the reserved kind still falls back to yazi.
             assert_eq!(effective_kind(&cfg_with(Some(kind), "")), DrawerKind::Yazi);

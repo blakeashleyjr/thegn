@@ -99,7 +99,10 @@ fn notify_prq(
             worktree_path: worktree.to_string(),
         };
         ctx.event_bus.publish_with_notification(
-            &thegn_core::event_bus::Event::NotificationReceived { notification: n },
+            &thegn_core::event_bus::Event::NotificationReceived {
+                notification: n,
+                priority: dec.effective_priority,
+            },
         );
     }
     let (k, src, wt, msg) = (
@@ -1005,7 +1008,10 @@ pub(crate) fn drain_msgs(
                     &message,
                     &event.worktree_path,
                 );
-                let bus_event = thegn_core::event_bus::Event::NotificationReceived { notification };
+                let bus_event = thegn_core::event_bus::Event::NotificationReceived {
+                    notification,
+                    priority: decision.effective_priority,
+                };
                 if decision.desktop {
                     ctx.event_bus.publish_with_notification(&bus_event);
                 } else {
