@@ -16,7 +16,8 @@ use thegn_svc::issue::kaneo_auth;
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
     /// Authenticate to a Kaneo instance in the browser (OAuth device flow) and
-    /// store the token locally.
+    /// store the token locally. Waits at most one hour for approval (15 minutes
+    /// when the server omits expiry).
     Login {
         /// Instance base URL (defaults to `[issues.kaneo].base_url`).
         #[arg(long)]

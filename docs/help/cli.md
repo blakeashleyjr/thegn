@@ -134,6 +134,10 @@ may modify it before panes launch. Repo-authored sandbox requests use the
 target profile's approvals when panes launch; an unapproved request stays
 clamped, while the checkout itself remains available.
 
+`thegn kaneo login` runs the OAuth device flow and waits at most one hour for
+browser approval, even when the server reports a longer expiry. A missing or
+zero expiry defaults to 15 minutes.
+
 `thegn db vacuum` is now an escape hatch: the database maintains itself (see
 [[configuration]]). It takes the same maintenance lock as the UI, waiting at
 most 30 seconds, and refuses with `LowDisk` when the disk lacks room for the

@@ -499,53 +499,21 @@ pub(crate) fn write_wrappers(dir: &Path) -> Result<PathBuf> {
         dir.to_str().is_some(),
         "job shim does not support a non-UTF-8 install directory"
     );
+    // Pin the directory once and install every wrapper through that descriptor.
+    // Each wrapper is staged exclusively under a per-invocation name, made
+    // executable on the open handle, then renamed over the final name, so a
+    // planted link is never written through and concurrent installs cannot
+    // publish each other's unfinished stage.
+    let pinned = crate::platform::open_beneath::open_dir(&dir)
+        .with_context(|| format!("cannot open {}", dir.display()))?;
     for tool in SHIM_TOOLS {
         let path = dir.join(tool);
-        install_wrapper(&dir, tool, &wrapper_script(&exe, &dir, tool))
+        let script = wrapper_script(&exe, &dir, tool);
+        pinned
+            .install_executable(std::ffi::OsStr::new(tool), script.as_bytes())
             .with_context(|| format!("cannot write {}", path.display()))?;
     }
     Ok(dir)
-}
-
-/// Put one wrapper in place by writing a fresh sibling file and renaming it
-/// over `dir/tool`.
-///
-/// Writing through the final name followed a symlink planted there, so the
-/// script (and the executable bit) landed on whatever it pointed at. It also
-/// truncated the wrapper in place on every agent-pane launch: a `cargo` run
-/// from another pane in that window executed an empty script, which exits 0
-/// and reads as a passing build. The rename replaces the name itself and is
-/// atomic, so a reader sees the old wrapper or the new one.
-fn install_wrapper(dir: &Path, tool: &str, script: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let staged = dir.join(format!(".{tool}.{}.tmp", std::process::id()));
-    // A leftover from a crashed install (or a planted link) is removed, never
-    // written through: `create_new` refuses any existing name.
-    match std::fs::remove_file(&staged) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)?;
-        file.write_all(script.as_bytes())?;
-        drop(file);
-        crate::platform::make_shim_executable(&staged)?;
-        std::fs::rename(&staged, dir.join(tool))
-    })();
-    written.inspect_err(|_| {
-        // The staged file is scratch; the install error is what the caller sees.
-        if let Err(cleanup) = std::fs::remove_file(&staged) {
-            tracing::debug!(
-                target: "thegn::job",
-                error = %cleanup,
-                "job shim staging file left behind"
-            );
-        }
-    })
 }
 
 /// `thegn job shim-install --dir DIR`: write the wrappers and print the
