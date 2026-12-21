@@ -1177,13 +1177,12 @@ fn plan_member_probes(
         .cloned()
         .collect();
     let mut plan = thegn_core::project::plan_batched_create(branch, &probes.states, repos_filter);
-    let unreadable_names: std::collections::HashSet<&str> = probes
-        .unreadable
-        .iter()
-        .map(|(repo, _)| repo.as_str())
-        .collect();
-    plan.unknown_repos
-        .retain(|name| !unreadable_names.contains(name.as_str()));
+    plan.unknown_repos.retain(|name| {
+        !probes
+            .unreadable
+            .iter()
+            .any(|(unreadable_repo, _)| unreadable_repo == name)
+    });
     (plan, unreadable)
 }
 
@@ -1826,9 +1825,10 @@ pub(crate) fn rm_for_control(cfg: &Config, target: &str, force: bool) -> Result<
     rm_with(cfg, target, false, yes, discard_sandbox, legacy_force, false)
 }
 
-/// Resolve `wt rm <target>` to a registered row by path. A raw spelling match
-/// (the common case) avoids canonicalizing every registered worktree path on
-/// disk; only a miss pays for the canonicalize fallback.
+/// Resolve `wt rm <target>` to a registered row by path. Rows are checked in
+/// registry order so an earlier symlink alias keeps precedence over a later raw
+/// spelling; a direct spelling match at that row skips its canonicalize call,
+/// while preceding rows still pay it (every row on a miss).
 fn find_registered_path_match<'a>(
     rows: &'a [thegn_core::models::WorktreeRow],
     target: &str,
@@ -1847,16 +1847,15 @@ fn find_registered_path_match_with<'a>(
     target_path: &str,
     mut canonicalize: impl FnMut(&str) -> Option<String>,
 ) -> Option<&'a thegn_core::models::WorktreeRow> {
-    if let Some(row) = rows
-        .iter()
-        .find(|row| row.worktree == target || row.worktree == target_path)
-    {
-        return Some(row);
+    for row in rows {
+        if row.worktree == target || row.worktree == target_path {
+            return Some(row);
+        }
+        if canonicalize(&row.worktree).is_some_and(|path| path == target_path) {
+            return Some(row);
+        }
     }
-    rows.iter().find(|row| match canonicalize(&row.worktree) {
-        Some(path) => path == target_path,
-        None => row.worktree == target_path,
-    })
+    None
 }
 
 /// `rm` with control over the stdout `removed <path>` line (`wt prune --json`
@@ -2728,6 +2727,25 @@ mod rm_tests {
             }
         });
         assert_eq!(found.map(|row| row.worktree.as_str()), Some("/tmp/link"));
+    }
+
+    #[test]
+    fn path_match_keeps_first_row_when_alias_and_raw_spelling_compete() {
+        let mut alias = rm_test_row("/tmp/link", "alias-branch", false);
+        alias.repo_root = "/tmp/alias-repo".into();
+        alias.tab_name = "alias-tab".into();
+        let raw = rm_test_row("/tmp/real", "raw-branch", false);
+        let rows = [alias, raw];
+
+        let found = find_registered_path_match_with(&rows, "/tmp/real", "/tmp/real", |path| {
+            (path == "/tmp/link").then(|| "/tmp/real".to_string())
+        });
+
+        let found = found.expect("the earlier alias row must win");
+        assert_eq!(found.worktree, "/tmp/link");
+        assert_eq!(found.branch, "alias-branch");
+        assert_eq!(found.repo_root, "/tmp/alias-repo");
+        assert_eq!(found.tab_name, "alias-tab");
     }
 
     #[test]
