@@ -730,7 +730,11 @@ mod tests {
     }
 
     /// Dial `home`, send a Hello for `sandbox`, and return the live connection.
-    async fn dial_and_hello(dialer: &iroh::Endpoint, home: &IrohHome, sandbox: &str) -> Connection {
+    async fn dial_home_and_hello(
+        dialer: &iroh::Endpoint,
+        home: &IrohHome,
+        sandbox: &str,
+    ) -> Connection {
         let conn = dialer.connect(home.addr(), ALPN).await.expect("dial home");
         let (mut send, _recv) = conn.open_bi().await.expect("open bi");
         send.write_all(&encode(&Wire::Hello(Hello {
@@ -778,7 +782,7 @@ mod tests {
         });
 
         let dialer = local_endpoint().await;
-        let _conn = dial_and_hello(&dialer, &home, "wt-blocking").await;
+        let _conn = dial_home_and_hello(&dialer, &home, "wt-blocking").await;
         let sandbox = tokio::time::timeout(Duration::from_secs(10), registered.recv())
             .await
             .expect("registration timed out: verifier blocked the async runtime")
@@ -818,8 +822,8 @@ mod tests {
         let (home, _registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
 
-        let _first = dial_and_hello(&dialer, &home, "wt-verifier-1").await;
-        let _second = dial_and_hello(&dialer, &home, "wt-verifier-2").await;
+        let _first = dial_home_and_hello(&dialer, &home, "wt-verifier-1").await;
+        let _second = dial_home_and_hello(&dialer, &home, "wt-verifier-2").await;
         assert!(
             wait_until(
                 || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS,
@@ -829,7 +833,7 @@ mod tests {
             "both verifier slots should become occupied"
         );
 
-        let rejected = dial_and_hello(&dialer, &home, "wt-verifier-rejected").await;
+        let rejected = dial_home_and_hello(&dialer, &home, "wt-verifier-rejected").await;
         let closed = tokio::time::timeout(Duration::from_secs(5), rejected.closed()).await;
         assert!(closed.is_ok(), "connection should be rejected when verifier slots are full");
         assert_eq!(entered.load(Ordering::SeqCst), MAX_CONCURRENT_TOKEN_VERIFIERS);
@@ -850,7 +854,7 @@ mod tests {
             && Instant::now() < recovery_deadline
         {
             let sandbox = format!("wt-verifier-recovered-{recovery_attempt}");
-            let recovered = dial_and_hello(&dialer, &home, &sandbox).await;
+            let recovered = dial_home_and_hello(&dialer, &home, &sandbox).await;
             if !wait_until(
                 || entered.load(Ordering::SeqCst) == MAX_CONCURRENT_TOKEN_VERIFIERS + 1,
                 Duration::from_millis(250),
@@ -882,7 +886,7 @@ mod tests {
             Arc::new(FnVerifier(|h: &Hello| Some(h.sandbox.clone())));
         let (home, mut registered) = IrohHome::serve(local_endpoint().await, verifier);
         let dialer = local_endpoint().await;
-        let conn = dial_and_hello(&dialer, &home, "wt-exec").await;
+        let conn = dial_home_and_hello(&dialer, &home, "wt-exec").await;
         tokio::time::timeout(Duration::from_secs(5), registered.recv())
             .await
             .expect("registration timed out")
