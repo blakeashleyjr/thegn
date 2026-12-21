@@ -67,8 +67,22 @@ fn serve(
     };
     let kind = authorize(&cfg, caller, profile)?;
     let reply = crate::mcp_proxy::resolve_profile_env(&cfg, profile)
-        .map_err(|error| ControlError::NotFound(error.to_string()))?;
+        .map_err(|error| not_found_for(kind, profile, &error))?;
     Ok((kind, reply))
+}
+
+/// The refusal for a profile that does not resolve. An admin sees the full
+/// error, which lists every declared profile; the confined Lead learns only
+/// that its own profile is undeclared, never the names of the others.
+fn not_found_for(kind: &str, profile: &str, error: &anyhow::Error) -> ControlError {
+    if kind == "admin" {
+        ControlError::NotFound(error.to_string())
+    } else {
+        ControlError::NotFound(format!(
+            "unknown MCP proxy profile {:?}: declare it in [mcp_proxy.profiles]",
+            audit_profile_name(profile)
+        ))
+    }
 }
 
 /// Refuse callers that cannot ever read a profile before reloading config.
@@ -322,6 +336,35 @@ mod tests {
             serve(&boot, || Ok(None), &caller(Some("lead"), false), "lead").expect("served");
         assert_eq!(kind, "lead");
         assert!(reply.servers.contains_key("old"));
+    }
+
+    #[test]
+    fn lead_refusal_for_an_undeclared_profile_does_not_list_other_profiles() {
+        // `[lead] mcp_profile = "lead"` is not declared; another profile is.
+        let mut cfg = cfg_serving("ops", "todoist");
+        if let Some(lead) = cfg.lead.as_mut() {
+            lead.mcp_profile = "lead".into();
+        }
+        let message = |result: Result<_, ControlError>| match result {
+            Err(ControlError::NotFound(message)) => message,
+            other => panic!("expected NotFound, got {other:?}"),
+        };
+
+        let lead = message(serve(
+            &cfg,
+            || Ok(None),
+            &caller(Some("lead"), false),
+            "lead",
+        ));
+        assert!(lead.contains("\"lead\""), "names its own profile: {lead}");
+        assert!(
+            !lead.contains("ops"),
+            "the confined Lead must not learn other profile names: {lead}"
+        );
+
+        // The operator keeps the full diagnostic.
+        let admin = message(serve(&cfg, || Ok(None), &caller(None, true), "lead"));
+        assert!(admin.contains("ops"), "admin sees known profiles: {admin}");
     }
 
     #[test]
