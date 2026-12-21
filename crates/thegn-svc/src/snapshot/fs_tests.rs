@@ -285,18 +285,43 @@ fn reads_still_refuse_a_second_link_that_is_not_our_staging_file() {
     let m = manifest();
     s.put(&k, &m.id, "bundle", b"data").unwrap();
     let dir = tmp.path().join(k.prefix()).join(&m.id);
-    // An alias under another name, or a staging name for a different object.
+    let bundle = dir.join("bundle");
+
+    // An alias outside the snapshot directory is unrelated.
     let outside = tmp.path().join("alias");
-    fs::hard_link(dir.join("bundle"), &outside).unwrap();
+    fs::hard_link(&bundle, &outside).unwrap();
     let error = s.get(&k, &m.id, "bundle").unwrap_err();
     assert!(format!("{error:#}").contains("multiple links"), "{error:#}");
     fs::remove_file(&outside).unwrap();
-    fs::hard_link(
-        dir.join("bundle"),
-        dir.join(".tmp-patch-00112233445566778899aabbccddeeff"),
-    )
-    .unwrap();
+
+    // Another object's staging namespace, malformed suffixes, and overlapping
+    // names are not this file's staging alias.
+    for staging in [
+        ".tmp-patch-00112233445566778899aabbccddeeff",
+        ".tmp-bundle-",
+        ".tmp-bundle-short",
+        ".tmp-bundle-00112233445566778899aabbccddeef",
+        ".tmp-bundle-00112233445566778899aabbccddeeff0",
+        ".tmp-bundle-00112233445566778899AABBCCDDEEFF",
+        ".tmp-bundle-other-00112233445566778899aabbccddeeff",
+    ] {
+        let alias = dir.join(staging);
+        fs::hard_link(&bundle, &alias).unwrap();
+        let error = s.get(&k, &m.id, "bundle").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("multiple links"),
+            "{staging}: {error:#}"
+        );
+        fs::remove_file(&alias).unwrap();
+    }
+
+    // A valid staging alias alongside a third link is still refused.
+    let valid_staging = dir.join(".tmp-bundle-00112233445566778899aabbccddeeff");
+    fs::hard_link(&bundle, &valid_staging).unwrap();
+    fs::hard_link(&bundle, &outside).unwrap();
     assert!(s.get(&k, &m.id, "bundle").is_err());
+    fs::remove_file(&outside).unwrap();
+    fs::remove_file(&valid_staging).unwrap();
 }
 
 #[test]
