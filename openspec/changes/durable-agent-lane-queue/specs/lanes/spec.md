@@ -74,8 +74,9 @@ lane first. Expired claims SHALL return to `reviewed`, and completion SHALL be
 refused after lease expiry, owner or generation change, or head movement.
 Repeated identical reviews SHALL preserve a live claim or stored result.
 Diagnostics SHALL retain only error, warning, and source-location lines after
-terminal-control stripping and shared report-text sanitization, with bounded
-processing, a bounded line count, and a 16 KiB byte ceiling.
+credential redaction, terminal-control stripping and shared report-text
+sanitization, with bounded processing, a bounded line count, and a 16 KiB byte
+ceiling.
 
 #### Scenario: Concurrent workers cannot claim one lane twice
 
