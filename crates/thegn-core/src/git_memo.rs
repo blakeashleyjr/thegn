@@ -152,7 +152,8 @@ const MAX_INCLUDE_DEPTH: usize = 8;
 /// the repo's shared config, a per-worktree config), every file those pull in
 /// through `include`/`includeIf` (over-approximated: ALL referenced files are
 /// folded in, whether or not the condition holds, so a change to any of them
-/// invalidates), the legacy `remotes/origin` file, and the config-bearing
+/// invalidates), the legacy `remotes/origin` and `branches/origin` files, and
+/// the config-bearing
 /// environment.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct OriginInputs {
@@ -815,6 +816,15 @@ pub fn origin_inputs(dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Option
     }
     push_config(
         common.join("remotes/origin"),
+        home.as_deref(),
+        0,
+        &mut files,
+        &mut conditional,
+    )?;
+    // git also falls back to the even older `branches/origin` file (one URL
+    // line) when no config or `remotes/` entry defines the remote.
+    push_config(
+        common.join("branches/origin"),
         home.as_deref(),
         0,
         &mut files,
@@ -1486,6 +1496,31 @@ mod tests {
             origin_fingerprint(&repo, &env).unwrap(),
             origin_fingerprint(&repo, &env2).unwrap()
         );
+    }
+
+    #[test]
+    fn origin_print_follows_the_legacy_branches_file() {
+        // `git remote get-url origin` answers from `.git/branches/origin` when
+        // no config or `remotes/` entry defines origin; the `branches/`
+        // directory already exists, so neither `.git` nor HEAD moves.
+        let base = tmp("origin-branches-file");
+        let repo = repo_with_config(&base, "");
+        std::fs::create_dir_all(repo.join(".git/branches")).unwrap();
+        let env = isolated_origin_env(&base);
+        let before = origin_fingerprint(&repo, &env).expect("complete print");
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "https://example.test/legacy.git\n",
+        )
+        .unwrap();
+        let after = origin_fingerprint(&repo, &env).expect("complete print");
+        assert_ne!(before, after, "a new branches/origin must invalidate");
+        std::fs::write(
+            repo.join(".git/branches/origin"),
+            "https://example.test/moved.git\n",
+        )
+        .unwrap();
+        assert_ne!(after, origin_fingerprint(&repo, &env).unwrap());
     }
 
     #[test]
