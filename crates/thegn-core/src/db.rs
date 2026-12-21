@@ -3609,9 +3609,7 @@ impl Db {
             if out.len() >= limit {
                 break;
             }
-            let kind: crate::notification::NotificationKind =
-                serde_json::from_str(&format!("\"{}\"", row.1))
-                    .unwrap_or(crate::notification::NotificationKind::StatusChanged);
+            let kind = crate::db_notification::decode_notification_kind(&row.1);
             out.push(crate::notification::Notification {
                 id: row.0,
                 kind,

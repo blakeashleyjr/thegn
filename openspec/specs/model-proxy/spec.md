@@ -313,11 +313,11 @@ The durable accounting store SHALL separate metadata-only requests, provider
 attempts, immutable cost receipts, attempt-level budget holds, append-only
 receipt adjustments, scope memberships and rebuilt scope balances. A request
 idempotency key SHALL be unique within its principal and operation namespace;
-replay with the same
-canonical body digest SHALL return the existing request, while reuse with a
-different digest SHALL conflict. Each dispatched provider attempt SHALL have
-one canonical receipt, including unsuccessful attempts, and replaying its
-settlement SHALL not create a second receipt. Scope memberships SHALL refer to
+replay with the same canonical body digest and stored tenant SHALL return the
+existing request, while reuse with a different digest or tenant SHALL conflict.
+Each dispatched provider attempt SHALL have one canonical receipt, including
+unsuccessful attempts, and replaying its settlement SHALL not create a second
+receipt. Scope memberships SHALL refer to
 that receipt rather than copy a caller-supplied charge. Projection balances
 SHALL derive actual and local-billed values from receipts and immutable
 adjustments, keeping unknown actual and local-billed counts separate. Tenant
@@ -339,6 +339,13 @@ compute correlation SHALL remain separate from this model proxy ledger.
 
 - **WHEN** an existing request key is submitted with a different body digest
 - **THEN** the submission conflicts and does not replace the original request
+
+#### Scenario: Idempotency key collides across tenants with the same body
+
+- **WHEN** an existing request's namespace and key are resubmitted under a
+  different tenant with the same canonical body digest
+- **THEN** the submission conflicts and does not replay the other tenant's
+  request
 
 #### Scenario: Multiple scopes project one canonical charge
 
