@@ -12428,6 +12428,34 @@ async fn mint_ticket(r: &Rig, bearer: Option<&str>) -> (StatusCode, serde_json::
     )
 }
 
+/// fint-16 review (B): a ticket carries no Iroh peer, so redeeming one would
+/// skip the THE-3149 peer binding and the device hard cap. A device token is
+/// refused at mint even when its policy names `auth.ws_ticket`.
+#[tokio::test]
+async fn a_device_token_cannot_mint_a_ws_ticket_even_when_its_policy_allows_it() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    policy.capabilities.insert("auth.ws_ticket".into());
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    // The token itself is good: an allowed verb from the bound peer passes.
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&phone)).await,
+        StatusCode::OK
+    );
+    let refused = device_call_response(&r, "POST", "/v1/auth/ws-ticket", Some(&phone), None).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    // An ordinary pairing token still mints.
+    let _ = ticket_for(&r, "read").await;
+}
+
 async fn ticket_for(r: &Rig, scopes: &str) -> String {
     let bearer = token(r, scopes);
     let (status, body) = mint_ticket(r, Some(&bearer)).await;

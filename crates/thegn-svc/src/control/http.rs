@@ -1019,8 +1019,10 @@ pub(super) async fn authenticate(
         match ticket {
             // A ticket redeemed on the Lead's dedicated listener is confined
             // too (only ever tightens; the minting token's own bit is carried).
-            Ok(ctx) => ctx.on_listener(state.lead_listener),
-            Err(()) => {
+            // Tickets are never minted for a device (they carry no peer to
+            // bind); refuse one at redemption too rather than trust that.
+            Ok(ctx) if ctx.device.is_none() => ctx.on_listener(state.lead_listener),
+            Ok(_) | Err(()) => {
                 audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
                 return Err(error_json(
                     StatusCode::UNAUTHORIZED,
@@ -1971,6 +1973,16 @@ pub(super) async fn mint_ws_ticket(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if ctx.device.is_some() {
+        return device_refusal(
+            &ctx,
+            Verb::WsTicket,
+            "",
+            &thegn_core::device_policy::DeviceRefusal::Capability {
+                verb: Verb::WsTicket,
+            },
+        );
+    }
     if !super::ws_ticket::may_mint_ticket(&ctx) {
         return error_json(
             StatusCode::FORBIDDEN,
