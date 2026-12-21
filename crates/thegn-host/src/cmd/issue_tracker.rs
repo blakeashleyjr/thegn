@@ -240,12 +240,7 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             }
             lines
         }
-        Outcome::Created(issue) => vec![format!(
-            "Created {} {} ({})",
-            safe(&issue.number),
-            safe(&issue.title),
-            safe(&issue.url)
-        )],
+        Outcome::Created(issue) => render_created(issue),
         Outcome::Updated(issue) => vec![format!(
             "Updated {} {} [{}]",
             safe(&issue.number),
@@ -258,6 +253,44 @@ pub(crate) fn render_text(outcome: &Outcome) -> Vec<String> {
             safe(&issue_ref.account)
         )],
     }
+}
+
+fn render_created(issue: &Issue) -> Vec<String> {
+    let safe = |value: &str| msg::terminal_safe(value).into_owned();
+    vec![format!(
+        "Created {} {} ({})",
+        safe(&issue.number),
+        safe(&issue.title),
+        safe(&issue.url)
+    )]
+}
+
+fn prepare_create_drafts(
+    parent_draft: Option<&IssueDraft>,
+    children: Vec<IssueDraft>,
+    parent_id: Option<&str>,
+    priority: IssuePriority,
+    prepare: impl Fn(&IssueDraft) -> std::result::Result<IssueDraft, IssueError>,
+) -> std::result::Result<(bool, Vec<IssueDraft>), IssueError> {
+    let prepared_parent = match parent_draft {
+        Some(draft) => Some(prepare(draft)?),
+        None => None,
+    };
+    let has_parent = prepared_parent.is_some();
+    let mut drafts = Vec::with_capacity(children.len() + if has_parent { 1 } else { 0 });
+    if let Some(draft) = prepared_parent {
+        drafts.push(draft);
+    }
+    for mut child in children {
+        child.parent_id = parent_id.map(str::to_owned);
+        child.priority = if child.priority == IssuePriority::None {
+            priority
+        } else {
+            child.priority
+        };
+        drafts.push(prepare(&child)?);
+    }
+    Ok((has_parent, drafts))
 }
 
 pub fn run(
@@ -297,7 +330,7 @@ pub fn run(
                 labels: labels.clone(),
             }
         });
-        let mut children: Vec<IssueDraft> = children_file
+        let children: Vec<IssueDraft> = children_file
             .as_deref()
             .map(|path| {
                 let raw = read_bounded_body(path, 1024 * 1024).unwrap_or_else(|error| {
@@ -323,30 +356,14 @@ pub fn run(
         if labels.iter().any(|label| label.trim().is_empty()) {
             msg::die("issue tracker create label names may not be empty");
         }
-        if let Some(parent_draft) = parent_draft.as_ref() {
-            thegn_svc::issue::prepare_issue_draft(parent_draft)
-                .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        }
-        for child in &mut children {
-            child.parent_id = parent.clone();
-            child.priority = if child.priority == IssuePriority::None {
-                priority
-            } else {
-                child.priority
-            };
-            *child = thegn_svc::issue::prepare_issue_draft(child)
-                .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        }
-        let prepared_parent = parent_draft
-            .as_ref()
-            .map(thegn_svc::issue::prepare_issue_draft)
-            .transpose()
-            .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
-        let mut drafts = Vec::new();
-        if let Some(draft) = prepared_parent.clone() {
-            drafts.push(draft);
-        }
-        drafts.extend(children.clone());
+        let (has_parent, drafts) = prepare_create_drafts(
+            parent_draft.as_ref(),
+            children,
+            parent.as_deref(),
+            priority,
+            thegn_svc::issue::prepare_issue_draft,
+        )
+        .unwrap_or_else(|error| msg::die(&format!("issue tracker create failed: {error}")));
         if drafts.is_empty() {
             msg::die("issue tracker create has no issues to create");
         }
@@ -370,22 +387,21 @@ pub fn run(
         }
         let runtime = tokio::runtime::Runtime::new()?;
         let mut created = Vec::new();
-        let mut parent_id = parent.clone();
-        for (index, draft) in drafts.iter().enumerate() {
-            let mut draft = draft.clone();
+        let mut parent_id = parent;
+        for (index, mut draft) in drafts.into_iter().enumerate() {
             if index > 0 {
                 draft.parent_id = parent_id.clone();
             }
             match runtime.block_on(router.create_issue_on(&target, &draft)) {
                 Ok(issue) => {
-                    if index == 0 && prepared_parent.is_some() {
+                    if index == 0 && has_parent {
                         parent_id = Some(issue.id.clone());
                     }
                     created.push(issue);
                 }
                 Err(error) => {
                     for issue in &created {
-                        for line in render_text(&Outcome::Created(issue.clone())) {
+                        for line in render_created(issue) {
                             outln!("{line}");
                         }
                     }
@@ -400,7 +416,7 @@ pub fn run(
             super::emit_json(&created)
         } else {
             for issue in &created {
-                for line in render_text(&Outcome::Created(issue.clone())) {
+                for line in render_created(issue) {
                     outln!("{line}");
                 }
             }
@@ -631,6 +647,70 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn create_batch_prepares_the_parent_once_and_keeps_child_order() {
+        let parent = IssueDraft {
+            title: "Parent".into(),
+            priority: IssuePriority::High,
+            labels: vec!["bug".into()],
+            ..Default::default()
+        };
+        let child_a = IssueDraft {
+            title: "Child A".into(),
+            ..Default::default()
+        };
+        let child_b = IssueDraft {
+            title: "Child B".into(),
+            priority: IssuePriority::Low,
+            ..Default::default()
+        };
+        let calls = std::cell::RefCell::new(Vec::new());
+        let (has_parent, drafts) = prepare_create_drafts(
+            Some(&parent),
+            vec![child_a, child_b],
+            Some("linear:THE-1"),
+            IssuePriority::Urgent,
+            |draft| {
+                calls.borrow_mut().push(draft.title.clone());
+                Ok(draft.clone())
+            },
+        )
+        .unwrap();
+        assert!(has_parent);
+        assert_eq!(
+            calls.into_inner(),
+            vec!["Parent".to_owned(), "Child A".to_owned(), "Child B".to_owned()]
+        );
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].title, "Parent");
+        assert_eq!(drafts[1].parent_id.as_deref(), Some("linear:THE-1"));
+        assert_eq!(drafts[1].priority, IssuePriority::Urgent);
+        assert_eq!(drafts[2].priority, IssuePriority::Low);
+    }
+
+    #[test]
+    fn invalid_parent_is_rejected_before_any_child_is_prepared() {
+        let calls = std::cell::Cell::new(0);
+        let result = prepare_create_drafts(
+            Some(&IssueDraft {
+                title: "  ".into(),
+                ..Default::default()
+            }),
+            vec![IssueDraft {
+                title: "Child".into(),
+                ..Default::default()
+            }],
+            None,
+            IssuePriority::None,
+            |draft| {
+                calls.set(calls.get() + 1);
+                thegn_svc::issue::prepare_issue_draft(draft)
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
     }
 
     struct RecordingBackend {
