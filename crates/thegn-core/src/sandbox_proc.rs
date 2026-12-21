@@ -31,6 +31,7 @@ pub(crate) struct Captured {
 pub(crate) enum ProcOutcome {
     Spawn(thegn_proc::ProcError),
     Timeout(thegn_proc::ProcError),
+    Cancelled(thegn_proc::ProcError),
     OutputLimit(thegn_proc::ProcError),
     Supervise(thegn_proc::ProcError),
     Wait(thegn_proc::ProcError),
@@ -53,6 +54,7 @@ impl ProcOutcome {
             Self::Exited { status, .. } => Some(status.success()),
             Self::Spawn(_)
             | Self::Timeout(_)
+            | Self::Cancelled(_)
             | Self::OutputLimit(_)
             | Self::Supervise(_)
             | Self::Wait(_)
@@ -60,16 +62,18 @@ impl ProcOutcome {
         }
     }
 
-    pub(crate) fn into_stdout_and_stderr(self) -> Option<(bool, String, String)> {
-        self.try_into_stdout_and_stderr().ok()
+    pub(crate) fn into_stdout_and_stderr(
+        self,
+    ) -> Result<(bool, String, String), thegn_proc::ProcError> {
+        self.try_into_stdout_and_stderr()
     }
 
-    pub(crate) fn into_stdout(self) -> Option<(bool, String)> {
-        self.try_into_stdout().ok()
+    pub(crate) fn into_stdout(self) -> Result<(bool, String), thegn_proc::ProcError> {
+        self.try_into_stdout()
     }
 
-    pub(crate) fn into_stderr(self) -> Option<(bool, String)> {
-        self.try_into_stderr().ok()
+    pub(crate) fn into_stderr(self) -> Result<(bool, String), thegn_proc::ProcError> {
+        self.try_into_stderr()
     }
 
     pub(crate) fn try_into_stdout_and_stderr(
@@ -93,6 +97,7 @@ impl ProcOutcome {
             }
             Self::Spawn(error)
             | Self::Timeout(error)
+            | Self::Cancelled(error)
             | Self::OutputLimit(error)
             | Self::Supervise(error)
             | Self::Wait(error) => Err(error),
@@ -107,6 +112,7 @@ impl ProcOutcome {
             )),
             Self::Spawn(error)
             | Self::Timeout(error)
+            | Self::Cancelled(error)
             | Self::OutputLimit(error)
             | Self::Supervise(error)
             | Self::Wait(error) => Err(error),
@@ -121,6 +127,7 @@ impl ProcOutcome {
             )),
             Self::Spawn(error)
             | Self::Timeout(error)
+            | Self::Cancelled(error)
             | Self::OutputLimit(error)
             | Self::Supervise(error)
             | Self::Wait(error) => Err(error),
@@ -222,7 +229,7 @@ fn map_run(run: thegn_proc::Run, capture: Capture) -> ProcOutcome {
             ProcOutcome::OutputLimit(error.unwrap_or(thegn_proc::ProcError::Unreaped))
         }
         (thegn_proc::End::Cancelled, _) => {
-            ProcOutcome::Wait(error.unwrap_or(thegn_proc::ProcError::Unreaped))
+            ProcOutcome::Cancelled(error.unwrap_or(thegn_proc::ProcError::Cancelled))
         }
         (thegn_proc::End::LeaderExited, thegn_proc::Leader::Reaped(status)) => {
             let stdout = captured(stdout, capture.stdout.is_some());
@@ -478,7 +485,7 @@ mod tests {
                 run(thegn_proc::End::Cancelled, thegn_proc::Leader::Detached),
                 requested
             ),
-            ProcOutcome::Wait(thegn_proc::ProcError::Cancelled)
+            ProcOutcome::Cancelled(thegn_proc::ProcError::Cancelled)
         ));
         assert!(matches!(
             map_run(
@@ -617,6 +624,35 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn outcome_adapters_keep_output_limit_wait_and_nonzero_distinct() {
+        assert_eq!(
+            ProcOutcome::OutputLimit(thegn_proc::ProcError::OutputLimit(
+                thegn_proc::Which::Stdout,
+            ))
+            .into_stdout(),
+            Err(thegn_proc::ProcError::OutputLimit(thegn_proc::Which::Stdout))
+        );
+        assert_eq!(
+            ProcOutcome::Wait(thegn_proc::ProcError::Reap {
+                message: "wait failed".into(),
+            })
+            .into_stderr(),
+            Err(thegn_proc::ProcError::Reap {
+                message: "wait failed".into(),
+            })
+        );
+
+        let status = std::process::Command::new("false").status().unwrap();
+        let outcome = ProcOutcome::Exited {
+            status,
+            stdout: Captured::default(),
+            stderr: Captured::default(),
+        };
+        assert_eq!(outcome.into_stdout(), Ok((false, String::new())));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn bounded_runs_start_no_helper_threads() {
@@ -731,17 +767,17 @@ mod tests {
         assert!(
             ProcOutcome::Timeout(thegn_proc::ProcError::TimedOut)
                 .into_stdout()
-                .is_none()
+                .is_err()
         );
         assert!(
             ProcOutcome::Spawn(thegn_proc::ProcError::Unreaped)
                 .into_stderr()
-                .is_none()
+                .is_err()
         );
         assert!(
             ProcOutcome::Wait(thegn_proc::ProcError::Unreaped)
                 .into_stdout()
-                .is_none()
+                .is_err()
         );
         assert!(
             ProcOutcome::Read {
@@ -756,7 +792,7 @@ mod tests {
                 },
             }
             .into_stdout()
-            .is_none()
+            .is_err()
         );
     }
 
@@ -961,7 +997,7 @@ mod tests {
                 stderr: None,
             },
         );
-        assert!(stdout.into_stdout().is_none());
+        assert!(stdout.into_stdout().is_err());
 
         let stderr = run_bounded(
             &sh("printf 12345 >&2"),
@@ -971,7 +1007,7 @@ mod tests {
                 stderr: Some(4),
             },
         );
-        assert!(stderr.into_stderr().is_none());
+        assert!(stderr.into_stderr().is_err());
     }
 
     #[cfg(unix)]

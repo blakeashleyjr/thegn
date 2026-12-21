@@ -1,1 +1,4 @@
-Use the current RootedDir::read_regular API for both anchored builder image digests, preserving the held-parent security behavior covered by the swap regression test.
+fix(sandbox): preserve typed subprocess failures
+
+Keep cancellation, output-limit, wait and capture errors distinct through sandbox adapters.
+Refs: THE-251

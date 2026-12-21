@@ -921,10 +921,10 @@ impl Placement {
                     &argv,
                     crate::sandbox::REMOTE_PROBE_TIMEOUT,
                 ) {
-                    Some((success, stdout)) => {
+                    Ok((success, stdout)) => {
                         classify_probe(Some(if success { 0 } else { 255 }), &stdout)
                     }
-                    None => RuntimeProbe::Unreachable,
+                    Err(_) => RuntimeProbe::Unreachable,
                 }
             }
         }
@@ -1053,17 +1053,12 @@ fn run_argv_bounded(argv: &[String], timeout: std::time::Duration) -> Result<(),
         )),
         proc::ProcOutcome::Spawn(_) => Err(format!("`{}` could not run", argv.join(" "))),
         other => {
-            let success = other.exit_success();
             match other.into_stderr() {
-                Some((true, _)) => Ok(()),
-                Some((false, stderr)) => {
+                Ok((true, _)) => Ok(()),
+                Ok((false, stderr)) => {
                     Err(format!("`{}` failed: {}", argv.join(" "), stderr.trim()))
                 }
-                None if success == Some(true) => Ok(()),
-                None => Err(format!(
-                    "`{}` failed (its exit could not be read cleanly)",
-                    argv.join(" ")
-                )),
+                Err(error) => Err(format!("`{}` failed: {error}", argv.join(" "))),
             }
         }
     }

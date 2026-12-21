@@ -639,7 +639,7 @@ pub fn preflight_launch(spec: &crate::sandbox::SandboxSpec) -> LaunchProbe {
     if spec.backend.is_oci() {
         let argv = oci_preflight_argv(spec);
         let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT);
-        return oci_launch_probe_result(result);
+        return oci_launch_probe_result(result.ok());
     }
     if spec.backend == Backend::Bwrap {
         return match crate::sandbox_userns::launch_status(
@@ -942,6 +942,7 @@ fn systemd_runtime_probe() -> RuntimeProbe {
 fn systemd_runtime_probe_with(binary: &str) -> RuntimeProbe {
     let argv = systemd_probe_argv(binary);
     let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT)
+        .ok()
         .map(|(success, _, stderr)| (success, stderr));
     systemd_probe_result(result)
 }
@@ -952,7 +953,7 @@ fn systemd_runtime_probe_with(binary: &str) -> RuntimeProbe {
 pub fn systemd_probe_failure_evidence() -> Option<String> {
     let argv = systemd_probe_argv("systemd-run");
     match output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT) {
-        Some((false, _, stderr)) if !stderr.trim().is_empty() => Some(stderr),
+        Ok((false, _, stderr)) if !stderr.trim().is_empty() => Some(stderr),
         _ => None,
     }
 }

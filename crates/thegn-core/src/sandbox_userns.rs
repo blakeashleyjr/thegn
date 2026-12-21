@@ -251,7 +251,9 @@ fn probe_uncached_for_network(unshare_net: bool) -> (UsernsStatus, Option<PathBu
     (
         classify(
             &facts,
-            output_and_stderr_with_timeout(&argv, PROBE_TIMEOUT).map(|(ok, _, err)| (ok, err)),
+            output_and_stderr_with_timeout(&argv, PROBE_TIMEOUT)
+                .ok()
+                .map(|(ok, _, err)| (ok, err)),
         ),
         Some(path),
     )
