@@ -219,6 +219,7 @@ pub fn create_managed_home_with_identity(
             provider: provider_id.to_owned(),
         });
     }
+    forget_managed_home(provider_id, name);
     let path = managed_dir(provider_id, name);
     let unsafe_path = |path: &Path, error: std::io::Error| AccountHomeError::UnsafePath {
         path: path.to_path_buf(),
@@ -310,6 +311,7 @@ pub fn discard_created_home(
     {
         return Ok(false);
     }
+    forget_managed_home(provider_id, name);
     home.remove_file(OWNER_MANIFEST)?;
     let still_created_home = parent
         .open_child_nofollow(&component)?
@@ -382,6 +384,170 @@ fn ensure_managed_home_claiming(
         }
     })?;
     ensure_managed_home_in_private(&private, provider_id, name, legacy_aliases)
+}
+
+/// Successful managed-home verifications, keyed by state anchor, provider and
+/// exact account name. Guarded for mutation by `ACCOUNT_HOME_LOCK`; this mutex
+/// only makes the map itself shareable.
+static MANAGED_HOME_CACHE: std::sync::Mutex<
+    std::collections::BTreeMap<(PathBuf, String, String), CachedManagedHome>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+thread_local! {
+    static FULL_MANAGED_HOME_VERIFICATIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// A verified managed home plus the snapshot of every path its verification
+/// depended on: the `accounts` and provider directories, the home, its owner
+/// manifest and (when the name has a distinct legacy slug) the absent legacy
+/// home.
+#[derive(Debug)]
+struct CachedManagedHome {
+    verified: PathBuf,
+    stamps: Vec<Option<EntryStamp>>,
+}
+
+/// Identity and metadata of one entry, read without following a final symlink.
+/// Directories compare by identity, type, mode and owner only (their mtime
+/// moves whenever the agent writes credentials); other entries also compare
+/// link count, size, mtime and ctime so any rewrite, chmod or relink of the
+/// owner manifest invalidates the cached verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EntryStamp {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    content: Option<(u64, u64, i64, i64, i64, i64)>,
+}
+
+#[cfg(unix)]
+fn entry_stamp(path: &Path) -> std::io::Result<Option<EntryStamp>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let content = (!meta.file_type().is_dir()).then(|| {
+        (
+            meta.nlink(),
+            meta.size(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        )
+    });
+    Ok(Some(EntryStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mode: meta.mode(),
+        uid: meta.uid(),
+        content,
+    }))
+}
+
+#[cfg(not(unix))]
+fn entry_stamp(_path: &Path) -> std::io::Result<Option<EntryStamp>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "managed-home verification is not cached on this platform",
+    ))
+}
+
+/// Paths whose snapshot decides whether a cached verification still holds.
+/// The legacy slug home, when distinct, comes last and must stay absent.
+fn managed_home_stamp_paths(anchor: &Path, provider_id: &str, name: &str) -> Vec<PathBuf> {
+    let accounts = anchor.join("accounts");
+    let provider_dir = accounts.join(provider_id);
+    let canonical = home_component(name);
+    let home = provider_dir.join(&canonical);
+    let mut paths = vec![
+        accounts,
+        provider_dir.clone(),
+        home.clone(),
+        home.join(OWNER_MANIFEST),
+    ];
+    let legacy = util::slugify(name);
+    if !legacy.is_empty() && legacy != canonical {
+        paths.push(provider_dir.join(legacy));
+    }
+    paths
+}
+
+fn snapshot_managed_home(paths: &[PathBuf]) -> Option<Vec<Option<EntryStamp>>> {
+    paths.iter().map(|path| entry_stamp(path).ok()).collect()
+}
+
+/// A snapshot is cacheable when every required entry exists and the legacy
+/// slug home (if tracked) does not, so a hit can never skip a migration or
+/// legacy-collision refusal the full path would have made.
+fn cacheable_snapshot(stamps: &[Option<EntryStamp>]) -> bool {
+    stamps.len() >= 4
+        && stamps[..4].iter().all(Option::is_some)
+        && stamps[4..].iter().all(Option::is_none)
+}
+
+/// `ensure_managed_home_claiming` with legacy-owner discovery, skipping the
+/// full component walk and manifest parse when every path it verified still
+/// has the identity and metadata recorded at the last successful
+/// verification. Callers must hold `ACCOUNT_HOME_LOCK`.
+fn verify_managed_home_cached(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<PathBuf, AccountHomeError> {
+    let anchor = util::xdg_state_home().join("thegn");
+    let key = (anchor.clone(), provider_id.to_owned(), name.to_owned());
+    let paths = managed_home_stamp_paths(&anchor, provider_id, name);
+    let mut cache = MANAGED_HOME_CACHE.lock().unwrap_or_else(|poisoned| {
+        let mut cache = poisoned.into_inner();
+        cache.clear();
+        cache
+    });
+    if let Some(cached) = cache.get(&key) {
+        if snapshot_managed_home(&paths).as_ref() == Some(&cached.stamps) {
+            return Ok(cached.verified.clone());
+        }
+        cache.remove(&key);
+    }
+    let before = snapshot_managed_home(&paths);
+    #[cfg(test)]
+    FULL_MANAGED_HOME_VERIFICATIONS.with(|count| count.set(count.get() + 1));
+    let verified = ensure_managed_home_claiming(provider_id, name, legacy_aliases, true)?;
+    // Cache only when nothing moved while the full path ran, so the snapshot
+    // describes exactly the entries that were verified.
+    if let (Some(before), Some(after)) = (before, snapshot_managed_home(&paths))
+        && before == after
+        && cacheable_snapshot(&after)
+        && paths.get(2) == Some(&verified)
+    {
+        cache.insert(
+            key,
+            CachedManagedHome {
+                verified: verified.clone(),
+                stamps: after,
+            },
+        );
+    }
+    Ok(verified)
+}
+
+/// Drop any cached verification for this account. Callers must hold
+/// `ACCOUNT_HOME_LOCK`.
+fn forget_managed_home(provider_id: &str, name: &str) {
+    let key = (
+        util::xdg_state_home().join("thegn"),
+        provider_id.to_owned(),
+        name.to_owned(),
+    );
+    MANAGED_HOME_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&key);
 }
 
 /// Move one unambiguous legacy slug directory to its canonical home. The
@@ -1056,7 +1222,7 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
         return None;
     }
     if managed {
-        match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
+        match verify_managed_home_cached(provider_id, name, &aliases) {
             Ok(verified) => {
                 if dir != verified
                     && let Err(error) = db.put_account(
@@ -3278,6 +3444,134 @@ mod tests {
             account_dir(&Config::default(), &db, "codex", "primary"),
             None
         );
+    }
+
+    fn full_verifications() -> usize {
+        FULL_MANAGED_HOME_VERIFICATIONS.with(std::cell::Cell::get)
+    }
+
+    /// A managed `codex` account registered at its canonical home, which is
+    /// already claimed so the first resolution can be cached.
+    fn registered_managed_account(name: &str) -> (Db, PathBuf) {
+        let db = Db::open_memory().unwrap();
+        let home = ensure_managed_home("codex", name).unwrap();
+        db.put_account("codex", name, &home.to_string_lossy(), true, 1)
+            .unwrap();
+        (db, home)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_dir_reuses_an_unchanged_managed_home_verification() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("cached");
+        let cfg = Config::default();
+
+        let start = full_verifications();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "cached"),
+            Some(home.clone())
+        );
+        assert_eq!(full_verifications(), start + 1);
+        // Credential writes inside the home must not invalidate the cache.
+        std::fs::write(home.join("auth.json"), b"{}").unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                account_dir(&cfg, &db, "codex", "cached"),
+                Some(home.clone())
+            );
+        }
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_a_manifest_rewrite_or_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("rewritten");
+        let cfg = Config::default();
+        let manifest = home.join(OWNER_MANIFEST);
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "rewritten"),
+            Some(home.clone())
+        );
+
+        let start = full_verifications();
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "rewritten"), None);
+        assert_eq!(full_verifications(), start + 1);
+
+        std::fs::set_permissions(&manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "rewritten"),
+            Some(home.clone())
+        );
+        std::fs::write(&manifest, owner_manifest("codex", "someone-else")).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "rewritten"), None);
+        assert_eq!(full_verifications(), start + 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_the_home_is_replaced() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("replaced");
+        let cfg = Config::default();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "replaced"),
+            Some(home.clone())
+        );
+
+        let start = full_verifications();
+        std::fs::rename(&home, state.root().join("moved-aside")).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&home).unwrap();
+        std::fs::write(home.join(OWNER_MANIFEST), owner_manifest("codex", "other")).unwrap();
+        crate::fsperm::restrict_to_owner(&home.join(OWNER_MANIFEST)).unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "replaced"), None);
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_is_reverified_after_the_provider_dir_becomes_a_symlink() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("swapped");
+        let cfg = Config::default();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "swapped"),
+            Some(home.clone())
+        );
+
+        // The same home stays reachable by path, but only through a symlink
+        // that the full component walk refuses.
+        let provider_dir = managed_root().join("codex");
+        let outside = state.root().join("outside-provider");
+        std::fs::rename(&provider_dir, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &provider_dir).unwrap();
+        let start = full_verifications();
+        assert_eq!(account_dir(&cfg, &db, "codex", "swapped"), None);
+        assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_managed_home_still_refuses_a_legacy_slug_home_that_appears() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("Work");
+        let cfg = Config::default();
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), Some(home.clone()));
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), Some(home.clone()));
+
+        let legacy = managed_root().join("codex").join("work");
+        std::fs::create_dir(&legacy).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&legacy).unwrap();
+        let start = full_verifications();
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert_eq!(full_verifications(), start + 1);
+        assert!(legacy.is_dir());
     }
 
     #[test]
