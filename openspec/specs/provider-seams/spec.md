@@ -252,7 +252,8 @@ with a personal access token when `email` is empty. Jira Cloud listing and searc
 an empty page with a valid nonterminal token SHALL continue to the next page.
 The existing page cap, deduplication and partial-list behavior SHALL remain.
 JQL text literals SHALL escape Lucene reserved characters as well as JQL
-quotes, backslashes and line breaks.
+quotes, backslashes and line breaks. Jira issue and comment timestamps SHALL
+accept both RFC 3339 and Jira's compact `+HHMM` offset form.
 
 #### Scenario: Jira status already matches without a transition
 
