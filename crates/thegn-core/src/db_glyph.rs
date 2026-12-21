@@ -113,6 +113,33 @@ mod tests {
     }
 
     #[test]
+    fn existing_cache_reads_and_writes_do_not_create_the_table_again() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let mut db = Db::open_memory().unwrap();
+        let first_row = "[true,1,0,\"main\",\"/repo\"]";
+        let second_row = "[false,0,0,null,\"/repo\"]";
+        db.put_glyph_cache("/wt/a", first_row).unwrap();
+        let authorizer = |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::CreateTable {
+                table_name: "glyph_cache",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        };
+        db.conn_mut().authorizer(Some(authorizer)).unwrap();
+
+        assert_eq!(
+            db.all_glyph_cache(),
+            vec![("/wt/a".to_string(), first_row.to_string())]
+        );
+        db.put_glyph_cache("/wt/a", second_row).unwrap();
+        assert_eq!(
+            db.all_glyph_cache(),
+            vec![("/wt/a".to_string(), second_row.to_string())]
+        );
+    }
+
+    #[test]
     fn put_unchanged_row_does_not_write_to_the_database() {
         let db = Db::open_memory().unwrap();
         db.put_glyph_cache("/wt/a", "[true,1,0,\"main\",\"/repo\"]")
