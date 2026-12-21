@@ -228,7 +228,13 @@ be removed whole only on that proof. The proof is an owner marker
 names a registered worktree, whose creator path no longer exists while its
 parent directory does, and whose last use is outside the recent-activity window,
 on a lane that holds no `.git`, `Cargo.toml`, `src/` or `.rs` file and no held
-Cargo lock. Shared build targets created for a worktree SHALL carry
+Cargo lock. An owner marker SHALL be a regular file no larger than 256 KiB
+(262144 bytes), including its JSON body and trailing newline. The reader SHALL
+open the marker without following symlinks and read the checked regular-file
+descriptor, refusing oversized, symlinked, or other non-regular markers as
+ownership proof. The writer SHALL refuse to publish a marker whose final
+serialized bytes exceed that limit, leaving any existing marker unchanged.
+Shared build targets created for a worktree SHALL carry
 an atomically written owner marker naming that worktree before Cargo receives
 the target path. Cargo build locks SHALL be held across each removal, and a
 failed or partial removal SHALL make the command exit non-zero.

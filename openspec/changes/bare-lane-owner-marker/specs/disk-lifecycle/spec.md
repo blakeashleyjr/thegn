@@ -13,7 +13,11 @@ per-worktree Cargo target directory and atomically write its owner marker before
 providing that path to Cargo. The marker's `creator_path` and `worktree_id`
 SHALL both name the canonical absolute worktree path. An unreadable or
 differently owned existing marker SHALL be preserved and SHALL NOT be treated
-as ownership proof for another worktree.
+as ownership proof for another worktree. An owner marker SHALL be a regular
+file no larger than 256 KiB (262144 bytes), including its JSON body and
+trailing newline; the writer SHALL refuse to publish a larger marker, leaving
+any existing marker unchanged, and the reader SHALL refuse oversized,
+symlinked, or otherwise non-regular markers as ownership proof.
 
 #### Scenario: Registered marked bare lane whose owner is gone
 

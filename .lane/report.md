@@ -27,15 +27,27 @@ Verdict: done
   swapped to a FIFO can hang the disk command and a swapped symlink is followed,
   and reading an arbitrarily large file whole. It now opens through
   `fsperm::open_regular_file_nofollow` (nonblocking/no-follow/regular-only on
-  Unix) and reads at most `MAX_LANE_OWNER_BYTES + 1` (64 KiB), rejecting
-  oversized markers before UTF-8/JSON parsing. Regression test:
-  `read_lane_owner_rejects_an_oversized_marker` (also pins missing marker ->
-  `Ok(None)` and normal round-trip).
+  Unix), reads the checked descriptor at most `MAX_LANE_OWNER_BYTES + 1` bytes,
+  and rejects oversized markers before UTF-8/JSON parsing. The marker contract is
+  now symmetric: `MAX_LANE_OWNER_BYTES` is 256 KiB (262144 bytes, including the
+  trailing newline), large enough for platform path limits with JSON escaping,
+  and `write_lane_owner` checks the final serialized byte size before publishing
+  so an over-limit marker fails without replacing an existing readable one.
+  Regression tests: `read_lane_owner_rejects_an_oversized_marker` (unbounded read
+  rejection, missing marker and round-trip),
+  `read_lane_owner_reads_the_opened_marker_across_a_path_swap` (controlled swap
+  between open and read; proves the checked descriptor is read rather than
+  following the replacement symlink),
+  `write_lane_owner_accepts_a_marker_at_the_size_limit`, and
+  `write_lane_owner_rejects_an_oversized_marker_without_replacing_a_valid_one`.
+  The contract is recorded in the governing
+  `openspec/specs/disk-lifecycle/spec.md` requirement "Verified inactive lanes
+  can be reclaimed explicitly" (and its active change delta).
 
 ## Findings
 
 ### Crash report retention can prune the report just written under out-of-order timestamps
-Severity: low. `crates/thegn-core/src/diagnostics.rs:391-392`.
+Severity: low. `crates/thegn-core/src/diagnostics.rs:382-383`.
 `write_crash_report_at` writes at `file_name(now)` and then calls
 `prune_reports(dir, retain.max(1))` over every report name, then returns `path`.
 If an existing report has a newer timestamp than `now` (wall-clock step back, or
@@ -47,7 +59,7 @@ newer report exists reproduces it deterministically. Suggested fix: prune while
 protecting the just-written path (or return `None` if it cannot be retained).
 
 ### Diff highlighting carries syntect parse state across removed and added lines
-Severity: low. `crates/thegn-core/src/diff_highlight.rs:116-172`.
+Severity: low. `crates/thegn-core/src/diff_highlight.rs:91-160`.
 `highlight_diff` feeds every removed, added and context line to one
 `HighlightLines`. A removed line opening a block construct (e.g. C/SQL `/*` in a
 `-/*` line) leaves syntect's `ParseState` inside that construct, so the following
@@ -58,7 +70,7 @@ new sides (context lines advance both and can render from either), or reset
 parse state per diff side.
 
 ### Sentinel staleness probe truncates mtimes to whole seconds
-Severity: low. `crates/thegn-core/src/disk.rs:113-122`.
+Severity: low. `crates/thegn-core/src/disk.rs:105-114`.
 `sentinel_moved` compares `modified().duration_since(UNIX_EPOCH).as_secs() as i64`
 against `since` (Unix seconds), so a sentinel modified within the same wall-clock
 second as the recorded stamp is treated as unchanged. E.g. `since = 1000` and a
@@ -75,16 +87,18 @@ Read all eight assigned files (`devenv.rs`, `diagnostics.rs`,
 `disk_fill.rs`), their inline tests, the host callers (`agent.rs` devshell
 injection, `measure/disk.rs`, `cmd/disk.rs`, `monitor/tabs/disk.rs`,
 `telemetry.rs`, `cmd/doctor.rs`, `log_trace.rs`), and the matching
-`openspec/specs/{diagnostics,sandbox,system-monitor}.md` and `docs/help/` text.
+`openspec/specs/diagnostics/spec.md`, `openspec/specs/sandbox/spec.md`,
+`openspec/specs/system-monitor/spec.md`, and
+`openspec/specs/disk-lifecycle/spec.md` plus `docs/help/` text.
 Verified `diff_sbs::parse_unified` hunk extents, header defaults, saturation and
 blank-context handling; `diff_highlight` prefix/header boundaries and multibyte
 safety; `devenv` sanitize/deny/cache-key/bounded-read/store permissions;
 `difft` asset table and `direnv` inert stub; `disk` parallel walk, size units,
-grand totals and git sentinel resolution; `diagnostics` ring locking, report
-creation/permissions, collision suffixes, prune ordering, acknowledge and
-redaction; `disk_fill` sample filtering and trend gates. No compile/test/rustfmt
-was run per lane rules (no cargo/just/nix/rustc on this machine). The required
-lane ratchet script was run after the changes: it still reports 716 pre-existing
-errors on this integration branch (stale entries in `test/*-ratchet.txt` and
-unrelated repo-wide `ignored-result`/`db-open` violations elsewhere); none
-reference the three changed files, and `git diff --check` is clean.
+grand totals, git sentinel resolution, and the lane-marker reader/writer size
+contract; `diagnostics` ring locking, report creation/permissions, collision
+suffixes, prune ordering, acknowledge and redaction; `disk_fill` sample
+filtering and trend gates. No compile/test/rustfmt was run per lane rules (no
+cargo/just/nix/rustc on this machine). The required lane ratchet script was run
+after the fix-up changes: stale entries and unrelated repo-wide findings remain
+on this integration branch, none reference the changed files, and
+`git diff --check` is clean.

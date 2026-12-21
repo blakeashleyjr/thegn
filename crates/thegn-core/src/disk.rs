@@ -188,9 +188,12 @@ pub fn measure_tree(path: &Path) -> DiskUsage {
 /// once the owner is provably gone. A bare lane without it stays `unknown`.
 pub const LANE_OWNER_FILE: &str = ".thegn-lane-owner";
 
-/// Largest owner marker accepted for parsing. A real marker is a few hundred
-/// bytes; the cap keeps a corrupt or hostile file from being read whole.
-const MAX_LANE_OWNER_BYTES: u64 = 64 * 1024;
+/// Largest owner marker accepted or published, including the trailing newline.
+///
+/// Covers the longest supported platform path even when JSON escaping expands
+/// its characters to six bytes each (up to 32K UTF-16 units on Windows or
+/// `PATH_MAX` bytes on Unix), plus the fixed fields and pretty-print layout.
+const MAX_LANE_OWNER_BYTES: u64 = 256 * 1024;
 
 /// Who created a bare build lane, and when it was last used.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -210,12 +213,28 @@ pub struct LaneOwner {
 /// `Ok(None)` means there is no marker. `Err` means one is present but cannot
 /// be read as a regular file or parsed, which callers must treat as no proof.
 pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
+    read_lane_owner_checked(lane, || {})
+}
+
+#[cfg(test)]
+fn read_lane_owner_with_hook(
+    lane: &Path,
+    after_open: impl FnOnce(),
+) -> Result<Option<LaneOwner>, String> {
+    read_lane_owner_checked(lane, after_open)
+}
+
+fn read_lane_owner_checked(
+    lane: &Path,
+    after_open: impl FnOnce(),
+) -> Result<Option<LaneOwner>, String> {
     let path = lane.join(LANE_OWNER_FILE);
     let file = match crate::fsperm::open_regular_file_nofollow(&path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(format!("{}: {err}", path.display())),
     };
+    after_open();
     let mut bytes = Vec::new();
     file.take(MAX_LANE_OWNER_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -234,10 +253,22 @@ pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
 }
 
 /// Atomically write the owner marker at the root of `lane`.
+///
+/// Refuses a marker whose final serialized bytes exceed
+/// `MAX_LANE_OWNER_BYTES`, leaving any existing marker unchanged.
 pub fn write_lane_owner(lane: &Path, owner: &LaneOwner) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(owner).map_err(std::io::Error::other)?;
-    crate::fsperm::open_rooted_dir(lane)?
-        .publish_file(LANE_OWNER_FILE, format!("{text}\n").as_bytes())
+    let body = format!("{text}\n");
+    if body.len() as u64 > MAX_LANE_OWNER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "lane owner marker is {} bytes, exceeding the {MAX_LANE_OWNER_BYTES}-byte limit",
+                body.len()
+            ),
+        ));
+    }
+    crate::fsperm::open_rooted_dir(lane)?.publish_file(LANE_OWNER_FILE, body.as_bytes())
 }
 
 /// Threads for the size walk. Bounded well below the core count: this runs on
@@ -611,6 +642,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_lane_owner(dir.path()).unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn read_lane_owner_reads_the_opened_marker_across_a_path_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let lane = dir.path();
+        let original = LaneOwner {
+            creator_path: "/repo/.worktrees/original".into(),
+            worktree_id: "/repo/.worktrees/original".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        write_lane_owner(lane, &original).unwrap();
+
+        let replacement = LaneOwner {
+            creator_path: "/repo/.worktrees/replacement".into(),
+            worktree_id: "/repo/.worktrees/replacement".into(),
+            created_at: 3,
+            last_used_at: 4,
+        };
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.json");
+        std::fs::write(&victim, serde_json::to_string(&replacement).unwrap()).unwrap();
+        let marker = lane.join(LANE_OWNER_FILE);
+        let swapped = read_lane_owner_with_hook(lane, || {
+            std::fs::remove_file(&marker).unwrap();
+            // When the platform supports symlinks the swapped path resolves to
+            // a different valid marker; either way the opened descriptor still
+            // points at the original file and must be the one read.
+            let _ = crate::fsperm::create_symlink(&victim, &marker, false);
+        });
+        assert_eq!(swapped, Ok(Some(original)));
+    }
+
+    #[test]
+    fn write_lane_owner_accepts_a_marker_at_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owner = LaneOwner {
+            creator_path: String::new(),
+            worktree_id: "/repo/.worktrees/feat".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        let base = serde_json::to_string_pretty(&owner).unwrap().len() + 1;
+        let padding = MAX_LANE_OWNER_BYTES as usize - base;
+        owner.creator_path = "x".repeat(padding);
+        let serialized = serde_json::to_string_pretty(&owner).unwrap();
+        assert_eq!((serialized.len() + 1) as u64, MAX_LANE_OWNER_BYTES);
+
+        write_lane_owner(dir.path(), &owner).unwrap();
+        assert_eq!(read_lane_owner(dir.path()).unwrap(), Some(owner));
+    }
+
+    #[test]
+    fn write_lane_owner_rejects_an_oversized_marker_without_replacing_a_valid_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = LaneOwner {
+            creator_path: "/repo/.worktrees/feat".into(),
+            worktree_id: "/repo/.worktrees/feat".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        write_lane_owner(dir.path(), &valid).unwrap();
+
+        let oversized = LaneOwner {
+            creator_path: "x".repeat(MAX_LANE_OWNER_BYTES as usize),
+            worktree_id: "/repo/.worktrees/feat".into(),
+            created_at: 3,
+            last_used_at: 4,
+        };
+        let error = write_lane_owner(dir.path(), &oversized).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("limit"), "{error}");
+        assert_eq!(read_lane_owner(dir.path()).unwrap(), Some(valid));
     }
 
     fn p(s: &str) -> &Path {
