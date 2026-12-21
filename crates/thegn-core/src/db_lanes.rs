@@ -42,7 +42,7 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRow> {
         pgid: row.get(10)?,
         started_ms: row.get(11)?,
         ended_ms: row.get(12)?,
-        attempt: row.get::<_, i64>(13)?.max(0) as u32,
+        attempt: u32::try_from(row.get::<_, i64>(13)?.max(0)).unwrap_or(u32::MAX),
         brief_path: row.get(14)?,
         priority: row.get(15)?,
         created_ms: row.get(16)?,
@@ -110,7 +110,7 @@ fn read_verification(row: &rusqlite::Row<'_>) -> rusqlite::Result<LaneVerificati
         lane_id: row.get(0)?,
         head_sha: row.get(1)?,
         reviewed_head_sha: row.get(2)?,
-        commits_ahead: row.get::<_, i64>(3)?.max(0) as u32,
+        commits_ahead: u32::try_from(row.get::<_, i64>(3)?.max(0)).unwrap_or(u32::MAX),
         review_verdict: ReviewVerdict::parse(&row.get::<_, String>(4)?).ok_or_else(|| {
             rusqlite::Error::InvalidColumnType(
                 4,
@@ -400,6 +400,7 @@ impl Db {
                      JOIN lanes l ON l.id=v.lane_id
                      WHERE v.state='reviewed' AND v.commits_ahead>0
                        AND v.review_verdict IN ('ok', 'fixed') AND v.head_sha=v.reviewed_head_sha
+                       AND v.claim_generation<9223372036854775807
                      ORDER BY l.created_ms DESC, v.lane_id DESC LIMIT 1",
                     [],
                     |row| row.get(0),
@@ -832,6 +833,70 @@ mod tests {
         assert!(
             db.record_lane_review(id, &"c".repeat(40), &"c".repeat(40), 1, ReviewVerdict::Ok)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn read_clamps_out_of_range_attempt_and_commits_ahead() {
+        let db = Db::open_memory().unwrap();
+        let (lane, inserted) = db.add_lane(lane("THE-10")).unwrap();
+        assert!(inserted);
+        db.conn()
+            .execute(
+                "UPDATE lanes SET attempt=?1 WHERE id=?2",
+                params![i64::from(u32::MAX) + 1, lane.id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.lane(lane.id).unwrap().unwrap().attempt,
+            u32::MAX,
+            "an out-of-range attempt must not wrap to zero"
+        );
+
+        let id = reviewed_lane(&db, "THE-11", ReviewVerdict::Ok, 1, &"5".repeat(40));
+        db.conn()
+            .execute(
+                "UPDATE lane_verifications SET commits_ahead=?1 WHERE lane_id=?2",
+                params![i64::from(u32::MAX) + 1, id],
+            )
+            .unwrap();
+        assert_eq!(
+            db.lane_verification(id).unwrap().unwrap().commits_ahead,
+            u32::MAX,
+            "an out-of-range commit count must not wrap to zero"
+        );
+    }
+
+    #[test]
+    fn claim_skips_a_generation_exhausted_lane_instead_of_blocking_others() {
+        let db = Db::open_memory().unwrap();
+        let exhausted = reviewed_lane(&db, "THE-8", ReviewVerdict::Ok, 1, &"3".repeat(40));
+        let eligible = reviewed_lane(&db, "THE-9", ReviewVerdict::Ok, 1, &"4".repeat(40));
+        db.conn()
+            .execute(
+                "UPDATE lane_verifications SET claim_generation=?1 WHERE lane_id=?2",
+                params![i64::MAX, exhausted],
+            )
+            .unwrap();
+        // Make the exhausted row the newest eligible lane so it is selected first.
+        db.conn()
+            .execute(
+                "UPDATE lanes SET created_ms=CASE id WHEN ?1 THEN 200 WHEN ?2 THEN 100 END
+                 WHERE id IN (?1, ?2)",
+                params![exhausted, eligible],
+            )
+            .unwrap();
+        let claim = db
+            .claim_lane_verification("example-host", 10, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.lane_id, eligible);
+        assert_eq!(
+            db.lane_verification(exhausted)
+                .unwrap()
+                .unwrap()
+                .claim_generation,
+            i64::MAX
         );
     }
 
