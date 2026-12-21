@@ -1420,6 +1420,9 @@ fn scope_wt(p: &str, worktree: &str) -> String {
 /// The active account name for `provider`, by precedence, with every pointer
 /// read checked: a failed read is an error, never a fall-through to a broader
 /// scope (that would select another account's credentials).
+///
+/// Resolving several providers for one launch? Use [`ActiveAccountScope`] so
+/// the workspace overlay (a repository-registry read) is resolved once.
 pub fn active_name_checked(
     cfg: &Config,
     db: &Db,
@@ -1427,36 +1430,72 @@ pub fn active_name_checked(
     slug: Option<&str>,
     provider_id: &str,
 ) -> anyhow::Result<Option<String>> {
-    use anyhow::Context as _;
+    ActiveAccountScope::new(cfg, db, worktree, slug).active_name_checked(provider_id)
+}
 
-    if let Some(n) = db
-        .get_ui_state(&scope_wt(provider_id, worktree), "active")
-        .with_context(|| format!("read the {provider_id} account pinned to worktree {worktree}"))?
-    {
-        return Ok(Some(n));
-    }
-    if let Some(slug) = slug {
-        // THE-515: the trusted overlay is selected by the one refusing
-        // resolver. `slug` is still the tab namespace until RepositoryId
-        // binding lands. A refused overlay REFUSES: no workspace pointer and
-        // no global account stand in for the block the user pinned.
-        match cfg.workspace_overlay_for_tab_slug(db, slug) {
-            crate::workspace_overlay::WorkspaceOverlay::Refused(_) => return Ok(None),
-            overlay => {
-                if let Some(n) = overlay.overlay().and_then(|w| w.accounts.get(provider_id)) {
-                    return Ok(Some(n.clone()));
-                }
-            }
+/// One launch's account-selection scope (worktree + tab slug), resolving
+/// [`active_name_checked`] for any number of providers while reading the
+/// workspace overlay — and with it the repository-slug registry — at most
+/// once, and only when some provider has no worktree pin (THE-3804).
+pub struct ActiveAccountScope<'a> {
+    cfg: &'a Config,
+    db: &'a Db,
+    worktree: &'a str,
+    slug: Option<&'a str>,
+    overlay: std::cell::OnceCell<crate::workspace_overlay::WorkspaceOverlay<'a>>,
+}
+
+impl<'a> ActiveAccountScope<'a> {
+    /// A scope for `worktree` in the tab namespace `slug`.
+    pub fn new(cfg: &'a Config, db: &'a Db, worktree: &'a str, slug: Option<&'a str>) -> Self {
+        Self {
+            cfg,
+            db,
+            worktree,
+            slug,
+            overlay: std::cell::OnceCell::new(),
         }
+    }
+
+    /// [`active_name_checked`] for `provider_id` in this scope.
+    pub fn active_name_checked(&self, provider_id: &str) -> anyhow::Result<Option<String>> {
+        use anyhow::Context as _;
+
+        let (db, worktree) = (self.db, self.worktree);
         if let Some(n) = db
-            .get_ui_state(&scope_ws(provider_id, slug), "active")
-            .with_context(|| format!("read the {provider_id} account pinned to workspace {slug}"))?
+            .get_ui_state(&scope_wt(provider_id, worktree), "active")
+            .with_context(|| {
+                format!("read the {provider_id} account pinned to worktree {worktree}")
+            })?
         {
             return Ok(Some(n));
         }
+        if let Some(slug) = self.slug {
+            // THE-515: the trusted overlay is selected by the one refusing
+            // resolver. `slug` is still the tab namespace until RepositoryId
+            // binding lands. A refused overlay REFUSES: no workspace pointer and
+            // no global account stand in for the block the user pinned.
+            let overlay = self
+                .overlay
+                .get_or_init(|| self.cfg.workspace_overlay_for_tab_slug(db, slug));
+            if overlay.is_refused() {
+                return Ok(None);
+            }
+            if let Some(n) = overlay.overlay().and_then(|w| w.accounts.get(provider_id)) {
+                return Ok(Some(n.clone()));
+            }
+            if let Some(n) = db
+                .get_ui_state(&scope_ws(provider_id, slug), "active")
+                .with_context(|| {
+                    format!("read the {provider_id} account pinned to workspace {slug}")
+                })?
+            {
+                return Ok(Some(n));
+            }
+        }
+        db.get_ui_state(&scope_global(provider_id), "active")
+            .with_context(|| format!("read the global {provider_id} account"))
     }
-    db.get_ui_state(&scope_global(provider_id), "active")
-        .with_context(|| format!("read the global {provider_id} account"))
 }
 
 /// The active account *name* for `provider`, by precedence. `None` ⇒ no
@@ -2677,6 +2716,46 @@ mod tests {
             .accounts
             .insert("codex".into(), "work".into());
         assert_eq!(active_name(&cfg, &db, "/wt", Some("repo"), "codex"), None);
+    }
+
+    /// THE-3804: one launch scope resolves the workspace overlay (a registry
+    /// read) once and reuses it for every provider, matching the per-call
+    /// resolver's answers.
+    #[test]
+    fn active_account_scope_reads_the_overlay_once_across_providers() {
+        let db = Db::open_memory().unwrap();
+        db.slug_for_repo("/src/repo", "repo").unwrap();
+        let mut cfg = Config::default();
+        let block = cfg.workspace.entry("repo".into()).or_default();
+        block.repo_path = Some("/src/repo".into());
+        block.accounts.insert("codex".into(), "work".into());
+        block.accounts.insert("claude".into(), "personal".into());
+
+        let scope = ActiveAccountScope::new(&cfg, &db, "/wt", Some("repo"));
+        for (id, want) in [("codex", "work"), ("claude", "personal")] {
+            assert_eq!(
+                active_name_checked(&cfg, &db, "/wt", Some("repo"), id)
+                    .unwrap()
+                    .as_deref(),
+                Some(want),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            scope.active_name_checked("codex").unwrap().as_deref(),
+            Some("work")
+        );
+        // Drop the registry row: a fresh resolver no longer finds the block,
+        // but the scope reuses the overlay it already resolved.
+        db.del_repo_slug("/src/repo").unwrap();
+        assert_eq!(
+            active_name_checked(&cfg, &db, "/wt", Some("repo"), "claude").unwrap(),
+            None
+        );
+        assert_eq!(
+            scope.active_name_checked("claude").unwrap().as_deref(),
+            Some("personal")
+        );
     }
 
     #[test]

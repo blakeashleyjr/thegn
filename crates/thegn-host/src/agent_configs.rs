@@ -2077,11 +2077,12 @@ fn account_exports_for(
         .or_else(|| thegn_core::repo::main_worktree(Path::new(worktree)))
         .unwrap_or_else(|| Path::new(worktree).to_path_buf());
     let slug = crate::agent::repo_slug_checked(db, &repo_root)?;
+    // THE-3804: one scope per pane spawn resolves the workspace overlay once
+    // for every provider instead of re-reading the slug registry per provider.
+    let scope = thegn_core::account::ActiveAccountScope::new(cfg, db, worktree, slug.as_deref());
     let mut out = String::new();
     for p in thegn_core::account::providers() {
-        let Some(name) =
-            thegn_core::account::active_name_checked(cfg, db, worktree, slug.as_deref(), p.id)?
-        else {
+        let Some(name) = scope.active_name_checked(p.id)? else {
             continue;
         };
         anyhow::ensure!(
