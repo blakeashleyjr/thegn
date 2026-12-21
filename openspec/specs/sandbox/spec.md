@@ -1395,11 +1395,16 @@ SHALL use NUL-delimited entries so names containing newlines remain intact.
 
 - **WHEN** Fly rows share an app name but differ by provider authority, account,
   or controller id
-- **THEN** reservation, ready publication, IP resolution, owner checks, and
-  confirmed retirement address only the exact scope
+- **THEN** reservation, ready publication, IP resolution, owner checks,
+  start/stop admission, and confirmed retirement address only the exact scope
 - **AND** an ambiguous legacy Fly row remains intact and blocks a new create
 - **AND** a scoped in-flight create is not a destructive candidate for the
   legacy name-only Fly reaper
+- **AND** Fly start and stop act only for a scoped `ready` row whose owner,
+  controller/account metadata, and persisted Machine ID match the live Machine
+- **AND** Fly IPv4 addresses are accepted only as IPv4 literals and remote
+  Machine IDs only as nonempty path-safe single segments, from remote
+  responses, the IP cache, or the ledger
 
 #### Scenario: A stale intent guard preserves a replacement record
 
