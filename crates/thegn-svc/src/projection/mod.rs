@@ -598,24 +598,18 @@ fn mount_sync_with(
         )
     })?;
     if was_claimed {
-        let paths = projection_paths(mountpoint)?;
-        let listed_paths = if paths.is_empty() {
-            "(working copy is empty; concurrent writes cannot be excluded)".to_owned()
-        } else {
-            paths.join(", ")
-        };
+        let listed_paths = listed_projection_paths(
+            mountpoint,
+            "(working copy is empty; concurrent writes cannot be excluded)",
+        )?;
         bail!(
             "refusing to re-pull sync projection {} because its working copy cannot be verified safely; local paths: {listed_paths}",
             spec.mountpoint
         );
     }
     if entries.next().is_some() {
-        let paths = projection_paths(mountpoint)?;
-        let listed_paths = if paths.is_empty() {
-            "(working copy changed during inspection)".to_owned()
-        } else {
-            paths.join(", ")
-        };
+        let listed_paths =
+            listed_projection_paths(mountpoint, "(working copy changed during inspection)")?;
         bail!(
             "refusing to pull sync projection {} into a non-empty working copy; local paths: {listed_paths}",
             spec.mountpoint
@@ -726,11 +720,26 @@ fn mount_sync_with(
     })
 }
 
-fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
+const MAX_LISTED_PROJECTION_PATHS: usize = 16;
+
+fn listed_projection_paths(mountpoint: &std::path::Path, empty: &str) -> Result<String> {
+    let (paths, truncated) = projection_paths(mountpoint)?;
+    if paths.is_empty() {
+        return Ok(empty.to_owned());
+    }
+    let mut listed = paths.join(", ");
+    if truncated {
+        listed.push_str(", ...");
+    }
+    Ok(listed)
+}
+
+fn projection_paths(root: &std::path::Path) -> Result<(Vec<String>, bool)> {
     fn collect(
         root: &std::path::Path,
         dir: &std::path::Path,
         paths: &mut Vec<String>,
+        truncated: &mut bool,
     ) -> Result<()> {
         for entry in std::fs::read_dir(dir).map_err(|error| {
             anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
@@ -738,6 +747,10 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
             let entry = entry.map_err(|error| {
                 anyhow::anyhow!("could not inspect sync working copy {}: {error}", dir.display())
             })?;
+            if paths.len() >= MAX_LISTED_PROJECTION_PATHS {
+                *truncated = true;
+                return Ok(());
+            }
             let path = entry.path();
             let relative = path.strip_prefix(root).map_err(|error| {
                 anyhow::anyhow!("could not make sync working-copy path relative: {error}")
@@ -750,16 +763,20 @@ fn projection_paths(root: &std::path::Path) -> Result<Vec<String>> {
                 )
             })?;
             if metadata.is_dir() && !metadata.file_type().is_symlink() {
-                collect(root, &path, paths)?;
+                collect(root, &path, paths, truncated)?;
+                if *truncated {
+                    return Ok(());
+                }
             }
         }
         Ok(())
     }
 
     let mut paths = Vec::new();
-    collect(root, root, &mut paths)?;
+    let mut truncated = false;
+    collect(root, root, &mut paths, &mut truncated)?;
     paths.sort();
-    Ok(paths)
+    Ok((paths, truncated))
 }
 
 fn cleanup_projection_dir(path: &std::path::Path, description: &str) {
@@ -1513,6 +1530,30 @@ mod tests {
         assert_eq!(thegn_core::util::file_identity(mountpoint).unwrap(), before);
         assert_eq!(std::fs::read(mountpoint.join("keep.txt")).unwrap(), b"keep");
         assert!(manifest::verify(&projection).is_ok());
+    }
+
+    #[test]
+    fn sync_refusal_bounds_listed_working_copy_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(temp.path()).unwrap();
+        let mut projection = spec(DataMode::Sync, ssh());
+        projection.mountpoint = temp.path().join("mount").to_string_lossy().into_owned();
+        mount_sync_with(&projection, |_| Ok(())).unwrap();
+        let mountpoint = std::path::PathBuf::from(&projection.mountpoint);
+        for n in 0..(MAX_LISTED_PROJECTION_PATHS * 10) {
+            std::fs::write(mountpoint.join(format!("entry-{n:03}.txt")), b"x").unwrap();
+        }
+
+        let error = mount_sync_with(&projection, |_| Ok(())).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("refusing to re-pull"), "{message}");
+        assert!(message.contains(", ..."), "{message}");
+        assert_eq!(
+            message.matches("entry-").count(),
+            MAX_LISTED_PROJECTION_PATHS,
+            "{message}"
+        );
+        assert!(message.len() < 1024, "{} bytes", message.len());
     }
 
     #[test]

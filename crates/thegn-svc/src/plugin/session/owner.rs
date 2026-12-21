@@ -90,8 +90,10 @@ impl StderrCapture {
         }
         if self.logged_in_window < STDERR_LOG_LINES_PER_WINDOW {
             self.logged_in_window += 1;
-            let line = framed_stderr_line(&self.partial, self.truncating);
-            tracing::debug!(target: "thegn::plugin", "stderr: {line}");
+            if tracing::enabled!(target: "thegn::plugin", tracing::Level::DEBUG) {
+                let line = framed_stderr_line(&self.partial, self.truncating);
+                tracing::debug!(target: "thegn::plugin", "stderr: {line}");
+            }
         } else {
             self.dropped_lines = self.dropped_lines.saturating_add(1);
             self.dropped_in_window = self.dropped_in_window.saturating_add(1);
@@ -117,11 +119,18 @@ impl StderrCapture {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static RENDERED_STDERR_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Render one captured stderr line for the host debug log. Control characters
 /// (C0, DEL, C1: ANSI/OSC escape introducers and the like) are escaped so a
 /// plugin cannot inject terminal sequences into a log viewer, and the byte
 /// budget applies to the rendered text, after lossy decoding and escaping.
 fn framed_stderr_line(bytes: &[u8], truncated: bool) -> String {
+    #[cfg(test)]
+    RENDERED_STDERR_LINES.with(|count| count.set(count.get().saturating_add(1)));
     let marked_limit = MAX_STDERR_LINE_BYTES - STDERR_TRUNCATION_MARKER.len();
     let mut line = String::with_capacity(MAX_STDERR_LINE_BYTES);
     let mut marked_cut = None;
@@ -638,6 +647,23 @@ mod stderr_tests {
     use crate::plugin::session::{
         MAX_STDERR_LINE_BYTES, MAX_STDERR_TAIL_BYTES, STDERR_LOG_LINES_PER_WINDOW,
     };
+
+    #[test]
+    fn disabled_debug_logging_skips_stderr_rendering() {
+        let _guard = tracing::subscriber::set_default(tracing::subscriber::NoSubscriber::default());
+        let before = super::RENDERED_STDERR_LINES.with(|count| count.get());
+        let mut capture = StderrCapture::new();
+        for _ in 0..STDERR_LOG_LINES_PER_WINDOW {
+            capture.feed(b"hidden line\n");
+        }
+
+        assert_eq!(capture.lines, STDERR_LOG_LINES_PER_WINDOW);
+        assert_eq!(
+            super::RENDERED_STDERR_LINES.with(|count| count.get()),
+            before,
+            "disabled debug logging must not render stderr lines"
+        );
+    }
 
     #[test]
     fn newline_free_flood_counts_every_byte_and_keeps_only_the_tail() {
