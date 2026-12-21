@@ -829,20 +829,28 @@ mod tests {
     // resolved once per drawer config, not once per chunk.
     #[test]
     fn drawer_control_stream_reuses_provider_until_drawer_config_changes() {
-        fn provider_ptr(s: &DrawerControlStream) -> *const () {
-            let cached = s.provider.as_ref().expect("provider resolved");
-            std::sync::Arc::as_ptr(&cached.fm) as *const ()
+        fn cached_provider(s: &DrawerControlStream) -> std::sync::Arc<dyn FileManager> {
+            s.provider.as_ref().expect("provider resolved").fm.clone()
         }
         let yazi = cfg_with(None, "");
         let mut s = DrawerControlStream::default();
         assert!(s.feed(&yazi, b"plain output").is_empty());
-        let first = provider_ptr(&s);
+        // Hold a strong reference so a rebuilt provider cannot reuse the first
+        // allocation's address and fool the pointer comparison.
+        let first = cached_provider(&s);
         assert!(s.feed(&yazi, b"more output").is_empty());
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider"
+        );
         assert_eq!(
             s.feed(&yazi, b"\x1b]5379;close\x07"),
             vec![DrawerCmd::Close]
         );
-        assert_eq!(provider_ptr(&s), first, "same config reuses the provider");
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached_provider(&s)),
+            "same config reuses the provider after decoding"
+        );
 
         // A changed selecting field re-resolves: a capless manager is not scanned.
         let custom = cfg_with(Some(DrawerKind::Custom), "lf");
