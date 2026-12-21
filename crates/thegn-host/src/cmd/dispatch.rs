@@ -2549,6 +2549,16 @@ fn verify_facts_observed(
 #[cfg(test)]
 thread_local! {
     static VERIFY_GIT_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Live-session membership probes a reap plan made: a test seam that
+    // catches per-row scans of the roster.
+    static REAP_SESSION_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `session` is in the plan's shared live-session set.
+fn reap_session_is_live(live: &std::collections::HashSet<&str>, session: &str) -> bool {
+    #[cfg(test)]
+    REAP_SESSION_PROBES.with(|probes| probes.set(probes.get() + 1));
+    live.contains(session)
 }
 
 fn observe_head(wt: &std::path::Path) -> Option<String> {
@@ -2942,7 +2952,7 @@ fn reap_worker_liveness(
     if row
         .session_id
         .as_deref()
-        .is_some_and(|s| live.is_some_and(|ids| ids.contains(s)))
+        .is_some_and(|s| live.is_some_and(|ids| reap_session_is_live(ids, s)))
     {
         pipeline_reap::WorkerLiveness::Live
     } else if row.exit_code.is_some()
@@ -3039,7 +3049,9 @@ pub(crate) fn reap_plan_rows(
                 if row
                     .session_id
                     .as_deref()
-                    .is_some_and(|session| !session.is_empty() && ids.contains(session)) =>
+                    .is_some_and(|session| {
+                        !session.is_empty() && reap_session_is_live(ids, session)
+                    }) =>
             {
                 pipeline_reap::ReapVerdict::Live
             }
@@ -3556,9 +3568,6 @@ fn note_json(id: i64, note: &DispatchNote) -> serde_json::Value {
     })
 }
 
-/// The row-mode status display is bounded to the newest notes. The digest
-/// itself receives the bounded suffix; `read_status` supplies the full
-/// matching count separately from SQL.
 /// How many newest notes `dispatch status` loads per row. Row mode prints the
 /// newest 20; the roster forms show only the latest note of each row (the count
 /// comes from its own query), so loading 20 bodies for every row of a roster
@@ -3567,6 +3576,9 @@ fn status_note_fetch_limit(row_mode: bool) -> usize {
     if row_mode { 20 } else { 1 }
 }
 
+/// The row-mode status display is bounded to the newest notes. The digest
+/// itself receives the bounded suffix; `read_status` supplies the full
+/// matching count separately from SQL.
 fn newest_status_notes(notes: &[DispatchNote]) -> &[DispatchNote] {
     if notes.len() > 20 {
         &notes[notes.len() - 20..]
@@ -3626,13 +3638,7 @@ fn read_status(
 
     let row_mode = row.is_some();
     let overrides = db.dispatch_overrides()?;
-    let mut notes_map: HashMap<i64, Vec<DispatchNote>> = HashMap::new();
-    let mut note_counts = HashMap::new();
-    let note_limit = status_note_fetch_limit(row_mode);
-    for r in &rows {
-        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
-        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, note_limit)?);
-    }
+    let (notes_map, note_counts) = load_status_notes(db, &rows, since_ms, row_mode)?;
     let mut digests = pipeline_report::digest(&rows, &notes_map, since_ms);
     for digest in &mut digests {
         digest.note_count = note_counts.get(&digest.id).copied().unwrap_or_default();
@@ -3717,6 +3723,25 @@ fn read_status(
         thegn_core::msg::warn(&hint);
     }
     Ok(())
+}
+
+/// Load the bounded notes and full matching counts for one status page. Row
+/// mode gets the newest 20 notes for its one row; roster forms get only the
+/// latest note per row (the count comes from its own query).
+fn load_status_notes(
+    db: &Db,
+    rows: &[AgentDispatch],
+    since_ms: Option<i64>,
+    row_mode: bool,
+) -> Result<(HashMap<i64, Vec<DispatchNote>>, HashMap<i64, usize>)> {
+    let note_limit = status_note_fetch_limit(row_mode);
+    let mut notes_map = HashMap::with_capacity(rows.len());
+    let mut note_counts = HashMap::with_capacity(rows.len());
+    for r in rows {
+        note_counts.insert(r.id, db.dispatch_note_count(r.id, since_ms)?);
+        notes_map.insert(r.id, db.newest_dispatch_notes(r.id, since_ms, note_limit)?);
+    }
+    Ok((notes_map, note_counts))
 }
 
 fn attach_note_quota_status(value: &mut serde_json::Value, notes_total: usize, notes_shown: usize) {
@@ -5166,44 +5191,86 @@ mod tests {
         assert_eq!(notes.len(), 21);
     }
 
-    /// The roster forms of `dispatch status` print one note per row, so they
-    /// load one: the digest built from that single note names the same latest
-    /// note as one built from the newest 20.
+    /// The shared note load feeds both display modes: roster mode materializes
+    /// one note per row, row mode keeps the newest 20, and the digest carries
+    /// the full matching count and latest note from the same fetch.
     #[test]
-    fn status_roster_mode_loads_only_the_latest_note_per_row() {
+    fn status_note_loading_matches_roster_row_and_digest_contract() {
         assert_eq!(status_note_fetch_limit(true), 20);
         assert_eq!(status_note_fetch_limit(false), 1);
 
         let (_d, db) = db("status-note-limit");
-        let row = put(&db, NewDispatch::new("linear:A", "/wt/a", "claude")).unwrap();
-        for text in ["first", "second", "third"] {
-            write_note(&db, row.id, text, false).unwrap();
+        let long = put(&db, NewDispatch::new("linear:A", "/wt/a", "claude")).unwrap();
+        for i in 0..25 {
+            write_note(&db, long.id, &format!("note-{i:02}"), false).unwrap();
         }
-        let roster = db
-            .newest_dispatch_notes(row.id, None, status_note_fetch_limit(false))
-            .unwrap();
-        assert_eq!(roster.len(), 1);
-        assert_eq!(roster[0].text, "third");
-        let full = db
-            .newest_dispatch_notes(row.id, None, status_note_fetch_limit(true))
-            .unwrap();
-        assert_eq!(full.len(), 3);
+        let short = put(&db, NewDispatch::new("linear:B", "/wt/b", "claude")).unwrap();
+        for text in ["first", "second", "third"] {
+            write_note(&db, short.id, text, false).unwrap();
+        }
+        let rows = vec![
+            db.get_dispatch(long.id).unwrap().unwrap(),
+            db.get_dispatch(short.id).unwrap().unwrap(),
+        ];
 
-        let rows = vec![db.get_dispatch(row.id).unwrap().unwrap()];
-        let from_one = pipeline_report::digest(&rows, &HashMap::from([(row.id, roster)]), None);
-        let from_all = pipeline_report::digest(&rows, &HashMap::from([(row.id, full)]), None);
-        assert_eq!(from_one[0].latest_note, from_all[0].latest_note);
+        let (roster_notes, roster_counts) =
+            load_status_notes(&db, &rows, None, false).unwrap();
+        assert_eq!(roster_notes[&long.id].len(), 1);
+        assert_eq!(roster_notes[&long.id][0].text, "note-24");
+        assert_eq!(roster_notes[&short.id].len(), 1);
+        assert_eq!(roster_notes[&short.id][0].text, "third");
+        assert_eq!(roster_counts[&long.id], 25);
+        assert_eq!(roster_counts[&short.id], 3);
+
+        let mut roster_digests = pipeline_report::digest(&rows, &roster_notes, None);
+        for digest in &mut roster_digests {
+            digest.note_count = roster_counts.get(&digest.id).copied().unwrap_or_default();
+        }
+        assert_eq!(roster_digests[0].note_count, 25);
         assert_eq!(
-            from_one[0]
+            roster_digests[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+        assert_eq!(roster_digests[1].note_count, 3);
+        assert_eq!(
+            roster_digests[1]
                 .latest_note
                 .as_ref()
                 .map(|(_, text)| text.as_str()),
             Some("third")
         );
-        // The count the roster prints is the separate COUNT query, not the
-        // length of the bounded note read.
-        assert_eq!(db.dispatch_note_count(row.id, None).unwrap(), 3);
+
+        let row_rows = std::slice::from_ref(&rows[0]);
+        let (row_notes, row_counts) = load_status_notes(&db, row_rows, None, true).unwrap();
+        let page = &row_notes[&long.id];
+        assert_eq!(page.len(), 20);
+        assert_eq!(page.first().map(|n| n.text.as_str()), Some("note-05"));
+        assert_eq!(page.last().map(|n| n.text.as_str()), Some("note-24"));
+        assert_eq!(row_counts[&long.id], 25);
+        let mut row_digest = pipeline_report::digest(row_rows, &row_notes, None);
+        row_digest[0].note_count = row_counts[&long.id];
+        assert_eq!(row_digest[0].note_count, 25);
+        assert_eq!(
+            row_digest[0]
+                .latest_note
+                .as_ref()
+                .map(|(_, text)| text.as_str()),
+            Some("note-24")
+        );
+
         read_status(&db, None, None, false, HistoryPage::default(), false).unwrap();
+        read_status(
+            &db,
+            Some(long.id),
+            None,
+            false,
+            HistoryPage::default(),
+            false,
+        )
+        .unwrap();
     }
 
     #[test]
@@ -6773,6 +6840,55 @@ mod tests {
         assert_eq!(passes() - before, 1);
         let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
         assert_eq!(tokens, ["unknown", "unknown", "needs-decision"]);
+    }
+
+    #[test]
+    fn reap_plan_uses_one_live_set_lookup_per_row() {
+        let live_ids: Vec<String> = (0..16).map(|i| format!("live-{i}")).collect();
+        let mut rows = Vec::new();
+        let mut expected = Vec::new();
+        let mut id = 0;
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::Running;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                rows.push(row);
+                expected.push(if live { "live" } else { "unknown" });
+            }
+        }
+        for live in [true, false] {
+            for i in 0..16 {
+                id += 1;
+                let mut row = row_in(std::path::Path::new("/unused"), None);
+                row.id = id;
+                row.status = AgentDispatchStatus::WaitingHuman;
+                row.session_id = Some(if live {
+                    format!("live-{i}")
+                } else {
+                    format!("gone-{i}")
+                });
+                row.note = Some("reaped (daemon): worker exited without a handoff".into());
+                rows.push(row);
+                expected.push(if live { "live" } else { "mark-failed" });
+            }
+        }
+
+        let before = REAP_SESSION_PROBES.with(std::cell::Cell::get);
+        let plan = reap_plan_rows(&rows, Some(&live_ids), &HashMap::new());
+        assert_eq!(
+            REAP_SESSION_PROBES.with(std::cell::Cell::get) - before,
+            rows.len(),
+            "one shared-set lookup per row, not a roster scan"
+        );
+        let tokens: Vec<_> = plan.iter().map(|reap| reap.verdict.token()).collect();
+        assert_eq!(tokens, expected);
     }
 
     #[test]
