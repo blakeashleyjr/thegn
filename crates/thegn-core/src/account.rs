@@ -360,6 +360,21 @@ fn ensure_managed_home_claiming(
     legacy_aliases: &[String],
     discover_legacy_owners: bool,
 ) -> Result<PathBuf, AccountHomeError> {
+    ensure_managed_home_claiming_with_identity(
+        provider_id,
+        name,
+        legacy_aliases,
+        discover_legacy_owners,
+    )
+    .map(|(path, _, _)| path)
+}
+
+fn ensure_managed_home_claiming_with_identity(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+    discover_legacy_owners: bool,
+) -> Result<(PathBuf, same_file::Handle, EntryStamp), AccountHomeError> {
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
             provider: provider_id.to_owned(),
@@ -383,12 +398,20 @@ fn ensure_managed_home_claiming(
             error: error.to_string(),
         }
     })?;
-    ensure_managed_home_in_private(&private, provider_id, name, legacy_aliases)
+    let (path, manifest_stamp) =
+        ensure_managed_home_in_private_with_stamp(&private, provider_id, name, legacy_aliases)?;
+    let identity = private
+        .identity_handle()
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: path.clone(),
+            error: error.to_string(),
+        })?;
+    Ok((path, identity, manifest_stamp))
 }
 
 /// Successful managed-home verifications, keyed by state anchor, provider and
-/// exact account name. Guarded for mutation by `ACCOUNT_HOME_LOCK`; this mutex
-/// only makes the map itself shareable.
+/// exact account name. Entries pin the verified home inode and manifest
+/// metadata. The map is bounded to avoid retaining stale entries indefinitely.
 static MANAGED_HOME_CACHE: std::sync::Mutex<
     std::collections::BTreeMap<(PathBuf, String, String), CachedManagedHome>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -397,6 +420,9 @@ static MANAGED_HOME_CACHE: std::sync::Mutex<
 thread_local! {
     static FULL_MANAGED_HOME_VERIFICATIONS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    #[cfg(unix)]
+    static MANAGED_HOME_CACHE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(bool)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A verified managed home plus the snapshot of every path its verification
@@ -406,7 +432,8 @@ thread_local! {
 #[derive(Debug)]
 struct CachedManagedHome {
     verified: PathBuf,
-    stamps: Vec<Option<EntryStamp>>,
+    home_identity: same_file::Handle,
+    manifest: EntryStamp,
 }
 
 /// Identity and metadata of one entry, read without following a final symlink.
@@ -425,13 +452,18 @@ struct EntryStamp {
 
 #[cfg(unix)]
 fn entry_stamp(path: &Path) -> std::io::Result<Option<EntryStamp>> {
-    use std::os::unix::fs::MetadataExt;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let content = (!meta.file_type().is_dir()).then(|| {
+    Ok(Some(entry_stamp_from_metadata(&meta, !meta.file_type().is_dir())))
+}
+
+#[cfg(unix)]
+fn entry_stamp_from_metadata(meta: &std::fs::Metadata, include_content: bool) -> EntryStamp {
+    use std::os::unix::fs::MetadataExt;
+    let content = include_content.then(|| {
         (
             meta.nlink(),
             meta.size(),
@@ -441,13 +473,24 @@ fn entry_stamp(path: &Path) -> std::io::Result<Option<EntryStamp>> {
             meta.ctime_nsec(),
         )
     });
-    Ok(Some(EntryStamp {
+    EntryStamp {
         dev: meta.dev(),
         ino: meta.ino(),
         mode: meta.mode(),
         uid: meta.uid(),
         content,
-    }))
+    }
+}
+
+#[cfg(not(unix))]
+fn entry_stamp_from_metadata(_meta: &std::fs::Metadata, _include_content: bool) -> EntryStamp {
+    EntryStamp {
+        dev: 0,
+        ino: 0,
+        mode: 0,
+        uid: 0,
+        content: None,
+    }
 }
 
 #[cfg(not(unix))]
@@ -458,8 +501,7 @@ fn entry_stamp(_path: &Path) -> std::io::Result<Option<EntryStamp>> {
     ))
 }
 
-/// Paths whose snapshot decides whether a cached verification still holds.
-/// The legacy slug home, when distinct, comes last and must stay absent.
+/// The canonical home and legacy slug path, when distinct.
 fn managed_home_stamp_paths(anchor: &Path, provider_id: &str, name: &str) -> Vec<PathBuf> {
     let accounts = anchor.join("accounts");
     let provider_dir = accounts.join(provider_id);
@@ -478,23 +520,11 @@ fn managed_home_stamp_paths(anchor: &Path, provider_id: &str, name: &str) -> Vec
     paths
 }
 
-fn snapshot_managed_home(paths: &[PathBuf]) -> Option<Vec<Option<EntryStamp>>> {
-    paths.iter().map(|path| entry_stamp(path).ok()).collect()
-}
-
-/// A snapshot is cacheable when every required entry exists and the legacy
-/// slug home (if tracked) does not, so a hit can never skip a migration or
-/// legacy-collision refusal the full path would have made.
-fn cacheable_snapshot(stamps: &[Option<EntryStamp>]) -> bool {
-    stamps.len() >= 4
-        && stamps[..4].iter().all(Option::is_some)
-        && stamps[4..].iter().all(Option::is_none)
-}
-
-/// `ensure_managed_home_claiming` with legacy-owner discovery, skipping the
-/// full component walk and manifest parse when every path it verified still
-/// has the identity and metadata recorded at the last successful
-/// verification. Callers must hold `ACCOUNT_HOME_LOCK`.
+/// `ensure_managed_home_claiming` with legacy-owner discovery, skipping
+/// directory creation and manifest parsing when the held home and manifest
+/// still match a successful verification. The boundary is reopened on every
+/// hit so anchor access and no-follow traversal remain checked.
+/// Callers must hold `ACCOUNT_HOME_LOCK`.
 fn verify_managed_home_cached(
     provider_id: &str,
     name: &str,
@@ -503,33 +533,80 @@ fn verify_managed_home_cached(
     let anchor = util::xdg_state_home().join("thegn");
     let key = (anchor.clone(), provider_id.to_owned(), name.to_owned());
     let paths = managed_home_stamp_paths(&anchor, provider_id, name);
+    let rel = Path::new("accounts")
+        .join(provider_id)
+        .join(home_component(name));
     let mut cache = MANAGED_HOME_CACHE.lock().unwrap_or_else(|poisoned| {
         let mut cache = poisoned.into_inner();
         cache.clear();
         cache
     });
-    if let Some(cached) = cache.get(&key) {
-        if snapshot_managed_home(&paths).as_ref() == Some(&cached.stamps) {
+    if cfg!(unix) && let Some(cached) = cache.get(&key) {
+        // Reopen the trusted anchor and walk every component with no-follow
+        // directory opens. Path metadata alone cannot prove this boundary is
+        // currently accessible or still points to the verified home inode.
+        if let Ok(current) = crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
+            && current
+                .identity_handle()
+                .is_ok_and(|id| &id == &cached.home_identity)
+            && current
+                .open_regular_nofollow(OWNER_MANIFEST)
+                .and_then(|file| file.metadata())
+                .is_ok_and(|meta| entry_stamp_from_metadata(&meta, true) == cached.manifest)
+            && paths.get(4..).is_none_or(|legacy| {
+                legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+            })
+        {
             return Ok(cached.verified.clone());
         }
         cache.remove(&key);
     }
-    let before = snapshot_managed_home(&paths);
     #[cfg(test)]
     FULL_MANAGED_HOME_VERIFICATIONS.with(|count| count.set(count.get() + 1));
-    let verified = ensure_managed_home_claiming(provider_id, name, legacy_aliases, true)?;
-    // Cache only when nothing moved while the full path ran, so the snapshot
-    // describes exactly the entries that were verified.
-    if let (Some(before), Some(after)) = (before, snapshot_managed_home(&paths))
-        && before == after
-        && cacheable_snapshot(&after)
+    #[cfg(test)]
+    #[cfg(unix)]
+    MANAGED_HOME_CACHE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(false);
+        }
+    });
+    let (verified, home_identity, manifest) =
+        ensure_managed_home_claiming_with_identity(provider_id, name, legacy_aliases, true)?;
+    #[cfg(test)]
+    #[cfg(unix)]
+    MANAGED_HOME_CACHE_HOOK.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().as_mut() {
+            hook(true);
+        }
+    });
+    // Confirm the canonical boundary still reaches the held directory and the
+    // manifest entry still names the file whose metadata was captured.
+    let current_matches = cfg!(unix)
+        && crate::fsperm::ensure_private_dir_beneath(&anchor, &rel)
+        .is_ok_and(|current| {
+            current
+                .identity_handle()
+                .is_ok_and(|id| &id == &home_identity)
+                && current
+                    .open_regular_nofollow(OWNER_MANIFEST)
+                    .and_then(|file| file.metadata())
+                    .is_ok_and(|meta| entry_stamp_from_metadata(&meta, true) == manifest)
+        });
+    if current_matches
         && paths.get(2) == Some(&verified)
+        && paths.get(4..).is_none_or(|legacy| {
+            legacy.iter().all(|path| entry_stamp(path).ok() == Some(None))
+        })
     {
+        if cache.len() >= 256 {
+            cache.clear();
+        }
         cache.insert(
             key,
             CachedManagedHome {
                 verified: verified.clone(),
-                stamps: after,
+                home_identity,
+                manifest,
             },
         );
     }
@@ -726,13 +803,31 @@ fn ensure_managed_home_in_private(
     name: &str,
     legacy_aliases: &[String],
 ) -> Result<PathBuf, AccountHomeError> {
+    ensure_managed_home_in_private_with_stamp(private, provider_id, name, legacy_aliases)
+        .map(|(path, _)| path)
+}
+
+fn ensure_managed_home_in_private_with_stamp(
+    private: &crate::fsperm::PrivateDir,
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<(PathBuf, EntryStamp), AccountHomeError> {
     let path = private.path().to_path_buf();
+    let mut verified_stamp = None;
     let manifest = match private.open_regular_nofollow(OWNER_MANIFEST) {
         Ok(file) => {
             verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
                 path: path.join(OWNER_MANIFEST),
                 error: error.to_string(),
             })?;
+            verified_stamp = Some(entry_stamp_from_metadata(
+                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
+                    path: path.join(OWNER_MANIFEST),
+                    error: error.to_string(),
+                })?,
+                true,
+            ));
             let mut bytes = Vec::new();
             file.take(OWNER_MANIFEST_LIMIT + 1)
                 .read_to_end(&mut bytes)
@@ -810,9 +905,20 @@ fn ensure_managed_home_in_private(
                 path: path.join(OWNER_MANIFEST),
                 error: error.to_string(),
             })?;
+            verified_stamp = Some(entry_stamp_from_metadata(
+                &file.metadata().map_err(|error| AccountHomeError::UnsafePath {
+                    path: path.join(OWNER_MANIFEST),
+                    error: error.to_string(),
+                })?,
+                true,
+            ));
         }
     }
-    Ok(path)
+    let verified_stamp = verified_stamp.ok_or_else(|| AccountHomeError::UnsafePath {
+        path: path.join(OWNER_MANIFEST),
+        error: "owner manifest was not opened for verification".into(),
+    })?;
+    Ok((path, verified_stamp))
 }
 
 fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
@@ -3446,12 +3552,14 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn full_verifications() -> usize {
         FULL_MANAGED_HOME_VERIFICATIONS.with(std::cell::Cell::get)
     }
 
     /// A managed `codex` account registered at its canonical home, which is
     /// already claimed so the first resolution can be cached.
+    #[cfg(unix)]
     fn registered_managed_account(name: &str) -> (Db, PathBuf) {
         let db = Db::open_memory().unwrap();
         let home = ensure_managed_home("codex", name).unwrap();
@@ -3482,6 +3590,73 @@ mod tests {
             );
         }
         assert_eq!(full_verifications(), start + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_population_does_not_bind_a_replaced_foreign_home() {
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("swap-race");
+        let cfg = Config::default();
+        let good = state.root().join("verified-home");
+        let foreign = state.root().join("foreign-home");
+        std::fs::rename(&home, &good).unwrap();
+        std::fs::create_dir(&foreign).unwrap();
+        crate::fsperm::restrict_dir_to_owner(&foreign).unwrap();
+        std::fs::write(
+            foreign.join(OWNER_MANIFEST),
+            owner_manifest("codex", "someone-else"),
+        )
+        .unwrap();
+        crate::fsperm::restrict_to_owner(&foreign.join(OWNER_MANIFEST)).unwrap();
+        std::fs::rename(&foreign, &home).unwrap();
+
+        let hook_home = home.clone();
+        let hook_good = good.clone();
+        let hook_foreign = foreign.clone();
+        let mut swapped = false;
+        MANAGED_HOME_CACHE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |after_verification| {
+                if !after_verification && !swapped {
+                    std::fs::rename(&hook_home, &hook_foreign).unwrap();
+                    std::fs::rename(&hook_good, &hook_home).unwrap();
+                    swapped = true;
+                } else if after_verification && swapped {
+                    std::fs::rename(&hook_home, &hook_good).unwrap();
+                    std::fs::rename(&hook_foreign, &hook_home).unwrap();
+                    swapped = false;
+                }
+            }));
+        });
+
+        // The verifier sees the claimed home, while the canonical path is
+        // restored to the foreign home before cache publication.
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "swap-race"),
+            Some(home.clone())
+        );
+        MANAGED_HOME_CACHE_HOOK.with(|hook| drop(hook.borrow_mut().take()));
+        assert_eq!(account_dir(&cfg, &db, "codex", "swap-race"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_home_rechecks_read_access_to_the_state_anchor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = crate::testenv::IsolatedState::new();
+        let (db, home) = registered_managed_account("anchor-access");
+        let cfg = Config::default();
+        assert_eq!(account_dir(&cfg, &db, "codex", "anchor-access"), Some(home));
+        if nix::unistd::geteuid().as_raw() == 0 {
+            return;
+        }
+
+        let anchor = state.state_home().join("thegn");
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o100)).unwrap();
+        let refused = account_dir(&cfg, &db, "codex", "anchor-access");
+        std::fs::set_permissions(&anchor, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(refused, None);
     }
 
     #[cfg(unix)]
