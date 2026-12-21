@@ -389,17 +389,26 @@ fi
 # Job queue (the builder runner's FIFO under ~/.thegn/jobs): one file
 # per queued or running job; a job whose run dir holds a `running` marker has a
 # slot. Both keys are always emitted, so a builder with no queue reports zeros.
+# Collect the jobs holding a run slot in ONE pass over every project's running
+# markers instead of re-expanding runs/*/<job>/running per queue entry (that was
+# O(queued x projects) path checks on every headroom poll). Job names are single
+# path segments, so '/' safely delimits the membership set.
 jobs="${HOME:-/}/.thegn/jobs"
 queued=0
 running=0
+running_jobs="/"
+for marker in "$jobs"/runs/*/*/running; do
+  [ -e "$marker" ] || continue
+  run_dir=${marker%/running}
+  running_jobs="$running_jobs${run_dir##*/}/"
+done
 for entry in "$jobs"/queue/*; do
   [ -e "$entry" ] || continue
   job=${entry##*/}
-  is_running=0
-  for marker in "$jobs"/runs/*/"$job"/running; do
-    [ -e "$marker" ] && is_running=1
-  done
-  if [ "$is_running" = 1 ]; then running=$((running + 1)); else queued=$((queued + 1)); fi
+  case "$running_jobs" in
+    *"/$job/"*) running=$((running + 1)) ;;
+    *) queued=$((queued + 1)) ;;
+  esac
 done
 echo "RUNNING=$running"
 echo "QUEUED=$queued"
@@ -1484,54 +1493,92 @@ impl OciRunner {
     }
 
     /// Fetch the raw manifest (index) for `reference` and the sha256 of those
-    /// bytes, trying local skopeo → local podman → remote skopeo → remote
-    /// podman. The digest-of-document IS the (list) digest.
+    /// bytes. The digest-of-document IS the (list) digest. The attempt order
+    /// lives in `manifest_attempts`, which never repeats a registry lookup
+    /// against a local host that already ran it.
     fn fetch_manifest(&self, reference: &ImageRef) -> Result<(String, Digest), String> {
         let target = reference.pinned().unwrap_or_else(|| reference.name_tag());
         let name_tag = reference.name_tag();
-        // Local container storage FIRST — the fully-local path (a `just
-        // image-build`-loaded image resolves with NO registry). skopeo must be
-        // told the rootless podman store explicitly ([driver@graphroot+runroot]);
-        // the bare `containers-storage:` transport hits the ROOT store. docker's
-        // daemon transport is unambiguous. Both miss for a genuinely-remote ref
-        // and fall through to the registry.
-        let mut attempts: Vec<(bool, String)> = Vec::new();
-        if let Some(cs) = local_containers_storage_prefix() {
-            attempts.push((true, format!("skopeo inspect --raw {cs}{name_tag}")));
-        }
-        attempts.push((
-            true,
-            format!("skopeo inspect --raw docker-daemon:{name_tag}"),
-        ));
-        attempts.push((true, format!("skopeo inspect --raw docker://{target}")));
-        attempts.push((true, format!("podman manifest inspect docker://{target}")));
+        let containers_storage = local_containers_storage_prefix();
+        let attempts = manifest_attempts(
+            &name_tag,
+            &target,
+            containers_storage.as_deref(),
+            self.is_local(),
+        );
+        fetch_manifest_with(&attempts, |local, cmd, timeout| {
+            if local {
+                Self::exec_local(cmd, timeout)
+            } else {
+                self.exec(cmd, timeout)
+            }
+        })
+        .map_err(|last_err| format!("manifest inspect {target}: {last_err}"))
+    }
+}
+
+/// The ordered `(run_locally, command)` attempts for the manifest lookup: local
+/// container storage → local registry lookups → host-side registry fallback.
+///
+/// On a local placement `OciRunner::exec` IS `Self::exec_local` (both run
+/// `sh -lc` locally), so the host-side fallback would repeat the two registry
+/// commands verbatim with another 60-second deadline each. It is kept only for
+/// remote placements (ssh/iroh), where the host has its own registry tools and
+/// reachability.
+fn manifest_attempts(
+    name_tag: &str,
+    target: &str,
+    containers_storage: Option<&str>,
+    local_placement: bool,
+) -> Vec<(bool, String)> {
+    // Local container storage FIRST — the fully-local path (a `just
+    // image-build`-loaded image resolves with NO registry). skopeo must be
+    // told the rootless podman store explicitly ([driver@graphroot+runroot]);
+    // the bare `containers-storage:` transport hits the ROOT store. docker's
+    // daemon transport is unambiguous. Both miss for a genuinely-remote ref
+    // and fall through to the registry.
+    let mut attempts: Vec<(bool, String)> = Vec::new();
+    if let Some(cs) = containers_storage {
+        attempts.push((true, format!("skopeo inspect --raw {cs}{name_tag}")));
+    }
+    attempts.push((
+        true,
+        format!("skopeo inspect --raw docker-daemon:{name_tag}"),
+    ));
+    attempts.push((true, format!("skopeo inspect --raw docker://{target}")));
+    attempts.push((true, format!("podman manifest inspect docker://{target}")));
+    if !local_placement {
         attempts.push((false, format!("skopeo inspect --raw docker://{target}")));
         attempts.push((false, format!("podman manifest inspect docker://{target}")));
-        let mut last_err = String::from("no manifest tool (skopeo/podman) available");
-        for (local, cmd) in &attempts {
-            let run = if *local {
-                Self::exec_local(cmd, Duration::from_secs(60))
-            } else {
-                self.exec(cmd, Duration::from_secs(60))
-            };
-            match run {
-                Ok(o) if o.ok && !o.stdout.trim().is_empty() => {
-                    let json = o.stdout;
-                    // The digest is of the manifest DOCUMENT (transport-
-                    // independent), and the JSON is already on the local side —
-                    // so hash it locally regardless of where the inspect ran.
-                    // A remote hash (sha256_remote) added a deadline-less ssh
-                    // exec that could wedge the whole provisioning thread with
-                    // no error and no retry when the link stalled post-inspect.
-                    let digest = sha256_local(&json)?;
-                    return Ok((json, digest));
-                }
-                Ok(o) => last_err = o.msg("inspect"),
-                Err(f) => last_err = f.msg("inspect"),
-            }
-        }
-        Err(format!("manifest inspect {target}: {last_err}"))
     }
+    attempts
+}
+
+/// Run `manifest_attempts` in order through the `(local, cmd, timeout)` seam
+/// and return the first successful `(json, digest)`, or the last failure.
+fn fetch_manifest_with(
+    attempts: &[(bool, String)],
+    mut run: impl FnMut(bool, &str, Duration) -> Result<ExecOut, ExecFail>,
+) -> Result<(String, Digest), String> {
+    let mut last_err = String::from("no manifest tool (skopeo/podman) available");
+    for (local, cmd) in attempts {
+        match run(*local, cmd, Duration::from_secs(60)) {
+            Ok(o) if o.ok && !o.stdout.trim().is_empty() => {
+                let json = o.stdout;
+                // The digest is of the manifest DOCUMENT (transport-
+                // independent), and the JSON is already on the local side —
+                // so hash it locally regardless of where the inspect ran.
+                // A remote hash (sha256_remote) added a deadline-less ssh
+                // exec that could wedge the whole provisioning thread with
+                // no error and no retry when the link stalled post-inspect.
+                let digest = sha256_local(&json)?;
+                return Ok((json, digest));
+            }
+            Ok(o) => last_err = o.msg("inspect"),
+            Err(f) => last_err = f.msg("inspect"),
+        }
+    }
+    Err(last_err)
 }
 
 fn image_present_with(
@@ -3082,5 +3129,135 @@ exit 9
             !dload.contains("podman"),
             "no podman-isms on docker: {dload}"
         );
+    }
+
+    #[test]
+    fn manifest_attempts_skip_duplicate_local_fallback_but_keep_remote_order() {
+        // Regression: on a local placement `self.exec` is the same `sh -lc` as
+        // `Self::exec_local`, so after the local skopeo/podman registry lookups
+        // failed, fetch_manifest ran the identical two commands a second time
+        // with another 60-second deadline each. Remote placements keep the
+        // host-side fallback because the host has its own registry tools.
+        let cs = Some("containers-storage:[vfs@/g+/r]");
+        let attempted = |local_placement: bool| {
+            let attempts =
+                manifest_attempts("localhost/img:1", "ghcr.io/acme/img:1", cs, local_placement);
+            let seen = std::cell::RefCell::new(Vec::new());
+            let result = fetch_manifest_with(&attempts, |local, cmd, timeout| {
+                assert_eq!(timeout, Duration::from_secs(60));
+                seen.borrow_mut().push((local, cmd.to_string()));
+                Ok(ExecOut {
+                    ok: false,
+                    code: Some(1),
+                    stdout: String::new(),
+                    stderr: "no such image".into(),
+                })
+            });
+            assert!(result.is_err(), "every attempt fails");
+            seen.into_inner()
+        };
+
+        let local = attempted(true);
+        assert_eq!(
+            local,
+            vec![
+                (
+                    true,
+                    "skopeo inspect --raw containers-storage:[vfs@/g+/r]localhost/img:1".into()
+                ),
+                (
+                    true,
+                    "skopeo inspect --raw docker-daemon:localhost/img:1".into()
+                ),
+                (
+                    true,
+                    "skopeo inspect --raw docker://ghcr.io/acme/img:1".into()
+                ),
+                (
+                    true,
+                    "podman manifest inspect docker://ghcr.io/acme/img:1".into()
+                ),
+            ],
+            "a local placement must not repeat the registry lookups against itself"
+        );
+
+        let remote = attempted(false);
+        assert_eq!(remote.len(), local.len() + 2);
+        assert_eq!(&remote[..local.len()], &local[..]);
+        assert_eq!(
+            remote[local.len()..].to_vec(),
+            vec![
+                (
+                    false,
+                    "skopeo inspect --raw docker://ghcr.io/acme/img:1".to_string()
+                ),
+                (
+                    false,
+                    "podman manifest inspect docker://ghcr.io/acme/img:1".to_string()
+                ),
+            ],
+            "a remote placement falls back to the host after the local attempts"
+        );
+    }
+
+    #[test]
+    fn headroom_script_scans_runs_once_and_counts_each_queue_entry_once() {
+        // Regression: the job-queue section expanded
+        // `runs/*/<job>/running` once per queue entry — O(queued x projects)
+        // directory checks on every headroom/builder poll. It now collects the
+        // running jobs from one pass over `runs/*/*/running` and matches each
+        // queue entry against that set, still contributing exactly one count
+        // per queue entry (a job with markers in two projects counts once).
+        assert!(
+            !HEADROOM_SCRIPT.contains("\"$jobs\"/runs/*/\"$job\"/running"),
+            "the queue scan must not re-expand the runs glob per queue entry"
+        );
+        assert!(
+            HEADROOM_SCRIPT.contains("\"$jobs\"/runs/*/*/running"),
+            "the running markers are collected in one pass"
+        );
+
+        let home = tempfile::tempdir().expect("isolated builder home");
+        let jobs_dir = home.path().join(".thegn/jobs");
+        let queue = jobs_dir.join("queue");
+        std::fs::create_dir_all(&queue).expect("create queue");
+        // Several project dirs, each with job dirs: the old per-entry glob
+        // visited every project for every queue entry.
+        for project in ["proj-a", "proj-b", "proj-c", "proj-d"] {
+            for job in ["running", "dup-running", "orphan", "queued-1", "queued-2"] {
+                std::fs::create_dir_all(jobs_dir.join("runs").join(project).join(job))
+                    .expect("create run dir");
+            }
+        }
+        // One running job, one job with markers in two projects (counted once),
+        // and one orphan running marker with no queue entry (not counted).
+        for (project, job) in [
+            ("proj-a", "running"),
+            ("proj-b", "dup-running"),
+            ("proj-c", "dup-running"),
+            ("proj-d", "orphan"),
+        ] {
+            std::fs::write(
+                jobs_dir.join("runs").join(project).join(job).join("running"),
+                b"",
+            )
+            .expect("write running marker");
+        }
+        for entry in ["running", "dup-running", "queued-1", "queued-2", "queued-3"] {
+            std::fs::write(queue.join(entry), b"").expect("write queue entry");
+        }
+        let home = home.path().to_string_lossy();
+        let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+        let script = format!("export HOME={}\n{HEADROOM_SCRIPT}", quote(&home));
+        let out = exec_argv(
+            &["sh".to_string(), "-c".to_string(), script],
+            Duration::from_secs(15),
+        )
+        .expect("headroom script runs");
+        assert!(out.ok, "script exit: {:?} / {}", out.code, out.stderr);
+        let sample = thegn_core::host_probe::parse_builder_sample(&out.stdout)
+            .expect("headroom, RUNNING and QUEUED must be emitted");
+        assert_eq!(sample.jobs.running, 2);
+        assert_eq!(sample.jobs.queued, 3);
     }
 }
