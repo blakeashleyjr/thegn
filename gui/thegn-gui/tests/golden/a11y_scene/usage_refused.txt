@@ -1,0 +1,7 @@
+window "thegn"
+  dialog "Account usage" [modal]
+    button "Close" (actionable)
+    text "Refused: This pairing is not allowed to read the usage topic. Check the daemon's topic access policy."
+  status "Notifications"
+    status "Error notification: refused (forbidden_topic:usage): denied" [live] (actionable)
+    button "Dismiss notification: refused (forbidden_topic:usage): denied" (actionable)

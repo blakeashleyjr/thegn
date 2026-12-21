@@ -2,8 +2,9 @@
 //! overlay. Sampled on the host's refresh-ticker thread (never the event loop)
 //! and handed over as a [`StatsSnapshot`].
 //!
-//! Linux reads base CPU/memory/network values directly, with `sysinfo` retained
-//! for targeted process accounting and the remaining system data. Other
+//! Linux reads base CPU/memory/network values directly and uses the shared
+//! policy collector for CPU frequency, with `sysinfo` retained for targeted
+//! process accounting and the remaining system data. Other
 //! platforms use `sysinfo` for CPU/mem/swap/net/disk and components, plus two
 //! things sysinfo does not cover:
 //! - **GPU** — Linux sysfs (`/sys/class/drm`) + `nvidia-smi`; `None` elsewhere.
@@ -24,7 +25,6 @@ mod base_temp;
 mod battery;
 pub mod collect;
 mod coverage;
-mod cpu_freq;
 mod disk_aggregate;
 mod gpu;
 mod gpu_exec;
@@ -81,7 +81,9 @@ pub struct StatsSnapshot {
     /// Per-core utilization 0–100, in core order. Empty until the first delta
     /// is available.
     pub cpu_cores: Vec<u8>,
-    /// Mean CPU frequency in MHz across cores.
+    /// Mean CPU frequency in MHz across cores. The lightweight `StatsSampler`
+    /// leaves this absent; monitor frequency is available through shared
+    /// collectors where supported.
     pub cpu_freq_mhz: Option<u64>,
     /// CPU/package temperature in °C (the hottest CPU-ish sensor).
     pub cpu_temp_c: Option<f32>,

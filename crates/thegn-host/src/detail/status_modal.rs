@@ -7,14 +7,13 @@
 //! **Where the session numbers come from.** Not the lease table — that records
 //! only *detached* sessions (`kind = "relay"`, deleted again on attach), so a
 //! daemon busy serving panes used to report `sessions 0 (0 attached)`. The
-//! daemon's in-memory registry is the source of truth; the compositor asks for
-//! it over the control socket when the user opens this modal
-//! (`handlers::status::probe_sessions`) and parks the answer in
-//! [`DaemonSessions`]. No timer, no poll: the socket is touched exactly when a
-//! human is looking, which is what keeps the 0%-idle invariant intact.
+//! daemon's in-memory registry is the source of truth; the compositor receives
+//! it from the shared sessions view stream and parks the latest body in
+//! [`DaemonSessions`]. The stream pump wakes the loop only when a view frame
+//! arrives, so an open modal adds no polling timer.
 
 use super::{
-    Cell, DetailContent, DetailOverlay, GraphSection, Placement, Section, SectionsDetail,
+    Cell, DetailOverlay, GraphSection, Placement, RowActs, Section, SectionsCursor, SectionsDetail,
     TableSection, fmt_eta, plot_cols, spacer, trunc,
 };
 use crate::chrome::{FrameModel, S};
@@ -44,18 +43,14 @@ const WIDE_AT: usize = 70;
 /// Body rows the session table shows before collapsing the tail into `+N more`.
 const MAX_SESSION_ROWS: usize = 6;
 
-/// The daemon's live session list, fetched on demand over the control socket.
-/// The probe states are distinct on purpose: "we never asked" must not render
-/// the same as "we asked and the daemon owns nothing".
-#[derive(Debug, Clone, Default, PartialEq)]
+/// The daemon's live session list, carried by the shared view stream.
+/// The states are distinct on purpose: "no roster yet" must not render the
+/// same as "the daemon owns nothing".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum DaemonSessions {
     /// Not asked yet (or the daemon answered `/health` but not `/v1/sessions`).
     #[default]
     Unknown,
-    /// A probe is in flight; the modal is already painted from cached status.
-    Probing,
-    /// The probe found no daemon at all — panes here run inline.
-    NoDaemon,
     /// The daemon's own registry, newest last (the daemon sorts by open time).
     Live(Vec<SessionInfo>),
 }
@@ -354,8 +349,6 @@ fn identity_cells(
 fn sessions_note(s: &DaemonSessions, age_secs: Option<u64>) -> (String, Tok) {
     match s {
         DaemonSessions::Unknown => ("unavailable".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::Probing => ("probing daemon…".into(), Tok::Slot(S::Ghost)),
-        DaemonSessions::NoDaemon => ("no daemon — inline panes only".into(), Tok::Slot(S::Ghost)),
         DaemonSessions::Live(all) => {
             let v = live_only(all);
             if v.is_empty() {
@@ -746,17 +739,12 @@ pub(super) fn status_detail(
     ctx: &super::StatusCtx,
     near: Placement,
 ) -> DetailOverlay {
-    super::sections(
-        TITLE,
-        WANT_COLS,
-        build_sections(model, ctx),
-        near,
-        ctx.screen,
-    )
+    let detail = build_sections(model, ctx);
+    super::sections_detail(TITLE, WANT_COLS, detail, near, ctx.screen)
 }
 
 /// Rebuild the status modal in place, iff the user still has it open. Called
-/// whenever fresh data lands (the session probe, the daemon snapshot, a stats
+/// whenever fresh data lands (the sessions view, the daemon snapshot, a stats
 /// sample), so the table fills and the graphs animate without a new wake source
 /// — every caller rides a drain that already happens. Returns `true` when it
 /// repainted.
@@ -771,10 +759,10 @@ pub(crate) fn refresh_open(
     if ov.title != TITLE {
         return false;
     }
-    let secs = build_sections(model, ctx);
-    let content: usize = secs.iter().map(Section::height).sum();
-    ov.content = DetailContent::Sections(SectionsDetail::plain(secs));
+    let detail = build_sections(model, ctx);
+    let content: usize = detail.sections.iter().map(Section::height).sum();
     ov.rows = content.min(ctx.screen.rows.saturating_sub(3)).max(1);
+    ov.set_sections(detail);
     // The stack can shrink under the user (a session closed); keep the viewport
     // inside the new content rather than stranding it past the end.
     ov.scroll = ov.scroll.min(ov.scroll_max());
@@ -782,7 +770,7 @@ pub(crate) fn refresh_open(
 }
 
 /// The section stack, shared by the initial build and every in-place refresh.
-fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
+fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> SectionsDetail {
     let d = ctx.daemon;
     // Read the CLAMPED width back: `sections` shrinks the request to fit the
     // screen, and every derived size (grid columns, plot samples) must agree
@@ -794,6 +782,7 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
     let gcols = if wide { 2 } else { 1 };
     let n = plot_cols(w);
     let mut secs: Vec<Section> = Vec::new();
+    let mut cursor = None;
 
     // --- Daemon identity, health, policy -----------------------------------
     let (note, tone) = health_note(d, ctx.now_ms);
@@ -828,6 +817,18 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
     if let DaemonSessions::Live(all) = ctx.sessions {
         let v = live_only(all);
         if !v.is_empty() {
+            let table = secs.len();
+            let shown = v.len().min(MAX_SESSION_ROWS);
+            let rows = v
+                .iter()
+                .take(shown)
+                .map(|session| RowActs {
+                    id: session.id.clone(),
+                    enter: None,
+                    keys: Vec::new(),
+                })
+                .collect();
+            cursor = Some(SectionsCursor { table, rows });
             secs.push(Section::Table(session_rows(&v, ctx.now_ms, wide)));
         }
     }
@@ -951,7 +952,87 @@ fn build_sections(model: &FrameModel, ctx: &super::StatusCtx) -> Vec<Section> {
             note: Some("profiler off — set THEGN_PERF=1".into()),
         });
     }
-    secs
+    SectionsDetail {
+        sections: secs,
+        cursor,
+    }
+}
+
+#[cfg(test)]
+mod session_roster_tests {
+    use super::*;
+    use crate::compositor::Rect;
+    use crate::detail::StatusCtx;
+    use crate::panel::docs::PanelDocs;
+    use thegn_svc::control::SessionInfo;
+
+    fn session(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    fn selected_id(overlay: &DetailOverlay) -> Option<&str> {
+        overlay
+            .sections_cursor()?
+            .rows
+            .get(overlay.sel)
+            .map(|row| row.id.as_str())
+    }
+
+    #[test]
+    fn live_roster_refresh_keeps_selection_by_session_id_and_recovers_after_reconnect() {
+        let model = FrameModel::default();
+        let mut docs = PanelDocs {
+            daemon_sessions: crate::detail::DaemonSessions::Live(vec![
+                session("one"),
+                session("selected"),
+                session("three"),
+            ]),
+            ..PanelDocs::default()
+        };
+        let cfg = thegn_core::config::DaemonConfig::default();
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        let mut overlay = status_detail(&model, &ctx, Placement::Center);
+        overlay.sel = 1;
+        overlay.sync_sections_sel();
+        assert_eq!(selected_id(&overlay), Some("selected"));
+
+        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![
+            session("inserted"),
+            session("three"),
+            session("one"),
+            session("selected"),
+        ]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        let mut slot = Some(overlay);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("selected")
+        );
+
+        // Removing the selected session clamps the cursor to a remaining row.
+        docs.daemon_sessions =
+            crate::detail::DaemonSessions::Live(vec![session("three"), session("one")]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("one")
+        );
+
+        // A reconnect snapshot replaces stale rows and establishes a new
+        // selectable roster.
+        docs.daemon_sessions = crate::detail::DaemonSessions::Live(vec![session("reconnected")]);
+        let ctx = StatusCtx::new(&docs, 0, Rect::full(120, 40), &cfg);
+        assert!(refresh_open(&mut slot, &model, &ctx));
+        assert_eq!(
+            selected_id(slot.as_ref().expect("modal remains open")),
+            Some("reconnected")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1021,7 +1102,7 @@ mod tests {
             uptime_secs: 0,
         };
 
-        let sections = build_sections(&FrameModel::default(), &ctx);
+        let sections = build_sections(&FrameModel::default(), &ctx).sections;
         let sessions_heading = sections
             .iter()
             .position(|section| {

@@ -1,0 +1,18 @@
+window "thegn"
+  dialog "Pull request" [modal]
+    button "Close" (actionable)
+    button "Open in browser" (actionable)
+    link "Link: the design notes" (actionable)
+    link "Link: tracking issue" (actionable)
+    link "Link: the bot" (actionable)
+    link "Link: the RFC" (actionable)
+    button "All threads" (actionable)
+    link "Link: the spec" (actionable)
+    text "#2171 feat(gui): native client shell"
+    text "OPEN, tg/merry-stream into main"
+    text "Mergeability: mergeable"
+    text "Labels: gui"
+    text "Adds the review surfaces."
+    text "See [the design notes](https://example.com/design) and the [tracking issue](https://example.com/issues/2171)."
+    text "- reviewed by [the bot](https://example.com/bot)"
+    text "Comment by reviewer-one: Looks right. Notes in [the RFC](https://example.com/rfc)."

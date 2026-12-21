@@ -12,6 +12,18 @@
 //! resolution already runs off the render loop, so this adds no wake source.
 
 use crate::secretref::SecretRef;
+use std::sync::{OnceLock, mpsc::SyncSender};
+
+static PERSISTENCE_SINK: OnceLock<SyncSender<crate::db_credentials::CredentialAuditRow>> =
+    OnceLock::new();
+
+/// Install the optional bounded audit queue. Producers use `try_send`, so
+/// credential resolution never waits for SQLite or queue capacity.
+pub fn install_persistence_sink(
+    sender: SyncSender<crate::db_credentials::CredentialAuditRow>,
+) -> bool {
+    PERSISTENCE_SINK.set(sender).is_ok()
+}
 
 /// What happened when a ref was resolved. Names an outcome class, never a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -91,6 +103,20 @@ impl SecretAudit {
             outcome = self.outcome.as_str(),
             "secret resolve",
         );
+        if let Some(sender) = PERSISTENCE_SINK.get() {
+            let row = crate::db_credentials::CredentialAuditRow {
+                at: crate::util::now(),
+                actor: self.consumer.clone(),
+                action: "resolve".into(),
+                credential_id: Some(self.ref_name.clone()),
+                worktree: None,
+                sandbox: None,
+                outcome: self.outcome.as_str().into(),
+            };
+            if sender.try_send(row).is_err() {
+                tracing::debug!(target: "thegn::secret::audit", "credential audit sink unavailable or full");
+            }
+        }
     }
 }
 
@@ -138,5 +164,20 @@ mod tests {
             a.ref_name
         );
         assert_eq!(a.backend, "literal");
+    }
+
+    #[test]
+    fn audit_rows_redact_every_secret_test_corpus_value() {
+        for credential in crate::secret_test_corpus::CREDENTIALS {
+            let reference = SecretRef::parse(credential.value, BareAs::Literal);
+            let audit = SecretAudit::new(&reference, "fixture", SecretOutcome::Resolved);
+            let encoded = serde_json::to_string(&audit).unwrap();
+            assert!(
+                !encoded.contains(credential.value),
+                "audit row leaked {}",
+                credential.name
+            );
+            assert!(!format!("{audit:?}").contains(credential.value));
+        }
     }
 }

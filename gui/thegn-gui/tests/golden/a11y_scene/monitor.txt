@@ -1,0 +1,12 @@
+window "thegn"
+  dialog "Metrics and client monitor" [modal]
+    button "Close" (actionable)
+    text "Live: Metrics data is current"
+    text "node, up, 12 samples, last seen now"
+    text "cache, up, 4 samples, last seen now"
+    text "queue, stale, 3 samples, last seen an earlier scrape, scrape timed out; showing last good samples"
+    text "Presented: 1240"
+    text "Skipped: 37"
+    text "Frame cost p50: 3.25 ms"
+    text "Frame cost p99: 8.75 ms"
+    ... 2 more text lines

@@ -1,3 +1,8 @@
+//! Bounded process-group supervision and output capture: spawn a command in its
+//! own process group, feed its stdin, capture stdout and stderr up to a byte
+//! budget, and kill the whole group on timeout or cancellation.
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 pub use std::process::ExitStatus;
 use std::{
     io::{self, Read},
@@ -63,6 +68,12 @@ pub struct TreeOwner {
     _private: (),
 }
 
+impl std::fmt::Debug for TreeOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TreeOwner").finish_non_exhaustive()
+    }
+}
+
 impl TreeOwner {
     #[cfg(all(test, windows))]
     pub(crate) fn test_leader_exited(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -99,12 +110,14 @@ impl TreeOwner {
 }
 
 /// A contained child with its requested pipes and generation-bound owner.
+#[derive(Debug)]
 pub struct OwnedChild {
     pub owner: TreeOwner,
     pub pipes: OwnedPipes,
 }
 
 /// A contained child whose stdout and stderr reader threads both started.
+#[derive(Debug)]
 pub struct StreamingChild {
     pub owner: TreeOwner,
     pub stdout_reader: JoinHandle<()>,
@@ -113,6 +126,7 @@ pub struct StreamingChild {
 
 /// Exposes at most [`STREAMING_READER_BYTE_LIMIT`] bytes to a reader starter,
 /// then drains and discards the rest until EOF.
+#[derive(Debug)]
 pub struct BoundedOutputReader<R> {
     inner: R,
     remaining: usize,
@@ -409,6 +423,12 @@ where
     let Some(reader) = reader else {
         return true;
     };
+    // Preserve the completed-reader fast path from the integration branch. An
+    // unfinished reader is handed to a reaper so join (including TLS teardown)
+    // cannot block this caller past its deadline.
+    if reader.is_finished() {
+        return reader.join().is_ok();
+    }
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     if std::thread::Builder::new()
         .name("thegn-reader-reaper".to_owned())
@@ -580,6 +600,18 @@ mod join_reader_tests {
             ),
         }
     }
+
+    #[test]
+    fn join_reader_until_reports_a_finished_reader_past_the_deadline() {
+        let handle = thread::Builder::new()
+            .name("thegn-finished-rd".to_owned())
+            .spawn(|| {})
+            .expect("finished reader thread starts");
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(super::join_reader_until(Some(handle), Instant::now()));
+    }
 }
 
 struct StreamingSpawnFailure {
@@ -631,7 +663,7 @@ mod streaming_start_tests {
         process::Command,
         sync::atomic::AtomicBool,
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     fn consume_stdout(
@@ -761,6 +793,18 @@ mod streaming_start_tests {
         assert_eq!(error.cleanup.unwrap().state, TreeStopState::Terminated);
         assert!(error.stdout_reader_joined);
         assert!(error.stderr_reader_joined);
+    }
+
+    #[test]
+    fn join_reader_until_reports_a_finished_reader_past_the_deadline() {
+        let handle = thread::Builder::new()
+            .name("thegn-finished-rd".to_owned())
+            .spawn(|| {})
+            .expect("finished reader thread starts");
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(super::join_reader_until(Some(handle), Instant::now()));
     }
 }
 

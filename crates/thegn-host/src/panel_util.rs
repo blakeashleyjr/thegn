@@ -1,9 +1,8 @@
 //! Panel file-open / persistence helpers (extracted from the ratchet-pinned
-//! `run.rs`). Pure decisions plus sub-ms `ui_state` upserts — safe on the
-//! loop, same as before the extraction.
+//! `run.rs`). Pure decisions plus client-preference updates (an in-memory
+//! change; the file write is coalesced off the loop).
 
 use crate::chrome::FrameModel;
-use thegn_core::store::WorkspaceStore;
 
 /// The editor invocation for a worktree-relative `path`, with the universal
 /// `+N` line jump when a location is known. Shared by every panel open path
@@ -146,39 +145,34 @@ pub(crate) fn file_entry_at(
 }
 
 /// Toggle a directory's collapsed state in `panel_ui.files_collapsed` and
-/// persist to the DB.
+/// remember it in the client preferences.
 pub(crate) fn toggle_files_collapse(panel_ui: &mut crate::panel::PanelUi, dir: &str) {
-    let dir = dir.to_string();
-    if panel_ui.files_collapsed.contains(&dir) {
-        panel_ui.files_collapsed.remove(&dir);
-        crate::db_task::persist(move |db| {
-            let _ = db.del_ui_state("panel.files.col", &dir); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        });
+    let collapsed = if panel_ui.files_collapsed.remove(dir) {
+        false
     } else {
-        panel_ui.files_collapsed.insert(dir.clone());
-        crate::db_task::persist(move |db| {
-            let _ = db.set_ui_state("panel.files.col", &dir, "1"); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        });
-    }
+        panel_ui.files_collapsed.insert(dir.to_string());
+        true
+    };
+    crate::client_prefs::update(|prefs| prefs.panel.set_files_collapsed(dir, collapsed));
 }
 
-/// Persist the accordion's open section + wide mode + active tab (mirrors the
-/// sidebar's inline `ui_state` writes — single-row upserts on a WAL handle).
-/// Routed through the background writer so the loop never blocks on `Db::open`.
+/// Remember the accordion's open section + wide mode + active tab, and the
+/// width class of the open section, in the client preferences (a coalesced
+/// off-loop file write; the loop does no I/O here).
 pub(crate) fn persist_panel_state(panel_ui: &crate::panel::PanelUi) {
     let (open, width, tab) = (
         panel_ui.open.as_key(),
         panel_ui.width.as_key(),
         panel_ui.tab.as_key(),
     );
-    crate::db_task::persist(move |db| {
-        let _ = db.set_ui_state("panel", "open", open); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        let _ = db.set_ui_state("panel", "width", width); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        let _ = db.set_ui_state("panel", "tab", tab); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-        // Per-section width memory: one row per section under its own scope
-        // (mirrors `panel.files.col`), so each section reopens at the width
-        // it was last used at.
-        let _ = db.set_ui_state("panel.width", open, width); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+    crate::client_prefs::update(|prefs| {
+        let panel = &mut prefs.panel;
+        panel.open = Some(open.to_string());
+        panel.width = Some(width.to_string());
+        panel.tab = Some(tab.to_string());
+        // Per-section width memory, so each section reopens at the width it
+        // was last used at.
+        panel.set_section_width(open, width);
     });
 }
 
@@ -187,21 +181,87 @@ pub(crate) fn persist_plain_panel_visibility(path: &std::path::Path, visible: bo
     let key = path.to_string_lossy().into_owned();
     let value = if visible { "1" } else { "0" };
     crate::db_task::persist(move |db| {
+        use thegn_core::store::WorkspaceStore as _;
         let _ = db.set_ui_state("panel.plain", &key, value); // best-effort: UI preference cache
     });
 }
 
 pub(crate) fn persist_help_state(page: &str, scroll: usize) {
-    let page = page.to_string();
-    let scroll = scroll.to_string();
-    crate::db_task::persist(move |db| {
-        if let Err(error) = db.set_ui_state("panel.help", "page", &page) {
-            tracing::debug!(target: "thegn::panel", %error, "persisting help page failed");
-        }
-        if let Err(error) = db.set_ui_state("panel.help", "scroll", &scroll) {
-            tracing::debug!(target: "thegn::panel", %error, "persisting help scroll failed");
-        }
+    crate::client_prefs::update(|prefs| {
+        prefs.panel.help_page = Some(page.to_string());
+        prefs.panel.help_scroll = u32::try_from(scroll).ok();
     });
+}
+
+/// What [`restore_panel_state`] hands back to the loop.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct RestoredPanel {
+    /// The separator-dragged Normal width, which wins over `[panel] width`.
+    pub(crate) cols_pref: Option<usize>,
+    /// The Help page and scroll as last persisted, so an unchanged view is not
+    /// rewritten. Only set when the panel restored onto the Help section.
+    pub(crate) help_persisted: Option<(String, usize)>,
+}
+
+/// Apply the persisted panel state to a fresh [`crate::panel::PanelUi`]. Unknown
+/// section, tab or width keys (a newer or hand-edited file) are ignored.
+pub(crate) fn restore_panel_state(
+    saved: &thegn_ui_core::prefs::PanelPrefs,
+    panel_ui: &mut crate::panel::PanelUi,
+) -> RestoredPanel {
+    use crate::layout::PanelWidth;
+    let mut restored = RestoredPanel::default();
+    if let Some(section) = saved
+        .open
+        .as_deref()
+        .and_then(crate::panel::Section::from_key)
+    {
+        panel_ui.open = section;
+    }
+    restored.cols_pref = saved.cols.and_then(|c| usize::try_from(c).ok());
+    if let Some(width) = saved.width.as_deref() {
+        panel_ui.width = PanelWidth::from_key(width);
+    }
+    if let Some(tab) = saved
+        .tab
+        .as_deref()
+        .and_then(crate::panel::PanelTab::from_key)
+    {
+        panel_ui.tab = tab;
+    }
+    panel_ui
+        .files_collapsed
+        .extend(saved.files_collapsed.iter().cloned());
+    if let Some(page) = &saved.help_page {
+        panel_ui.help.page.clone_from(page);
+    }
+    if panel_ui.open == crate::panel::Section::Help
+        && let Some(scroll) = saved.help_scroll.and_then(|s| usize::try_from(s).ok())
+    {
+        panel_ui.scroll = scroll;
+        restored.help_persisted = Some((
+            if panel_ui.help.page.is_empty() {
+                "index".to_string()
+            } else {
+                panel_ui.help.page.clone()
+            },
+            scroll,
+        ));
+    }
+    // The per-section width memory; the restored global width is authoritative
+    // for the restored OPEN section (it was written by the same persist), so
+    // seed it last for coherence.
+    for (key, width) in &saved.section_widths {
+        if let Some(section) = crate::panel::Section::from_key(key) {
+            panel_ui
+                .section_widths
+                .insert(section, PanelWidth::from_key(width));
+        }
+    }
+    panel_ui
+        .section_widths
+        .insert(panel_ui.open, panel_ui.width);
+    restored
 }
 
 pub(crate) fn help_persist_due(
@@ -274,5 +334,89 @@ mod tests {
             0,
             None
         ));
+    }
+
+    #[test]
+    fn restore_applies_every_persisted_field() {
+        let mut saved = thegn_ui_core::prefs::PanelPrefs {
+            open: Some("help".into()),
+            width: Some("half".into()),
+            cols: Some(72),
+            tab: Some("work".into()),
+            help_page: Some("sidebar".into()),
+            help_scroll: Some(9),
+            ..Default::default()
+        };
+        saved.set_files_collapsed("src/a", true);
+        saved.set_section_width("files", "full");
+        let mut ui = crate::panel::PanelUi::default();
+        let restored = restore_panel_state(&saved, &mut ui);
+
+        assert_eq!(ui.open, crate::panel::Section::Help);
+        assert_eq!(ui.width, crate::layout::PanelWidth::Half);
+        assert_eq!(ui.tab, crate::panel::PanelTab::from_key("work").unwrap());
+        assert!(ui.files_collapsed.contains("src/a"));
+        assert_eq!(ui.help.page, "sidebar");
+        assert_eq!(ui.scroll, 9);
+        assert_eq!(restored.cols_pref, Some(72));
+        assert_eq!(restored.help_persisted, Some(("sidebar".to_string(), 9)));
+        assert_eq!(
+            ui.section_widths.get(&crate::panel::Section::Files),
+            Some(&crate::layout::PanelWidth::Full)
+        );
+        assert_eq!(
+            ui.section_widths.get(&crate::panel::Section::Help),
+            Some(&crate::layout::PanelWidth::Half),
+            "the open section's width is seeded last"
+        );
+    }
+
+    #[test]
+    fn restore_ignores_unknown_keys_and_a_stale_help_scroll() {
+        let saved = thegn_ui_core::prefs::PanelPrefs {
+            open: Some("no-such-section".into()),
+            tab: Some("no-such-tab".into()),
+            help_scroll: Some(4),
+            ..Default::default()
+        };
+        let mut ui = crate::panel::PanelUi::default();
+        let before_open = ui.open;
+        let restored = restore_panel_state(&saved, &mut ui);
+        assert_eq!(ui.open, before_open);
+        assert_eq!(restored, RestoredPanel::default());
+        assert_eq!(ui.scroll, 0, "scroll only restores onto the Help section");
+    }
+
+    #[test]
+    fn panel_persistence_round_trips_through_the_client_prefs() {
+        crate::client_prefs::reset_for_test();
+        let mut ui = crate::panel::PanelUi {
+            open: crate::panel::Section::Files,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        persist_panel_state(&ui);
+        toggle_files_collapse(&mut ui, "src/b");
+        persist_help_state("index", 3);
+
+        let saved = crate::client_prefs::snapshot().panel;
+        assert_eq!(saved.open.as_deref(), Some("files"));
+        assert_eq!(saved.section_widths["files"], "full");
+        assert!(saved.files_collapsed.contains("src/b"));
+        assert_eq!(saved.help_scroll, Some(3));
+
+        let mut fresh = crate::panel::PanelUi::default();
+        restore_panel_state(&saved, &mut fresh);
+        assert_eq!(fresh.open, crate::panel::Section::Files);
+        assert!(fresh.files_collapsed.contains("src/b"));
+
+        toggle_files_collapse(&mut ui, "src/b");
+        assert!(
+            crate::client_prefs::snapshot()
+                .panel
+                .files_collapsed
+                .is_empty()
+        );
+        crate::client_prefs::reset_for_test();
     }
 }

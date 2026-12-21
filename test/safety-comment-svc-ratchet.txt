@@ -1,0 +1,22 @@
+# Files with an `unsafe { … }` block or `unsafe impl` that has no `// SAFETY:`
+# comment on the lines just above it (or on the same line).
+#
+# Rule: Google Rust style guide, "Unsafe code" ("Add a safety comment starting
+# with SAFETY: that explains why the code is correct"); clippy's
+# `undocumented_unsafe_blocks` checks the same thing, but cannot be switched on
+# for the workspace until this debt is paid. None of these entries is a known
+# soundness bug, only an unexplained unsafe operation.
+#
+# SHRINK-ONLY. Enforced by crates/thegn-core/tests/safety_comment_ratchet.rs
+# (`just test`); regenerate with `just ratchet-update`. Write the SAFETY comment
+# and delete the entry. Blind spot: only src/ is scanned (tests/ and benches/
+# are not), and a SAFETY comment within six lines above counts.
+git/background_commit.rs
+host/mod.rs
+ipc.rs
+plugin/platform/native_tests.rs
+plugin/platform/unix.rs
+plugin/platform/windows.rs
+plugin/proc.rs
+plugin/proc_tests.rs
+share/tests.rs

@@ -83,6 +83,12 @@ pub const MEDIA_OP_BUDGET: Duration = Duration::from_secs(5);
 /// preflight/post-operation read or by one aggregate child.
 pub const MEDIA_READ_BUDGET: Duration = Duration::from_secs(2);
 
+/// Each optional auto-discovery source gets its own short probe window. One
+/// stalled service must not consume the full GUI operation budget before a
+/// healthy source later in the list is considered.
+#[cfg(target_os = "linux")]
+const DISCOVERY_PROBE_BUDGET: Duration = Duration::from_secs(1);
+
 /// What went wrong talking to a player. Callers can distinguish a healthy empty
 /// listing from a transport or provider failure and surface this display text.
 /// Hand-rolled `Display` (no `thiserror` dep), mirroring `thegn_core::ci::CiError`.
@@ -335,6 +341,11 @@ pub struct ResolveOpts {
     pub mpd_socket: String,
     /// Optional MPD password.
     pub mpd_password: Option<MpdPassword>,
+    /// Controls follow the player the last snapshot read (a read-then-write
+    /// client such as the GUI) instead of re-selecting the active one at
+    /// each call (the TUI's contract, and the default). Honoured by the
+    /// MPRIS and AppleScript backends.
+    pub pin_controls: bool,
 }
 
 /// A resolved MPD credential with one owner, no printable representation, and
@@ -471,15 +482,16 @@ async fn auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
 #[cfg(target_os = "linux")]
 async fn linux_auto_client(opts: &mut ResolveOpts) -> Option<MediaClient> {
     let mut sources: Vec<MediaClient> = Vec::new();
-    if let Some(c) = mpris_client(opts).await {
+    if let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpris_client(opts)).await {
         sources.push(c);
     }
     // The implicit default endpoint is never dialled by `auto`: that probe was
     // a TCP connect to 127.0.0.1 on a first run, with no user intent behind it.
     // MPD joins `auto` only when the endpoint was configured (`[media.mpd]`
-    // socket or `MPD_HOST`); `backend = "mpd"` always dials.
+    // socket or `MPD_HOST`); `backend = "mpd"` always dials. A configured but
+    // stalled endpoint still only costs its own probe window.
     if auto_probes_mpd(&opts.mpd_socket)
-        && let Some(c) = mpd_client(opts).await
+        && let Ok(Some(c)) = tokio::time::timeout(DISCOVERY_PROBE_BUDGET, mpd_client(opts)).await
     {
         sources.push(c);
     }
@@ -524,6 +536,7 @@ async fn macos_auto_client(opts: &ResolveOpts) -> Option<MediaClient> {
 async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
     match MprisZbus::connect(opts.players_priority.clone()).await {
         Ok(m) => {
+            let m = m.with_pinned_controls(opts.pin_controls);
             // Connecting to the session bus isn't enough: the native path can
             // still fail to *read* a player — a broken proxy squatting on the
             // bus (e.g. a `playerctld` whose object doesn't exist), an
@@ -543,7 +556,10 @@ async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
                             ?probe, players = ?players,
                             "native MPRIS read yielded no track despite players present; degrading to playerctl",
                         );
-                        Some(Box::new(MprisCli::new(opts.players_priority.clone())))
+                        Some(Box::new(
+                            MprisCli::new(opts.players_priority.clone())
+                                .with_pinned_controls(opts.pin_controls),
+                        ))
                     } else {
                         // No player on the bus yet — keep the native push path so
                         // the badge appears the instant one shows up.
@@ -556,7 +572,10 @@ async fn mpris_client(opts: &ResolveOpts) -> Option<MediaClient> {
         Err(e) => {
             tracing::debug!(target: "thegn::media", error = %e, "MPRIS zbus connect failed; trying playerctl");
             if MprisCli::available().await {
-                Some(Box::new(MprisCli::new(opts.players_priority.clone())))
+                Some(Box::new(
+                    MprisCli::new(opts.players_priority.clone())
+                        .with_pinned_controls(opts.pin_controls),
+                ))
             } else {
                 tracing::debug!(target: "thegn::media", "playerctl not found; media inert");
                 None
@@ -618,8 +637,10 @@ async fn smtc_client(_opts: &ResolveOpts) -> Option<MediaClient> {
 }
 
 #[cfg(target_os = "macos")]
-fn applescript_client(_opts: &ResolveOpts) -> Option<MediaClient> {
-    Some(Box::new(applescript::AppleScript::new()))
+fn applescript_client(opts: &ResolveOpts) -> Option<MediaClient> {
+    Some(Box::new(
+        applescript::AppleScript::new().with_pinned_controls(opts.pin_controls),
+    ))
 }
 #[cfg(not(target_os = "macos"))]
 fn applescript_client(_opts: &ResolveOpts) -> Option<MediaClient> {
@@ -644,6 +665,7 @@ mod resolve_tests {
             mpv_socket: String::new(),
             mpd_socket: String::new(),
             mpd_password: None,
+            pin_controls: false,
         }
     }
 

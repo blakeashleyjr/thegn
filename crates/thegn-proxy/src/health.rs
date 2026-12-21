@@ -23,11 +23,11 @@ struct Marker {
 /// Tracks which backends are cooled down and until when.
 #[derive(Default)]
 pub struct Health {
-    markers: Mutex<HashMap<String, Marker>>,
+    markers: Mutex<HashMap<(String, String), Marker>>,
 }
 
-fn key(backend: &str, model: &str) -> String {
-    format!("{backend}:{model}")
+fn key(backend: &str, model: &str) -> (String, String) {
+    (backend.to_string(), model.to_string())
 }
 
 impl Health {
@@ -142,9 +142,9 @@ impl Health {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         markers
             .iter()
-            .map(|(k, m)| {
+            .map(|((backend, model), m)| {
                 (
-                    k.clone(),
+                    format!("{backend}:{model}"),
                     m.reason.clone(),
                     m.next_probe_ms,
                     now_ms >= m.next_probe_ms,
@@ -194,6 +194,16 @@ mod tests {
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].0, "p:m");
         assert!(!snap[0].3); // still cooling
+    }
+
+    #[test]
+    fn backend_model_key_does_not_collide_across_colons() {
+        let h = Health::new();
+        h.mark_exhausted("a", "b:c", "HTTP 429 (rate limit)", Some(5_000), 0);
+        assert!(h.is_exhausted("a", "b:c", 0));
+        assert!(!h.is_exhausted("a:b", "c", 0));
+        h.record_success("a:b", "c");
+        assert!(h.is_exhausted("a", "b:c", 0));
     }
 
     #[test]

@@ -1,9 +1,10 @@
-//! `thegn job run` — run a typed build/test recipe on the project's explicitly
+//! `thegn job run` — run a typed build/test/lint recipe on the project's explicitly
 //! selected runner (`[jobs] runner`, or `--runner <env>`).
 //!
-//! The recipe is one of a closed set (`cargo-build`, `cargo-test`); there is no
-//! free-form command. The current worktree is snapshotted, its REAPI digest is
-//! pinned into the spec, and the route (`submit_selected`) refuses any runner
+//! The recipe is one of a closed set (`cargo-build`, `cargo-test`, `cargo-clippy`,
+//! `cargo-nextest`); there is no
+//! free-form command. The source is pinned into the spec, and the route
+//! (`submit_selected`) refuses any runner
 //! that does not return a receipt for exactly that source and recipe. Ctrl-C
 //! cancels the job. The process exits with the job's exit code.
 
@@ -14,8 +15,8 @@ use anyhow::{Result, anyhow, bail};
 use thegn_core::config::Config;
 use thegn_core::outln;
 use thegn_svc::selected_job::{
-    self, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedFailure,
-    SelectedJobResult,
+    self, ExactCommitSource, Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion,
+    SelectedFailure, SelectedJobResult,
 };
 
 use crate::selected_runner::{self, AttemptSummary};
@@ -45,8 +46,8 @@ fn refuse_agent_only_runner(cfg: &Config, env_name: &str) -> Result<()> {
 
 #[derive(clap::Subcommand, Clone)]
 pub enum Action {
-    /// Run a build or test recipe on the project's selected Sprites or Vercel
-    /// runner, then print its receipt and exit with the job's exit code.
+    /// Run a build, test or lint recipe on the project's selected runner, then
+    /// print its receipt and exit with the job's exit code.
     Run(RunArgs),
     /// Show where this project's build/test recipes run and why, without
     /// dispatching anything.
@@ -69,11 +70,19 @@ pub enum Action {
 
 /// The closed set of recipes `job run` can submit.
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::enum_variant_names,
+    reason = "variant names are the public `cargo-*` recipe values clap derives"
+)]
 pub enum RecipeArg {
     /// `cargo build` in the pinned snapshot.
     CargoBuild,
     /// `cargo test` in the pinned snapshot.
     CargoTest,
+    /// `cargo clippy` in the pinned snapshot.
+    CargoClippy,
+    /// `cargo nextest run` in the pinned snapshot.
+    CargoNextest,
 }
 
 impl RecipeArg {
@@ -81,13 +90,15 @@ impl RecipeArg {
         match self {
             Self::CargoBuild => Recipe::CargoBuild,
             Self::CargoTest => Recipe::CargoTest,
+            Self::CargoClippy => Recipe::CargoClippy,
+            Self::CargoNextest => Recipe::CargoNextest,
         }
     }
 }
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct RunArgs {
-    /// The env (`[env.<name>]`, provider sprites or vercel) that runs the job.
+    /// The env (`[env.<name>]`, provider sprites/vercel or SSH placement) that runs the job.
     /// Defaults to `[jobs] runner`.
     #[arg(long, value_name = "ENV")]
     pub runner: Option<String>,
@@ -237,6 +248,39 @@ fn refuse_recursion(inside: bool) -> Result<()> {
     Ok(())
 }
 
+/// The commit an SSH job is bound to when the agent submits it. Resolve the
+/// object id once so a ref move cannot change the source during submission.
+fn head_commit(worktree: &std::path::Path) -> Result<String> {
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    let cancel = AtomicBool::new(false);
+    let policy = thegn_core::git_run::GitPolicy {
+        deadline: Duration::from_secs(2),
+        stdout_cap: 1024,
+        stderr_tail: 1024,
+        empty_ok: false,
+    };
+    let output = thegn_core::git_run::git_run(
+        worktree,
+        &["rev-parse", "--verify", "HEAD^{commit}"],
+        &policy,
+        &cancel,
+    );
+    let bytes = match output {
+        thegn_core::git_run::GitOutcome::Ok(bytes) => bytes,
+        other => return Err(anyhow!("cannot pin the SSH job's HEAD commit: {other}")),
+    };
+    let commit = String::from_utf8(bytes)
+        .map_err(|error| anyhow!("Git returned a non-UTF-8 commit id: {error}"))?
+        .trim()
+        .to_owned();
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("Git returned an invalid HEAD commit id");
+    }
+    Ok(commit)
+}
+
 pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
     refuse_recursion(selected_job::inside_selected_job())?;
     let worktree = super::resolve_worktree(None);
@@ -268,13 +312,24 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         .thread_name("thegn-job-rt")
         .build()
         .map_err(|error| anyhow!("cannot start the job runtime: {error}"))?;
-    let runner = Arc::new(selected_runner::build(
-        cfg,
-        env_name,
-        &project,
-        &worktree,
-        rt.handle().clone(),
-    )?);
+    let ssh_commit = cfg
+        .env
+        .get(env_name)
+        .filter(|env| env.placement == thegn_core::config::PlacementMode::Ssh)
+        .map(|_| head_commit(&worktree))
+        .transpose()?;
+    let runner = Arc::new(if let Some(commit) = &ssh_commit {
+        selected_runner::build_for_commit(
+            cfg,
+            env_name,
+            &project,
+            &worktree,
+            rt.handle().clone(),
+            ExactCommitSource::new(&worktree, commit.clone()),
+        )?
+    } else {
+        selected_runner::build(cfg, env_name, &project, &worktree, rt.handle().clone())?
+    });
     let alias = runner.alias().to_owned();
     let recipe = args.recipe.recipe();
     let deadline = Duration::from_secs(args.deadline);
@@ -293,15 +348,26 @@ pub(crate) fn run_recipe(cfg: &Config, args: &RunArgs) -> Result<()> {
         let worktree = worktree.clone();
         thegn_core::thread_name::spawn_named("thegn-job-run", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-            selected_job::run_selected(
-                runner.selected(),
-                &alias,
-                recipe,
-                &worktree,
-                deadline,
-                &cancel,
-                admission,
-            )
+            match ssh_commit {
+                Some(commit) => selected_job::run_selected_commit(
+                    runner.selected(),
+                    &alias,
+                    recipe,
+                    &ExactCommitSource::new(&worktree, commit),
+                    deadline,
+                    &cancel,
+                    admission,
+                ),
+                None => selected_job::run_selected(
+                    runner.selected(),
+                    &alias,
+                    recipe,
+                    &worktree,
+                    deadline,
+                    &cancel,
+                    admission,
+                ),
+            }
         })
     };
     let started_ms = thegn_core::util::now_ms();

@@ -1181,6 +1181,10 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             return Err(error);
         }
     };
+    let dispatch_run = match row {
+        Some(row) => Db::open()?.dispatch_run_ref(row)?,
+        None => None,
+    };
     let mut provider_sandbox = provider_sandbox_summary(&info);
     if let Some((from, to, reason)) = fallback_notice.as_ref() {
         let note = format!("fell back from {from} to local env {to}: {reason}");
@@ -1206,6 +1210,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
             crate::cmd::emit_json(&serde_json::json!({
                 "session": info.id,
                 "row": row,
+                "dispatch_run": dispatch_run.as_ref().map(|run| serde_json::json!({
+                    "row": run.id,
+                    "issue": run.issue_id,
+                    "session": run.session_id,
+                    "run_generation": run.run_gen,
+                })),
                 "env": pinned,
                 "provision": provision.as_str(),
                 "backend": backend,
@@ -1423,6 +1433,12 @@ async fn run_async(cfg: &Config, args: RunArgs) -> Result<i32> {
     let mut obj = serde_json::json!({
         "session": info.id,
         "row": row,
+        "dispatch_run": dispatch_run.as_ref().map(|run| serde_json::json!({
+            "row": run.id,
+            "issue": run.issue_id,
+            "session": run.session_id,
+            "run_generation": run.run_gen,
+        })),
         "env": pinned,
         "provision": provision.as_str(),
         "status": status.label(),
@@ -1936,6 +1952,7 @@ impl ResultStatus {
 }
 
 /// Pure: the session id a `--row` names, from the dispatch table.
+#[cfg(test)]
 pub(crate) fn resolve_row_session(db: &Db, row: i64) -> Result<String> {
     let dispatch = db
         .get_dispatch(row)?
@@ -2072,9 +2089,31 @@ async fn first_output(client: &ControlClient, session: &str) -> Result<Vec<u8>, 
 
 async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
     let ResultArgs { row, session, json } = args;
-    let session = match (row, session) {
-        (Some(row), _) => resolve_row_session(&Db::open()?, row)?,
-        (None, Some(session)) => session,
+    let db = Db::open()?;
+    let (session, tracked_run) = match (row, session) {
+        (Some(row), _) => {
+            let run = db
+                .dispatch_run_ref(row)?
+                .ok_or_else(|| anyhow::anyhow!("no dispatch row {row}"))?;
+            if run.session_id.is_empty() {
+                anyhow::bail!("dispatch {row} has no session");
+            }
+            (run.session_id.clone(), Some(run))
+        }
+        (None, Some(session)) => {
+            let matching = db
+                .list_dispatches()?
+                .into_iter()
+                .filter(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
+                .map(|dispatch| dispatch.id)
+                .collect::<Vec<_>>();
+            let run = if matching.len() == 1 {
+                db.dispatch_run_ref(matching[0])?
+            } else {
+                None
+            };
+            (session, run)
+        }
         (None, None) => anyhow::bail!("agent result needs --row or --session"),
     };
     let client = match crate::cmd::session::connect(cfg).await {
@@ -2086,11 +2125,51 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
             return Err(crate::cmd::Retryable(e).into());
         }
     };
-    let status = result_status(&client, &session).await?;
+    let (mut status, mut lookup_note) = match result_status(&client, &session).await {
+        Ok(status) => (status, None),
+        Err(error) => (
+            ResultStatus::Unknown,
+            Some(format!("daemon roster lookup failed: {error:#}")),
+        ),
+    };
+    let dispatch_evidence = if let Some(run) = tracked_run.as_ref() {
+        let current_run = db.dispatch_run_ref(run.id)?;
+        let dispatch = db.get_dispatch(run.id)?;
+        if current_run.as_ref() == Some(run)
+            && dispatch
+                .as_ref()
+                .is_some_and(|dispatch| dispatch.session_id.as_deref() == Some(session.as_str()))
+        {
+            if let Some(dispatch) = dispatch.as_ref()
+                && dispatch.exited_at_ms.is_some()
+            {
+                status = ResultStatus::Exited(
+                    dispatch.exit_code.and_then(|code| i32::try_from(code).ok()),
+                );
+            }
+            Some(serde_json::json!({
+                "row": run.id,
+                "issue": run.issue_id,
+                "session": run.session_id,
+                "run_generation": run.run_gen,
+                "status": dispatch.as_ref().map(|row| row.status.as_str()),
+                "exit_code": dispatch.as_ref().and_then(|row| row.exit_code),
+                "exited_at_ms": dispatch.as_ref().and_then(|row| row.exited_at_ms),
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let (tail, tail_note) = if status == ResultStatus::Unknown {
         (
             None,
-            Some(format!("session {session} is not known to the daemon")),
+            Some(
+                lookup_note
+                    .take()
+                    .unwrap_or_else(|| format!("session {session} is not known to the daemon")),
+            ),
         )
     } else {
         match first_output(&client, &session).await {
@@ -2099,13 +2178,11 @@ async fn result_async(cfg: &Config, args: ResultArgs) -> Result<i32> {
         }
     };
     if json {
-        crate::cmd::emit_json(&result_json(
-            row,
-            &session,
-            status,
-            tail.as_deref(),
-            tail_note.as_deref(),
-        ))?;
+        let mut result = result_json(row, &session, status, tail.as_deref(), tail_note.as_deref());
+        if let (Some(evidence), Some(object)) = (dispatch_evidence, result.as_object_mut()) {
+            object.insert("dispatch_evidence".to_string(), evidence);
+        }
+        crate::cmd::emit_json(&result)?;
     } else {
         if let Some(tail) = tail.as_deref().filter(|t| !t.is_empty()) {
             outln!("{tail}");
@@ -3639,6 +3716,38 @@ mod tests {
         .expect("roster read");
 
         assert_eq!(status, ResultStatus::Running);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn result_status_retries_a_transient_roster_gap_to_terminal_exit() {
+        use super::{ResultStatus, result_status_with};
+        use std::time::Duration;
+        use thegn_svc::control::SessionInfo;
+
+        let mut reads = 0;
+        let status = result_status_with(
+            "session-a",
+            || {
+                reads += 1;
+                std::future::ready(Ok(if reads == 1 {
+                    Vec::new()
+                } else {
+                    vec![SessionInfo {
+                        id: "session-a".into(),
+                        exited_at_ms: Some(5),
+                        exit_code: Some(0),
+                        ..Default::default()
+                    }]
+                }))
+            },
+            Duration::from_millis(50),
+            Duration::from_millis(1),
+        )
+        .await
+        .expect("roster read");
+
+        assert_eq!(status, ResultStatus::Exited(Some(0)));
         assert_eq!(reads, 2);
     }
 

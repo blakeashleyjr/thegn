@@ -1,0 +1,8 @@
+window "thegn"
+  dialog "New worktree" [modal]
+    textfield "Branch" [focused] (actionable) = ""
+    combobox "Project" (actionable) = "thegn"
+    switch "Open it when created" [checked] (actionable)
+    switch "Start a shell in it" [checked] (actionable)
+    button "Cancel" (actionable)
+    button "Create" [disabled] -- "unavailable"

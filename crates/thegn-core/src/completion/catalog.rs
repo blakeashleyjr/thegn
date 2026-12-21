@@ -397,6 +397,11 @@ pub const CATALOG: &[Slot] = &[
         "name",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot(
+        "env disown",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // A sprite name as the Sprites API lists it: listing would be a network
     // call on <TAB>, so it stays free text.
     slot(
@@ -416,7 +421,8 @@ pub const CATALOG: &[Slot] = &[
         "deadline",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`).
+    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`,
+    // `cargo-clippy`, `cargo-nextest`).
     slot("job run", "recipe", SourceKind::Structural),
     // A shell line to classify: free text, nothing to enumerate.
     slot(
@@ -800,6 +806,8 @@ pub const CATALOG: &[Slot] = &[
     // A `global = true` arg: classified once at the root, and clap propagates
     // the binding into every subcommand with the arg itself.
     slot("", "profile", SourceKind::Profile),
+    // `--connect ORIGIN`: a remote daemon URL, typed or pasted; no local source.
+    slot("", "connect", SourceKind::Reserved(Reserved::Freeform)),
     slot("session move", "to_profile", SourceKind::Profile),
     // --- agent (`[[agents]]`) ----------------------------------------------
     // Both slots also accept an `[[tools]]` name or a bare provider id; the
@@ -1049,6 +1057,8 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
+    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
+    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend
@@ -1075,6 +1085,10 @@ pub const CATALOG: &[Slot] = &[
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
+    slot("views tail", "topics", SourceKind::Structural),
+    // View topic names are a small closed registry (`usage`, `weather`, ...);
+    // like `views tail --topic` there is no shell-side source for them yet.
+    slot("pair new", "allow_topics", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),

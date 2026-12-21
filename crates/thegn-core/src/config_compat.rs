@@ -35,6 +35,8 @@ impl std::fmt::Display for NormalizeError {
     }
 }
 
+impl std::error::Error for NormalizeError {}
+
 /// Normalize legacy project/workspace config spellings and report every
 /// compatibility use.  Canonical values/tables always win on duplicates.
 pub fn normalize(body: &str) -> Result<NormalizedToml, String> {
