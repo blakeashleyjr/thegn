@@ -4158,6 +4158,18 @@
       "summary": "Terminal history overlay searches rendered emulator text so cursor movement and overwrites do not create false hits."
     },
     {
+      "change": "the-2437-private-forwards",
+      "lifecycle": "active",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-2437",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Generation-bound SSH private forward lifecycle and loopback stream ownership; browser open/copy integration remains a later THE-2437 lane."
+    },
+    {
       "change": "the-2425-worktree-preview-identity",
       "lifecycle": "active",
       "disposition": "alpha-delivery",
