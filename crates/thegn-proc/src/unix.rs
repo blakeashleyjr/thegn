@@ -1368,6 +1368,14 @@ fn run_inner(
         pipes.feed.close();
         // The leader is unreaped here, so its pid still pins the pgid.
         send_group_signal(pid, Signal::SIGKILL);
+        // `process_group(0)` creates a group in the existing session, so the
+        // child can move to another group before pipe setup (a caller's
+        // `pre_exec` hook calling setpgid). The group signal can then miss the
+        // leader; kill the owned, still-unreaped child directly as well.
+        if let Err(_kill_error) = child.kill() {
+            // The group signal above is the primary cleanup; the bounded
+            // observation and reap below handle the leader.
+        }
         // THE-3794: `Terminated` means "observed empty". Observe the group for
         // kill_settle before claiming it (a member in uninterruptible sleep, or
         // one forked during the signal, can outlive the SIGKILL).
@@ -3623,15 +3631,39 @@ mod tests {
     /// background descendant included) before reporting `Terminated`.
     #[test]
     fn pipe_setup_failure_observes_descendants_before_reporting_terminated() {
-        let mut command = Command::new("sh");
-        command.args(["-c", "sleep 30 & sleep 30"]);
+        let scripts = Scripts::new();
+        let script = scripts.write(
+            "setup-descendant.sh",
+            "sleep 30 &\nprintf '%s\\n' \"$!\" > \"$1\"\nread line\n",
+        );
+        let pid_file = scripts.path().join("descendant.pid");
+        let mut command = command(&script);
+        command.arg(&pid_file);
+        let mut held_stdin = None;
         FAIL_PIPE_SETUP.with(|fail| fail.set(true));
         let started = Instant::now();
 
-        let outcome = run(
+        let outcome = crate::run_consuming_streams_with_stdin(
             &mut command,
             &limits(Duration::from_secs(60)),
             &AtomicBool::new(false),
+            &mut |stdin: ChildStdin| {
+                // Keep stdin open so the shell stays alive as the leader until
+                // the setup failure kills the group.
+                held_stdin = Some(stdin);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !fs::read_to_string(&pid_file)
+                    .map(|pid| pid.contains('\n'))
+                    .unwrap_or(false)
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the descendant was not created before the setup failure"
+                    );
+                    thread::sleep(POLL_INTERVAL);
+                }
+            },
+            &mut |_which: Which, _bytes: &[u8]| {},
         );
 
         FAIL_PIPE_SETUP.with(|fail| fail.set(false));
@@ -3643,6 +3675,71 @@ mod tests {
         assert_eq!(outcome.group, GroupState::Terminated);
         assert!(matches!(outcome.leader, Leader::Reaped(_)));
         assert!(started.elapsed() < Duration::from_secs(10));
+        let descendant = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse::<u32>()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while matches!(proc_state_gone_or_zombie(descendant), Ok(false))
+            && Instant::now() < deadline
+        {
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(proc_state_gone_or_zombie(descendant).unwrap());
+        drop(held_stdin);
+    }
+
+    /// THE-3794: the group SIGKILL can miss a leader that moved to another
+    /// group in the same session (a caller's `pre_exec` can `setpgid`), so the
+    /// setup-failure path still has to kill the owned leader directly.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pipe_setup_failure_kills_a_leader_that_left_the_original_group() {
+        let mut anchor_command = Command::new("sleep");
+        anchor_command.arg("30");
+        anchor_command.process_group(0);
+        let mut anchor = anchor_command.spawn().unwrap();
+        let anchor_group = anchor.id() as libc::pid_t;
+
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        // SAFETY: setpgid runs in the forked child before exec and only moves
+        // that child into the test's anchor group.
+        unsafe {
+            command.pre_exec(move || {
+                // SAFETY: setpgid only changes the forked child's own group.
+                if unsafe { libc::setpgid(0, anchor_group) } == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
+        let limits = Limits {
+            kill_settle: Duration::from_millis(200),
+            ..limits(Duration::from_secs(10))
+        };
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+
+        let outcome = run(&mut command, &limits, &AtomicBool::new(false));
+
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        send_group_signal(anchor_group, Signal::SIGKILL);
+        if let Err(_error) = anchor.wait() {
+            // Reaping the killed anchor is best effort.
+        }
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Terminated);
+        assert!(
+            matches!(outcome.leader, Leader::Reaped(_)),
+            "{:?}",
+            outcome.leader
+        );
     }
 
     /// THE-3794: a group not observed empty within kill_settle after a pipe
