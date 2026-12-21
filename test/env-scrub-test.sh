@@ -27,7 +27,11 @@ if [ "${1:-}" = serve ]; then env >"$SCRUBTEST_DUMP"; fi
 exit 1
 STUB
 printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/bin/thegn-gui"
-chmod +x "$TMP/bin/thegn" "$TMP/bin/thegn-gui"
+# The demo's readiness loop probes loopback. A stub curl that always fails keeps
+# the test from contacting a real listener on the default port before the stub
+# daemon has exited.
+printf '#!/usr/bin/env bash\nexit 1\n' >"$TMP/bin/curl"
+chmod +x "$TMP/bin/thegn" "$TMP/bin/thegn-gui" "$TMP/bin/curl"
 # The nix dev shell's bash is built without programmable completion. BASH_ENV
 # is read by every non-interactive bash, so this removes the builtin from the
 # harness under test the same way.
@@ -35,10 +39,18 @@ printf 'enable -n compgen\n' >"$TMP/no-compgen.sh"
 BASH_ENV="$TMP/no-compgen.sh" bash -c 'compgen -e' >/dev/null 2>&1 &&
   fail "could not disable compgen for the reproduction"
 
+# The harnesses call tools from the caller's PATH (the nix dev shell supplies
+# git, python3 and awk), so pass it explicitly instead of inheriting it with
+# the rest of the environment.
+base_path="${PATH:-/usr/bin:/bin}"
+
 # run_harness <name> <extra env assignment>... -- <script> [args]: run a
-# harness with sentinels exported; leaves its output in $TMP/<name>.out and
-# the child's environment in $TMP/<name>.env. The harness itself is expected
-# to fail (its stub daemon never comes up).
+# harness under env -i with only the sentinels and PATH explicitly supplied, so
+# caller knobs (THEGN_GUI_PACKAGE_ROOT, KEEP_*, credentials) cannot change its
+# behavior or leave state behind; leaves its output in $TMP/<name>.out, the
+# child's environment in $TMP/<name>.env and its exit status in
+# $TMP/<name>.status. The harness itself is expected to fail on a successful
+# scrub (its stub daemon never comes up).
 run_harness() {
   local name="$1"
   shift
@@ -48,8 +60,10 @@ run_harness() {
     shift
   done
   shift
-  rm -f "$TMP/$name.env"
-  env "${extra[@]}" \
+  rm -f "$TMP/$name.env" "$TMP/$name.status"
+  local status=0
+  env -i \
+    PATH="$TMP/bin:$base_path" \
     SCRUBTEST_DUMP="$TMP/$name.env" \
     SCRUBTEST_CONTROL=kept \
     SCRUBTEST_MULTILINE=$'first\nTHEGN_NOT_A_NAME=x' \
@@ -58,7 +72,9 @@ run_harness() {
     THEGN_SESSION=leak \
     GIT_DIR=/nonexistent/leak \
     GIT_CONFIG_COUNT=0 \
-    bash "$@" >"$TMP/$name.out" 2>&1 || true
+    "${extra[@]}" \
+    bash "$@" >"$TMP/$name.out" 2>&1 || status=$?
+  printf '%s\n' "$status" >"$TMP/$name.status"
 }
 
 expect_child_env() {
@@ -120,11 +136,16 @@ done
 mkdir -p "$TMP/broken"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/awk"
 chmod +x "$TMP/broken/awk"
-run_harness fixture-broken "${fixture_env[@]}" PATH="$TMP/broken:$PATH" -- \
+run_harness fixture-broken "${fixture_env[@]}" PATH="$TMP/broken:$TMP/bin:$base_path" -- \
   "$HERE/test/gui/remote-view-fixture.sh" "$TMP/out-broken"
-run_harness demo-broken "${demo_env[@]}" PATH="$TMP/broken:$PATH" -- \
+run_harness demo-broken "${demo_env[@]}" PATH="$TMP/broken:$TMP/bin:$base_path" -- \
   "$HERE/test/native-client-demo/serve-demo.sh" "$TMP"
 for name in fixture-broken demo-broken; do
+  status="$(cat "$TMP/$name.status")"
+  if [ "$status" = 0 ]; then
+    cat "$TMP/$name.out" >&2
+    fail "$name: a failed scrub exited 0"
+  fi
   [ ! -e "$TMP/$name.env" ] || fail "$name: the harness ran on after a failed scrub"
   # The fixture tees its output through a process substitution that can
   # outlive the script by a moment; give the message time to land.
