@@ -5,10 +5,36 @@
 
 use same_file::Handle;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const READ_BUDGET: usize = 64 * 1024;
 const LINE_LIMIT: usize = 1024 * 1024;
+
+/// Open `path` for following only when it names a regular file. The log path
+/// comes from configuration and its directory may be writable by others, so a
+/// FIFO, device or directory planted there must not reach the reader: a device
+/// such as `/dev/zero` never runs dry and would pin the tailer in its drain
+/// loop, and a FIFO would park it in `open` until a writer appeared.
+fn open_regular(path: &Path) -> std::io::Result<Handle> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Returns at once for a writerless FIFO; no effect on a regular file.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    // Judge the opened descriptor, not the pathname, so a swap between a stat
+    // and the open cannot substitute another file type.
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "log path is not a regular file",
+        ));
+    }
+    Handle::from_file(file)
+}
 
 struct Active {
     handle: Handle,
@@ -119,7 +145,8 @@ impl FileFollower {
         let mut remaining = READ_BUDGET;
         self.more = false;
         // best-effort: a temporarily missing/unreadable path is retried next poll
-        if let Ok(handle) = std::fs::File::open(&self.path).and_then(Handle::from_file) {
+        // (a non-regular file is refused the same way)
+        if let Ok(handle) = open_regular(&self.path) {
             let replaced = self
                 .active
                 .as_ref()
@@ -281,6 +308,51 @@ mod tests {
         assert!(reader.poll().is_empty()); // at most one budget spent on retired
         append(&retired, &vec![b'y'; READ_BUDGET]);
         assert_eq!(reader.poll(), ["replacement"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_at_the_log_path_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.log");
+        std::os::unix::fs::symlink("/dev/zero", &path).unwrap();
+        let mut reader = FileFollower::new(path.clone());
+        for _ in 0..3 {
+            assert!(reader.poll().is_empty());
+            // An endless device reports a full budget on every poll, which
+            // would keep the tailer draining without ever waiting.
+            assert!(!reader.has_more());
+            assert!(reader.active.is_none());
+        }
+        // A regular file that later appears at the path is still followed.
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"first\n").unwrap();
+        assert_eq!(reader.poll(), ["first"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_the_log_path_does_not_block_or_attach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("active.log");
+        let created = std::process::Command::new("mkfifo").arg(&path).status();
+        if !created.is_ok_and(|status| status.success()) {
+            return; // no mkfifo on this machine; the device test covers the type check
+        }
+        let (done, finished) = std::sync::mpsc::channel();
+        let follower_path = path.clone();
+        std::thread::spawn(move || {
+            let mut reader = FileFollower::new(follower_path);
+            let lines = reader.poll();
+            // best-effort: the receiver is gone only after the test already failed
+            drop(done.send((lines, reader.active.is_none())));
+        });
+        // No writer ever opens the FIFO, so a blocking open would never return.
+        let (lines, detached) = finished
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("opening a writerless FIFO must not block the follower");
+        assert!(lines.is_empty());
+        assert!(detached);
     }
 
     #[test]

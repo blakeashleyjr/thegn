@@ -12,7 +12,11 @@ The log follower SHALL skip pre-existing history on initial attachment, read a
 replacement file from its start, and restart at zero on detected truncation.
 Partial records MUST NOT combine across generations. Missing paths SHALL be
 retried, and retired-file draining SHALL be bounded so replacement progress is
-not starved by a writer that continues appending to the retired file. A failure
+not starved by a writer that continues appending to the retired file. The
+follower SHALL attach only to a regular file: a FIFO, device, directory or other
+non-regular file at the path (directly or through a symbolic link) MUST NOT be
+read and MUST NOT block the follower, and SHALL be retried like a missing path.
+A failure
 initializing the cursor after the initial poll has successfully opened the file
 and obtained its handle SHALL preserve the initial-history skip for its retry.
 
@@ -38,3 +42,10 @@ and obtained its handle SHALL preserve the initial-history skip for its retry.
 
 - **WHEN** the active path is temporarily absent
 - **THEN** the follower remains available and resumes when it can open the path
+
+#### Scenario: A non-regular file occupies the path
+
+- **WHEN** the active path names a FIFO or a device such as an endless
+  character device
+- **THEN** the follower neither blocks opening it nor reads from it, reports no
+  pending input, and follows a regular file that later appears at the path

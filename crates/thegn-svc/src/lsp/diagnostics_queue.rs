@@ -17,8 +17,9 @@
 //! replaced in place (latest wins; a clear replaces an older update). Ready
 //! roots are served round-robin so a root flooding unique documents cannot
 //! starve a quiet one. Over capacity, the oldest pending document of the root
-//! with the most pending documents is evicted (deterministically), and the
-//! loss is recorded as an incomplete mark rather than silently vanishing.
+//! with the most pending documents (or, when only the byte bound is exceeded,
+//! the most pending bytes) is evicted (deterministically), and the loss is
+//! recorded as an incomplete mark rather than silently vanishing.
 //!
 //! **Accounting.** `bytes` is maintained incrementally and is exactly the sum
 //! of the per-entry costs below (including the owned key clones held by the map
@@ -318,16 +319,28 @@ impl QueueState {
         }
     }
 
-    /// Evict the oldest pending document of the root holding the most pending
-    /// documents. Ties prefer the incoming root, then the smallest root path —
-    /// deterministic, and a quiet root is never evicted for a flooding one.
-    fn evict_one(&mut self, incoming_root: &Path) -> bool {
+    /// Evict the oldest pending document of the heaviest root: the one holding
+    /// the most pending documents, or, when `by_bytes` (the byte bound is the
+    /// one being relieved), the most pending bytes. Ties prefer the incoming
+    /// root, then the smallest root path — deterministic, and a quiet root is
+    /// never evicted for a flooding one, whichever bound the flood exhausts.
+    fn evict_one(&mut self, incoming_root: &Path, by_bytes: bool) -> bool {
+        let weight = |queue: &VecDeque<DiagnosticKey>| {
+            if by_bytes {
+                queue
+                    .iter()
+                    .filter_map(|key| self.pending.get(key))
+                    .fold(0usize, |bytes, entry| bytes.saturating_add(entry.cost))
+            } else {
+                queue.len()
+            }
+        };
         let victim_root = self
             .per_root
             .iter()
+            .map(|(root, queue)| (root, weight(queue)))
             .max_by(|(a_root, a), (b_root, b)| {
-                a.len()
-                    .cmp(&b.len())
+                a.cmp(b)
                     .then_with(|| {
                         (a_root.as_path() == incoming_root)
                             .cmp(&(b_root.as_path() == incoming_root))
@@ -641,7 +654,10 @@ impl DiagnosticsSender {
                 },
             ) > limits::MAX_QUEUE_BYTES
         {
-            if !state.evict_one(&key.root) {
+            // A full document table is relieved by document count; otherwise
+            // the byte bound is the one exceeded, so the heaviest root pays.
+            let by_bytes = state.pending.len() < limits::MAX_QUEUE_DOCUMENTS;
+            if !state.evict_one(&key.root, by_bytes) {
                 break;
             }
         }
@@ -1307,6 +1323,55 @@ mod tests {
             1_000 + 1 - limits::MAX_QUEUE_DOCUMENTS
         );
         assert_eq!(health.incomplete, health.dropped);
+    }
+
+    #[test]
+    fn quiet_root_is_never_evicted_under_a_byte_flood_of_few_documents() {
+        let (tx, rx) = diagnostics_channel();
+        let flood = tx.register(Path::new("/flood"), "rust").unwrap();
+        let quiet = tx.register(Path::new("/quiet"), "rust").unwrap();
+        // The quiet root holds more documents than the flooding root can ever
+        // fit, but almost none of the bytes.
+        let quiet_documents = 60u64;
+        for index in 0..quiet_documents {
+            tx.publish(pd(
+                "/quiet",
+                "rust",
+                quiet,
+                index + 1,
+                &format!("/quiet/{index}.rs"),
+                vec![diag("q")],
+            ));
+        }
+        let big = "f".repeat(200 * 1024);
+        for index in 0..100u64 {
+            tx.publish(pd(
+                "/flood",
+                "rust",
+                flood,
+                index + 1,
+                &format!("/flood/{index}.rs"),
+                vec![diag(&big)],
+            ));
+            assert_conserved(&rx);
+        }
+        let marks = rx.take_loss_marks();
+        assert!(!marks.documents.is_empty(), "the byte bound must evict");
+        assert!(
+            marks
+                .documents
+                .iter()
+                .all(|key| key.root == Path::new("/flood")),
+            "only the root holding the bytes loses documents"
+        );
+        assert!(marks.streams.is_empty());
+        let mut delivered_quiet = 0;
+        while let Ok(publication) = rx.try_recv() {
+            if publication.root == Path::new("/quiet") {
+                delivered_quiet += 1;
+            }
+        }
+        assert_eq!(delivered_quiet, quiet_documents);
     }
 
     #[test]
