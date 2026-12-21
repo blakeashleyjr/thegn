@@ -261,6 +261,15 @@ fn rebase_with_todo_pinned(
             "interactive rebase requires a local stable sequence-editor handoff; this placement cannot pin the approved todo bytes, so nothing was changed"
         );
     }
+    // git refuses a second rebase, but that non-zero exit would then be
+    // classified from the OTHER rebase's markers and reported as this one's
+    // pause or conflict; callers that amend and continue at "their" edit stop
+    // would rewrite the commit the other rebase stopped at. Refuse up front.
+    if has_rebase_state(loc).context("check for a rebase already in progress")? {
+        bail!(
+            "a rebase or sequencer is already in progress; finish or abort it before starting another history rewrite"
+        );
+    }
     if let Some(entry) = todo.iter().find(|entry| entry.action.is_commit())
         && matches!(
             &entry.action,
@@ -885,9 +894,13 @@ pub trait RebaseOps: GitBackend {
         };
         Ok(RebaseState::Running(RebaseStatus {
             onto: text(Some(onto)),
-            head_name: text(Some(head_name))
-                .trim_start_matches("refs/heads/")
-                .to_string(),
+            head_name: {
+                let head_name = text(Some(head_name));
+                head_name
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+                    .unwrap_or(head_name)
+            },
             stopped_sha: stopped_sha
                 .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
                 .filter(|sha| !sha.is_empty()),
@@ -1133,7 +1146,10 @@ fn parse_author_metadata(
             if parsed.timestamp() < 0 {
                 bail!("author date must not be before the Unix epoch");
             }
-            Some(parsed.format("%s %z").to_string())
+            // The leading `@` marks git's raw `<seconds> <zone>` form. A bare
+            // number is only read as a Unix timestamp when it has nine or more
+            // digits, so earlier dates would silently become "now".
+            Some(parsed.format("@%s %z").to_string())
         }
         None => None,
     };
@@ -1973,6 +1989,35 @@ mod tests {
         assert_eq!(status.remaining.len(), 1);
     }
 
+    /// Regression: `trim_start_matches` strips the prefix repeatedly, so a
+    /// branch whose own name starts with `refs/heads/` lost part of its name.
+    #[test]
+    fn rebase_status_strips_only_the_ref_namespace_from_head_name() {
+        let r = linear("rebase-status-head-name");
+        let c2 = r.sha_of("c2");
+        let c3 = r.sha_of("c3");
+        let rel = r.out(&["rev-parse", "--git-path", "rebase-merge"]);
+        let rebase_dir = r.dir.join(rel.trim());
+        std::fs::create_dir_all(&rebase_dir).unwrap();
+        std::fs::write(rebase_dir.join("onto"), format!("{c2}\n")).unwrap();
+        std::fs::write(
+            rebase_dir.join("git-rebase-todo"),
+            format!("pick {c3} c3\n"),
+        )
+        .unwrap();
+        for (head_name, expected) in [
+            ("refs/heads/main\n", "main"),
+            ("refs/heads/refs/heads/odd\n", "refs/heads/odd"),
+            ("detached HEAD\n", "detached HEAD"),
+        ] {
+            std::fs::write(rebase_dir.join("head-name"), head_name).unwrap();
+            let RebaseState::Running(status) = CliGit.rebase_status(&r.loc()).unwrap() else {
+                panic!("rebase markers indicate an active rebase");
+            };
+            assert_eq!(status.head_name, expected);
+        }
+    }
+
     #[test]
     fn rebase_status_reports_an_apply_backend_rebase_as_an_error() {
         let r = repo("rebase-status-apply-backend");
@@ -2498,6 +2543,106 @@ mod tests {
         assert_eq!(std::fs::read(todo_path).unwrap(), live_todo);
         assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
         CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// A paused rebase at an `edit` stop of HEAD (`c4`), as another flow or
+    /// the user's own terminal would leave it.
+    fn paused_at_head(r: &TestRepo) {
+        let stop_at = r.head();
+        let base = base_for(&r.loc(), &stop_at).unwrap();
+        let todo = todo_for(&r.loc(), &base).unwrap();
+        let todo = retag(&todo, &[&stop_at], TodoAction::Edit).unwrap();
+        assert_eq!(
+            CliGit
+                .rebase_interactive(&r.loc(), &base, &todo, &opts())
+                .unwrap(),
+            RebaseOutcome::Paused
+        );
+    }
+
+    /// Regression: git refuses a second `rebase -i`, and the exit was then
+    /// classified from the FIRST rebase's markers as this one's `Paused`, so
+    /// reword amended the commit the other rebase had stopped at and
+    /// continued that rebase.
+    #[test]
+    fn reword_during_a_paused_rebase_leaves_the_stopped_commit_alone() {
+        let r = linear("reword-existing-rebase");
+        paused_at_head(&r);
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "c2 reworded", &opts())
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("already in progress"),
+            "{error:#}"
+        );
+        assert_eq!(r.head(), head, "the stopped commit was rewritten");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        assert_eq!(
+            std::fs::read(&todo_path).unwrap(),
+            live_todo,
+            "the other rebase must stay paused, not be continued"
+        );
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// Regression: every todo-driven rewrite reported the other rebase's
+    /// pause as its own outcome instead of refusing.
+    #[test]
+    fn new_interactive_rebase_is_refused_while_another_is_paused() {
+        let r = linear("retag-existing-rebase");
+        paused_at_head(&r);
+        let head = r.head();
+        let c2 = r.sha_of("c2");
+
+        for result in [
+            CliGit.rebase_retag(&r.loc(), &c2, &[&c2], TodoAction::Edit, &opts()),
+            CliGit.rebase_move(&r.loc(), &r.sha_of("c3"), true, &opts()),
+        ] {
+            let error = result.unwrap_err();
+            assert!(
+                format!("{error:#}").contains("already in progress"),
+                "{error:#}"
+            );
+        }
+        assert_eq!(r.head(), head);
+        assert!(r.dir.join(".git/rebase-merge/onto").exists());
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    /// Regression: the normalized `<seconds> <zone>` form was handed to git
+    /// bare, and git only reads a bare number as a Unix timestamp when it has
+    /// nine or more digits. Earlier dates (before March 1973) were silently
+    /// replaced with the current time.
+    #[test]
+    fn amend_author_date_accepts_timestamps_below_nine_digits() {
+        let r = linear("author-date-early");
+        for (date, expected) in [
+            ("1971-01-01T00:00:00Z", "31536000 +0000"),
+            ("1970-01-01T00:00:00Z", "0 +0000"),
+            ("1973-03-03T15:16:39+05:30", "99999999 +0530"),
+        ] {
+            CliGit
+                .amend_author_date(&r.loc(), &r.head(), None, Some(date), &opts())
+                .unwrap();
+            assert_eq!(
+                r.out(&["show", "-s", "--format=%ad", "--date=raw"]),
+                expected
+            );
+        }
+        // An older commit takes the same path through the edit stop.
+        let c2 = r.sha_of("c2");
+        CliGit
+            .amend_author_date(&r.loc(), &c2, None, Some("1972-06-15T12:00:00Z"), &opts())
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%ad", "--date=raw", "HEAD~2"]),
+            "77457600 +0000"
+        );
     }
 
     #[test]

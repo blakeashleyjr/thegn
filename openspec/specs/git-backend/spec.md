@@ -488,6 +488,32 @@ is still active, with recovery instructions.
 - **WHEN** reword cannot start because an apply-backend rebase is active
 - **THEN** the staged changes remain in the stash with manual recovery guidance
 
+### Requirement: A todo-driven rewrite refuses while a sequencer is active
+
+A todo-driven history rewrite (interactive rebase plan, retag, move, edit stop,
+old-commit reword or author update) SHALL refuse before starting Git when
+interactive rebase, apply-backend rebase, or `git am` state is present. It SHALL
+NOT classify the existing sequencer's pause or conflict as its own outcome, and
+SHALL NOT amend, continue, or abort that sequencer.
+
+#### Scenario: Reword of an older commit during a paused rebase
+
+- **WHEN** an older commit is reworded while another rebase is paused at an
+  edit stop
+- **THEN** the reword fails, the commit that rebase stopped at keeps its
+  message, and that rebase stays paused with its todo unchanged
+
+### Requirement: Author timestamps reach Git as raw epoch values
+
+An author-date update SHALL pass its normalized timestamp to Git in the
+unambiguous raw `@<seconds> <zone>` form, so every accepted RFC3339 time from
+the Unix epoch onward is recorded exactly.
+
+#### Scenario: Timestamp with fewer than nine digits
+
+- **WHEN** the author date is set to `1971-01-01T00:00:00Z`
+- **THEN** the commit's author time is `31536000 +0000`, not the current time
+
 ### Requirement: Git probes distinguish marker absence from probe failure
 
 Unstaged-only stash SHALL inspect the exact per-worktree operation marker paths,
