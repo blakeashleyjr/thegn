@@ -3188,7 +3188,14 @@ Doctor SHALL report the winning configuration layer, effective mode, wrapper
 path, host availability, cache data path, transport endpoint, sandbox grants,
 contained reachability/writeability, and whether direct-compiler fallback will
 occur without running a full build. An unsupported backend SHALL be reported as
-not proven, never as reachable based only on host state.
+not proven, never as reachable based only on host state. The runtime-fallback
+line is read from a sandbox-writable log, so doctor SHALL report it as bounded
+printable ASCII only and never pass its control characters to the terminal.
+
+#### Scenario: A sandbox writes terminal escapes into its fallback log
+
+- **WHEN** the newest fallback log line contains escape sequences or other non-printable characters
+- **THEN** doctor shows a length-capped line with each such character replaced, and the terminal receives no control sequence from it
 
 #### Scenario: Conflicting dev-shell and user settings exist
 

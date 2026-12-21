@@ -182,6 +182,32 @@ fn compiler_cache_mounts(existing: &[Mount], dirs: &CompilerCacheDirs) -> Vec<Mo
     out
 }
 
+/// Longest fallback line the doctor reports. The host-written wrapper emits a
+/// short fixed ASCII sentence, so anything longer is not its output.
+const FALLBACK_LINE_MAX_CHARS: usize = 160;
+
+/// Reduce one line of a sandbox-writable fallback log to text that is safe to
+/// print on the operator's terminal. The log directory is the one part of the
+/// wrapper plumbing a sandbox may write, so its content is untrusted: control
+/// bytes (ESC, BEL, CR) would otherwise reach `thegn doctor` output verbatim and
+/// drive the host terminal. Only printable ASCII survives; every other
+/// character becomes `?`, and the result is trimmed and length-capped.
+fn display_safe_fallback_line(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .take(FALLBACK_LINE_MAX_CHARS)
+        .map(|c| {
+            if c == ' ' || c.is_ascii_graphic() {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The newest runtime-fallback line any sandbox has recorded under `base`.
 /// Every sandbox writes its own log, so the doctor reports the most recent one.
 fn latest_fallback_line(base: &Path) -> Option<String> {
@@ -193,11 +219,11 @@ fn latest_fallback_line(base: &Path) -> Option<String> {
             let modified = std::fs::symlink_metadata(&log).ok()?.modified().ok()?;
             let bytes = read_bounded_regular_file(&log, 4096)?;
             let text = String::from_utf8(bytes).ok()?;
-            let line = text.lines().last()?.trim();
+            let line = display_safe_fallback_line(text.lines().last()?);
             if line.is_empty() {
                 return None;
             }
-            Some((modified, line.to_string()))
+            Some((modified, line))
         })
         .max_by_key(|(modified, _)| *modified)
         .map(|(_, line)| line)
@@ -1044,6 +1070,36 @@ mod tests {
             build_env_vars(&cfg, Path::new("/repo")).is_empty(),
             "no build env injected unless opted in"
         );
+    }
+
+    #[test]
+    fn fallback_line_from_a_sandbox_cannot_carry_terminal_controls() {
+        // The fallback log is sandbox-writable. A hostile sandbox plants escape
+        // sequences in it; the doctor prints the line on the host terminal.
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("hostile").join(LOG_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hostile = format!(
+            "first line\n\u{1b}]0;owned\u{7}\u{1b}[2J\rsccache ok\u{202e}\u{9b}31m {}\n",
+            "x".repeat(4000)
+        );
+        assert!(hostile.len() <= 4096, "fixture must fit the read cap");
+        std::fs::write(dir.join(FALLBACK_LOG), hostile).unwrap();
+
+        let line = latest_fallback_line(base.path()).expect("a line is still reported");
+        assert!(
+            line.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{line:?}"
+        );
+        assert!(line.contains("sccache ok"), "{line:?}");
+        assert!(line.chars().count() <= FALLBACK_LINE_MAX_CHARS);
+
+        // The wrapper's own sentence is reported unchanged.
+        let genuine = "sccache transport unavailable after exit 2; retried compiler directly";
+        assert_eq!(display_safe_fallback_line(genuine), genuine);
+        // A line of nothing but controls is still a recorded fallback, shown inert.
+        assert_eq!(display_safe_fallback_line("\u{1b}\u{7}"), "??");
+        assert_eq!(display_safe_fallback_line(" \t "), "");
     }
 
     #[test]

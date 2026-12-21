@@ -187,6 +187,11 @@ pub fn measure_tree(path: &Path) -> DiskUsage {
 /// once the owner is provably gone. A bare lane without it stays `unknown`.
 pub const LANE_OWNER_FILE: &str = ".thegn-lane-owner";
 
+/// Largest owner marker [`read_lane_owner`] accepts. A genuine marker is two
+/// paths and two timestamps; the bound keeps a hostile one from being read
+/// into memory whole.
+const LANE_OWNER_MAX_BYTES: u64 = 64 * 1024;
+
 /// Who created a bare build lane, and when it was last used.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LaneOwner {
@@ -214,8 +219,23 @@ pub fn read_lane_owner(lane: &Path) -> Result<Option<LaneOwner>, String> {
         }
         Ok(_) => {}
     }
-    let text =
-        std::fs::read_to_string(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+    // A lane inside a checkout is writable by that checkout's sandbox, so the
+    // marker is untrusted: open it no-follow (the check above can be raced into
+    // a symlink or FIFO) and never read more than a marker can hold.
+    let mut bytes = Vec::new();
+    crate::fsperm::open_regular_file_nofollow(&path)
+        .and_then(|file| {
+            use std::io::Read;
+            file.take(LANE_OWNER_MAX_BYTES + 1).read_to_end(&mut bytes)
+        })
+        .map_err(|err| format!("{}: {err}", path.display()))?;
+    if bytes.len() as u64 > LANE_OWNER_MAX_BYTES {
+        return Err(format!(
+            "{} exceeds the {LANE_OWNER_MAX_BYTES}-byte owner marker limit",
+            path.display()
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|err| format!("{}: {err}", path.display()))?;
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|err| format!("{}: {err}", path.display()))
@@ -410,6 +430,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn lane_owner_marker_read_is_bounded_and_round_trips() {
+        // An in-checkout lane is writable by the checkout's sandbox, so the
+        // marker is untrusted input to the host's pane-launch path.
+        let dir = temp_dir("lane-owner");
+        assert_eq!(read_lane_owner(&dir), Ok(None));
+        let owner = LaneOwner {
+            creator_path: "/work/repo".into(),
+            worktree_id: "/work/repo".into(),
+            created_at: 1,
+            last_used_at: 2,
+        };
+        write_lane_owner(&dir, &owner).unwrap();
+        assert_eq!(read_lane_owner(&dir), Ok(Some(owner)));
+
+        // An oversized (here sparse) marker is refused, not read into memory.
+        let marker = dir.join(LANE_OWNER_FILE);
+        let file = std::fs::File::create(&marker).unwrap();
+        file.set_len(LANE_OWNER_MAX_BYTES + 1).unwrap();
+        drop(file);
+        let error = read_lane_owner(&dir).unwrap_err();
+        assert!(error.contains("owner marker limit"), "{error}");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
