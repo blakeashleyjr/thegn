@@ -4922,6 +4922,64 @@ fn auto_provision_sandbox_refuses_an_unreadable_provider_location() {
 }
 
 #[test]
+fn auto_provision_sandbox_reads_location_and_pool_through_one_handle() {
+    // THE-3822: the pool check and the location read used to open the state DB
+    // separately. They now share the handle the location read opens, so the
+    // whole pre-provider stretch costs the sandbox-name and owner resolutions'
+    // opens plus exactly one.
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wt = dir.path().to_string_lossy().into_owned();
+    let db = Db::open().unwrap();
+    db.put_worktree("app/wt", &wt, &wt, "main", None, None)
+        .unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    api_version: None,
+                    auto_provision: true,
+                    id: "sbx-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let name = crate::provider_factory::provider_sandbox_name_checked(&cfg, &wt, "cloud")
+        .expect("the sandbox name resolves");
+    assert_eq!(name.as_deref(), Some("sbx-test"));
+    let name_opens = thegn_core::db_open_stats::total_opens() - before;
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = crate::provider_factory::provider_sandbox_owner(&cfg, &wt, "cloud");
+    let owner_opens = thegn_core::db_open_stats::total_opens() - before;
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let result = auto_provision_sandbox(&cfg, "cloud", &wt);
+    let opens = thegn_core::db_open_stats::total_opens() - before;
+    assert!(
+        matches!(&result, Err(error) if format!("{error:#}").contains("could not be built")),
+        "an unbuildable provider stops right after the shared reads: {:?}",
+        result.as_ref().err()
+    );
+    assert_eq!(
+        opens,
+        name_opens + owner_opens + 1,
+        "the location read and the pool check share one open"
+    );
+}
+
+#[test]
 fn provision_provider_env_named_refuses_an_unreadable_provider_location() {
     use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
     use thegn_core::store::WorkspaceStore;

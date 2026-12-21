@@ -6748,6 +6748,24 @@ fn nix_egress_hint(
     )
 }
 
+/// Whether an UNBOUND worktree has a ready warm-pool spare waiting for `env_name`
+/// (read through the caller's handle). Any read failure counts as "no spare".
+fn pool_spare_waiting(db: &Db, worktree: &str, env_name: &str) -> bool {
+    db.worktree_provider_sandbox(worktree)
+        .ok()
+        .flatten()
+        .is_none()
+        && db
+            .repo_root_for(worktree)
+            .ok()
+            .flatten()
+            .is_some_and(|root| {
+                db.pool_spares_for(&root, env_name)
+                    .map(|v| v.iter().any(|s| s.state == "ready"))
+                    .unwrap_or(false)
+            })
+}
+
 /// Warm-on-open (8-E): for a provider env with `auto_provision`, create the
 /// sandbox if it doesn't exist yet (API providers — CLI providers use
 /// `up_command`/`placement.ensure`). Runs off-loop. Returns `Err` if the provider
@@ -6782,22 +6800,27 @@ fn auto_provision_sandbox(
     // just mint a bare, billed orphan (destroyed again on claim). A worktree
     // that ends up claiming nothing provisions via the full pipeline, whose own
     // `ensure_exists` recreates the sandbox.
-    if let Ok(db) = Db::open()
-        && db
-            .worktree_provider_sandbox(worktree)
-            .ok()
-            .flatten()
-            .is_none()
-        && let Some(root) = db.repo_root_for(worktree).ok().flatten()
-        && db
-            .pool_spares_for(&root, env_name)
-            .map(|v| v.iter().any(|s| s.state == "ready"))
-            .unwrap_or(false)
+    //
+    // The location read hands back the handle it opened, so the pool check and
+    // the later repo-root and profile reads share that one open (THE-3822).
+    let (loc, db) =
+        match GitLoc::for_worktree_op_shared(Path::new(worktree), "sandbox auto-provision") {
+            Ok(shared) => shared,
+            // A refused location read still defers to a waiting spare, exactly as
+            // when the pool check ran first; only this failure path opens again.
+            Err(refusal) => {
+                if Db::open().is_ok_and(|db| pool_spare_waiting(&db, worktree, env_name)) {
+                    return Ok(None);
+                }
+                return Err(anyhow::Error::msg(refusal));
+            }
+        };
+    if db
+        .as_ref()
+        .is_some_and(|db| pool_spare_waiting(db, worktree, env_name))
     {
         return Ok(None);
     }
-    let loc = GitLoc::for_worktree_op(Path::new(worktree), "sandbox auto-provision")
-        .map_err(anyhow::Error::msg)?;
     // Bake the RESOLVED name so `ensure_exists`→`create` names the new sandbox
     // correctly (the raw `pc.id` is a template + embeds a path-hash).
     //
@@ -6907,18 +6930,34 @@ fn auto_provision_sandbox(
             }
             // Rebuild the provider during rollback: provider implementations do
             // not share a common ownership contract, while the config is cloneable.
-            let repo_root: PathBuf = Db::open()
+            // One handle for the repo-root and profile reads: the location
+            // read's when it opened one, else a single fresh open (no state DB
+            // existed then; reading opens it as before).
+            let late_db = match db {
+                Some(db) => Ok(db),
+                None => Db::open(),
+            };
+            let repo_root: PathBuf = late_db
+                .as_ref()
                 .ok()
                 .and_then(|db| db.repo_root_for(worktree).ok().flatten())
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .or_else(|| repo::main_worktree(Path::new(worktree)))
                 .unwrap_or_else(|| PathBuf::from(worktree));
-            let selection =
-                selection_with_profile(worktree, &repo_root, Some(env_name.to_string()))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("the worktree's sandbox profile could not be read")
-                    })?;
+            let selection = match &late_db {
+                Ok(db) => selection_with_profile_in(
+                    db,
+                    worktree,
+                    &repo_root,
+                    Some(env_name.to_string()),
+                ),
+                Err(error) => {
+                    tracing::warn!(target: "thegn::provider", worktree, error = %format!("{error:#}"), "provider path refused: worktree sandbox selection unreadable");
+                    None
+                }
+            }
+            .ok_or_else(|| anyhow::anyhow!("the worktree's sandbox profile could not be read"))?;
             let resolved = cfg.resolve_env(&repo_root, &loc, Path::new(worktree), &selection);
             let allow = &resolved.sandbox.network_allow;
             let block = &resolved.sandbox.network_block;
