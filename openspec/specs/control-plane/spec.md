@@ -1576,11 +1576,18 @@ an audit record with outcome `device_policy` before any handler action. A
 missing scope SHALL retain the existing `no_scope` outcome. Device policy
 checks the routed verb and the decoded request shape; PTY input length SHALL
 include the appended Enter byte. The gRPC adapter SHALL refuse every call that
-presents a device credential with `PERMISSION_DENIED` and the text
-`device-policy: device tokens are HTTP-only`, emitting one audit record with
+presents a device credential with `UNAUTHENTICATED` and the text
+`invalid or revoked token`, exactly as for an unknown bearer so gRPC does not
+reveal which bearers are valid device tokens, emitting one audit record with
 outcome `device_policy` before scope is checked, implicit Admin is granted, or
 any handler action runs. Ordinary and Lead tokens are unaffected. Session and
-worktree target restrictions are specified by M-POL-6.
+worktree target restrictions are specified by M-POL-6. `actions.invoke`, which
+authorizes outside the shared gate, SHALL apply the same device policy check
+and refusal, both directly and in the durable idempotency middleware before a
+key is claimed. A device credential SHALL NOT mint a WebSocket ticket (a
+ticket carries no peer to bind). Device `git.*` verbs SHALL be limited to the
+worktrees in the device policy, and the cross-worktree `views.*` and `events`
+feeds SHALL be refused to device credentials.
 
 #### Scenario: Device policy permits an in-scope HTTP verb
 
@@ -1632,7 +1639,7 @@ worktree target restrictions are specified by M-POL-6.
 
 - **WHEN** a device bearer is presented with a matching local peer or to gRPC
 - **THEN** the bearer is evaluated as a credential, never as implicit Admin,
-  and gRPC refuses it with `PERMISSION_DENIED` and a `device_policy` audit
+  and gRPC refuses it with `UNAUTHENTICATED` and a `device_policy` audit
   record before granting scope
 
 #### Scenario: Tokenless same-UID local access remains available

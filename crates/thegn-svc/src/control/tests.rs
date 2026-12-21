@@ -440,9 +440,7 @@ impl ControlApi for FakeApi {
     ) -> BoxFuture<'_, ControlResult<serde_json::Value>> {
         self.overview_bodies.lock().unwrap().push(request);
         let overview = self.overview.lock().unwrap().clone();
-        Box::pin(async move {
-            overview.ok_or(super::ControlError::Unimplemented("overview.get"))
-        })
+        Box::pin(async move { overview.ok_or(super::ControlError::Unimplemented("overview.get")) })
     }
     fn split<'a>(
         &'a self,
@@ -2316,20 +2314,13 @@ async fn call_response(
 
 const DEVICE_PEER: &str = "device-peer";
 
-async fn device_call(
-    rig: &Rig,
-    method: &str,
-    path: &str,
-    bearer: Option<&str>,
-) -> StatusCode {
+async fn device_call(rig: &Rig, method: &str, path: &str, bearer: Option<&str>) -> StatusCode {
     call_as(
         rig,
         method,
         path,
         bearer,
-        Some(crate::ipc::PeerIdentity::IrohEndpointId(
-            DEVICE_PEER.into(),
-        )),
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
     )
     .await
 }
@@ -2426,6 +2417,40 @@ async fn device_row_with_corrupt_policy_is_401() {
             StatusCode::UNAUTHORIZED
         );
     }
+}
+
+/// fint-16 review (C): the device worktree fence covered only session verbs.
+/// Even with a policy that names them, `git.*` is held to the device's
+/// worktrees and the cross-worktree view/event feeds are refused.
+#[tokio::test]
+async fn device_git_verbs_are_fenced_to_policy_worktrees_and_feeds_are_refused() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    for capability in ["git.status", "git.diff", "views.get", "events"] {
+        policy.capabilities.insert(capability.into());
+    }
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    for path in [
+        "/v1/git/status?worktree=/elsewhere",
+        "/v1/git/diff?worktree=/elsewhere",
+        "/v1/views/notifications",
+    ] {
+        assert_eq!(
+            device_call(&r, "GET", path, Some(&phone)).await,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let calls_before = r.api.calls().len();
+    let allowed = device_call(&r, "GET", "/v1/git/status?worktree=/work", Some(&phone)).await;
+    assert!(
+        !matches!(allowed, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED),
+        "a registered worktree passes the fence: {allowed}"
+    );
+    assert!(
+        r.api.calls().len() > calls_before,
+        "the allowed call reaches the API"
+    );
 }
 
 #[tokio::test]
@@ -2848,7 +2873,8 @@ async fn device_snapshot_outside_allowlist_is_403() {
     place(&r, "s2", Some("/wt-b"), false);
     let token = phone_token(&r);
 
-    let response = device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
+    let response =
+        device_call_response(&r, "GET", "/v1/sessions/s2/snapshot", Some(&token), None).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
@@ -3302,13 +3328,12 @@ async fn device_token_from_other_iroh_peer_is_401() {
         .unwrap();
     let token = device_token(&r, "phone", Some(&policy));
     let bound_client = bind_direct([7; 32]).await.unwrap();
-    let mut row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
-        .unwrap()
-        .unwrap();
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&thegn_core::control::parse_token(&token).unwrap().1.id)
+            .unwrap()
+            .unwrap();
     row.bound_peer = Some(bound_client.id().to_string());
     r.db.lock().unwrap().put_pairing(&row).unwrap();
 
@@ -3323,7 +3348,8 @@ async fn device_token_from_other_iroh_peer_is_401() {
     ) -> (u16, String) {
         use tokio::io::AsyncWriteExt as _;
 
-        let connection = client.connect(address.clone(), super::iroh::CONTROL_ALPN)
+        let connection = client
+            .connect(address.clone(), super::iroh::CONTROL_ALPN)
             .await
             .unwrap();
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
@@ -3452,13 +3478,12 @@ async fn device_token_from_bound_peer_is_ok() {
 
     let unbound = device_token(&r, "unbound-phone", Some(&policy));
     let pairing_id = thegn_core::control::parse_token(&unbound).unwrap().1.id;
-    let mut row = r
-        .db
-        .lock()
-        .unwrap()
-        .pairing_by_id(&pairing_id)
-        .unwrap()
-        .unwrap();
+    let mut row =
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&pairing_id)
+            .unwrap()
+            .unwrap();
     row.bound_peer = None;
     r.db.lock().unwrap().put_pairing(&row).unwrap();
     assert_eq!(
@@ -3484,7 +3509,9 @@ async fn peer_mismatch_is_audited_with_pairing_id() {
             "GET",
             "/v1/me",
             Some(&token),
-            Some(crate::ipc::PeerIdentity::IrohEndpointId("other-peer".into())),
+            Some(crate::ipc::PeerIdentity::IrohEndpointId(
+                "other-peer".into()
+            )),
         )
         .await,
         StatusCode::UNAUTHORIZED
@@ -3500,10 +3527,7 @@ async fn peer_mismatch_is_audited_with_pairing_id() {
         records[0].get("outcome").map(String::as_str),
         Some("device_policy")
     );
-    assert_eq!(
-        records[0].get("capability").map(String::as_str),
-        Some("me")
-    );
+    assert_eq!(records[0].get("capability").map(String::as_str), Some("me"));
 }
 
 #[tokio::test]
@@ -3550,12 +3574,19 @@ async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
             ));
         }
         let status = grpc.me(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
-        assert_eq!(
-            status.message(),
-            "device-policy: device tokens are HTTP-only"
-        );
+        // fint-16 review (F): indistinguishable from a garbage bearer, so gRPC
+        // is no oracle for valid device tokens (the audit keeps the reason).
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.message(), "invalid or revoked token");
     }
+    let mut garbage = tonic::Request::new(proto::MeRequest {});
+    garbage.metadata_mut().insert(
+        "authorization",
+        "Bearer tgp1_0123456789abcdef_00".parse().unwrap(),
+    );
+    let garbage = grpc.me(garbage).await.unwrap_err();
+    assert_eq!(garbage.code(), tonic::Code::Unauthenticated);
+    assert_eq!(garbage.message(), "invalid or revoked token");
     assert!(r.api.calls().is_empty());
 }
 
@@ -3583,7 +3614,7 @@ async fn device_token_is_refused_on_every_grpc_method() {
         request
     }
 
-    let expected_message = "device-policy: device tokens are HTTP-only";
+    let expected_message = "invalid or revoked token";
     let statuses = [
         grpc.list_sessions(request(&token, proto::ListSessionsRequest::default()))
             .await
@@ -3599,7 +3630,7 @@ async fn device_token_is_refused_on_every_grpc_method() {
             .unwrap_err(),
     ];
     for status in statuses {
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
         assert_eq!(status.message(), expected_message);
     }
 
@@ -6093,6 +6124,119 @@ async fn device_me_reports_expiry_fields() {
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
 }
 
+/// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
+/// and that refusal must come before the idle-expiry slide. Otherwise every
+/// request from the wrong peer would keep the phone's token alive.
+#[tokio::test]
+async fn peer_mismatched_device_request_does_not_slide_expiry() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    // Well under half the idle window remains, so a matching request slides.
+    let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let stored = |r: &Rig| {
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+    };
+
+    for peer in [
+        None,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(
+            "other-peer".into(),
+        )),
+        Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+    ] {
+        let (status, _) = get_json_as(&r, "/v1/me", &minted.token, peer.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer:?}");
+        assert_eq!(stored(&r), Some(expires_at), "{peer:?} moved expires_at");
+    }
+
+    // The bound peer still slides it (the test above is not vacuous).
+    let (status, _) = get_json_as(
+        &r,
+        "/v1/me",
+        &minted.token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stored(&r).unwrap() > expires_at);
+}
+
+/// A legacy device row (NULL `expires_at`) still resolves through
+/// `pairing_for_auth`; both stream liveness re-checks must apply the same
+/// hard cap request auth does.
+#[tokio::test]
+async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mint_at = |created_at: i64| {
+        let mut minted = auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            None,
+            None,
+            created_at,
+        );
+        minted.row.device_kind = Some("phone".into());
+        minted.row.device_policy = Some(policy.to_json().unwrap());
+        minted.row.bound_peer = Some(DEVICE_PEER.into());
+        r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+        let ctx = auth::verify(&*r.db.lock().unwrap(), &minted.token, created_at)
+            .expect("device verifies");
+        assert!(ctx.device.is_some());
+        ctx
+    };
+    let now = super::http::now_ms();
+    let fresh = mint_at(now - 1_000);
+    let capped = mint_at(now - 90_000);
+
+    assert!(super::http::pairing_is_live(&r.state, &fresh).await);
+    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
+    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
+    assert!(
+        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
+        "the lagged re-check must apply the hard cap too"
+    );
+    assert!(super::stream_guard::still_authorised(
+        &r.state.store,
+        &fresh,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+    assert!(!super::stream_guard::still_authorised(
+        &r.state.store,
+        &capped,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+}
+
 #[tokio::test]
 async fn legacy_device_at_hard_cap_is_unauthorized() {
     use thegn_core::store::ControlStore;
@@ -6117,8 +6261,7 @@ async fn legacy_device_at_hard_cap_is_unauthorized() {
     let (status, _) = get_json(&r, "/v1/me", &minted.token).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(
-        r.db
-            .lock()
+        r.db.lock()
             .unwrap()
             .pairing_by_id(&minted.row.pairing_id)
             .unwrap()
@@ -9743,12 +9886,29 @@ const SNAPSHOT_SECRET: &str =
     "tgp1_0123abcd_ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 async fn get_json(rig: &Rig, path: &str, bearer: &str) -> (StatusCode, serde_json::Value) {
-    let request = Request::builder()
+    get_json_as(rig, path, bearer, None).await
+}
+
+async fn get_json_as(
+    rig: &Rig,
+    path: &str,
+    bearer: &str,
+    peer: Option<crate::ipc::PeerIdentity>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
         .method("GET")
         .uri(path)
         .header("authorization", format!("Bearer {bearer}"))
         .body(Body::empty())
         .unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+                endpoint: "test-iroh".into(),
+                peer,
+            }));
+    }
     let response = router(rig.state.clone()).oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -12509,6 +12669,34 @@ async fn mint_ticket(r: &Rig, bearer: Option<&str>) -> (StatusCode, serde_json::
     )
 }
 
+/// fint-16 review (B): a ticket carries no Iroh peer, so redeeming one would
+/// skip the THE-3149 peer binding and the device hard cap. A device token is
+/// refused at mint even when its policy names `auth.ws_ticket`.
+#[tokio::test]
+async fn a_device_token_cannot_mint_a_ws_ticket_even_when_its_policy_allows_it() {
+    let r = rig(false);
+    let mut policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    policy.capabilities.insert("auth.ws_ticket".into());
+    let phone = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    // The token itself is good: an allowed verb from the bound peer passes.
+    assert_eq!(
+        device_call(&r, "GET", "/v1/me", Some(&phone)).await,
+        StatusCode::OK
+    );
+    let refused = device_call_response(&r, "POST", "/v1/auth/ws-ticket", Some(&phone), None).await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    // An ordinary pairing token still mints.
+    let _ = ticket_for(&r, "read").await;
+}
+
 async fn ticket_for(r: &Rig, scopes: &str) -> String {
     let bearer = token(r, scopes);
     let (status, body) = mint_ticket(r, Some(&bearer)).await;
@@ -13996,6 +14184,89 @@ async fn invoke_action_as(rig: &Rig, bearer: &str, id: &str) -> StatusCode {
         .await
         .unwrap()
         .status()
+}
+
+/// fint-16 review (A): `actions.invoke` authenticates outside `authed_with`,
+/// so it must apply the device policy itself. A device token with every scope
+/// is refused (403, `device-policy:`) both directly and through the durable
+/// idempotency middleware, and never reaches the action.
+#[tokio::test]
+async fn device_tokens_cannot_invoke_actions_directly_or_through_idempotency() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let phone = device_token_with_scopes(&r, "phone", "read,write,git,exec,admin", Some(&policy));
+    let body = r#"{"id":"apply-layout"}"#;
+
+    let direct =
+        device_call_response(&r, "POST", "/v1/actions/invoke", Some(&phone), Some(body)).await;
+    assert_eq!(direct.status(), StatusCode::FORBIDDEN);
+    let bytes = direct.into_body().collect().await.unwrap().to_bytes();
+    let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with(thegn_core::device_policy::REFUSAL_PREFIX)),
+        "{value}"
+    );
+    let records = captured.records();
+    assert!(
+        records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("apply-layout")
+        }),
+        "{records:?}"
+    );
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/actions/invoke")
+        .header("authorization", format!("Bearer {phone}"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", "device-action-key-0001")
+        .body(Body::from(body))
+        .unwrap();
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo(crate::ipc::IpcConnectInfo {
+            endpoint: "test-iroh".into(),
+            peer: crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into()),
+        }));
+    let before = captured.records().len();
+    let keyed = router(r.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(keyed.status(), StatusCode::FORBIDDEN);
+    // The middleware refuses before claiming the key, so the handler (which
+    // audits against the action id) never runs.
+    let keyed_records: Vec<_> = captured.records().into_iter().skip(before).collect();
+    assert!(
+        keyed_records.iter().any(|record| {
+            record.get("outcome").map(String::as_str) == Some("device_policy")
+                && record.get("resource").map(String::as_str) == Some("/v1/actions/invoke")
+        }),
+        "{keyed_records:?}"
+    );
+    assert!(
+        !keyed_records
+            .iter()
+            .any(|record| record.get("resource").map(String::as_str) == Some("apply-layout")),
+        "the handler must not run behind the idempotency middleware: {keyed_records:?}"
+    );
+    assert!(
+        !r.api
+            .calls()
+            .iter()
+            .any(|c| c.starts_with("invoke_action:")),
+        "a device token must never reach the action"
+    );
+
+    // A non-device token with the same scopes still invokes the action.
+    let owner = token(&r, "read,write,git,exec,admin");
+    assert_eq!(
+        invoke_action_as(&r, &owner, "apply-layout").await,
+        StatusCode::OK
+    );
 }
 
 /// An action needs write plus its mapped capability scope independently:

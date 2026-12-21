@@ -204,7 +204,10 @@ SHALL derive from that single registry. `kind` MUST be either implemented
 local runtimes such as Ollama/vLLM) or `reserved`, producing the standard
 implemented-or-reserved diagnostic for anything else. Upstream dispatch SHALL
 be an object-safe seam trait with capability bits, and vendor-specific request
-shaping MUST live only inside the adapter implementation files.
+shaping MUST live only inside the adapter implementation files. Upstream
+dispatch MUST NOT follow HTTP redirects, and a provider `base_url` with embedded
+credentials, a query string, or a fragment MUST be refused before any request
+is sent.
 
 Recognized reserved provider kinds SHALL remain available through config
 admission so the proxy can omit their lanes while routing implemented providers.
@@ -223,6 +226,13 @@ SHALL retain the named reserved-kind diagnostic.
   route lists it after a cloud provider
 - **THEN** requests fail over onto the local runtime when the cloud lane is
   exhausted, with no local-runtime special case outside the adapter
+
+#### Scenario: Redirects and credential-bearing base URLs are refused
+
+- **WHEN** a provider base URL embeds credentials, a query string, or a
+  fragment, or an upstream answers with an HTTP redirect
+- **THEN** dispatch fails without sending the request or provider credentials to
+  another URL
 
 ### Requirement: Configured context limits apply independently to every route lane
 
@@ -431,8 +441,9 @@ response: a usable success is served; a request-specific failure falls through
 with no penalty; an availability failure (rate limit, auth/credit exhaustion,
 upstream 5xx) falls through AND cools the lane down, honoring `Retry-After`
 and reset-window hints, with recovery probing after cooldown. Absolute reset
-hints in provider response bodies in the past SHALL be ignored and future hints
-SHALL be capped to the maximum supported duration from the current time. For
+hints in provider response bodies or HTTP-date `Retry-After` headers in the past
+SHALL be ignored and future hints SHALL be capped to the maximum supported
+duration from the current time. For
 streaming requests the proxy SHALL wait a bounded first-byte window before
 falling through to the next lane, cap each buffered SSE line at 1 MiB, and
 enforce the total stream deadline while sending to the client. Anthropic
@@ -461,6 +472,12 @@ otherwise it MUST return a classified error to the client rather than hanging.
 - **THEN** the request is retried on the next lane and the client stream carries
   the successful lane's output
 
+#### Scenario: A committed stream still accounts after client disconnect
+
+- **WHEN** a client disconnects after a streaming lane has committed
+- **THEN** already-buffered SSE events are still parsed for usage and the
+  request finalizes once with the observed usage and cost information
+
 #### Scenario: Oversized SSE lines and blocked clients stay bounded
 
 - **WHEN** an upstream sends an SSE line longer than 1 MiB or the client stops
@@ -476,7 +493,9 @@ has crossed the warn threshold are deprioritized, and lanes past the critical
 threshold are skipped — except that at least one lane per request MUST always
 remain eligible, degrading to plain strategy order when every lane is
 throttled. The proxy MUST NOT fetch quota state itself; it consumes snapshots
-the shell already gathers.
+the shell already gathers. Pushed usage snapshots MUST reject non-finite or
+out-of-range percentages (outside 0–100) without replacing the previous
+snapshot.
 
 #### Scenario: A nearly-exhausted subscription account yields to a fresh one
 
@@ -488,6 +507,13 @@ the shell already gathers.
 
 - **WHEN** every lane's account is past the critical threshold
 - **THEN** the request is still routed using plain strategy order
+
+#### Scenario: Non-finite or out-of-range usage push is refused
+
+- **WHEN** a signed usage push reports a non-finite or out-of-range provider
+  percentage (below 0 or above 100)
+- **THEN** the proxy rejects the push and lane ordering keeps the previous
+  snapshot
 
 ### Requirement: Protocol translation preserves caller instructions and disabled tools
 
@@ -645,16 +671,19 @@ leak spend between windows.
 When enabled, the host SHALL launch and supervise the proxy off the UI event
 loop (never before the first frame), restarting crashes with backoff. The
 listen endpoint SHALL be the single-instance lock: a process that loses the
-bind exits successfully, deferring to the winner. `thegn proxy stop` SHALL
-terminate gracefully, and disabling the feature SHALL stop the daemon.
-Supervision events surface through the existing status/notification paths with
-waker delivery, adding zero idle wakes.
+bind fails closed rather than claiming the listener, and the supervisor SHALL
+verify an incumbent's authenticated identity before reusing it. `thegn proxy
+stop` SHALL terminate gracefully, and disabling the feature SHALL stop the
+daemon. Supervision events surface through the existing status/notification
+paths with waker delivery, adding zero idle wakes.
 
-#### Scenario: Second instance defers
+#### Scenario: Second instance fails closed
 
 - **WHEN** a proxy is already bound and another launch attempt occurs for the
-  same state dir
-- **THEN** the newcomer exits 0 without disturbing the incumbent
+  same listen address
+- **THEN** the newcomer exits unsuccessfully without disturbing the incumbent,
+  and the supervisor reuses the incumbent only when its authenticated identity
+  probe succeeds
 
 #### Scenario: Crash restarts with backoff
 
@@ -743,8 +772,10 @@ a challenge response proves the listener's HMAC identity and matching identity
 protocol version. These keys establish the current caller attribution boundary;
 issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, token-estimate,
-metrics, resolved-route, stats, and usage-snapshot endpoints do not consume this
-request attribution key in the current implementation. The sandbox owner
+metrics, resolved-route, and stats endpoints do not consume this request
+attribution key in the current implementation. The usage-snapshot push endpoint
+(`POST /usage`) SHALL require a valid signed attribution key and reject a push
+whose key is missing, malformed, or expired. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
 non-loopback address is currently accepted with a doctor/config warning, so

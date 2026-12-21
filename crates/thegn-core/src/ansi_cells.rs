@@ -73,6 +73,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
         }
     };
 
+    let mut params = String::new();
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -82,7 +83,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                 match chars.peek() {
                     Some('[') => {
                         chars.next();
-                        let (params, final_byte) = read_csi(&mut chars);
+                        let final_byte = read_csi(&mut chars, &mut params);
                         if final_byte == Some('m') {
                             flush(&mut run, &mut cur, &style);
                             apply_sgr(&params, &mut style);
@@ -105,7 +106,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                 }
             }
             '\u{9b}' => {
-                let (params, final_byte) = read_csi(&mut chars);
+                let final_byte = read_csi(&mut chars, &mut params);
                 if final_byte == Some('m') {
                     flush(&mut run, &mut cur, &style);
                     apply_sgr(&params, &mut style);
@@ -131,19 +132,29 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
     lines
 }
 
-/// Read a CSI parameter/intermediate sequence after the `ESC [`, returning the
-/// numeric-ish parameter string and the final byte (0x40..=0x7e). Stops at the
-/// final byte (consumed) or at input end.
-fn read_csi(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, Option<char>) {
-    let mut params = String::new();
-    for c in chars.by_ref() {
+/// Read a CSI parameter/intermediate sequence after the `ESC [` into reused
+/// `params`, returning the final byte (0x40..=0x7e). Stops at the final byte
+/// (consumed) or at input end.
+fn read_csi(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    params: &mut String,
+) -> Option<char> {
+    params.clear();
+    while let Some(&c) = chars.peek() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
-            return (params, Some(c));
+            chars.next();
+            return Some(c);
         }
-        // Parameter (0x30–0x3f) and intermediate (0x20–0x2f) bytes.
+        // A control byte is not a parameter or intermediate: stop and leave it
+        // for the main loop so a newline still splits lines and an ESC still
+        // starts the next sequence.
+        if c.is_control() {
+            break;
+        }
+        chars.next();
         params.push(c);
     }
-    (params, None)
+    None
 }
 
 /// Consume an OSC string (`ESC ] … BEL` or `… ESC \`), dropping it entirely.
@@ -173,23 +184,13 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
     // (`38:2::r:g:b`, `4:3`): one self-contained attribute that must never
     // collapse to `0` (reset). A plain group that is empty means `0`; one that
     // does not parse is `None` and ignored, never a reset.
-    let groups: Vec<&str> = params.split(';').collect();
-    let plain = |g: &str| {
-        let g = g.trim();
-        if g.is_empty() {
-            Some(0)
-        } else {
-            g.parse::<i64>().ok()
-        }
-    };
-    let mut i = 0;
-    while i < groups.len() {
-        if groups[i].contains(':') {
-            apply_subparams(groups[i], style);
-            i += 1;
+    let mut groups = params.split(';');
+    while let Some(group) = groups.next() {
+        if group.contains(':') {
+            apply_subparams(group, style);
             continue;
         }
-        match plain(groups[i]) {
+        match plain_param(group) {
             Some(0) => *style = CellStyle::default(),
             Some(1) => style.bold = true,
             Some(2) => style.dim = true,
@@ -209,27 +210,61 @@ fn apply_sgr(params: &str, style: &mut CellStyle) {
             Some(n @ 100..=107) => style.bg = Some(ansi16((n - 100 + 8) as u8)),
             Some(n @ (38 | 48)) => {
                 // The `;`-separated tail: only the plain groups that directly
-                // follow belong to it.
-                let tail: Vec<Option<i64>> = groups[i + 1..]
-                    .iter()
-                    .take(4)
-                    .take_while(|g| !g.contains(':'))
-                    .map(|g| plain(g))
-                    .collect();
-                let Some((rgb, used)) = read_extended(&tail) else {
-                    break; // malformed extended colour → stop parsing this run
+                // follow belong to it. Peek on a clone so a malformed colour
+                // still stops parsing the run.
+                let mut tail = groups.clone();
+                let (rgb, used) = match next_plain_group(&mut tail) {
+                    Some(5) => {
+                        let Some(index) =
+                            next_plain_group(&mut tail).and_then(|n| u8::try_from(n).ok())
+                        else {
+                            break;
+                        };
+                        (xterm256(index), 2)
+                    }
+                    Some(2) => {
+                        let (Some(r), Some(g), Some(b)) = (
+                            next_plain_group(&mut tail).map(clamp8),
+                            next_plain_group(&mut tail).map(clamp8),
+                            next_plain_group(&mut tail).map(clamp8),
+                        ) else {
+                            break;
+                        };
+                        (Rgb::new(r, g, b), 4)
+                    }
+                    _ => break,
                 };
                 if n == 38 {
                     style.fg = Some(rgb);
                 } else {
                     style.bg = Some(rgb);
                 }
-                i += used;
+                for _ in 0..used {
+                    groups.next();
+                }
             }
             _ => {} // unknown or malformed attribute: ignore
         }
-        i += 1;
     }
+}
+
+fn plain_param(group: &str) -> Option<i64> {
+    let group = group.trim();
+    if group.is_empty() {
+        Some(0)
+    } else {
+        group.parse::<i64>().ok()
+    }
+}
+
+/// The next plain `;` group in an extended-colour tail, or `None` at the end,
+/// at a colon sub-parameter group, or when the group does not parse.
+fn next_plain_group(groups: &mut std::str::Split<'_, char>) -> Option<i64> {
+    let group = groups.next()?;
+    if group.contains(':') {
+        return None;
+    }
+    plain_param(group)
 }
 
 /// Apply one colon-separated sub-parameter group (ITU T.416 style): `38:…` /
@@ -267,26 +302,6 @@ fn apply_subparams(group: &str, style: &mut CellStyle) {
             }
         }
         _ => {}
-    }
-}
-
-/// Parse the tail of a `38`/`48` colour: `5;n` (256-colour) or `2;r;g;b`
-/// (truecolor). Returns the colour and how many params it consumed.
-fn read_extended(rest: &[Option<i64>]) -> Option<(Rgb, usize)> {
-    match rest.first().copied().flatten()? {
-        5 => {
-            // An out-of-range index is malformed; never truncate it into a
-            // different (wrong) colour.
-            let n = u8::try_from(rest.get(1).copied().flatten()?).ok()?;
-            Some((xterm256(n), 2))
-        }
-        2 => {
-            let r = clamp8(rest.get(1).copied().flatten()?);
-            let g = clamp8(rest.get(2).copied().flatten()?);
-            let b = clamp8(rest.get(3).copied().flatten()?);
-            Some((Rgb::new(r, g, b), 4))
-        }
-        _ => None,
     }
 }
 
@@ -496,6 +511,20 @@ mod tests {
         // An unknown colon group (underline colour) is ignored, not a reset.
         let line = one_line("\u{1b}[1;58:2::1:2:3mX");
         assert!(line[0].style.bold);
+    }
+
+    #[test]
+    fn control_inside_malformed_csi_does_not_swallow_the_next_line() {
+        let lines = parse_ansi("a\u{1b}[31\nb");
+        assert_eq!(lines.len(), 2, "newline must split: {lines:?}");
+        assert_eq!(lines[0][0].text, "a");
+        assert_eq!(lines[1][0].text, "b");
+        // An ESC inside a broken CSI starts a fresh sequence instead of being eaten.
+        let line = one_line("a\u{1b}[31\u{1b}[32mB");
+        assert_eq!(line.len(), 2);
+        assert_eq!(line[0].text, "a");
+        assert_eq!(line[1].text, "B");
+        assert_eq!(line[1].style.fg, Some(Rgb::new(0, 128, 0)));
     }
 
     #[test]
