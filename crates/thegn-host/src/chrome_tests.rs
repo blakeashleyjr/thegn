@@ -356,6 +356,50 @@ fn panel_error_keeps_its_last_visible_line_above_the_retry_hint() {
     assert!(painted[4].contains("retry"));
 }
 
+/// While the panel shows an error (or the cold-switch skeleton) the accordion
+/// frame is not on screen, so none of the panel hit tests may resolve a click
+/// against its invisible tab bar, section rows or columns.
+#[test]
+fn panel_hit_tests_miss_while_the_frame_is_replaced_by_an_error_or_skeleton() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 40,
+        rows: 20,
+    };
+    let ui = crate::panel::PanelUi::default();
+    let painted = FrameModel::default();
+    // Control: the ordinary frame is clickable somewhere, including its tab bar.
+    let any_hit = |model: &FrameModel| {
+        (0..rect.rows).any(|y| {
+            (0..rect.cols).any(|x| {
+                panel_hit_at(model, &ui, rect, x, y).is_some()
+                    || panel_tab_hit(model, &ui, rect, x, y).is_some()
+                    || panel_rail_hit(model, &ui, rect, x, y).is_some()
+                    || panel_column_at(model, &ui, rect, x, y).is_some()
+                    || panel_drill_drag_hit(model, &ui, rect, x, y).is_some()
+            })
+        })
+    };
+    assert!(any_hit(&painted), "the default frame has click targets");
+    assert!(
+        (0..rect.cols).any(|x| panel_tab_hit(&painted, &ui, rect, x, rect.y).is_some()),
+        "the default frame paints a clickable tab bar"
+    );
+
+    let errored = FrameModel {
+        panel_error: Some("Terminal tabs have no worktree panel.".into()),
+        ..FrameModel::default()
+    };
+    assert!(!any_hit(&errored), "an error screen has no frame targets");
+
+    let pending = FrameModel {
+        panel_pending: true,
+        ..FrameModel::default()
+    };
+    assert!(!any_hit(&pending), "the skeleton has no frame targets");
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PanelGoldenState {
     Empty,
@@ -698,6 +742,44 @@ fn schema_refusal_banner_owns_statusbar_until_compatible_hydration() {
         !recovered.screen_chars_to_string().contains("DB REFUSED"),
         "successful compatible hydration clears the banner"
     );
+}
+
+/// A persistent banner replaces both statusbar clusters, so neither cluster's
+/// hit spans may survive it: a click on the banner text used to open the detail
+/// of an unpainted item (or the help overlay behind the unpainted `?` chip).
+#[test]
+fn statusbar_banner_leaves_no_clickable_item_spans() {
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        cols: 120,
+        rows: 1,
+    };
+    let mut model = FrameModel {
+        key_locked: true,
+        ..Default::default()
+    };
+    model.bars.bottom_left = vec![crate::statusbar_left::HELP_ID.to_string()];
+    assert!(!statusbar_banner_shown(&model));
+    assert!(!statusbar_item_spans(&model, rect).is_empty());
+    assert!(!crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.config_banner = Some("CONFIG RELOAD FAILED (showing gen 1, launches refused): x".into());
+    assert!(statusbar_banner_shown(&model));
+    assert!(statusbar_item_spans(&model, rect).is_empty());
+    assert!(crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.config_banner = None;
+    model.state_db = StateDbAvailability::SchemaRefused {
+        observed: 72,
+        build: 67,
+    };
+    assert!(statusbar_banner_shown(&model));
+    assert!(statusbar_item_spans(&model, rect).is_empty());
+    assert!(crate::statusbar_left::left_item_spans(&model, rect).is_empty());
+
+    model.state_db = StateDbAvailability::OldDaemonRunning;
+    assert!(statusbar_item_spans(&model, rect).is_empty());
 }
 
 /// Build a minimal sidebar row for renderer tests.

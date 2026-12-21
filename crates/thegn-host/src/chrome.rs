@@ -3117,13 +3117,23 @@ pub fn statusbar_items_fitted(
     crate::statusbar_fit::fit(statusbar_items(model), avail)
 }
 
+/// Whether [`draw_statusbar`] paints a persistent banner (state-DB schema
+/// refusal or a degraded configuration) in place of both item clusters. The
+/// hit-test span builders consult it so nothing unpainted stays clickable.
+pub(crate) fn statusbar_banner_shown(model: &FrameModel) -> bool {
+    model.state_db.schema_refused() || model.config_banner.is_some()
+}
+
 /// The statusbar right-cluster items' absolute `(id, Rect)` spans for the given
 /// statusbar rect — mouse hit-testing and detail-popup anchoring. Mirrors
 /// [`draw_statusbar`]'s right-alignment (the cluster hugs the right edge), so a
 /// hit/anchor lands exactly where the item is painted.
+///
+/// Empty while a persistent banner owns the bar: the items are not painted
+/// then, so a click on the banner text must not resolve to one of them.
 pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, Rect)> {
     use crate::seg::seg_width;
-    if rect.rows == 0 || rect.cols == 0 {
+    if rect.rows == 0 || rect.cols == 0 || statusbar_banner_shown(model) {
         return Vec::new();
     }
     let items = statusbar_items_fitted(model, rect.cols);
@@ -3507,6 +3517,13 @@ fn draw_panel_hints(surface: &mut Surface, rect: Rect, title: &str, pairs: &[(St
     }
 }
 
+/// Whether [`draw_panel`] painted the accordion frame (and the Lead footer)
+/// rather than the cold-switch skeleton or a panel error. The hit tests below
+/// resolve against that frame, so they must miss while it is not on screen.
+fn panel_frame_painted(model: &FrameModel) -> bool {
+    !model.panel_pending && model.panel_error.is_none()
+}
+
 /// The `(absolute row y, hit)` targets of the rendered panel — the exact
 /// `build_panel` pass the renderer painted, so a click resolves against what
 /// is actually on screen. Pure; the mouse path calls it on demand.
@@ -3536,6 +3553,9 @@ pub fn panel_hit_at(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::PanelHit> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let row = y.checked_sub(rect.y)?;
@@ -3571,6 +3591,9 @@ pub fn panel_column_at(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::frame::PanelColumn> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3598,6 +3621,9 @@ pub fn panel_drill_drag_hit(
     x: usize,
     y: usize,
 ) -> Option<(usize, crate::panel::gitui::DragOverflow)> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3689,6 +3715,9 @@ pub fn panel_rail_hit(
     x: usize,
     y: usize,
 ) -> Option<crate::panel::Section> {
+    if !panel_frame_painted(model) {
+        return None;
+    }
     let foot = lead_foot(model, rect);
     let body = panel_body(rect, &foot);
     let frame =
@@ -3715,7 +3744,7 @@ pub fn panel_tab_hit(
     y: usize,
 ) -> Option<crate::panel::PanelTab> {
     // Tab bar is always row 0 of the panel frame.
-    if y != rect.y {
+    if y != rect.y || !panel_frame_painted(model) {
         return None;
     }
     let foot = lead_foot(model, rect);
