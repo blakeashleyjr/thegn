@@ -2219,6 +2219,107 @@ async fn authenticated_http_route_waits_for_store_without_blocking_executor() {
     );
 }
 
+/// Run `request` while another thread holds the control-store mutex and a
+/// timer on this executor releases it. If the request blocks the executor on
+/// the mutex, the release timer can never run and the holder times out.
+async fn with_store_held_by_other_thread(
+    db: Arc<Mutex<Db>>,
+    request: impl std::future::Future<Output = ()>,
+) {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = release_tx.send(());
+    });
+    request.await;
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
+    );
+}
+
+/// Pairing-management routes must leave a current-thread executor schedulable
+/// while the control-store mutex is held by another thread.
+#[tokio::test(flavor = "current_thread")]
+async fn pairing_store_routes_wait_for_store_without_blocking_executor() {
+    let r = rig(true);
+    let mut pending = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "pending",
+        None,
+        None,
+        1_000,
+    );
+    pending.row.approved_at = None;
+    let token_bearer = token(&r, "read");
+    let code = auth::mint(
+        TokenKind::PairingCode,
+        ScopeSet::parse("read"),
+        "code",
+        None,
+        None,
+        1_000,
+    );
+    {
+        use thegn_core::store::ControlStore;
+        let db = r.db.lock().unwrap();
+        db.put_pairing(&pending.row).unwrap();
+        db.put_pairing(&code.row).unwrap();
+    }
+
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "GET", "/v1/pairings", None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "POST", "/v1/pairings", None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let approve_path = format!("/v1/pairings/{}/approve", pending.row.pairing_id);
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "POST", &approve_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let revoke_path = format!("/v1/pairings/{}", pairing_id_of(&token_bearer));
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "DELETE", &revoke_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+    let local_path = format!("/_local/pairings/{}", code.row.pairing_id);
+    with_store_held_by_other_thread(Arc::clone(&r.db), async {
+        assert_eq!(
+            call(&r, "DELETE", &local_path, None).await,
+            StatusCode::OK
+        );
+    })
+    .await;
+}
+
 fn token_with_label(rig: &Rig, scopes: &str, label: String) -> String {
     let m = auth::mint(
         TokenKind::Control,
@@ -12847,6 +12948,45 @@ async fn ws_ticket_dies_with_its_minting_token() {
             .await
             .err(),
         Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+/// Redeeming a token-backed ticket must leave a current-thread executor
+/// schedulable while its control-store mutex is held by another thread.
+#[tokio::test(flavor = "current_thread")]
+async fn token_backed_ws_ticket_waits_for_store_without_blocking_executor() {
+    let r = rig(false);
+    let (base, server) = serve(&r).await;
+    let ticket = ticket_for(&r, "read").await;
+    let db = Arc::clone(&r.db);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = db.lock().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_ok()
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap();
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        release_tx.send(()).unwrap();
+    });
+    let (mut stream, _) = ws_with_protocols(
+        &format!("{base}/v1/events"),
+        &ticket_protocols(&ticket),
+    )
+    .await
+    .expect("ticket opens the feed once the store frees");
+    drop(stream);
+    release.await.unwrap();
+    assert!(
+        holder.join().unwrap(),
+        "current-thread executor could not release the deliberately held store"
     );
     server.abort();
 }
