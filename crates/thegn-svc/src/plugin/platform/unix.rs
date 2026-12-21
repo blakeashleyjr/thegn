@@ -54,7 +54,12 @@ fn proc_read_dir(path: &Path) -> io::Result<std::fs::ReadDir> {
 fn proc_read_to_string(path: &Path) -> io::Result<String> {
     #[cfg(test)]
     PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
-    let contents = std::fs::read_to_string(path)?;
+    let bytes = std::fs::read(path)?;
+    // `/proc/<pid>/stat` embeds the process comm inside parentheses, and the
+    // kernel allows arbitrary non-UTF-8 bytes there (for example a program
+    // name that is not valid UTF-8). Only the ASCII fields after the last
+    // `)` are parsed, so replacement characters in the comm are harmless.
+    let contents = String::from_utf8_lossy(&bytes).into_owned();
     #[cfg(test)]
     REPARENT_AFTER_CHILDREN_READ.with(|reparent| {
         let mut reparent = reparent.borrow_mut();
@@ -866,9 +871,8 @@ impl Leader {
         };
         #[cfg(target_os = "linux")]
         let tracked = {
-            let mut tracked = tracked;
-            merge_tracked(&mut tracked, self.tracked_descendants.clone());
-            tracked
+            merge_tracked(&mut self.tracked_descendants, tracked);
+            self.tracked_descendants.clone()
         };
         let group = -leader_pid;
         let mut group_result = self.signal_group(group);
@@ -1187,6 +1191,33 @@ mod tests {
             vec![(622, 11), (623, 12)]
         );
         GLOBAL_PROC_SCANS.with(|scans| assert_eq!(scans.get(), 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_descendants_reads_a_non_utf8_process_name() {
+        let root = tempfile::tempdir().unwrap();
+        let leader = 631;
+        let child = 632;
+        fake_proc_process(
+            root.path(),
+            leader,
+            &fake_proc_stat(leader, 1, 60),
+            &child.to_string(),
+        );
+        let mut fields = vec!["0".to_owned(); 20];
+        fields[0] = "S".to_owned();
+        fields[1] = leader.to_string();
+        fields[19] = "61".to_owned();
+        let mut stat = format!("{child} (bad").into_bytes();
+        stat.extend_from_slice(&[0xff, b')', b' ']);
+        stat.extend_from_slice(fields.join(" ").as_bytes());
+        fs::create_dir_all(root.path().join(child.to_string())).unwrap();
+        fs::write(root.path().join(child.to_string()).join("stat"), stat).unwrap();
+        GLOBAL_PROC_SCANS.with(|scans| scans.set(0));
+
+        assert_eq!(linux_descendants_in(root.path(), leader), vec![(child, 61)]);
+        assert_eq!(GLOBAL_PROC_SCANS.with(std::cell::Cell::get), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -1909,6 +1940,94 @@ mod tests {
             grandchild_stopped,
             "setsid grandchild {grandchild_pid} survived resident termination"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_terminate_retains_a_fresh_descendant_snapshot() {
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("child.pid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"sleep 300 & echo $! > "$1"; wait"#,
+                "_",
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let child_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("fixture child did not publish its pid");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stat_path = format!("/proc/{child_pid}/stat");
+        let start_time = loop {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && let Some((_, start_time)) = proc_stat_ppid_start(&stat)
+            {
+                break start_time;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("fixture child {child_pid} vanished before its stat was read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Make the periodic subtree walk find nothing so only terminate's
+        // final snapshot can discover the child; that snapshot must still be
+        // retained for the descendant wait.
+        let empty_proc = tempfile::tempdir().unwrap();
+        with_subtree_proc_root_for_test(empty_proc.path(), || {
+            process.leader.terminate().unwrap();
+        });
+        assert!(
+            process
+                .leader
+                .tracked_descendants
+                .contains(&(child_pid, start_time)),
+            "final snapshot was not retained for descendant waiting"
+        );
+        assert!(
+            runtime.block_on(
+                process
+                    .leader
+                    .wait_descendants_until(Instant::now() + Duration::from_secs(2))
+            )
+        );
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
     }
 
     #[cfg(target_os = "linux")]
