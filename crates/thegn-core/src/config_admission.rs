@@ -720,18 +720,23 @@ pub fn rejection_detail(inputs: &LayerInputs<'_>) -> Option<String> {
         let Some((key, value)) = override_value.split_once('=') else {
             return Some("--set: an override is not key=value".into());
         };
+        if key.is_empty() {
+            return Some("--set: an override has an empty key".into());
+        }
         let key_name = crate::config_compat::canonical_key(key);
-        if key_name.len() > config_budget::MAX_CONTEXT_BYTES
-            || validate_cli_override_shape(&cli_candidate, key, value).is_err()
-        {
+        if key_name.len() > config_budget::MAX_CONTEXT_BYTES {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
             )));
         }
-        let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
-            Config::apply_override_str(&mut cli_candidate, key, value)
+        let applied = with_parked_non_finite_display_values(&mut cli_candidate, key, |cfg| {
+            validate_cli_override_shape(cfg, key, value)?;
+            let (result, _, _) = crate::config_diagnostics::capture_quiet(|| {
+                Config::apply_override_str(cfg, key, value)
+            });
+            result.map_err(|_| ConfigAdmissionError::CliInvalid)
         });
-        if result.is_err() {
+        if applied.is_err() {
             return Some(safe_message(&format!(
                 "--set {key_name}: invalid value or key"
             )));
@@ -1402,8 +1407,10 @@ fn validate_and_apply_overrides(
         {
             return Err(ConfigAdmissionError::CliInvalid);
         }
-        if key.is_empty()
-            || key.len() > config_budget::MAX_CONTEXT_BYTES
+        if key.is_empty() {
+            return Err(ConfigAdmissionError::CliInvalid);
+        }
+        if key.len() > config_budget::MAX_CONTEXT_BYTES
             || key.split('.').count() > config_budget::MAX_DEPTH
         {
             return Err(ConfigAdmissionError::Oversized);
@@ -1432,20 +1439,67 @@ fn validate_and_apply_overrides(
         let (key, value) = override_value
             .split_once('=')
             .ok_or(ConfigAdmissionError::CliInvalid)?;
-        validate_cli_override_shape(cfg, key, value)?;
-        check_config_bounds(cfg)?;
-        let (result, _warnings, _) = crate::config_diagnostics::capture_quiet(|| {
-            Config::apply_override_str(cfg, key, value)
-        });
-        if result.is_err() {
-            return Err(ConfigAdmissionError::CliInvalid);
-        }
+        with_parked_non_finite_display_values(cfg, key, |cfg| {
+            validate_cli_override_shape(cfg, key, value)?;
+            check_config_bounds(cfg)?;
+            let (result, _warnings, _) = crate::config_diagnostics::capture_quiet(|| {
+                Config::apply_override_str(cfg, key, value)
+            });
+            result.map_err(|_| ConfigAdmissionError::CliInvalid)
+        })?;
         if key == "workflows" && cfg.workflows.contains_key("pipeline") {
             return Err(ConfigAdmissionError::CliInvalid);
         }
         check_config_bounds(cfg)?;
     }
     Ok(synthetic_identity_from_strings("cli", overrides))
+}
+
+/// Run one `--set` step with the candidate's non-finite display values
+/// parked. Both the shape check and the assignment round-trip the candidate
+/// through JSON, which has no NaN/Infinity, so a value a file layer kept
+/// (`activity.cpu_percent = nan` loads with a warning) would otherwise refuse
+/// every override. The parked values are put back afterwards, except the ones
+/// `key` itself assigns.
+fn with_parked_non_finite_display_values<T>(
+    cfg: &mut Config,
+    key: &str,
+    step: impl FnOnce(&mut Config) -> T,
+) -> T {
+    let assigned = cli_assigned_display_values(key);
+    let parked = take_inherited_non_finite_display_values(cfg, &assigned);
+    let outcome = step(cfg);
+    restore_non_finite_display_values(cfg, &parked);
+    outcome
+}
+
+/// The display values a `--set` key assigns, in the TOML shape the parking
+/// helpers read: the named field for `section.field`, and every field for a
+/// whole-section assignment (which replaces the section).
+fn cli_assigned_display_values(key: &str) -> toml::Value {
+    let key = crate::config_compat::canonical_key(key);
+    let mut parts = key.split('.');
+    let section = parts.next().unwrap_or_default();
+    let field = parts.next();
+    let mut root = toml::map::Map::new();
+    for (name, fields) in [
+        ("media", &["volume_step"][..]),
+        ("usage", &["warn_percent", "crit_percent"][..]),
+        ("activity", &["cpu_percent", "runaway_core_fraction"][..]),
+        ("stats", &["refresh_rates"][..]),
+    ] {
+        if name != section {
+            continue;
+        }
+        let mut table = toml::map::Map::new();
+        for candidate in fields {
+            if field.is_none_or(|field| field == *candidate) {
+                table.insert((*candidate).to_string(), toml::Value::Boolean(true));
+            }
+        }
+        root.insert(name.to_string(), toml::Value::Table(table));
+    }
+    toml::Value::Table(root)
 }
 
 /// Validate a raw CLI assignment against the same generated schema used for

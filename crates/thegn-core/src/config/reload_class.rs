@@ -528,6 +528,15 @@ pub fn plan(old: &Config, new: &Config) -> ReloadPlan {
 /// The status line width [`summary`] stays within.
 pub const SUMMARY_COLS: usize = 120;
 
+/// The columns a section takes when none of its items fits
+/// (` · label: N keys`); 0 for an empty section.
+fn collapsed_cols(label: &str, items: &[String]) -> usize {
+    if items.is_empty() {
+        return 0;
+    }
+    format!(" · {label}: {} keys", items.len()).chars().count()
+}
+
 /// Append `label: a, b +N more` to `out` while it fits in `budget` columns.
 fn push_section(out: &mut String, label: &str, items: &[String], budget: usize) {
     if items.is_empty() {
@@ -576,9 +585,26 @@ pub fn summary(plan: &ReloadPlan) -> Option<String> {
     let mut out = String::from("Config reloaded");
     let mut live: Vec<String> = plan.live.keys().map(|h| h.label().to_string()).collect();
     live.sort();
-    push_section(&mut out, "live", &live, SUMMARY_COLS);
-    push_section(&mut out, "restart required", &plan.restart, SUMMARY_COLS);
-    push_section(&mut out, "next use", &plan.next_use, SUMMARY_COLS);
+    let sections: [(&str, &[String]); 3] = [
+        ("live", &live),
+        ("restart required", &plan.restart),
+        ("next use", &plan.next_use),
+    ];
+    for (index, (label, items)) in sections.iter().enumerate() {
+        // Hold back room for the count-only form of every later section, so
+        // an earlier section cannot fill the line and push a later one (the
+        // restart notice) past the bound.
+        let reserved: usize = sections[index + 1..]
+            .iter()
+            .map(|(label, items)| collapsed_cols(label, items))
+            .sum();
+        push_section(
+            &mut out,
+            label,
+            items,
+            SUMMARY_COLS.saturating_sub(reserved),
+        );
+    }
     Some(out)
 }
 
@@ -922,5 +948,43 @@ mod tests {
         };
         let text = summary(&plan).unwrap();
         assert!(text.ends_with("next use: 2 keys"), "{text}");
+    }
+
+    #[test]
+    fn summary_stays_bounded_when_an_earlier_section_fills_the_line() {
+        // Many live hooks used to fill the line, and the later sections were
+        // then appended past the bound in their count-only form.
+        let mut keys: Vec<String> = [
+            "weather.location",
+            "ui.sidebar_width",
+            "theme.accent",
+            "bars.top_left",
+            "calendar.week_start",
+            "keymap_preset",
+            "panel.width",
+            "voice.enabled",
+            "lsp.enabled",
+            "preview.ports",
+            "automations.rules",
+            "apps.tab_order",
+            "ui.fullscreen_keep_masthead",
+            "ci.poll_interval_secs",
+            "notifications.active_mode",
+            "plugins",
+            "media.show_art",
+            "metrics.targets",
+            "monitor.default_style",
+        ]
+        .iter()
+        .map(|key| key.to_string())
+        .collect();
+        keys.extend((0..40).map(|i| format!("daemon.key_{i:02}")));
+        keys.extend((0..40).map(|i| format!("sandbox.key_{i:02}")));
+        let text = summary(&plan_keys(keys)).unwrap();
+        assert!(text.chars().count() <= SUMMARY_COLS, "{text}");
+        // Every section is still named, the later ones at least by count.
+        assert!(text.contains(" · live: "), "{text}");
+        assert!(text.contains(" · restart required: "), "{text}");
+        assert!(text.contains(" · next use: "), "{text}");
     }
 }
