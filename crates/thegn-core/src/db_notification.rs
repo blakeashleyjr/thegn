@@ -489,7 +489,7 @@ impl NotificationStore for Db {
     /// Mark all notifications as read.
     fn mark_all_notifications_read(&self) -> Result<()> {
         self.conn()
-            .execute("UPDATE notifications SET read=1 WHERE read=0", [])?;
+            .execute("UPDATE notifications SET read=1 WHERE read IS NOT 1", [])?;
         Ok(())
     }
 
@@ -525,7 +525,7 @@ impl NotificationStore for Db {
             .join(",");
         arms.push(format!("worktree_path NOT IN ({ph})"));
         let sql = format!(
-            "UPDATE notifications SET read=1 WHERE read=0 AND ({})",
+            "UPDATE notifications SET read=1 WHERE read IS NOT 1 AND ({})",
             arms.join("\n    OR ")
         );
         let binds = repo_paths.iter().chain(all_known.iter());
@@ -536,7 +536,7 @@ impl NotificationStore for Db {
 
     fn mark_notifications_read_for_worktree(&self, worktree_path: &str) -> Result<()> {
         self.conn().execute(
-            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read=0",
+            "UPDATE notifications SET read=1 WHERE worktree_path=?1 AND read IS NOT 1",
             params![worktree_path],
         )?;
         Ok(())
@@ -1797,7 +1797,24 @@ mod tests {
 
     #[test]
     fn upsert_notification_by_source_does_not_rewrite_unchanged_row() {
-        let db = Db::open_memory().unwrap();
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut db = Db::open_memory().unwrap();
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&deletes);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Delete {
+                    table_name: "notifications",
+                } = ctx.action
+                {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
         db.upsert_notification_by_source("ci_run_failed", "ci-run:1", "first", "/wt/a")
             .unwrap();
         let before = db.conn().total_changes();
@@ -1817,6 +1834,11 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].message, "second");
         assert!(rows[0].read, "read state is preserved");
+        assert_eq!(
+            deletes.load(Ordering::SeqCst),
+            0,
+            "a single source row must not prepare a duplicate delete"
+        );
     }
 
     #[test]
@@ -1844,6 +1866,86 @@ mod tests {
             db.conn().total_changes(),
             before,
             "marking already-read rows must not write them again"
+        );
+    }
+
+    #[test]
+    fn mark_read_operations_normalize_noncanonical_flags_within_scope() {
+        let db = Db::open_memory().unwrap();
+        db.put_notification("status_changed", "THE-1", "a", "/wt/a")
+            .unwrap();
+        db.put_notification("status_changed", "THE-2", "b", "/wt/b")
+            .unwrap();
+        db.put_notification("status_changed", "THE-3", "c", "")
+            .unwrap();
+        let set_read = |issue: &str, value: &str| {
+            db.conn()
+                .execute(
+                    &format!("UPDATE notifications SET read={value} WHERE issue_id=?1"),
+                    params![issue],
+                )
+                .unwrap();
+        };
+        let read_of = |issue: &str| -> (String, String) {
+            db.conn()
+                .query_row(
+                    "SELECT typeof(read), CAST(read AS TEXT) FROM notifications \
+                     WHERE issue_id=?1",
+                    params![issue],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        let assert_read = |issue: &str, expected: &str| {
+            assert_eq!(
+                read_of(issue),
+                ("integer".to_string(), expected.to_string()),
+                "{issue} read flag should be the canonical integer {expected}"
+            );
+        };
+
+        set_read("THE-1", "2");
+        set_read("THE-2", "2");
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        assert_read("THE-1", "1");
+        assert_read("THE-2", "2");
+        assert_read("THE-3", "0");
+
+        set_read("THE-1", "2");
+        set_read("THE-3", "'corrupt'");
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        assert_read("THE-1", "1");
+        assert_read("THE-3", "1");
+        assert_read("THE-2", "2");
+
+        let before = db.conn().total_changes();
+        db.mark_notifications_read_for_worktree("/wt/a").unwrap();
+        db.mark_notifications_read_scoped(
+            &["/wt/a".to_string()],
+            &["/wt/a".to_string(), "/wt/b".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "repeating a scoped acknowledgement must not write again"
+        );
+
+        set_read("THE-2", "'corrupt'");
+        set_read("THE-3", "2");
+        db.mark_all_notifications_read().unwrap();
+        assert_read("THE-2", "1");
+        assert_read("THE-3", "1");
+        let before = db.conn().total_changes();
+        db.mark_all_notifications_read().unwrap();
+        assert_eq!(
+            db.conn().total_changes(),
+            before,
+            "repeating mark-all must not write already-normalized rows"
         );
     }
 
@@ -1883,11 +1985,25 @@ mod tests {
             }))
             .unwrap();
 
+        let commits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&commits);
+        db.conn_mut()
+            .commit_hook(Some(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            }))
+            .unwrap();
+
         assert_eq!(db.resolve_orphan_attention(|_| false).unwrap(), 3);
         assert_eq!(
             updates.load(Ordering::SeqCst),
             1,
             "orphan resolution should prepare one batched update statement"
+        );
+        assert_eq!(
+            commits.load(Ordering::SeqCst),
+            1,
+            "orphan resolution should commit the batch once"
         );
     }
 
