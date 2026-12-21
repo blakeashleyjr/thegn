@@ -353,22 +353,27 @@ fn parse_bytes(s: &str) -> Option<u64> {
     parse_plain_decimal(num).map(|v| (v * mult as f64) as u64)
 }
 
-/// Parse a cpu quota like `2`, `1.5`, `500m` (millicores) into millicores.
-fn parse_cpu_millis(s: &str) -> Option<u64> {
+/// Parse a cpu quota like `2`, `1.5`, `500m` (millicores) into hundredths of a
+/// percent — 1 unit = 0.0001 cores = 0.01%, the finest granularity
+/// `sandbox_cpucap` can turn into a `CPUQuota`. Truncating to millicores read a
+/// trusted sub-millicore ceiling like `0.0005` as `0` ("disabled"), which let a
+/// repo request a larger quota and bypass the ceiling.
+fn parse_cpu_hundredths(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(m) = s.strip_suffix('m') {
-        return m.trim().parse::<u64>().ok(); // best-effort: optional input: not-millicore syntax is refused as unparseable
+        // best-effort: optional input: not-millicore syntax is refused as unparseable
+        return m.trim().parse::<u64>().ok().map(|v| v.saturating_mul(10));
     }
-    parse_plain_decimal(s).map(|v| (v * 1000.0) as u64)
+    parse_plain_decimal(s).map(|v| (v * 10_000.0).round() as u64)
 }
 
-fn normalize_cpu_millis(millis: u64) -> String {
-    let whole = millis / 1000;
-    let fraction = millis % 1000;
+fn normalize_cpu_hundredths(hundredths: u64) -> String {
+    let whole = hundredths / 10_000;
+    let fraction = hundredths % 10_000;
     if fraction == 0 {
         return whole.to_string();
     }
-    let fraction = format!("{fraction:03}");
+    let fraction = format!("{fraction:04}");
     format!("{whole}.{}", fraction.trim_end_matches('0'))
 }
 
@@ -1095,8 +1100,8 @@ fn clamp_limits(
     }
     if let Some(ref cpu) = req.cpu {
         match (
-            parse_cpu_millis(cpu),
-            base.cpu.as_deref().and_then(parse_cpu_millis),
+            parse_cpu_hundredths(cpu),
+            base.cpu.as_deref().and_then(parse_cpu_hundredths),
         ) {
             (Some(0), _) => events.push(ClampEvent::deny(
                 layer,
@@ -1105,8 +1110,8 @@ fn clamp_limits(
                 json!(cpu),
                 "a zero cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
-            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_millis) => {
-                out.cpu = Some(normalize_cpu_millis(r));
+            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_hundredths) => {
+                out.cpu = Some(normalize_cpu_hundredths(r));
             }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
@@ -1133,13 +1138,13 @@ fn clamp_limits(
     }
     // Aggregate CPU cap: tightening (a smaller core count) is granted; weakening
     // it — "off"/"" (disable) or a larger number — is denied and surfaced, never
-    // silently kept-at-base. `parse_cpu_millis` returns None for "off"/"" (the
-    // disable sentinels) and for genuinely unparseable input; both weaken/void
-    // the aggregate cap, so both are denials.
+    // silently kept-at-base. `parse_cpu_hundredths` returns None for "off"/""
+    // (the disable sentinels) and for genuinely unparseable input; both
+    // weaken/void the aggregate cap, so both are denials.
     if let Some(total) = cpu_total {
         match (
-            parse_cpu_millis(total),
-            base.cpu_total.as_deref().and_then(parse_cpu_millis),
+            parse_cpu_hundredths(total),
+            base.cpu_total.as_deref().and_then(parse_cpu_hundredths),
         ) {
             (Some(0), _) => events.push(ClampEvent::deny(
                 layer,
@@ -1862,7 +1867,8 @@ const HINT_FIELDS: &[(&str, HintRule)] = &[
 /// `zero_disables`: downstream (`sandbox_cpucap`) treats a parsed `0` as "no
 /// cap" for cpu/memory/cpu_total/memory_total, so a hinted `0` under a nonzero
 /// trusted cap is a raise, not a tightening. For memory_high/swap `0` is the
-/// strictest value and stays a tightening.
+/// strictest value: it stays a tightening, and a larger hint under a zero
+/// trusted value is a raise.
 fn limit_is_not_raised(
     base: Option<&String>,
     hinted: Option<&String>,
@@ -1880,20 +1886,33 @@ fn limit_is_not_raised(
         (None, Some(hinted)) => parse(hinted).is_some_and(|value| !zero_disables || value != 0),
         (Some(_), None) => false,
         (Some(base), Some(hinted)) => {
-            let hinted_value = parse(hinted);
-            if zero_disables && hinted_value == Some(0) {
-                return false;
-            }
+            // Equality comes first: a hint restating the trusted value (even a
+            // zero one) does not weaken it.
             if base == hinted {
                 return true;
             }
-            let Some(hinted_value) = hinted_value else {
+            let Some(hinted_value) = parse(hinted) else {
                 return false;
             };
-            if is_disabled_limit(base, parse) {
+            let Some(base_value) = parse(base) else {
+                // Empty/`off`/`none` disables the cap downstream; an unparseable
+                // base cannot be compared and stays a raise.
+                return is_disabled_limit(base, parse);
+            };
+            if hinted_value == base_value {
                 return true;
             }
-            parse(base).is_some_and(|base_value| hinted_value <= base_value)
+            if base_value == 0 {
+                // For the zero_disables fields a parsed zero is "no cap", so any
+                // cap the hint adds is a tightening. For memory_high/swap/swap_total
+                // zero is the strictest ceiling (the runtime enforces it), so a
+                // larger hint is a raise.
+                return zero_disables;
+            }
+            if zero_disables && hinted_value == 0 {
+                return false;
+            }
+            hinted_value <= base_value
         }
     }
 }
@@ -2025,7 +2044,7 @@ fn repo_hint_weakens(
                 !limit_is_not_raised(
                     base.limits.cpu.as_ref(),
                     hinted.limits.cpu.as_ref(),
-                    parse_cpu_millis,
+                    parse_cpu_hundredths,
                     true,
                 ) || !limit_is_not_raised(
                     base.limits.memory.as_ref(),
@@ -2035,7 +2054,7 @@ fn repo_hint_weakens(
                 ) || !limit_is_not_raised(
                     base.limits.cpu_total.as_ref(),
                     hinted.limits.cpu_total.as_ref(),
-                    parse_cpu_millis,
+                    parse_cpu_hundredths,
                     true,
                 ) || (base.limits.cpu_total.is_none() && hinted.limits.cpu_total.is_some())
                     || !limit_is_not_raised(
@@ -2390,9 +2409,11 @@ pub fn explain_layers(
     // L4: + `--set`, then post-process (the effective config).
     let mut flag_cfg = env_cfg.clone();
     for ov in cli_overrides {
-        if let Some((k, v)) = ov.split_once('=') {
-            let _ = Config::apply_override_str(&mut flag_cfg, k, v);
-        }
+        let Some((k, v)) = ov.split_once('=') else {
+            return Err("--set override is not key=value; nothing can be explained".into());
+        };
+        Config::apply_override_str(&mut flag_cfg, k, v)
+            .map_err(|_| "--set override cannot be applied; nothing can be explained".to_string())?;
     }
     flag_cfg.post_process();
 
@@ -2432,7 +2453,9 @@ pub fn explain_layers(
 /// normalization as admission. An existing source that cannot be read,
 /// normalized, or parsed — or a selected profile overlay that cannot be
 /// applied — is an `Err`: explain never reports a Builtin/default origin that
-/// a hidden failure manufactured. Only a missing file is an empty layer.
+/// a hidden failure manufactured. Only a missing file is an empty layer. A
+/// `--set` override that is malformed or cannot be applied is an `Err` too, for
+/// the same reason: silently dropping it would report the wrong origin.
 pub fn explain(
     env: &dyn EnvSource,
     cli_overrides: &[String],
@@ -3876,6 +3899,32 @@ mod tests {
     }
 
     #[test]
+    fn explain_refuses_an_unapplicable_flag_override() {
+        // A silently dropped `--set` would report a lower layer's origin as the
+        // effective one, exactly what explain must never do.
+        let env = crate::config::MapEnv(Default::default());
+        let Err(error) = explain(
+            &env,
+            &["does.not.exist=true".to_string()],
+            Some("/no/such/file".into()),
+            "picker",
+        ) else {
+            panic!("an unapplicable --set must not be explained");
+        };
+        assert!(error.contains("--set override"), "{error}");
+
+        let Err(error) = explain(
+            &env,
+            &["picker".to_string()],
+            Some("/no/such/file".into()),
+            "picker",
+        ) else {
+            panic!("a malformed --set must not be explained");
+        };
+        assert!(error.contains("key=value"), "{error}");
+    }
+
+    #[test]
     fn explain_layers_matches_explain_for_every_key() {
         let _state = crate::testenv::IsolatedState::new();
         let dir = tempfile::tempdir().unwrap();
@@ -4303,12 +4352,14 @@ mod tests {
         assert_eq!(parse_bytes("unlimited"), None);
         assert_eq!(parse_bytes("mb"), None);
 
-        assert_eq!(parse_cpu_millis("500m"), Some(500));
-        assert_eq!(parse_cpu_millis(" 250m"), Some(250));
-        assert_eq!(parse_cpu_millis("2"), Some(2000));
-        assert_eq!(parse_cpu_millis("1.5"), Some(1500));
-        assert_eq!(parse_cpu_millis("off"), None);
-        assert_eq!(parse_cpu_millis("xm"), None);
+        assert_eq!(parse_cpu_hundredths("500m"), Some(5_000));
+        assert_eq!(parse_cpu_hundredths(" 250m"), Some(2_500));
+        assert_eq!(parse_cpu_hundredths("2"), Some(20_000));
+        assert_eq!(parse_cpu_hundredths("1.5"), Some(15_000));
+        assert_eq!(parse_cpu_hundredths("0.0005"), Some(5));
+        assert_eq!(parse_cpu_hundredths("0.0001"), Some(1));
+        assert_eq!(parse_cpu_hundredths("off"), None);
+        assert_eq!(parse_cpu_hundredths("xm"), None);
     }
 
     #[test]
@@ -4319,7 +4370,7 @@ mod tests {
             assert_eq!(parse_bytes(bad), None, "{bad}");
         }
         for bad in ["-1", "nan", "inf", "1e-9", "-0.5"] {
-            assert_eq!(parse_cpu_millis(bad), None, "{bad}");
+            assert_eq!(parse_cpu_hundredths(bad), None, "{bad}");
         }
         assert_eq!(parse_bytes(" 512 m"), Some(512 * 1024 * 1024));
         assert_eq!(parse_bytes("0.5k"), Some(512));
@@ -4393,6 +4444,48 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(tightened.cpu.as_deref(), Some("1"));
         assert_eq!(tightened.memory.as_deref(), Some("1073741824"));
+    }
+
+    #[test]
+    fn sub_millicore_trusted_cpu_ceiling_survives_a_larger_repo_request() {
+        // A trusted `cpu = "0.0005"` is an enforceable 0.05% `CPUQuota`, so it
+        // must not read as "disabled": the old millicore parse truncated it to
+        // `0`, which granted a repo any larger quota.
+        let trusted = SandboxLimits {
+            cpu: Some("0.0005".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("1".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu.as_deref(), Some("0.0005"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu");
+        assert!(events[0].granted.is_null());
+        let args =
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=0.05%"),
+            "{args:?}"
+        );
+
+        // A request at or below the sub-millicore ceiling is still a tightening.
+        let mut events = Vec::new();
+        let granted = clamp_limits(
+            &SandboxLimits {
+                cpu: Some("0.0002".into()),
+                ..SandboxLimits::default()
+            },
+            &trusted,
+            &mut events,
+            TrustLevel::Repo,
+        );
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(granted.cpu.as_deref(), Some("0.0002"));
     }
 
     #[test]
@@ -5107,7 +5200,7 @@ mod tests {
         assert!(limit_is_not_raised(
             Some(&"2e0".to_string()),
             Some(&"2e0".to_string()),
-            parse_cpu_millis,
+            parse_cpu_hundredths,
             true,
         ));
     }
@@ -5218,6 +5311,51 @@ mod tests {
                 "{name} = {value}"
             );
         }
+    }
+
+    #[test]
+    fn repo_hint_raising_a_trusted_zero_swap_cap_is_ignored() {
+        // `limits.memory_swap = "0"` forbids swap and the runtime enforces
+        // `MemorySwapMax=0`, so a hinted `1g` raises the cap even though a
+        // parsed zero reads as "disabled" for cpu/memory.
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.memory_swap = "0"
+                [env.safe]
+                [env.weaker.sandbox]
+                limits.memory_swap = "1g"
+            "#,
+            "weaker",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "safe");
+        assert_eq!(env.sandbox.limits.memory_swap.as_deref(), Some("0"));
+        assert!(resolved.events.iter().any(|event| {
+            event.key == "env" && event.granted.is_null() && event.requested == json!("weaker")
+        }));
+    }
+
+    #[test]
+    fn repo_hint_repeating_a_zero_cpu_cap_is_honoured() {
+        // An unchanged zero cap compares equal; it must not be read as the hint
+        // disabling a cap (that only applies to a zero under a nonzero base).
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.cpu = "0"
+                [env.safe]
+                [env.same.sandbox]
+                limits.cpu = "0"
+            "#,
+            "same",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "same");
+        assert_eq!(env.sandbox.limits.cpu.as_deref(), Some("0"));
+        assert!(!resolved.events.iter().any(|event| event.key == "env"));
     }
 
     #[test]
