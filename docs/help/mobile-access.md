@@ -73,7 +73,9 @@ When push is configured, every new approval request (a lane waiting to
 land, a proposed automation start, a rule asking to be armed, an outward
 action) is pushed with the title **thegn approval**. The body is the
 daemon's own trusted description of what you are approving (never the
-requester's free-text reason) and a reply line. Phone approval needs a
+requester's free-text reason; selector values are quoted and escaped,
+truncated values are marked, and free-text predicates are redacted) and a
+reply line. Phone approval needs a
 token-protected topic: when any push topic has no `env:`/`file:` token, no
 approval is pushed and you answer in the panel or CLI instead.
 

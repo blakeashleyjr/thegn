@@ -207,6 +207,7 @@ pub fn check_budget(
     if let Some(reason) = &identity.rejected {
         return BudgetVerdict::Refuse(reason.clone());
     }
+    let mut downgrade = false;
     for scope in identity.budget_scopes() {
         let Some((spent_tokens, spent_cost, killed)) =
             current_spend(db, scope, settings.window_len_ms, now_ms)
@@ -225,18 +226,21 @@ pub fn check_budget(
         };
         let breached = cap_breaches(spent_tokens, spent_cost, *tok_cap, *cost_cap);
         if breached.any() {
-            return if settings.refuses() {
-                BudgetVerdict::Refuse(format!("budget cap reached for scope '{scope}'"))
+            if settings.refuses() {
+                return BudgetVerdict::Refuse(format!("budget cap reached for scope '{scope}'"));
             } else if settings.downgrades() {
-                BudgetVerdict::Downgrade
-            } else {
-                // warn: never blocks (the alert is raised by the shell from the
-                // audit rows); serve normally.
-                BudgetVerdict::Allow
-            };
+                downgrade = true;
+            }
+            // warn: never blocks (the alert is raised by the shell from the
+            // audit rows); keep scanning enclosing scopes so a kill-switch is
+            // still honored.
         }
     }
-    BudgetVerdict::Allow
+    if downgrade {
+        BudgetVerdict::Downgrade
+    } else {
+        BudgetVerdict::Allow
+    }
 }
 
 /// Attributes spend along the identity's rollup chain (scope → workspace → zone
@@ -451,6 +455,52 @@ mod tests {
             check_budget(&db, &off, &Identity::global(), 0),
             BudgetVerdict::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn warn_and_downgrade_breach_do_not_mask_an_enclosing_kill_switch() {
+        let db = db();
+        let id = Identity {
+            scope: "agent:x".into(),
+            ..Default::default()
+        };
+        record_spend(&db, &BudgetSettings::default(), &id, 0, 2.0, 0);
+        db.lock()
+            .unwrap()
+            .set_model_proxy_kill_switch("global", true)
+            .unwrap();
+        let warn = settings(BudgetBreach::Warn, &[("agent:x", None, Some(1.0))]);
+        assert!(matches!(
+            check_budget(&db, &warn, &id, 0),
+            BudgetVerdict::Refuse(_)
+        ));
+        let downgrade = settings(BudgetBreach::Downgrade, &[("agent:x", None, Some(1.0))]);
+        assert!(matches!(
+            check_budget(&db, &downgrade, &id, 0),
+            BudgetVerdict::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn enclosing_kill_switch_refuses_when_child_scope_breaches_softly() {
+        let db = db();
+        db.lock()
+            .unwrap()
+            .set_model_proxy_kill_switch("workspace:/repo", true)
+            .unwrap();
+        let id = Identity {
+            scope: "agent:x".into(),
+            workspace: Some("workspace:/repo".into()),
+            ..Default::default()
+        };
+        record_spend(&db, &BudgetSettings::default(), &id, 5, 0.0, 0);
+        for on_breach in [BudgetBreach::Warn, BudgetBreach::Downgrade] {
+            let s = settings(on_breach, &[("agent:x", Some(1), None)]);
+            assert!(
+                matches!(check_budget(&db, &s, &id, 0), BudgetVerdict::Refuse(_)),
+                "{on_breach:?} child breach masked the enclosing kill-switch"
+            );
+        }
     }
 
     #[test]
