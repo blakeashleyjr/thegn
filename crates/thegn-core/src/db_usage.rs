@@ -17,10 +17,10 @@ impl UsageStore for Db {
         }
         // One transaction per poll: eight accounts × four windows is 32 inserts,
         // and 32 separate WAL commits on the poll path is 32 fsyncs for data
-        // that is a cache.
-        let conn = self.conn();
-        conn.execute_batch("BEGIN")?;
-        let result = (|| -> Result<()> {
+        // that is a cache. Immediate so the first read-then-write cannot lose
+        // the upgrade race, and composable inside an outer transaction.
+        self.transaction_immediate(|db| {
+            let conn = db.conn();
             // A steady run keeps its first AND last sample: the forecast's
             // burn-rate slope must see when the plateau ended, not spread the
             // next change over the whole steady period. So when the two newest
@@ -67,19 +67,7 @@ impl UsageStore for Db {
                 }
             }
             Ok(())
-        })();
-        match result {
-            Ok(()) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(())
-            }
-            Err(e) => {
-                // best-effort: the rollback of a cache write; the error the
-                // caller sees is the insert failure, not this.
-                let _ = conn.execute_batch("ROLLBACK"); // best-effort: rollback after a failed statement; the original error is returned as `res`
-                Err(e)
-            }
-        }
+        })
     }
 
     fn usage_history(
@@ -299,5 +287,19 @@ mod tests {
         assert_eq!(hist[0].sampled_at, 100);
         let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
         assert!(log.contains("usage sample is unreadable"), "{log}");
+    }
+
+    #[test]
+    fn put_usage_samples_joins_an_open_transaction() {
+        let db = Db::open_memory().unwrap();
+        db.transaction_immediate(|db| {
+            db.put_usage_samples(&[sample("a", "5h", 10.0, 100)])?;
+            db.put_usage_samples(&[sample("a", "5h", 20.0, 200)])?;
+            Ok(())
+        })
+        .unwrap();
+        let hist = db.usage_history("a", "5h", 0).unwrap();
+        assert_eq!(hist.len(), 2);
+        assert!(db.conn().is_autocommit());
     }
 }
