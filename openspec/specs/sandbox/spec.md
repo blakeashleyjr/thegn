@@ -1051,6 +1051,19 @@ A worktree MAY attach to its own overlay network through a per-worktree sidecar 
 - **WHEN** a WireGuard or OpenVPN sidecar config path contains `:`
 - **THEN** planning refuses the path before constructing a colon-delimited
   bind mount argument
+- **AND** an absolute path or explicit relative path beginning with `.` is
+  accepted as a bind mount source
+- **AND** a bare relative name such as `wg0.conf` is refused because the
+  runtime would read it as a named volume
+
+#### Scenario: Sidecar state migrates from a legacy relative XDG root
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative and an absolute `HOME` is set
+- **THEN** sidecar records and staged secrets resolve under
+  `$HOME/.local/state/thegn`
+- **AND** existing state under the previous relative root is promoted once,
+  preserving runtime identity, pending ingress teardown ports, and staged
+  secret paths
 
 #### Scenario: Sidecar torn down with the worktree
 

@@ -690,8 +690,9 @@ pub fn pending_teardowns_if_recorded(container: &str) -> Result<Vec<u16>> {
 
 /// Every recorded sidecar with pending share teardowns, sorted by container,
 /// plus one message per record that could not be read. A missing record
-/// directory is empty. Read-only and lock-free: never writes or removes a
-/// record.
+/// directory is empty. Never edits or removes a record and takes no lock; the
+/// only possible write is the one-time migration from a legacy relative state
+/// root.
 pub fn pending_teardown_rows() -> Result<(Vec<PendingTeardownRow>, Vec<String>)> {
     let path = state_root_path()?.join("vpn-runtime");
     let read_dir = match std::fs::read_dir(&path) {
@@ -1205,8 +1206,11 @@ fn plan_tailscale(
 
 /// A configured host path for a read-only bind mount, with a leading `~`
 /// expanded: the OCI runtime treats an unexpanded `~/x` as a volume name.
-/// A relative path is refused for the same reason: `-v wg0.conf:dest` names
-/// a (silently created, empty) volume rather than the file.
+/// A bare relative name is refused for the same reason: `-v wg0.conf:dest`
+/// names a (silently created, empty) volume rather than the file. An explicit
+/// relative path beginning with `.` stays a bind source (Podman resolves it
+/// against the runtime's working directory), and a leading `/` is a POSIX
+/// absolute path even when the host path syntax differs (Windows).
 fn host_config_path(path: &str, home: &Path) -> Result<String> {
     let path = path.trim();
     let expanded = if path == "~" {
@@ -1216,9 +1220,10 @@ fn host_config_path(path: &str, home: &Path) -> Result<String> {
     } else {
         PathBuf::from(path)
     };
-    if !expanded.is_absolute() {
+    let explicit_oci_path = path.starts_with('/') || path.starts_with('.');
+    if !expanded.is_absolute() && !explicit_oci_path {
         bail!(
-            "vpn: bind-mount config path {path:?} must be absolute or start with `~/`; container runtimes read a relative source as a volume name"
+            "vpn: bind-mount config path {path:?} must be absolute, start with `~/`, or start with `.` for an explicit relative file; container runtimes read other relative names as a volume name"
         );
     }
     expanded.into_os_string().into_string().map_err(|_| {
@@ -1780,10 +1785,71 @@ fn state_root() -> Result<PathBuf> {
 }
 
 fn state_root_path() -> Result<PathBuf> {
-    state_root_path_from(
-        std::env::var("XDG_STATE_HOME").ok(),
-        std::env::var("HOME").ok(),
-    )
+    let xdg_state_home = std::env::var("XDG_STATE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let root = state_root_path_from(xdg_state_home.clone(), home.clone())?;
+    match legacy_state_root_path_from(xdg_state_home.as_deref(), home.as_deref(), &root) {
+        Some(legacy) => Ok(migrate_legacy_vpn_state(&legacy, &root)),
+        None => Ok(root),
+    }
+}
+
+/// The previous resolver kept a non-empty relative `XDG_STATE_HOME` (or a
+/// relative `HOME`) verbatim, so VPN state could sit under the process cwd.
+/// That legacy root is promoted once into the XDG-correct root instead of
+/// being orphaned, so a running sidecar's record, pending ingress teardown
+/// and staged secrets stay reachable across the upgrade.
+fn legacy_state_root_path_from(
+    xdg_state_home: Option<&str>,
+    home: Option<&str>,
+    root: &Path,
+) -> Option<PathBuf> {
+    let base = xdg_state_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            home.filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".local/state"))
+        })?;
+    let legacy = base.join("thegn");
+    (legacy != root).then_some(legacy)
+}
+
+/// Move both VPN state directories from a legacy relative root into `new_root`.
+/// If either promotion falls back to the legacy path, roll back the other and
+/// keep serving the legacy root so records and staged secrets stay together.
+fn migrate_legacy_vpn_state(legacy_root: &Path, new_root: &Path) -> PathBuf {
+    let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (name, what) in [
+        ("vpn-runtime", "VPN sidecar runtime records"),
+        ("vpn", "VPN staged secrets"),
+    ] {
+        let legacy_entry = legacy_root.join(name);
+        if std::fs::symlink_metadata(&legacy_entry).is_err() {
+            continue;
+        }
+        let new_entry = new_root.join(name);
+        let new_existed = std::fs::symlink_metadata(&new_entry).is_ok();
+        let chosen = crate::state_promote::promote(&legacy_entry, &new_entry, what);
+        if chosen != new_entry {
+            for (from, to) in moved.into_iter().rev() {
+                if let Err(error) = std::fs::rename(&to, &from) {
+                    tracing::warn!(
+                        target: "thegn::vpn",
+                        %error,
+                        legacy = %from.display(),
+                        new = %to.display(),
+                        "could not roll back VPN state migration; legacy root keeps serving"
+                    );
+                }
+            }
+            return legacy_root.to_path_buf();
+        }
+        if !new_existed && std::fs::symlink_metadata(&legacy_entry).is_err() {
+            moved.push((legacy_entry, new_entry));
+        }
+    }
+    new_root.to_path_buf()
 }
 
 /// XDG: an empty or relative `XDG_STATE_HOME` is invalid and is ignored. A

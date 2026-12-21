@@ -956,14 +956,19 @@ fn config_path_expansion_rejects_non_utf8_home() {
     assert!(error.to_string().contains("non-UTF-8"));
 }
 
-/// Regression: a relative `config_path` is refused when planning instead of
-/// becoming `-v wg0.conf:dest`, which the runtime reads as a named volume.
+/// Regression: a bare relative `config_path` is refused when planning instead
+/// of becoming `-v wg0.conf:dest`, which the runtime reads as a named volume.
+/// Explicit relative paths beginning with `.` remain bind sources, and a
+/// leading `/` is accepted regardless of the host's native path syntax.
 #[test]
-fn config_path_relative_mount_source_is_refused() {
+fn config_path_bind_mount_sources_require_an_explicit_path() {
     let home = Path::new("/home/build-host-1");
-    for relative in ["wg0.conf", "vpn/dev.conf", "./dev.ovpn", "~other/dev.conf"] {
-        let error = host_config_path(relative, home).unwrap_err();
+    for bare in ["wg0.conf", "vpn/dev.conf", "~other/dev.conf"] {
+        let error = host_config_path(bare, home).unwrap_err();
         assert!(error.to_string().contains("must be absolute"), "{error}");
+    }
+    for explicit in ["./dev.ovpn", "../dev.ovpn", ".hidden"] {
+        assert_eq!(host_config_path(explicit, home).unwrap(), explicit);
     }
     assert_eq!(
         host_config_path("/etc/wireguard/wg0.conf", home).unwrap(),
@@ -981,21 +986,80 @@ fn config_path_relative_mount_source_is_refused() {
 /// requires, so records and staged secrets never land under the cwd.
 #[test]
 fn state_root_ignores_empty_and_relative_xdg_state_home() {
-    let home = || Some("/home/build-host-1".to_string());
-    let fallback = PathBuf::from("/home/build-host-1/.local/state/thegn");
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let home_value = home.to_string_lossy().into_owned();
+    let home_env = || Some(home_value.clone());
+    let fallback = home.join(".local/state").join("thegn");
     for invalid in ["", "relative/state", "./state"] {
         assert_eq!(
-            state_root_path_from(Some(invalid.into()), home()).unwrap(),
+            state_root_path_from(Some(invalid.into()), home_env()).unwrap(),
             fallback
         );
     }
-    assert_eq!(state_root_path_from(None, home()).unwrap(), fallback);
+    assert_eq!(state_root_path_from(None, home_env()).unwrap(), fallback);
+    let absolute = tmp.path().join("state");
+    let absolute_value = absolute.to_string_lossy().into_owned();
     assert_eq!(
-        state_root_path_from(Some("/var/state".into()), home()).unwrap(),
-        PathBuf::from("/var/state/thegn")
+        state_root_path_from(Some(absolute_value), home_env()).unwrap(),
+        absolute.join("thegn")
     );
     assert!(state_root_path_from(Some("relative".into()), Some("relative-home".into())).is_err());
     assert!(state_root_path_from(None, None).is_err());
+}
+
+/// The previous resolver accepted a relative `XDG_STATE_HOME`; it must still
+/// be identified as the legacy root while absolute and fallback roots are not.
+#[test]
+fn legacy_relative_xdg_state_home_maps_to_the_previous_root() {
+    let abs_home = Some("/home/build-host-1");
+    let home_root = PathBuf::from("/home/build-host-1/.local/state/thegn");
+    assert_eq!(
+        legacy_state_root_path_from(Some("./state"), abs_home, &home_root),
+        Some(PathBuf::from("./state").join("thegn"))
+    );
+    assert_eq!(
+        legacy_state_root_path_from(Some(""), abs_home, &home_root),
+        None
+    );
+    assert_eq!(legacy_state_root_path_from(None, abs_home, &home_root), None);
+    let absolute_root = PathBuf::from("/var/state/thegn");
+    assert_eq!(
+        legacy_state_root_path_from(Some("/var/state"), abs_home, &absolute_root),
+        None
+    );
+}
+
+/// Regression: VPN state under a legacy relative root keeps its pending
+/// teardown and staged secrets after the state-root correction moves it.
+#[test]
+fn legacy_relative_state_root_migration_preserves_pending_and_staged_secrets() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let new_root = state_root_path().unwrap();
+    let legacy = tempfile::tempdir().unwrap();
+    let legacy_root = legacy.path().join("state/thegn");
+    let legacy_records = legacy_root.join("vpn-runtime");
+    thegn_core::fsperm::ensure_private_dir(&legacy_records).unwrap();
+    let dir = thegn_core::fsperm::open_private_dir(&legacy_records).unwrap();
+    let record = format!(
+        r#"{{"version":1,"container":"c-tgvpn","prefix":["podman"],"id":"{}","worktree":"/w","generation":1,"placement":"local","pending_teardown":[443]}}"#,
+        "a".repeat(64)
+    );
+    dir.write_owner_only_atomic(&sidecar_record_name("c-tgvpn"), record.as_bytes())
+        .unwrap();
+    drop(dir);
+    let legacy_secrets = legacy_root.join("vpn/c-tgvpn");
+    thegn_core::fsperm::ensure_private_dir(&legacy_secrets).unwrap();
+    std::fs::write(legacy_secrets.join("f0"), b"secret").unwrap();
+
+    assert_eq!(migrate_legacy_vpn_state(&legacy_root, &new_root), new_root);
+    assert_eq!(pending_teardowns("c-tgvpn").unwrap(), vec![443]);
+    assert!(!legacy_root.join("vpn-runtime").exists());
+    assert!(!legacy_root.join("vpn").exists());
+    assert!(new_root.join("vpn/c-tgvpn/f0").exists());
+
+    cleanup_staged("c-tgvpn");
+    assert!(!new_root.join("vpn/c-tgvpn").exists());
 }
 
 #[test]
