@@ -1335,9 +1335,9 @@ request matches; reusing that id with a changed request is refused. This replay
 registry is in memory and does not reconcile launches across daemon restarts.
 
 Finished rows (not review tasks) older than 90 days are pruned during
-background maintenance unless their worktree is still registered, an active
-autopilot run uses them, or a retained child points to them. `thegn db vacuum`
-does not run this prune.
+background maintenance unless their status is `keep`, their worktree is still
+registered, an active autopilot run uses them, or a retained child points to
+them. `thegn db vacuum` does not run this prune.
 
 - `thegn doctor [--strict] [--fix]` — resolved terminal capabilities, release channel,
   environment, sandbox/replay/usage readiness, and configured SSH persistence.
