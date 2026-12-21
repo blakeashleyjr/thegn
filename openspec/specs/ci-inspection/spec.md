@@ -386,6 +386,20 @@ indication that lines were redacted and/or the tail truncated.
 - **THEN** it does so via the redaction chokepoint (pinned by a test that no
   other writer exists)
 
+#### Scenario: An escaped quote does not end a quoted credential
+
+- **WHEN** a fetched log contains a quoted credential assignment whose value
+  includes a backslash-escaped quote delimiter
+- **THEN** batch and streaming redaction mask the value through the unescaped
+  closing quote, leaving no suffix in cached or served text
+
+#### Scenario: Quoted credential state spans successive assignments on one line
+
+- **WHEN** a streamed line closes one quoted credential assignment and opens
+  another that continues on the next line
+- **THEN** the continuation is redacted before tail eviction, so evicting the
+  opening line cannot expose the continuation in the retained log or cache
+
 ### Requirement: Terminal-facing provider text uses the shared sanitizer
 
 CI run names, branch names, titles, errors, job names, and detail metadata SHALL
