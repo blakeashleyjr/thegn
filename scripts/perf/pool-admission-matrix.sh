@@ -29,6 +29,8 @@ configs=(
   "lane 4 8 8 45000 --lane"
 )
 
+source_head=$(git rev-parse HEAD)
+source_dirty=$(git status --porcelain --untracked-files=no)
 cargo build --release --locked -p thegn-host --example pool_admission_matrix
 bin=${CARGO_TARGET_DIR:-target}/release/examples/pool_admission_matrix
 mkdir -p "$out"
@@ -43,13 +45,14 @@ for ((rep = 1; rep <= reps; rep++)); do
       read -r label workers blocking bg ka lane <<<"${configs[$(((i + rep) % n))]}"
       [[ $workers == par ]] && workers=$ncpu
       taskset -c "$cpus" "$bin" --label "$label" --workers "$workers" \
-        --blocking "$blocking" --bg "$bg" --keep-alive-ms "$ka" ${lane:+$lane} \
+        --blocking "$blocking" --bg "$bg" --keep-alive-ms "$ka" ${lane:+"$lane"} \
         --rep "$rep" --samples "$out/samples.csv" >>"$out/runs.jsonl"
       echo "rep $rep cpus $cpus $label done" >&2
     done
   done
 done
 
+SOURCE_HEAD="$source_head" SOURCE_DIRTY="$source_dirty" \
 python3 -B - "$out" "$reps" "${cpu_sets[@]}" <<'PY'
 import json, os, platform, subprocess, sys
 out, reps, cpu_sets = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
@@ -74,8 +77,8 @@ manifest = {
     "issue": "THE-655",
     "harness": "crates/thegn-host/examples/pool_admission_matrix.rs",
     "driver": "scripts/perf/pool-admission-matrix.sh",
-    "source_head": sh("git", "rev-parse", "HEAD"),
-    "source_dirty": bool(sh("git", "status", "--porcelain", "--untracked-files=no")),
+    "source_head": os.environ["SOURCE_HEAD"],
+    "source_dirty": bool(os.environ["SOURCE_DIRTY"]),
     "rustc": sh("rustc", "--version"),
     "profile": "release (workspace profile), --locked",
     "platform": platform.platform(),
@@ -100,8 +103,8 @@ manifest = {
     },
     "workload": {
         "interactive": "every 40 ms +-25% deterministic jitter; 1.5M-iteration CPU loop + 10 ms blocking wait; direct spawn_blocking; result to event-loop channel",
-        "background": "every 200 ms a burst of 10 try_acquire submissions; 3/5 are 500 ms blocking waits, 2/5 submit 8 x 20M-iteration scans to the native scan pool and wait",
-        "direct": "every 50 ms one 30 ms blocking wait via spawn_blocking outside the cap",
+    "background": "fixed 200 ms burst arrivals, 10 attempts per burst, job class chosen from attempt index before try_acquire; 3/5 offered jobs are 500 ms blocking waits, 2/5 submit 8 x 20M-iteration scans to the native scan pool and wait",
+    "direct": "fixed 50 ms arrivals, one 30 ms blocking wait per arrival via spawn_blocking outside the cap",
         "scan_pool_cap": "clamp(available_parallelism / 2, 1, 2), persistent threads",
     },
 }

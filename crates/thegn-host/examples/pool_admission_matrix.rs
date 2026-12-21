@@ -17,11 +17,11 @@
 //!   `clamp(parallelism / 2, 1, 2)`).
 //!
 //! Git and disk latency are replaced by fixed blocking sleeps and CPU by fixed
-//! iteration counts, so the workload input is identical in every run and the
-//! service time of a job is separable from its queue delay.
+//! iteration counts, so offered workload input and service time are fixed.
+//! Submit-to-start includes both pool queueing and pre-start scheduling delay.
 //!
-//! Each run executes a cold phase (fresh runtime), an idle gap, then a warm
-//! phase with the identical workload. One CSV row per interactive request goes
+//! Each process executes a cold phase, an idle gap, then a warm phase with the
+//! same scheduled workload. One CSV row per interactive request goes
 //! to `--samples`; one JSON summary line per phase goes to stdout.
 //!
 //! ```sh
@@ -127,6 +127,14 @@ fn parse_args() -> Args {
     args.workers = args.workers.max(1);
     args.blocking = args.blocking.max(1);
     args.bg = args.bg.max(1);
+    if args.label.is_empty()
+        || !args
+            .label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        usage("--label (expected [A-Za-z0-9_-]+)");
+    }
     args
 }
 
@@ -190,6 +198,8 @@ struct ScanPool {
     queue: Mutex<VecDeque<Box<dyn FnOnce() + Send>>>,
     ready: Condvar,
     stop: AtomicBool,
+    #[cfg(test)]
+    before_wait: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl ScanPool {
@@ -198,6 +208,8 @@ impl ScanPool {
             queue: Mutex::new(VecDeque::new()),
             ready: Condvar::new(),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            before_wait: Mutex::new(None),
         });
         let threads = (0..cap)
             .map(|_| {
@@ -212,6 +224,15 @@ impl ScanPool {
                                 }
                                 if pool.stop.load(Ordering::Acquire) {
                                     break None;
+                                }
+                                #[cfg(test)]
+                                if let Some(hook) = pool
+                                    .before_wait
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .take()
+                                {
+                                    hook.send(()).unwrap_or(());
                                 }
                                 q = pool.ready.wait(q).unwrap_or_else(|e| e.into_inner());
                             }
@@ -250,8 +271,49 @@ impl ScanPool {
     }
 
     fn shutdown(&self) {
+        let _queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         self.stop.store(true, Ordering::Release);
         self.ready.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ScanPool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn shutdown_waits_for_queue_lock_and_wakes_idle_worker() {
+        let (pool, workers) = ScanPool::start(1);
+        let queue = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        *pool.before_wait.lock().unwrap_or_else(|e| e.into_inner()) = Some(waiting_tx);
+        drop(queue);
+        let reached_boundary = waiting_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+        if !reached_boundary {
+            pool.shutdown();
+            for worker in workers {
+                worker.join().expect("scan worker panicked during cleanup");
+            }
+            panic!("worker did not reach the pre-wait boundary");
+        }
+        let shutdown_pool = pool.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_pool.shutdown();
+            done_tx.send(()).unwrap_or(());
+        });
+        assert!(done_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        shutdown.join().expect("shutdown thread panicked");
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !workers[0].is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(workers[0].is_finished(), "idle worker did not exit after shutdown");
+        for worker in workers {
+            worker.join().expect("scan worker panicked");
+        }
     }
 }
 
@@ -259,9 +321,16 @@ impl ScanPool {
 #[derive(Default)]
 struct Ledger {
     busy_blocking: AtomicUsize,
+    queued_blocking: AtomicUsize,
     bg_admitted: AtomicU64,
     bg_refused: AtomicU64,
     bg_done: AtomicU64,
+    io_offered: AtomicU64,
+    io_refused: AtomicU64,
+    io_done: AtomicU64,
+    scan_offered: AtomicU64,
+    scan_refused: AtomicU64,
+    scan_done: AtomicU64,
     direct_submitted: AtomicU64,
     direct_done: AtomicU64,
     bg_wait_us_total: AtomicU64,
@@ -291,11 +360,13 @@ fn micros(d: Duration) -> u64 {
 /// One interactive request's timeline.
 struct Sample {
     seq: u64,
+    arrival_us: u64,
     queue_us: u64,
     exec_us: u64,
     sink_us: u64,
     exec_os_delay_us: Option<u64>,
     busy_at_submit: usize,
+    queued_at_submit: usize,
 }
 
 struct PhaseResult {
@@ -304,6 +375,7 @@ struct PhaseResult {
     threads_started: u64,
     cpu_ms: Option<u64>,
     rss_kib_end: Option<u64>,
+    rss_kib_peak: Option<u64>,
     wall_ms: u64,
 }
 
@@ -317,12 +389,14 @@ fn run_phase(
     lane: Option<&mpsc::Sender<Box<dyn FnOnce() + Send>>>,
 ) -> (PhaseResult, Arc<Ledger>) {
     let w = args.work;
+    let phase_ms = args.phase_ms;
     let ledger = Arc::new(Ledger::default());
     let bg_sem = Arc::new(tokio::sync::Semaphore::new(args.bg));
     let stop = Arc::new(AtomicBool::new(false));
     let handle = rt.handle().clone();
     let cpu0 = process_cpu_ms();
-    let starts0 = THREAD_STARTS.load(Ordering::Relaxed);
+    // Runtime workers are lazily started by Tokio. Count starts cumulatively
+    // for the process instead of assigning startup races to one phase.
     let t0 = Instant::now();
     let deadline = t0 + Duration::from_millis(args.phase_ms);
 
@@ -331,11 +405,15 @@ fn run_phase(
         let stop = stop.clone();
         std::thread::spawn(move || {
             let mut peak = 0;
+            let mut rss_peak = None;
             while !stop.load(Ordering::Relaxed) {
                 peak = peak.max(status_field("Threads:").unwrap_or(0));
+                if let Some(rss) = status_field("VmRSS:") {
+                    rss_peak = Some(rss_peak.map_or(rss, |previous: u64| previous.max(rss)));
+                }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            peak
+            (peak, rss_peak)
         })
     };
 
@@ -344,25 +422,41 @@ fn run_phase(
         let (handle, ledger, bg_sem, scan) =
             (handle.clone(), ledger.clone(), bg_sem.clone(), scan.clone());
         std::thread::spawn(move || {
-            let mut n: u64 = 0;
-            while Instant::now() < deadline {
-                for _ in 0..w.burst_size {
+            let attempts = phase_ms.div_ceil(w.burst_every_ms);
+            for burst in 0..attempts {
+                let arrival = t0 + Duration::from_millis(burst * w.burst_every_ms);
+                let now = Instant::now();
+                if arrival > now {
+                    std::thread::sleep(arrival - now);
+                }
+                for index in 0..w.burst_size {
+                    let attempt = burst * w.burst_size as u64 + index as u64;
+                    let scan_job = attempt % 5 >= 3;
+                    if scan_job {
+                        ledger.scan_offered.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        ledger.io_offered.fetch_add(1, Ordering::Relaxed);
+                    }
                     let Ok(permit) = bg_sem.clone().try_acquire_owned() else {
                         ledger.bg_refused.fetch_add(1, Ordering::Relaxed);
+                        if scan_job {
+                            ledger.scan_refused.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            ledger.io_refused.fetch_add(1, Ordering::Relaxed);
+                        }
                         continue;
                     };
                     ledger.bg_admitted.fetch_add(1, Ordering::Relaxed);
-                    // 3 of 5 are long I/O waits, 2 of 5 are glyph scans.
-                    let scan_job = n % 5 >= 3;
-                    n += 1;
                     let (ledger, scan) = (ledger.clone(), scan.clone());
                     let queued = Instant::now();
+                    ledger.queued_blocking.fetch_add(1, Ordering::SeqCst);
                     drop(handle.spawn_blocking(move || {
                         let _permit = permit;
+                        let _busy = Busy::enter(&ledger.busy_blocking);
+                        ledger.queued_blocking.fetch_sub(1, Ordering::SeqCst);
                         let wait = micros(queued.elapsed());
                         ledger.bg_wait_us_total.fetch_add(wait, Ordering::Relaxed);
                         ledger.bg_wait_us_max.fetch_max(wait, Ordering::Relaxed);
-                        let _busy = Busy::enter(&ledger.busy_blocking);
                         let d0 = thread_run_delay_ns();
                         if scan_job {
                             scan.run_and_wait(w.scan_jobs, w.scan_iters);
@@ -375,9 +469,13 @@ fn run_phase(
                                 .fetch_add(b.saturating_sub(a) / 1000, Ordering::Relaxed);
                         }
                         ledger.bg_done.fetch_add(1, Ordering::Relaxed);
+                        if scan_job {
+                            ledger.scan_done.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            ledger.io_done.fetch_add(1, Ordering::Relaxed);
+                        }
                     }));
                 }
-                std::thread::sleep(Duration::from_millis(w.burst_every_ms));
             }
         })
     };
@@ -386,27 +484,35 @@ fn run_phase(
     let direct = {
         let (handle, ledger) = (handle.clone(), ledger.clone());
         std::thread::spawn(move || {
-            while Instant::now() < deadline {
+            let attempts = phase_ms.div_ceil(w.direct_every_ms);
+            for attempt in 0..attempts {
+                let arrival = t0 + Duration::from_millis(attempt * w.direct_every_ms);
+                let now = Instant::now();
+                if arrival > now {
+                    std::thread::sleep(arrival - now);
+                }
                 let ledger = ledger.clone();
                 ledger.direct_submitted.fetch_add(1, Ordering::Relaxed);
                 let queued = Instant::now();
+                ledger.queued_blocking.fetch_add(1, Ordering::SeqCst);
                 drop(handle.spawn_blocking(move || {
+                    let _busy = Busy::enter(&ledger.busy_blocking);
+                    ledger.queued_blocking.fetch_sub(1, Ordering::SeqCst);
                     let wait = micros(queued.elapsed());
                     ledger
                         .direct_wait_us_total
                         .fetch_add(wait, Ordering::Relaxed);
                     ledger.direct_wait_us_max.fetch_max(wait, Ordering::Relaxed);
-                    let _busy = Busy::enter(&ledger.busy_blocking);
                     std::thread::sleep(Duration::from_millis(w.direct_io_ms));
                     ledger.direct_done.fetch_add(1, Ordering::Relaxed);
                 }));
-                std::thread::sleep(Duration::from_millis(w.direct_every_ms));
             }
         })
     };
 
     // Event loop: submit interactive hydration, receive results at the sink.
-    let (done_tx, done_rx) = mpsc::channel::<(u64, Instant, Instant, Instant, Option<u64>)>();
+    let (done_tx, done_rx) =
+        mpsc::channel::<(u64, Instant, Instant, Instant, Instant, Option<u64>)>();
     // The sink timestamps each result as it lands, like the event loop's
     // waker-driven drain; submission pacing stays on this thread.
     let sink = std::thread::spawn(move || {
@@ -416,7 +522,7 @@ fn run_phase(
         }
         landed
     });
-    let mut submitted: Vec<(u64, Instant, usize)> = Vec::new();
+    let mut submitted: Vec<(u64, Instant, Instant, usize, usize)> = Vec::new();
     let mut seq = 0u64;
     let mut next = t0;
     while next < deadline {
@@ -424,12 +530,23 @@ fn run_phase(
         if next > now {
             std::thread::sleep(next - now);
         }
+        let arrival = next;
         let submit = Instant::now();
         let busy = ledger.busy_blocking.load(Ordering::SeqCst);
+        let queued = ledger.queued_blocking.load(Ordering::SeqCst);
         let tx = done_tx.clone();
+        let active = ledger.clone();
+        let blocking_job = lane.is_none();
+        if blocking_job {
+            ledger.queued_blocking.fetch_add(1, Ordering::SeqCst);
+        }
         let id = seq;
         let job = move || {
             let start = Instant::now();
+            let _busy = blocking_job.then(|| Busy::enter(&active.busy_blocking));
+            if blocking_job {
+                active.queued_blocking.fetch_sub(1, Ordering::SeqCst);
+            }
             let d0 = thread_run_delay_ns();
             spin(w.interactive_iters);
             std::thread::sleep(Duration::from_millis(w.interactive_io_ms));
@@ -437,7 +554,7 @@ fn run_phase(
                 (Some(a), Some(b)) => Some(b.saturating_sub(a) / 1000),
                 _ => None,
             };
-            tx.send((id, submit, start, Instant::now(), delay))
+            tx.send((id, arrival, submit, start, Instant::now(), delay))
                 .unwrap_or(());
         };
         match lane {
@@ -446,7 +563,7 @@ fn run_phase(
             }
             None => drop(handle.spawn_blocking(job)),
         }
-        submitted.push((id, submit, busy));
+        submitted.push((id, arrival, submit, busy, queued));
         seq += 1;
         // Deterministic jitter in [-25%, +25%] of the interval.
         let jitter = (seq.wrapping_mul(2_654_435_761) % 51) as i64 - 25;
@@ -456,18 +573,20 @@ fn run_phase(
     drop(done_tx);
     let mut samples = Vec::with_capacity(submitted.len());
     let landed = sink.join().expect("sink panicked");
-    for ((id, submit, start, end, delay), sink) in landed {
+    for ((id, arrival, submit, start, end, delay), sink) in landed {
         let busy = submitted
             .iter()
-            .find(|(s, _, _)| *s == id)
-            .map_or(0, |(_, _, b)| *b);
+            .find(|(s, _, _, _, _)| *s == id)
+            .map_or((0, 0), |(_, _, _, b, q)| (*b, *q));
         samples.push(Sample {
             seq: id,
+            arrival_us: micros(submit - arrival),
             queue_us: micros(start - submit),
             exec_us: micros(end - start),
             sink_us: micros(sink - submit),
             exec_os_delay_us: delay,
-            busy_at_submit: busy,
+            busy_at_submit: busy.0,
+            queued_at_submit: busy.1,
         });
     }
     bursts.join().expect("burst generator panicked");
@@ -481,17 +600,18 @@ fn run_phase(
         std::thread::sleep(Duration::from_millis(5));
     }
     stop.store(true, Ordering::Relaxed);
-    let threads_peak = sampler.join().unwrap_or(0);
+    let (threads_peak, rss_kib_peak) = sampler.join().unwrap_or((0, None));
     samples.sort_by_key(|s| s.seq);
     let result = PhaseResult {
         samples,
         threads_peak,
-        threads_started: THREAD_STARTS.load(Ordering::Relaxed) - starts0,
+        threads_started: THREAD_STARTS.load(Ordering::Relaxed),
         cpu_ms: match (cpu0, process_cpu_ms()) {
             (Some(a), Some(b)) => Some(b.saturating_sub(a)),
             _ => None,
         },
         rss_kib_end: status_field("VmRSS:"),
+        rss_kib_peak,
         wall_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
     };
     (result, ledger)
@@ -555,7 +675,7 @@ fn main() -> std::io::Result<()> {
             if !exists {
                 writeln!(
                     f,
-                    "label,cpus,rep,phase,seq,queue_us,exec_us,sink_us,exec_os_delay_us,busy_at_submit"
+                    "label,cpus,rep,phase,seq,arrival_to_submit_us,submit_to_start_us,exec_us,sink_us,exec_os_delay_us,active_at_submit,queued_at_submit"
                 )?;
             }
             Some(f)
@@ -572,24 +692,26 @@ fn main() -> std::io::Result<()> {
             for s in &r.samples {
                 writeln!(
                     f,
-                    "{},{},{},{},{},{},{},{},{},{}",
+                    "{},{},{},{},{},{},{},{},{},{},{},{}",
                     args.label,
                     parallelism,
                     args.rep,
                     phase,
                     s.seq,
+                    s.arrival_us,
                     s.queue_us,
                     s.exec_us,
                     s.sink_us,
                     opt(s.exec_os_delay_us),
-                    s.busy_at_submit
+                    s.busy_at_submit,
+                    s.queued_at_submit
                 )?;
             }
         }
         let saturated = r
             .samples
             .iter()
-            .filter(|s| s.busy_at_submit >= args.blocking)
+            .filter(|s| s.busy_at_submit + s.queued_at_submit >= args.blocking)
             .count();
         let bg_done = l.bg_done.load(Ordering::Relaxed);
         let direct_done = l.direct_done.load(Ordering::Relaxed);
@@ -599,8 +721,10 @@ fn main() -> std::io::Result<()> {
              \"exec_os_delay_us\":{},\"saturated_at_submit\":{},\"bg_admitted\":{},\"bg_refused\":{},\
              \"bg_done\":{},\"bg_wait_us_mean\":{},\"bg_wait_us_max\":{},\"direct_done\":{},\
              \"direct_wait_us_mean\":{},\"direct_wait_us_max\":{},\"bg_os_delay_us_total\":{},\
-             \"threads_peak\":{},\"threads_started\":{},\"cpu_ms\":{},\"rss_kib_end\":{},\
-             \"rss_kib_hwm\":{},\"wall_ms\":{}}}",
+             \"threads_peak\":{},\"threads_started_cumulative\":{},\"cpu_ms\":{},\"rss_kib_end\":{},\
+             \"rss_kib_phase_peak\":{},\"rss_kib_hwm_cumulative\":{},\"io_offered\":{},\"io_refused\":{},\
+             \"io_done\":{},\"scan_offered\":{},\"scan_refused\":{},\"scan_done\":{},\
+             \"direct_offered\":{},\"queued_at_submit\":{},\"arrival_to_submit_us\":{},\"wall_ms\":{}}}",
             args.label,
             parallelism,
             args.rep,
@@ -639,7 +763,17 @@ fn main() -> std::io::Result<()> {
             r.threads_started,
             opt(r.cpu_ms),
             opt(r.rss_kib_end),
+            opt(r.rss_kib_peak),
             opt(status_field("VmHWM:")),
+            l.io_offered.load(Ordering::Relaxed),
+            l.io_refused.load(Ordering::Relaxed),
+            l.io_done.load(Ordering::Relaxed),
+            l.scan_offered.load(Ordering::Relaxed),
+            l.scan_refused.load(Ordering::Relaxed),
+            l.scan_done.load(Ordering::Relaxed),
+            l.direct_submitted.load(Ordering::Relaxed),
+            dist(r.samples.iter().map(|s| s.queued_at_submit as u64).collect()),
+            dist(r.samples.iter().map(|s| s.arrival_us).collect()),
             r.wall_ms,
         );
     }
