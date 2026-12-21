@@ -93,6 +93,10 @@ A `mailbox` name with non-ASCII characters is sent in modified UTF-7 for you;
 an all-ASCII name (including one you already wrote in modified UTF-7) is sent
 as written.
 
+When the server rejects a login or another IMAP command, the error names the
+command and at most a recognized protocol response code; server free text is
+never shown.
+
 Store the secret first, without it appearing on a command line:
 
 ```sh

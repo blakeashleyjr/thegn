@@ -41,6 +41,39 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
+/// Response codes the client recognizes by name (RFC 3501 section 7.1 and
+/// the RFC 5530 extension codes). A server-controlled word outside this list
+/// is never rendered in an error: it could be an echoed credential.
+const RESPONSE_CODES: [&str; 27] = [
+    "ALERT",
+    "ALREADYEXISTS",
+    "AUTHENTICATIONFAILED",
+    "AUTHORIZATIONFAILED",
+    "BADCHARSET",
+    "CANNOT",
+    "CAPABILITY",
+    "CLIENTBUG",
+    "CONTACTADMIN",
+    "CORRUPTION",
+    "EXPIRED",
+    "EXPUNGEISSUED",
+    "INUSE",
+    "LIMIT",
+    "NONEXISTENT",
+    "OVERQUOTA",
+    "PARSE",
+    "PERMANENTFLAGS",
+    "PRIVACYREQUIRED",
+    "READ-ONLY",
+    "READ-WRITE",
+    "SERVERBUG",
+    "TRYCREATE",
+    "UIDNEXT",
+    "UIDVALIDITY",
+    "UNAVAILABLE",
+    "UNSEEN",
+];
+
 /// Why bytes could not be parsed or a command could not be built. Never
 /// carries server or credential bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -437,20 +470,17 @@ pub struct Status {
 }
 
 impl Status {
-    /// The response code's first word, uppercased and reduced to
-    /// `[A-Z0-9-]` (at most 32 chars): safe to put in an error message.
+    /// The response code's first word, uppercased, only when it is one of
+    /// the recognized protocol constants: safe to put in an error message.
+    /// Server free text is never returned.
     pub fn code_word(&self) -> Option<String> {
         let code = self.code.as_deref()?;
-        let word: String = code
+        let word = code
             .split(' ')
             .next()
             .unwrap_or_default()
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(32)
-            .collect::<String>()
             .to_ascii_uppercase();
-        (!word.is_empty()).then_some(word)
+        RESPONSE_CODES.contains(&word.as_str()).then_some(word)
     }
 }
 
