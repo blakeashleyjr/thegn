@@ -313,13 +313,14 @@ pub fn shared_admin_fences(common: &Path) -> [PathBuf; 2] {
 
 /// The directory under `refs/heads/` holding `branch`'s loose ref, or an error
 /// for a branch that cannot be confined (top level, malformed).
+///
+/// The parent becomes a filesystem path under the common dir, so the branch
+/// must be a name git itself accepts (the same rules as refs accepted back
+/// from a sandbox). In particular a `.` component is refused: `./x` would
+/// otherwise carve out `refs/heads/.`, which is `refs/heads/` itself.
 fn branch_parent(branch: &str) -> Result<&str, String> {
     let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-    if branch.is_empty()
-        || branch.contains("..")
-        || branch.contains('*')
-        || branch.split('/').any(str::is_empty)
-    {
+    if !is_branch_ref(&format!("refs/heads/{branch}")) {
         return Err(format!("malformed lane branch {branch:?}"));
     }
     match branch.rsplit_once('/') {
@@ -1124,6 +1125,47 @@ mod tests {
         }
     }
 
+    /// HUNT2-sec-core-23: the branch parent is joined onto the common dir, so
+    /// a `.` component must not reach the planner. `./x` used to plan a
+    /// read-write bind of `refs/heads/.` (every branch, the merge target
+    /// included) because no protected ref starts with `refs/heads/./`.
+    #[test]
+    fn dot_component_branches_cannot_widen_the_carve_out() {
+        for mode in [
+            SandboxGitMode::CommitOnly,
+            SandboxGitMode::PushLane,
+            SandboxGitMode::Full,
+        ] {
+            for bad in [
+                "./x",
+                "refs/heads/./x",
+                "tg/./x",
+                "./tg/x",
+                ".hidden/x",
+                "tg/.x/y",
+                "tg/a.lock/x",
+                "tg /x",
+                "tg/a\\b/x",
+                "tg/x\n/y",
+                "tg/x.",
+            ] {
+                let err = plan_for(&mode_cfg(mode), bad, Some("main")).unwrap_err();
+                assert!(
+                    err.contains("malformed lane branch"),
+                    "{mode} {bad:?}: {err}"
+                );
+            }
+        }
+        // Ordinary namespaced branches still plan, and never bind refs/heads.
+        let (common, _) = fixture();
+        for good in ["tg/x", "refs/heads/tg/x", "tg/a.b/x", "team-1/feat_x"] {
+            let plan =
+                plan_for(&mode_cfg(SandboxGitMode::CommitOnly), good, Some("main")).expect("plan");
+            assert!(!plan.rw.contains(&common.join("refs/heads")), "{good}");
+            assert!(!plan.rw.contains(&common.join("refs/heads/.")), "{good}");
+        }
+    }
+
     #[test]
     fn carve_out_refuses_merge_target_and_deny_refs() {
         let cfg = SandboxGitConfig::default();
@@ -1435,6 +1477,32 @@ mod tests {
             assert!(cfg.admits_git_token(), "{credential}");
             assert!(cfg.admits_env("GH_TOKEN") && cfg.admits_env("GITHUB_TOKEN"));
         }
+    }
+
+    /// HUNT2-sec-core-23: glab also reads its token from
+    /// `GITLAB_ACCESS_TOKEN` and `OAUTH_TOKEN`, so a withheld-credential
+    /// policy must cover them like `GITLAB_TOKEN`.
+    #[test]
+    fn every_forge_token_name_is_withheld_by_default() {
+        let default = SandboxGitConfig::default();
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GITLAB_TOKEN",
+            "GITLAB_ACCESS_TOKEN",
+            "OAUTH_TOKEN",
+            "GL_TOKEN",
+        ] {
+            assert!(!default.admits_env(key), "{key}");
+        }
+        let granted = SandboxGitConfig {
+            mode: SandboxGitMode::Full,
+            credential: GitCredential::UserToken,
+            ..SandboxGitConfig::default()
+        };
+        assert!(granted.admits_env("GITLAB_ACCESS_TOKEN") && granted.admits_env("OAUTH_TOKEN"));
     }
 
     #[test]
