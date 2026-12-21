@@ -619,14 +619,19 @@ pub(crate) fn daemon_runs_after_provider(
                 write_cache: false,
             }),
         },
-        Err(error) => match last_good {
-            Some(last_good) => Ok(stale_reply(
-                last_good,
-                format!("{error}; showing cached runs"),
-                requested,
-            )),
-            None => Err(error),
-        },
+        Err(error) => {
+            // Provider stderr is remote-controlled text: strip terminal controls
+            // before it reaches the reply, the API error or the daemon log.
+            let error = thegn_svc::lsp::sanitize_for_terminal(&error);
+            match last_good {
+                Some(last_good) => Ok(stale_reply(
+                    last_good,
+                    format!("{error}; showing cached runs"),
+                    requested,
+                )),
+                None => Err(error),
+            }
+        }
     }
 }
 
@@ -3593,6 +3598,30 @@ mod tests {
             daemon_runs_after_provider(Err("CI provider: HTTP 502".into()), None, 120, 10),
             Err("CI provider: HTTP 502".into())
         );
+    }
+
+    /// A hostile forge controls the provider CLI's stderr, which becomes the
+    /// `ci.runs` stale reason or error: terminal controls never pass through.
+    #[test]
+    fn daemon_runs_provider_error_text_carries_no_terminal_controls() {
+        let hostile = "CI provider: \u{1b}]52;c;ZXZpbA==\u{7}boom\u{1b}[2J\r\u{8}";
+
+        let reply = daemon_runs_after_provider(
+            Err(hostile.into()),
+            Some(daemon_last_good(&["1"], 0)),
+            120,
+            10,
+        )
+        .expect("last good cache");
+        let reason = reply.stale_reason.expect("stale reason");
+        assert!(reason.contains("boom"), "{reason:?}");
+        assert!(!reason.contains("52;c"), "{reason:?}");
+        assert!(!reason.chars().any(char::is_control), "{reason:?}");
+
+        let error = daemon_runs_after_provider(Err(hostile.into()), None, 120, 10)
+            .expect_err("no last good cache");
+        assert!(error.contains("boom"), "{error:?}");
+        assert!(!error.chars().any(char::is_control), "{error:?}");
     }
 
     #[test]
