@@ -620,6 +620,7 @@ async fn try_stream_chain(
                                 )),
                             };
                             let Some(sse) = sse.filter(|sse| !sse.is_empty()) else {
+                                state.metrics.inc_backend_attempt(&ident, "soft_fail");
                                 state.metrics.inc_fallthrough(&ident, "soft_fail");
                                 continue;
                             };
@@ -639,7 +640,8 @@ async fn try_stream_chain(
                                 duration_ms,
                                 None,
                             );
-                            state.metrics.inc_request(&route.name, &ident, "ok");
+                            state.metrics.inc_backend_attempt(&ident, "ok");
+                            state.metrics.inc_request(&route.name, &ident, "ok_stream");
                             drop(permit);
                             return Some(Body::from(sse));
                         }
@@ -653,9 +655,13 @@ async fn try_stream_chain(
                                 until,
                                 now,
                             );
+                            state.metrics.inc_backend_attempt(&ident, "exhausted");
                             state.metrics.inc_fallthrough(&ident, "exhausted");
                         }
-                        FailKind::Soft => state.metrics.inc_fallthrough(&ident, "soft_fail"),
+                        FailKind::Soft => {
+                            state.metrics.inc_backend_attempt(&ident, "soft_fail");
+                            state.metrics.inc_fallthrough(&ident, "soft_fail");
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -711,12 +717,12 @@ async fn try_stream_chain(
                 let fallthrough = match read_error {
                     Some((read_reason, error)) => {
                         tracing::debug!(backend = %ident, %error, "upstream error body read failed");
-                        state.metrics.inc_backend_attempt(&ident, read_reason);
                         read_reason
                     }
                     None if kind == FailKind::Exhausted => "exhausted",
                     None => "soft_fail",
                 };
+                state.metrics.inc_backend_attempt(&ident, fallthrough);
                 state.metrics.inc_fallthrough(&ident, fallthrough);
                 continue;
             }
@@ -818,6 +824,7 @@ async fn try_stream_chain(
         if let Some(body) = commit {
             state.health.record_success(&ident, &backend.model);
             state.set_resolved(&route.name, &ident);
+            state.metrics.inc_backend_attempt(&ident, "ok");
             state.metrics.inc_request(&route.name, &ident, "ok_stream");
             return Some(hold_inflight_permit(body, permit));
         }
@@ -836,7 +843,8 @@ fn hold_inflight_permit(body: Body, permit: thegn_core::proxy::ratelimit::Inflig
 }
 
 /// Records the right health/metrics signal for a pre-commit stream that did not
-/// yield usable output.
+/// yield usable output: one backend attempt and one fall-through, both labelled
+/// with the same reason.
 fn note_stream_fallthrough<S: relay::StreamSink>(
     state: &AppState,
     backend: &Backend,
@@ -854,6 +862,7 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
                 base,
                 now,
             );
+            state.metrics.inc_backend_attempt(ident, "empty");
             state.metrics.inc_fallthrough(ident, "empty");
         }
         Peek::TimedOut => {
@@ -864,10 +873,12 @@ fn note_stream_fallthrough<S: relay::StreamSink>(
                 base,
                 now,
             );
+            state.metrics.inc_backend_attempt(ident, "ttfb");
             state.metrics.inc_fallthrough(ident, "ttfb");
         }
         Peek::Errored(e) => {
             tracing::warn!(backend = %ident, error = %e, "stream pre-commit error");
+            state.metrics.inc_backend_attempt(ident, "network_error");
             state.metrics.inc_fallthrough(ident, "network_error");
         }
         Peek::Commit { .. } => {}
@@ -1791,6 +1802,109 @@ mod tests {
         );
         assert_eq!(rows[0].outcome, "ok_stream");
         assert_eq!(rows[0].backend, "openai-good");
+    }
+
+    #[tokio::test]
+    async fn streaming_counts_one_backend_attempt_per_lane_outcome() {
+        let mut buffered_soft = lane("anthropic-empty", "", None);
+        buffered_soft.wire = crate::model::Wire::Anthropic;
+        buffered_soft.base_url = status_server(304, b"").await;
+        let mut stream_soft = lane("openai-500", "", None);
+        stream_soft.base_url = status_server(500, b"").await;
+        let mut good = lane("openai-good", "", None);
+        good.base_url = mock_stream_server(Duration::ZERO, true).await;
+        let idents = [
+            buffered_soft.identity(),
+            stream_soft.identity(),
+            good.identity(),
+        ];
+        let route = route_with(
+            vec![buffered_soft, stream_soft, good],
+            RoutingStrategy::Sequential,
+        );
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::OpenAi,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        let StreamOutcome::Body(body) = outcome else {
+            panic!("the last lane should produce a usable stream");
+        };
+        let chunks = body.into_data_stream().collect::<Vec<_>>().await;
+        assert!(!chunks.is_empty());
+
+        let rendered = state.metrics.render();
+        for (ident, outcome) in [
+            (&idents[0], "soft_fail"),
+            (&idents[1], "exhausted"),
+            (&idents[2], "ok"),
+        ] {
+            let line = format!(
+                "model_proxy_backend_attempts_total{{backend=\"{ident}\",outcome=\"{outcome}\"}} 1"
+            );
+            assert!(rendered.contains(&line), "missing {line} in:\n{rendered}");
+        }
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|l| l.starts_with("model_proxy_backend_attempts_total{"))
+                .count(),
+            3,
+            "exactly one attempt per tried lane:\n{rendered}"
+        );
+        assert!(rendered.contains(&format!(
+            "backend=\"{}\",outcome=\"ok_stream\"}} 1",
+            idents[2]
+        )));
+    }
+
+    #[tokio::test]
+    async fn buffered_anthropic_stream_success_counts_ok_attempt_and_ok_stream_request() {
+        let mut backend = lane("anthropic", "", None);
+        backend.wire = crate::model::Wire::Anthropic;
+        backend.base_url = oversized_anthropic_receipt_server().await;
+        let ident = backend.identity();
+        let route = streaming_route(backend);
+        let state = proxy_state(crate::relay::RelayConfig::default());
+
+        let outcome = route_streaming(
+            state.clone(),
+            Identity::global(),
+            Surface::Anthropic,
+            &route,
+            "m",
+            br#"{"model":"m","stream":true}"#,
+            false,
+        )
+        .await;
+        assert!(matches!(outcome, StreamOutcome::Body(_)));
+
+        let rendered = state.metrics.render();
+        assert!(
+            rendered.contains(&format!(
+                "model_proxy_backend_attempts_total{{backend=\"{ident}\",outcome=\"ok\"}} 1"
+            )),
+            "{rendered}"
+        );
+        let requests: Vec<&str> = rendered
+            .lines()
+            .filter(|l| l.starts_with("model_proxy_requests_total{"))
+            .collect();
+        assert_eq!(
+            requests,
+            vec![format!(
+                "model_proxy_requests_total{{route=\"{}\",backend=\"{ident}\",outcome=\"ok_stream\"}} 1",
+                route.name
+            )],
+            "{rendered}"
+        );
     }
 
     #[tokio::test]
