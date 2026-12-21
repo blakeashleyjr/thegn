@@ -853,7 +853,15 @@ pub(crate) fn configured_claude_profile(
 ) -> Option<std::path::PathBuf> {
     let effective =
         thegn_core::agent_task::effective_agent_with(cfg, agent, None, &[], false).ok()?;
-    if effective.harness != "claude" && effective.harness != "claude-code" {
+    claude_profile_dir(&effective)
+}
+
+/// The absolute host `CLAUDE_CONFIG_DIR` an already-resolved Claude agent
+/// declares, or `None` for a non-Claude harness or an unset/relative dir.
+fn claude_profile_dir(
+    effective: &thegn_core::agent_task::EffectiveAgent,
+) -> Option<std::path::PathBuf> {
+    if !is_claude_harness(&effective.harness) {
         return None;
     }
     let value = effective
@@ -864,6 +872,49 @@ pub(crate) fn configured_claude_profile(
     std::path::Path::new(&expanded)
         .is_absolute()
         .then(|| expanded.into())
+}
+
+fn is_claude_harness(harness: &str) -> bool {
+    harness == "claude" || harness == "claude-code"
+}
+
+/// One configured Claude profile to upload: the host profile dir holding
+/// `.credentials.json` and the sprite dir the agent's panes point at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClaudeProfileUpload {
+    local: std::path::PathBuf,
+    remote: String,
+}
+
+/// Plan the configured Claude profile uploads: each `[[agents]]`/`[[tools]]`
+/// entry is resolved exactly once, and entries mapping to the same sprite
+/// profile dir (a name repeated across `[[agents]]` and `[[tools]]`, or names
+/// that sanitize alike) collapse into a single upload.
+fn configured_claude_profile_uploads(
+    cfg: &thegn_core::config::Config,
+    agents: &[String],
+    sprite_home: &str,
+) -> Vec<ClaudeProfileUpload> {
+    let mut seen_remote = std::collections::BTreeSet::new();
+    let mut uploads = Vec::new();
+    for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
+        let Ok(effective) =
+            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
+        else {
+            continue;
+        };
+        if !agents.iter().any(|agent| agent == &effective.harness) {
+            continue;
+        }
+        let Some(local) = claude_profile_dir(&effective) else {
+            continue;
+        };
+        let remote = claude_profile_remote_home(sprite_home, &entry.name);
+        if seen_remote.insert(remote.clone()) {
+            uploads.push(ClaudeProfileUpload { local, remote });
+        }
+    }
+    uploads
 }
 
 pub(crate) fn claude_profile_remote_home(sprite_home: &str, agent: &str) -> String {
@@ -891,35 +942,35 @@ fn upload_configured_claude_profiles(
     agents: &[String],
 ) -> Vec<String> {
     let mut failures = Vec::new();
-    for entry in cfg.agents.iter().chain(cfg.tools.iter()) {
-        let is_selected_claude =
-            thegn_core::agent_task::effective_agent_with(cfg, &entry.name, None, &[], false)
-                .is_ok_and(|effective| {
-                    (effective.harness == "claude" || effective.harness == "claude-code")
-                        && agents.iter().any(|agent| agent == &effective.harness)
-                });
-        if !is_selected_claude {
-            continue;
-        }
-        let Some(profile) = configured_claude_profile(cfg, &entry.name) else {
-            continue;
-        };
-        let credential_path = profile.join(".credentials.json");
-        let bytes = match std::fs::read(&credential_path) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                failures.push(format!(
-                    "{}: credential file is missing or unreadable ({error})",
-                    credential_path.display()
-                ));
-                continue;
+    // Entries sharing one host profile read and validate its credentials once;
+    // a bad file is reported once rather than per entry.
+    let mut credentials: std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> =
+        std::collections::BTreeMap::new();
+    for ClaudeProfileUpload { local, remote } in
+        configured_claude_profile_uploads(cfg, agents, sprite_home)
+    {
+        let bytes = credentials.entry(local.clone()).or_insert_with(|| {
+            let credential_path = local.join(".credentials.json");
+            match std::fs::read(&credential_path) {
+                Ok(bytes) => match claude_credentials_problem(Some(&bytes)) {
+                    Some(reason) => {
+                        failures.push(format!("{}: {reason}", credential_path.display()));
+                        None
+                    }
+                    None => Some(bytes),
+                },
+                Err(error) => {
+                    failures.push(format!(
+                        "{}: credential file is missing or unreadable ({error})",
+                        credential_path.display()
+                    ));
+                    None
+                }
             }
-        };
-        if let Some(reason) = claude_credentials_problem(Some(&bytes)) {
-            failures.push(format!("{}: {reason}", credential_path.display()));
+        });
+        let Some(bytes) = bytes.as_deref() else {
             continue;
-        }
-        let remote = claude_profile_remote_home(sprite_home, &entry.name);
+        };
         let remote_credentials = format!("{remote}/.credentials.json");
         let credential_result = block_on_provider(|| async {
             tokio::time::timeout(AGENT_CONFIG_UPLOAD_TIMEOUT, async {
@@ -927,9 +978,7 @@ fn upload_configured_claude_profiles(
                 let argv = vec!["/bin/sh".to_string(), "-lc".to_string(), script];
                 let (code, _) = provider.run_exec(id, &argv, None, &[]).await?;
                 anyhow::ensure!(code == 0, "Claude profile directory setup exited {code}");
-                provider
-                    .write_private(id, &remote_credentials, &bytes)
-                    .await
+                provider.write_private(id, &remote_credentials, bytes).await
             })
             .await
             .map_err(|_| anyhow::anyhow!("Claude credential upload timed out"))?
@@ -3021,6 +3070,102 @@ mod tests {
         assert_ne!(
             claude_profile_remote_home("/home/nix", "claude"),
             claude_profile_remote_home("/home/nix", "pipeline-sonnet")
+        );
+    }
+
+    /// THE-3830: an entry repeated across `[[agents]]` and `[[tools]]` (or two
+    /// names that sanitize to one sprite dir) used to run a mkdir exec and a
+    /// credential write per entry for the identical profile.
+    #[test]
+    fn configured_claude_profile_uploads_dedupe_shared_sprite_profiles() {
+        let cfg = toml::from_str::<thegn_core::config::Config>(
+            r#"
+[[agents]]
+name = "pipeline-sonnet"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/sonnet" }
+
+[[agents]]
+name = "pipeline opus"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/opus" }
+
+[[agents]]
+name = "pipeline_opus"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/opus" }
+
+[[agents]]
+name = "pipeline-codex"
+command = "codex"
+env = { CLAUDE_CONFIG_DIR = "/profiles/codex" }
+
+[[agents]]
+name = "pipeline-relative"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "relative/dir" }
+
+[[tools]]
+name = "pipeline-sonnet"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/sonnet" }
+"#,
+        )
+        .unwrap();
+        let selected = vec!["claude".to_string(), "codex".to_string()];
+
+        let uploads = configured_claude_profile_uploads(&cfg, &selected, "/home/nix");
+
+        assert_eq!(
+            uploads,
+            vec![
+                ClaudeProfileUpload {
+                    local: "/profiles/sonnet".into(),
+                    remote: "/home/nix/.claude-profiles/pipeline-sonnet".into(),
+                },
+                ClaudeProfileUpload {
+                    local: "/profiles/opus".into(),
+                    remote: "/home/nix/.claude-profiles/pipeline_opus".into(),
+                },
+            ]
+        );
+    }
+
+    /// Distinct agent names sharing one host profile keep distinct sprite dirs:
+    /// each pane's `CLAUDE_CONFIG_DIR` is derived from its own agent name.
+    #[test]
+    fn configured_claude_profile_uploads_keep_each_named_sprite_dir() {
+        let cfg = toml::from_str::<thegn_core::config::Config>(
+            r#"
+[[agents]]
+name = "pipeline-a"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/shared" }
+
+[[agents]]
+name = "pipeline-b"
+command = "claude"
+env = { CLAUDE_CONFIG_DIR = "/profiles/shared" }
+"#,
+        )
+        .unwrap();
+
+        let uploads = configured_claude_profile_uploads(&cfg, &["claude".to_string()], "/home/nix");
+        let remotes: Vec<_> = uploads.iter().map(|u| u.remote.as_str()).collect();
+        assert_eq!(
+            remotes,
+            [
+                "/home/nix/.claude-profiles/pipeline-a",
+                "/home/nix/.claude-profiles/pipeline-b"
+            ]
+        );
+        assert!(
+            uploads
+                .iter()
+                .all(|u| u.local == std::path::Path::new("/profiles/shared"))
+        );
+        assert!(
+            configured_claude_profile_uploads(&cfg, &["codex".to_string()], "/home/nix").is_empty()
         );
     }
 
