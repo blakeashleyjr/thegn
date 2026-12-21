@@ -9,7 +9,6 @@
 use termwiz::cell::AttributeChange;
 use termwiz::color::ColorAttribute;
 use termwiz::surface::{Change, Position, Surface};
-use unicode_width::UnicodeWidthStr;
 
 use crate::center::PaneId;
 use crate::compositor::Rect;
@@ -73,8 +72,8 @@ fn fitted_title(title: &str, cols: usize) -> Option<String> {
     if avail < 4 {
         return None;
     }
-    Some(if UnicodeWidthStr::width(title) > avail {
-        let mut t: String = crate::seg::take_cols(title, avail - 1).to_string();
+    Some(if crate::chrome_text::painted_cells(title) > avail {
+        let mut t: String = crate::chrome_text::take_painted_cols(title, avail - 1).to_string();
         t.push('…');
         t
     } else {
@@ -91,6 +90,9 @@ fn draw_border_title(surface: &mut Surface, rect: Rect, title: &str, style: &Car
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
+    // Turn remaining invisible format characters into visible replacements,
+    // then measure and clip by the cells the surface actually paints.
+    let safe_title = crate::chrome_text::chrome_safe_text(&safe_title);
     let Some(shown) = fitted_title(&safe_title, rect.cols) else {
         return;
     };
@@ -396,6 +398,34 @@ mod tests {
         );
         assert_eq!(row_text(&mut s, 0), "╭─ zsh fe at ! ────╮");
         assert_eq!(row_text(&mut s, 1), "│                  │");
+    }
+
+    /// Regression: standalone zero-width graphemes still advance the surface
+    /// by one cell each, so a title of them must be measured and clipped by
+    /// painted cells rather than Unicode width.
+    #[test]
+    fn card_title_zero_width_graphemes_stay_inside_a_narrow_card() {
+        let mut s = Surface::new(14, 3);
+        let r = Rect {
+            x: 0,
+            y: 0,
+            cols: 14,
+            rows: 3,
+        };
+        let title = format!("{}visible", "\u{200b}".repeat(20));
+        draw_card(
+            &mut s,
+            r,
+            &title,
+            &CardStyle {
+                border: ColorAttribute::Default,
+                title: ColorAttribute::Default,
+                bg: ColorAttribute::Default,
+            },
+        );
+        let expected = format!("╭─ {}\u{2026} ─╮", "\u{fffd}".repeat(7));
+        assert_eq!(row_text(&mut s, 0), expected);
+        assert_eq!(row_text(&mut s, 1), "│            │");
     }
 
     #[test]

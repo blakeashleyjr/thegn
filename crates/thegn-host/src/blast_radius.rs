@@ -725,8 +725,16 @@ fn symbol_pos(
 mod tests {
     use super::*;
 
+    fn build_slot_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn a_same_root_build_does_not_cancel_an_in_flight_build() {
+        let _lock = build_slot_test_lock();
         let root = Path::new("/wt/same-root");
         let (previous, generation) = supersede_build(root).unwrap();
         assert!(supersede_build(root).is_none());
@@ -736,6 +744,7 @@ mod tests {
 
     #[test]
     fn a_different_root_build_cancels_the_previous_token() {
+        let _lock = build_slot_test_lock();
         let previous_root = Path::new("/wt/previous-root");
         let current_root = Path::new("/wt/current-root");
         let (previous, _) = supersede_build(previous_root).unwrap();
@@ -749,6 +758,7 @@ mod tests {
     /// un-cancelled token stayed current and no build of that root ran again.
     #[test]
     fn a_panicking_build_releases_its_root_for_the_next_build() {
+        let _lock = build_slot_test_lock();
         let root = Path::new("/wt/panicking-root");
         let (_token, generation) = supersede_build(root).unwrap();
         let unwound = std::panic::catch_unwind(|| {

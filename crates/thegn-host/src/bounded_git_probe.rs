@@ -103,8 +103,9 @@ pub(crate) fn capture_capability_with_input(
             "capability capture exceeds its fixed safety policy",
         ));
     }
-    // Parallel test threads share the one process-wide slot; wait for it
-    // instead of failing with "capacity held" (see the lock's docs).
+    // Parallel test threads share the capability lane's eight process-wide
+    // slots; wait for the lane instead of failing with "capacity held" (see
+    // the lock's docs).
     #[cfg(test)]
     let _lane = capability_lane_test_lock();
     capture_output_with(

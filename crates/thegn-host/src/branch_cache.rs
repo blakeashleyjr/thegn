@@ -446,11 +446,19 @@ mod tests {
         make_room(&mut cache, &key(3));
         assert_eq!(cache.len(), CACHE_CAPACITY);
 
-        let oldest = key(17);
-        cache.insert(oldest.clone(), (17, base));
+        // Make an existing entry -- not the map's first iterated key -- the
+        // unique oldest in place, so the old `keys().next()` implementation
+        // must drop a different key on every run.
+        let first = cache.keys().next().cloned().expect("cache is full");
+        let oldest = (0..CACHE_CAPACITY)
+            .map(|i| key(i))
+            .find(|candidate| candidate != &first)
+            .expect("a key other than the first iterated one");
+        cache.get_mut(&oldest).expect("oldest key present").1 = base;
         make_room(&mut cache, &key(CACHE_CAPACITY));
         assert_eq!(cache.len(), CACHE_CAPACITY - 1);
         assert!(!cache.contains_key(&oldest), "the oldest entry survived");
+        assert!(cache.contains_key(&first), "evicted a different key");
     }
 
     #[test]

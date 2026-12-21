@@ -252,26 +252,37 @@ impl BridgeSupervisor {
     /// provider key) is gone. Unregisters + drops the client, which kills the
     /// agent and ends the forwarder thread (channel closes).
     pub fn disconnect_path(&self, host_path: &str) {
-        if let Some(entry) = self
+        self.disconnect_path_then(host_path, || {});
+    }
+
+    /// Explicit close holds the registration lock from the epoch bump through
+    /// removing all three registrations, so it cannot interleave with a death
+    /// cleanup and a reconnect that installs a replacement under the same key.
+    fn disconnect_path_then(&self, host_path: &str, after_path_removed: impl FnOnce()) {
+        let mut connecting = self
             .inner
             .connecting
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get_mut(host_path)
-        {
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = connecting.get_mut(host_path) {
             // A connect still spawning for this worktree must not register.
             entry.epoch = entry.epoch.wrapping_add(1);
         }
         let key = self.inner.paths.lock().unwrap().remove(host_path);
+        after_path_removed();
         if let Some(key) = key {
             self.drop_by_key(&key);
         }
+        drop(connecting);
     }
 
     fn drop_by_key(&self, key: &str) {
+        let mut conns = self.inner.conns.lock().unwrap();
+        let removed = conns.remove(key);
         bridge::drop_key(key);
-        self.inner.conns.lock().unwrap().remove(key);
         self.inner.paths.lock().unwrap().retain(|_, k| k != key);
+        drop(conns);
+        drop(removed);
     }
 }
 
@@ -285,24 +296,26 @@ impl Inner {
             .connecting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut conns = self
+            .conns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !conns
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, dead))
         {
-            let mut conns = self
-                .conns
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !conns
-                .get(key)
-                .is_some_and(|current| Arc::ptr_eq(current, dead))
-            {
-                return;
-            }
-            conns.remove(key);
+            return;
         }
+        let removed = conns.remove(key);
+        // Keep `conns` locked until the registry and path maps are cleared so
+        // `is_connected()` cannot publish a half-removed connection.
         bridge::drop_key(key);
         self.paths
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, k| k != key);
+        drop(conns);
+        drop(removed);
         tracing::warn!(target: "thegn::bridge", "resident bridge connection closed; falling back to per-op git until it reconnects");
     }
 }
@@ -1569,6 +1582,110 @@ mod tests {
             "a stale cleanup dropped the live bridge"
         );
         assert!(bridge::for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&current, &replacement)));
+        sup.disconnect_path(&d);
+        assert!(!sup.is_connected(&loc));
+    }
+
+    /// Regression: death cleanup must not publish the connection as removed
+    /// (`is_connected == false`) while the registry or path map still routes
+    /// to it. Holding the path lock after the registry entry is gone forces
+    /// the old ordering to expose its intermediate state deterministically.
+    #[test]
+    fn a_dead_bridge_removal_is_not_visible_until_all_registrations_are_cleared() {
+        let sup = BridgeSupervisor::new(Arc::new(|| {}));
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_string_lossy().into_owned();
+        let loc = GitLoc::provider(vec!["sup-dead-order".into(), d.clone()], d.clone());
+        let dead = loopback_client();
+        sup.connect_client(&loc, &d, &d, dead.clone());
+        let key = bridge::bridge_key(&loc).unwrap();
+        assert!(sup.is_connected(&loc));
+        assert!(bridge::for_loc(&loc).is_some());
+
+        let paths_guard = sup.inner.paths.lock().unwrap();
+        let worker = {
+            let sup = sup.clone();
+            let key = key.clone();
+            let dead = dead.clone();
+            std::thread::spawn(move || sup.inner.drop_dead(&key, &dead))
+        };
+        let start = Instant::now();
+        while bridge::for_loc(&loc).is_some() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            bridge::for_loc(&loc).is_none(),
+            "death cleanup did not clear the git registry"
+        );
+        assert!(
+            sup.inner.conns.try_lock().is_err(),
+            "the dead connection became invisible before path cleanup completed"
+        );
+        drop(paths_guard);
+        worker.join().unwrap();
+        assert!(!sup.is_connected(&loc));
+        assert!(bridge::for_loc(&loc).is_none());
+        assert!(!sup.inner.paths.lock().unwrap().contains_key(&d));
+    }
+
+    /// Regression: a close paused after removing its path must keep the
+    /// registration lock through cleanup, so a concurrent death cleanup and
+    /// reconnect cannot install a replacement that the close then drops.
+    #[test]
+    fn close_death_and_reconnect_are_serialized_under_the_registration_lock() {
+        let sup = BridgeSupervisor::new(Arc::new(|| {}));
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().to_string_lossy().into_owned();
+        let loc = GitLoc::provider(vec!["sup-close-death-race".into(), d.clone()], d.clone());
+        let old = loopback_client();
+        sup.connect_client(&loc, &d, &d, old.clone());
+        let key = bridge::bridge_key(&loc).unwrap();
+
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let probe = move || {
+            paused_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        };
+        let close_sup = sup.clone();
+        let close_d = d.clone();
+        let close = std::thread::spawn(move || close_sup.disconnect_path_then(&close_d, probe));
+        paused_rx.recv().unwrap();
+
+        let death_sup = sup.clone();
+        let death_key = key.clone();
+        let death_old = old.clone();
+        let death = std::thread::spawn(move || {
+            death_sup.inner.drop_dead(&death_key, &death_old);
+        });
+        let replacement = loopback_client();
+        let reconnect_sup = sup.clone();
+        let reconnect_loc = loc.clone();
+        let reconnect_d = d.clone();
+        let reconnect_client = replacement.clone();
+        let reconnect = std::thread::spawn(move || {
+            reconnect_sup.register_client(
+                &reconnect_loc,
+                &reconnect_d,
+                &reconnect_d,
+                reconnect_client,
+                None,
+            );
+        });
+        assert!(
+            sup.inner.connecting.try_lock().is_err(),
+            "the close released the registration lock before removing the old connection"
+        );
+        release_tx.send(()).unwrap();
+        close.join().unwrap();
+        death.join().unwrap();
+        reconnect.join().unwrap();
+
+        assert!(sup.is_connected(&loc), "the reconnect was removed by the close");
+        assert!(
+            bridge::for_loc(&loc).is_some_and(|current| Arc::ptr_eq(&current, &replacement)),
+            "the closing worktree's cleanup dropped the replacement bridge"
+        );
         sup.disconnect_path(&d);
         assert!(!sup.is_connected(&loc));
     }
