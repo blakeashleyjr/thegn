@@ -632,6 +632,24 @@ wait; completion of other piped streams continues to determine the wait.
 - **THEN** that stream stops contributing to the reader-grace wait and its
   capture does not report EOF
 
+### Requirement: Fallback supervisor drains backed-up output completely
+
+The fallback supervisor SHALL drain reader output in bounded batches without
+sleeping between batches while a full batch was handled, still checking cancel,
+timeout and quiesce deadlines between batches, and SHALL keep draining while it
+waits for the process tree to settle after termination. After supervision the
+final drain SHALL consume all queued output and keep reading arriving output
+until both streams finish; only the wait on an empty channel for a still-open
+pipe is bounded, by `reader_grace` when survivors may hold the pipe and by the
+larger of `reader_grace` and `kill_settle` when nothing remains alive.
+
+#### Scenario: A quiesce-zero command writes far more than one batch and exits
+
+- **WHEN** a fallback-supervised command with `quiesce_after_leader` of zero and
+  `reader_grace` of zero writes hundreds of KiB and exits with no survivors
+- **THEN** the capture holds every byte written, reports EOF, and a `HeadOrFail`
+  overflow anywhere in that output ends the run with `OutputLimit`
+
 ### Requirement: Projection transports have bounded process ownership
 
 SSHFS mount and unmount commands and remote sync transports SHALL run through
