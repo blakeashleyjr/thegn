@@ -1,13 +1,9 @@
-fix(core): close forget, delivery, identity and zone edge cases
+fix(core): repair delivery registry regression fixture
 
-Match offline-forget hibernation cleanup on the home checkout path as well as
-the stored repo_path, so a row whose repo_path column disagrees with its
-worktree_path is counted and removed again. Clear an existing delivery entry's
-untracked_rationale when register adds a verified owner, because the delivery
-gate rejects owners and rationale together. Run verify_worktree_instance and
-reconcile_legacy_tab_quarantine in immediate transactions so their
-read-then-write paths wait for a competing writer instead of failing with
-SQLITE_BUSY, and reject blank or reserved zone names in the zone store rather
-than only in the CLI.
+Supply the mandatory summary and a matching issue inventory in the
+registering_an_owner_drops_the_untracked_rationale fixture so the test
+reaches registration and fails specifically on the retained rationale before
+the fix. Correct the lane report verdict and narrow the empty debugger
+adapter finding to the ambiguous rustdoc wording.
 
 Refs: HUNT2-bug-core-42

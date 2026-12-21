@@ -856,10 +856,11 @@ mod tests {
 
     #[test]
     fn registering_an_owner_drops_the_untracked_rationale() {
-        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"untracked-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"untracked_rationale":"Originally recorded without a verified Linear owner."}]}"#;
+        let index = r#"{"schema_version":1,"projects":["Project"],"entries":[{"change":"untracked-change","lifecycle":"active","disposition":"alpha-delivery","owners":[],"untracked_rationale":"Originally recorded without a verified Linear owner.","summary":"An entry recorded without a verified Linear owner."}]}"#;
+        let issues = r#"{"schema_version":1,"scope":"baseline issue inventory for registry tests","issues":[{"issue":"THE-999999999","project":"Project","changes":["untracked-change"]}]}"#;
         let files = RegistryFiles {
             index: index.into(),
-            issues: ISSUES.into(),
+            issues: issues.into(),
         };
         let registration = Registration {
             change: "untracked-change",

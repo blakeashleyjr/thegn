@@ -1,4 +1,4 @@
-Verdict: implementation-ready
+Verdict: done
 
 ## Fixed
 
@@ -16,7 +16,8 @@ Verdict: implementation-ready
   ("use owners or untracked_rationale, not both"). The existing-entry branch now
   drops `untracked_rationale` when registering the owner. Test:
   `registering_an_owner_drops_the_untracked_rationale` (fails before: the field
-  remains; also checks the issue inventory mapping is written).
+  remains; the fixture supplies a valid summary and matching issue inventory,
+  and the test also checks the issue inventory mapping is written).
 - `crates/thegn-core/src/db_worktree_identity.rs`: `verify_worktree_instance` and
   `reconcile_legacy_tab_quarantine` (empty `contested` stale-clear path) ran a
   deferred `Db::transaction` that reads then writes. Under a competing writer a
@@ -53,14 +54,17 @@ Verdict: implementation-ready
   A forget landing on the same millisecond refuses with `MergeClaimActive` even
   though the removal path would reap and delete the row.
   Suggested fix: change the refusal predicate to `claim_lease_until_ms<=?2`.
-- `select_adapter(Some(""))` rejects the empty adapter ID despite the doc
+- `select_adapter` rustdoc ambiguously refers to an "empty/default" selection
   Severity: low
-  `crates/thegn-core/src/debug.rs:323`
-  The doc comment says "The empty/default selection is the built-in BugStalker
-  adapter", but `select_adapter(Some(""))` returns `Err("unknown debug adapter
-  ''")`; only `None` defaults. A direct core caller passing an empty selector
-  (e.g. an empty CLI/config string) is refused.
-  Suggested fix: treat `None` and `Some("")` as the BugStalker default.
+  `crates/thegn-core/src/debug.rs:320`
+  The rustdoc says "The empty/default selection is the built-in BugStalker
+  adapter", which reads as if `Some("")` were accepted, while the function and
+  the debugger spec treat an omitted selector (`None`) as the default and
+  refuse unknown IDs (including `""`). The host CLI uses `Option<AdapterId>`,
+  so an empty string cannot reach it, but the wording is misleading for direct
+  core callers.
+  Suggested fix: reword the doc comment to say that `None` (the omitted
+  selection) defaults to BugStalker and that unknown IDs are refused.
 - `quarantined_worktree_rows` silently truncates at 1024 rows
   Severity: low
   `crates/thegn-core/src/db_worktree_identity.rs:569`
