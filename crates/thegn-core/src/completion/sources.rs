@@ -462,16 +462,32 @@ fn profile_candidates_from_dir(
 
 // ── in-process ───────────────────────────────────────────────────────────────
 
-/// The selectable merged built-in and local theme catalog.
+/// The selectable merged built-in and local theme catalog, read under a fresh
+/// budget from the environment. A caller that already holds the request's
+/// [`Deadline`] uses [`theme_candidates_within`] instead.
 pub fn theme_candidates() -> Vec<Candidate> {
-    theme_candidates_from_dir(&crate::util::thegn_config_dir().join("themes"))
+    theme_candidates_within(&Deadline::from_env())
 }
 
-fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
+/// The selectable merged built-in and local theme catalog, giving up on the
+/// local theme directory once `deadline` expires.
+pub fn theme_candidates_within(deadline: &Deadline) -> Vec<Candidate> {
+    theme_candidates_from_dir(&crate::util::thegn_config_dir().join("themes"), deadline)
+}
+
+/// The local theme files are up to `MAX_THEME_FILES` reads and TOML parses, so
+/// `deadline` is checked between them. An expired deadline yields the built-in
+/// presets alone rather than a partial local list: which local themes are
+/// selectable depends on all of them (colliding names and ids hide each other),
+/// so a prefix of the scan could offer a theme the full scan would hide.
+fn theme_candidates_from_dir(dir: &Path, deadline: &Deadline) -> Vec<Candidate> {
     let mut out: Vec<Candidate> = crate::theme::PRESETS
         .iter()
         .map(|p| Candidate::new(*p))
         .collect();
+    if deadline.expired() {
+        return out;
+    }
     let mut identities: std::collections::HashSet<String> = crate::theme::PRESETS
         .iter()
         .map(|name| crate::theme_identity::identity(name))
@@ -481,6 +497,9 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
     };
     let mut paths = BinaryHeap::with_capacity(MAX_THEME_FILES + 1);
     for entry in entries.flatten() {
+        if deadline.expired() {
+            return out;
+        }
         let path = entry.path();
         if path.extension().and_then(|ext| ext.to_str()) != Some("toml")
             || !entry.file_type().is_ok_and(|kind| kind.is_file())
@@ -501,6 +520,9 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
     paths.sort();
     let mut users = Vec::new();
     for path in paths {
+        if deadline.expired() {
+            return out;
+        }
         let Ok(mut file) = std::fs::File::open(&path) else {
             continue;
         };
@@ -534,7 +556,10 @@ fn theme_candidates_from_dir(dir: &Path) -> Vec<Candidate> {
         let expected = format!("{identity}.toml");
         if !identity.is_empty()
             && path.file_name().and_then(|name| name.to_str()) == Some(expected.as_str())
-            && !crate::theme_identity::is_builtin(&theme.meta.name)
+            // `identities` holds exactly the preset identities here, so this is
+            // `theme_identity::is_builtin` without re-normalising every preset
+            // name once per local theme file.
+            && !identities.contains(&identity)
         {
             users.push((identity, theme));
         }
@@ -589,10 +614,17 @@ pub fn skill_candidates() -> Vec<Candidate> {
         .unwrap_or_default()
 }
 
-/// Candidates for a kind that needs neither the DB nor the config.
+/// Candidates for a kind that needs neither the DB nor the config, under a
+/// fresh budget from the environment.
 pub fn in_process_candidates(kind: SourceKind) -> Vec<Candidate> {
+    in_process_candidates_within(kind, &Deadline::from_env())
+}
+
+/// Candidates for a kind that needs neither the DB nor the config. Only the
+/// theme kind does I/O (the local theme directory), and it stops at `deadline`.
+pub fn in_process_candidates_within(kind: SourceKind, deadline: &Deadline) -> Vec<Candidate> {
     match kind {
-        SourceKind::Theme => theme_candidates(),
+        SourceKind::Theme => theme_candidates_within(deadline),
         SourceKind::Capability => capability_candidates(),
         SourceKind::Action => action_candidates(),
         SourceKind::Skill => skill_candidates(),
@@ -608,21 +640,25 @@ pub fn in_process_candidates(kind: SourceKind) -> Vec<Candidate> {
 /// convenient shape for tests.
 pub struct StaticSource {
     kind: SourceKind,
-    values: Vec<Candidate>,
+    /// `None` for an in-process kind: its values are produced when asked for,
+    /// under the request's deadline, not when the source is constructed.
+    values: Option<Vec<Candidate>>,
 }
 
 impl StaticSource {
-    /// The in-process source for `kind`.
+    /// The in-process source for `kind`. Constructing it does no work; the
+    /// theme kind reads the local theme directory only in
+    /// [`CompletionSource::candidates`], after the deadline check.
     pub fn new(kind: SourceKind) -> Self {
-        Self {
-            kind,
-            values: in_process_candidates(kind),
-        }
+        Self { kind, values: None }
     }
 
     /// An explicit list (tests).
     pub fn with(kind: SourceKind, values: Vec<Candidate>) -> Self {
-        Self { kind, values }
+        Self {
+            kind,
+            values: Some(values),
+        }
     }
 }
 
@@ -635,7 +671,10 @@ impl CompletionSource for StaticSource {
         if deadline.expired() {
             return Vec::new();
         }
-        self.values.clone()
+        match &self.values {
+            Some(values) => values.clone(),
+            None => in_process_candidates_within(self.kind, deadline),
+        }
     }
 }
 
@@ -939,7 +978,7 @@ mod tests {
             .unwrap();
         }
 
-        let candidates = theme_candidates_from_dir(dir.path());
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
         let users = candidates
             .into_iter()
             .map(|candidate| candidate.value)
@@ -949,6 +988,73 @@ mod tests {
         assert_eq!(users.first().map(String::as_str), Some("user-000"));
         assert_eq!(users.last().map(String::as_str), Some("user-255"));
         assert!(!users.iter().any(|name| name == "user-256"));
+    }
+
+    fn write_user_theme(dir: &Path, name: &str) {
+        let theme = crate::theme_user::UserTheme::from_palette(name, &Config::default().palette());
+        std::fs::write(dir.join(format!("{name}.toml")), theme.to_toml().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn theme_completion_skips_the_local_directory_once_the_deadline_expired() {
+        // Regression: the local theme scan (up to `MAX_THEME_FILES` reads and
+        // TOML parses) ignored the request budget entirely.
+        let dir = tempfile::tempdir().unwrap();
+        write_user_theme(dir.path(), "user-late");
+        let names = |deadline: &Deadline| {
+            theme_candidates_from_dir(dir.path(), deadline)
+                .into_iter()
+                .map(|candidate| candidate.value)
+                .collect::<Vec<_>>()
+        };
+        assert!(names(&budget()).iter().any(|name| name == "user-late"));
+        // Out of budget: the presets alone, in their own order, nothing local.
+        assert_eq!(names(&expired()), crate::theme::PRESETS);
+    }
+
+    #[test]
+    fn static_theme_source_reads_the_theme_directory_lazily() {
+        // Regression: `StaticSource::new(Theme)` read and parsed every local
+        // theme at construction, before `candidates` could check the deadline.
+        // A theme written after construction is only visible if the read
+        // happens in `candidates`.
+        let dir = tempfile::tempdir().unwrap();
+        let themes = dir.path().join("themes");
+        std::fs::create_dir(&themes).unwrap();
+        let _g = crate::testenv::EnvGuard::set(&[(
+            crate::util::THEGN_CONFIG_DIR_ENV,
+            dir.path().to_str().unwrap(),
+        )]);
+        let source = StaticSource::new(SourceKind::Theme);
+        write_user_theme(&themes, "user-lazy");
+        assert!(source.candidates("", &expired()).is_empty());
+        assert!(
+            source
+                .candidates("", &budget())
+                .iter()
+                .any(|candidate| candidate.value == "user-lazy")
+        );
+    }
+
+    #[test]
+    fn theme_completion_never_offers_a_local_file_claiming_a_preset_identity() {
+        // Pins the built-in check now done against the preset identity set.
+        let dir = tempfile::tempdir().unwrap();
+        let preset = crate::theme::PRESETS[0];
+        write_user_theme(dir.path(), preset);
+        write_user_theme(dir.path(), "user-own");
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
+        assert_eq!(
+            candidates.iter().filter(|c| c.value == preset).count(),
+            1,
+            "the preset is offered once, by the built-in list"
+        );
+        assert!(candidates.iter().any(|c| c.value == "user-own"));
+        assert_eq!(
+            candidates.len(),
+            crate::theme::PRESETS.len() + 1,
+            "{candidates:?}"
+        );
     }
 
     #[test]
@@ -971,7 +1077,7 @@ mod tests {
         )
         .unwrap();
 
-        let candidates = theme_candidates_from_dir(dir.path());
+        let candidates = theme_candidates_from_dir(dir.path(), &budget());
         assert!(!candidates.iter().any(|candidate| {
             candidate.value == "First Theme" || candidate.value == "Second Theme"
         }));
