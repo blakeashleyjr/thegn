@@ -714,4 +714,13 @@ mod tests {
         let got = parse_stage_gitlinks(&output).unwrap();
         assert_eq!(got["vendor/lib"], sha);
     }
+
+    #[test]
+    fn dirty_from_outputs_joins_complete_spaced_submodule_path() {
+        let sha = "a".repeat(40);
+        let submodule = format!(" {sha} vendor/my lib\n");
+        assert!(!dirty_from_outputs(&submodule, " M other.txt\0").unwrap());
+        assert!(dirty_from_outputs(&submodule, " M vendor/my lib/tracked.txt\0").unwrap());
+        assert!(dirty_from_outputs(&submodule, "?? vendor/my lib/new.txt\0").unwrap());
+    }
 }

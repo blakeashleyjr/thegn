@@ -1019,8 +1019,10 @@ pub(super) async fn authenticate(
         match ticket {
             // A ticket redeemed on the Lead's dedicated listener is confined
             // too (only ever tightens; the minting token's own bit is carried).
-            Ok(ctx) => ctx.on_listener(state.lead_listener),
-            Err(()) => {
+            // Tickets are never minted for a device (they carry no peer to
+            // bind); refuse one at redemption too rather than trust that.
+            Ok(ctx) if ctx.device.is_none() => ctx.on_listener(state.lead_listener),
+            Ok(_) | Err(()) => {
                 audit_anon(verb, audit_target, AuditOutcome::Unauthorized);
                 return Err(error_json(
                     StatusCode::UNAUTHORIZED,
@@ -1045,6 +1047,7 @@ pub(super) async fn authenticate(
         let lead_token_ttl_secs = state.lead_token_ttl_secs;
         let device_token_idle_secs = state.device_token_idle_secs;
         let device_token_max_secs = state.device_token_max_secs;
+        let peer = headers.peer.clone();
         let verified = tokio::task::spawn_blocking(
             move || -> Result<Result<AuthCtx, auth::AuthFailure>, ()> {
                 let store = store.lock().map_err(|_| ())?;
@@ -1064,9 +1067,13 @@ pub(super) async fn authenticate(
                     {
                         return Err(auth::AuthFailure::Invalid);
                     }
-                    if ctx.device.is_some()
+                    // A peer-mismatched device request is refused below; it
+                    // must not move the expiry first (a copied bearer would
+                    // otherwise keep the phone's token alive).
+                    if let Some(device) = &ctx.device
                         && device_token_idle_secs > 0
                         && device_token_max_secs > 0
+                        && device_peer_matches(device, peer.as_ref())
                     {
                         auth::slide_device_expiry(
                             &*store,
@@ -1176,8 +1183,14 @@ async fn authed_with(
             "the session model needs read scope",
         ));
     }
+    // The capability allowlist, then the worktree fence for verbs that name a
+    // worktree (git.*) or span every worktree (views, events); session verbs
+    // are fenced later by `device_target_gate`.
     if let Some(device) = &ctx.device
         && let Err(refusal) = thegn_core::device_policy::check(&device.policy, verb, shape)
+            .and_then(|()| {
+                thegn_core::device_policy::check_worktree_fence(&device.policy, verb, target)
+            })
     {
         audit(&ctx, verb, audit_target, AuditOutcome::DevicePolicy);
         return Err(error_json(
@@ -1227,6 +1240,20 @@ fn device_refusal(
         ControlErrorCode::NoScope,
         &refusal.to_string(),
     )
+}
+
+/// `actions.invoke` authenticates without [`authed_with`] (its scope is decided
+/// by [`super::action_authz`]), so it applies the device policy here: a device
+/// caller is held to [`thegn_core::device_policy::check`] for the verb, with
+/// the same refusal shape and audit record as every other route. The default
+/// phone policy does not grant `actions.invoke`.
+#[allow(clippy::result_large_err)]
+pub(super) fn device_actions_invoke_gate(ctx: &AuthCtx, target: &str) -> Result<(), Response> {
+    let Some(device) = &ctx.device else {
+        return Ok(());
+    };
+    thegn_core::device_policy::check(&device.policy, Verb::ActionsInvoke, &RequestShape::Opaque)
+        .map_err(|refusal| device_refusal(ctx, Verb::ActionsInvoke, target, &refusal))
 }
 
 /// M-POL-6: resolve a device caller's target session and fence it to the
@@ -1734,7 +1761,7 @@ fn publish_pairing_state(state: &ControlState, pairing_id: &str, ps: PairingStat
 
 /// A stream remains authorized only while its pairing still resolves as a
 /// live approved token. Local-admin peers have no pairing row to recheck.
-async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
+pub(super) async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
     }
@@ -1755,14 +1782,12 @@ async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
                         .ok()
                         .flatten()
                         .map(|row| {
-                            !is_device
-                                || device_max_secs == 0
-                                || i64::try_from(device_max_secs)
-                                    .ok()
-                                    .and_then(|secs| secs.checked_mul(1000))
-                                    .is_some_and(|max_ms| {
-                                        now < row.created_at.saturating_add(max_ms)
-                                    })
+                            auth::within_device_hard_cap(
+                                is_device,
+                                row.created_at,
+                                now,
+                                device_max_secs,
+                            )
                         })
                 })
                 .unwrap_or(false)
@@ -1776,20 +1801,26 @@ async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
 /// subscriber at once, so their checks contend for the store; this waits
 /// for the lock (still bounded by the same deadline) instead of reading
 /// contention as revocation and closing healthy streams.
-async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
+pub(super) async fn pairing_is_live_after_lag(state: &ControlState, ctx: &AuthCtx) -> bool {
     if ctx.pairing_id == "local" {
         return true;
     }
     let store = state.store.clone();
     let pairing_id = ctx.pairing_id.clone();
+    let device_max_secs = state.device_token_max_secs;
+    let is_device = ctx.device.is_some();
     tokio::time::timeout(
         std::time::Duration::from_millis(250),
         tokio::task::spawn_blocking(move || {
+            let now = now_ms();
             store
                 .lock()
                 .ok()
-                .and_then(|store| store.pairing_for_auth(&pairing_id, now_ms()).ok())
-                .is_some_and(|row| row.is_some())
+                .and_then(|store| store.pairing_for_auth(&pairing_id, now).ok())
+                .flatten()
+                .is_some_and(|row| {
+                    auth::within_device_hard_cap(is_device, row.created_at, now, device_max_secs)
+                })
         }),
     )
     .await
@@ -1957,6 +1988,16 @@ pub(super) async fn mint_ws_ticket(
         Ok(ctx) => ctx,
         Err(r) => return r,
     };
+    if ctx.device.is_some() {
+        return device_refusal(
+            &ctx,
+            Verb::WsTicket,
+            "",
+            &thegn_core::device_policy::DeviceRefusal::Capability {
+                verb: Verb::WsTicket,
+            },
+        );
+    }
     if !super::ws_ticket::may_mint_ticket(&ctx) {
         return error_json(
             StatusCode::FORBIDDEN,
@@ -2101,6 +2142,9 @@ pub(super) async fn actions_invoke(
             ControlErrorCode::NoScope,
             "actions cannot be invoked through in-process dispatch",
         );
+    }
+    if let Err(response) = device_actions_invoke_gate(&ctx, &req.id) {
+        return response;
     }
     // Authenticate -> Lead confinement -> the action's effective scope. The
     // verb is Refuse for a Lead, so a Lead never reaches the target action.
@@ -3269,7 +3313,7 @@ pub(super) async fn git_diff(
     headers: HeaderMap,
     Query(q): Query<super::GitDiffQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::GitDiff).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitDiff, &q.worktree).await {
         return r;
     }
     match state.api.git_diff(q).await {
@@ -4014,7 +4058,7 @@ pub(super) async fn git_status(
     headers: HeaderMap,
     Query(q): Query<WorktreeQuery>,
 ) -> Response {
-    if let Err(r) = authed(&state, &headers, Verb::GitStatus).await {
+    if let Err(r) = authed_target(&state, &headers, Verb::GitStatus, &q.worktree).await {
         return r;
     }
     match state.api.git_status(&q.worktree).await {
@@ -4556,7 +4600,7 @@ async fn pump_views(mut socket: WebSocket, state: ControlState, ctx: AuthCtx) {
     // Subscribe to the revocation signal before the first frame, then check
     // once: a token revoked between the upgrade and now must not get a stream.
     let mut watch = PairingWatch::new(&*state.api, &ctx);
-    if !still_authorised(&state.store, &ctx, now_ms()) {
+    if !still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
         close_revoked(&mut socket).await;
         return;
     }
@@ -4570,7 +4614,7 @@ async fn pump_views(mut socket: WebSocket, state: ControlState, ctx: AuthCtx) {
     loop {
         tokio::select! {
             () = watch.changed() => {
-                if !still_authorised(&state.store, &ctx, now_ms()) {
+                if !still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked(&mut socket).await;
                     return;
                 }
@@ -4583,7 +4627,7 @@ async fn pump_views(mut socket: WebSocket, state: ControlState, ctx: AuthCtx) {
                 // The authorisation is re-checked on the same clock: the
                 // revocation signal is the fast path, this is the backstop
                 // for a pairing that lapses by expiry without an event.
-                if !still_authorised(&state.store, &ctx, now_ms()) {
+                if !still_authorised(&state.store, &ctx, now_ms(), state.device_token_max_secs) {
                     close_revoked(&mut socket).await;
                     return;
                 }

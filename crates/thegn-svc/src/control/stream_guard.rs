@@ -28,10 +28,16 @@ use super::auth::AuthCtx;
 /// Whether the credential behind `ctx` is still live (not revoked, not
 /// expired, still approved). A local peer always is. Fails closed on a store
 /// error: an unreadable pairing table must not keep a remote stream open.
+///
+/// A device credential is also held to its creation-based hard cap
+/// (`device_max_secs`, `0` = off) through [`super::auth::within_device_hard_cap`],
+/// so a legacy device row whose `expires_at` is NULL cannot keep a stream open
+/// past the cap.
 pub fn still_authorised(
     store: &Mutex<dyn ControlStore + Send>,
     ctx: &AuthCtx,
     now_ms: i64,
+    device_max_secs: u64,
 ) -> bool {
     // An admitted in-process dispatch holds no stream: fail closed rather than
     // let "no pairing row" read as "always authorised".
@@ -42,7 +48,24 @@ pub fn still_authorised(
         return true;
     }
     let store = store.lock().unwrap_or_else(|p| p.into_inner());
-    matches!(store.pairing_for_auth(&ctx.pairing_id, now_ms), Ok(Some(_)))
+    matches!(
+        store.pairing_for_auth(&ctx.pairing_id, now_ms),
+        Ok(Some(row)) if within_hard_cap(ctx, &row, now_ms, device_max_secs)
+    )
+}
+
+fn within_hard_cap(
+    ctx: &AuthCtx,
+    row: &thegn_core::store::PairingRow,
+    now_ms: i64,
+    device_max_secs: u64,
+) -> bool {
+    super::auth::within_device_hard_cap(
+        ctx.device.is_some(),
+        row.created_at,
+        now_ms,
+        device_max_secs,
+    )
 }
 
 /// Whether `frame` is the broadcast that revokes `ctx`'s credential. A pump
@@ -90,6 +113,7 @@ impl ReauthCache {
         store: &Mutex<dyn ControlStore + Send>,
         ctx: &AuthCtx,
         now_ms: i64,
+        device_max_secs: u64,
     ) -> bool {
         if ctx.admitted.is_some() {
             return false;
@@ -108,6 +132,11 @@ impl ReauthCache {
             }
         };
         match lookup {
+            // Past the device hard cap is as definite as "row gone".
+            Ok(Some(row)) if !within_hard_cap(ctx, &row, now_ms, device_max_secs) => {
+                self.last_success = None;
+                false
+            }
             Ok(Some(_)) => {
                 self.last_success = Some(now);
                 self.consecutive_errors = 0;
@@ -363,11 +392,41 @@ mod tests {
         let store = Mutex::new(thegn_core::db::Db::open_memory().unwrap());
         let admitted = AuthCtx::admitted("sessions.list");
         let owner = AuthCtx::local_admin();
-        assert!(!still_authorised(&store, &admitted, 1));
-        assert!(still_authorised(&store, &owner, 1));
+        assert!(!still_authorised(&store, &admitted, 1, 0));
+        assert!(still_authorised(&store, &owner, 1, 0));
         let mut cache = ReauthCache::default();
-        assert!(!cache.still_authorised(&store, &admitted, 1));
-        assert!(cache.still_authorised(&store, &owner, 1));
+        assert!(!cache.still_authorised(&store, &admitted, 1, 0));
+        assert!(cache.still_authorised(&store, &owner, 1, 0));
+    }
+
+    /// A legacy device row (NULL `expires_at`) passes `pairing_for_auth`
+    /// forever; the stream re-checks must still close it at the hard cap.
+    #[test]
+    fn a_legacy_device_stream_is_closed_at_the_hard_cap() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let policy =
+            thegn_core::device_policy::DevicePolicy::phone_default(std::iter::empty::<&str>());
+        let mut minted = super::super::auth::mint(
+            thegn_core::control::TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            None,
+            None,
+            0,
+        );
+        minted.row.device_kind = Some("phone".into());
+        minted.row.device_policy = Some(policy.to_json().unwrap());
+        minted.row.approved_at = Some(0);
+        db.put_pairing(&minted.row).unwrap();
+        let ctx = super::super::auth::verify(&db, &minted.token, 0).expect("device verifies");
+        assert!(ctx.device.is_some());
+        let store = Mutex::new(db);
+        assert!(still_authorised(&store, &ctx, 89_999, 90));
+        assert!(!still_authorised(&store, &ctx, 90_000, 90));
+        assert!(still_authorised(&store, &ctx, 90_000, 0), "cap off");
+        let mut cache = ReauthCache::default();
+        assert!(cache.still_authorised(&store, &ctx, 89_999, 90));
+        assert!(!cache.still_authorised(&store, &ctx, 90_000, 90));
     }
 
     #[test]
