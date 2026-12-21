@@ -77,7 +77,11 @@ user to `thegn plugin check` for details.
 
 Trusted-native launches SHALL preserve the complete ambient environment,
 including non-UTF-8 names and values, while configured plugin environment
-entries override ambient values.
+entries override ambient values. The exception is the repo-targeting Git
+variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
+`GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`),
+which SHALL be removed from the launch environment whether inherited or
+configured so a plugin never acts on thegn's repository.
 
 #### Scenario: Trusted-native environment keeps non-UTF-8 variables
 
