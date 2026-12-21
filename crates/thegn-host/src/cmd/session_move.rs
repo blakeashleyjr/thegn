@@ -1493,6 +1493,27 @@ mod tests {
     }
 
     #[test]
+    fn fill_bundle_audit_does_not_clone_large_scrollback() {
+        const PAYLOAD_BYTES: usize = 1024 * 1024;
+        let mut tab = migration_tab(0, "");
+        tab.scrollback_snapshot = "s".repeat(PAYLOAD_BYTES);
+        let bundle = migration_bundle_with_tabs(vec![tab]);
+        for policy in [HistoryPolicy::Drop, HistoryPolicy::Include] {
+            let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+            let (_, counts) = crate::proc_workload_alloc::measure(|| {
+                fill_bundle_audit(&mut audit, &bundle, policy);
+            });
+            assert_eq!(audit.counts.group_tabs, 1);
+            assert_eq!(audit.counts.dispatch_notes, 0);
+            assert!(
+                counts.requested_bytes < (PAYLOAD_BYTES / 4) as u64,
+                "{policy:?} audit allocated {} bytes for a {PAYLOAD_BYTES}-byte scrollback payload",
+                counts.requested_bytes
+            );
+        }
+    }
+
+    #[test]
     fn dry_run_reports_opaque_payload_warning_in_human_and_json_modes() {
         let audit = MigrationAudit::new("source", "target", "/worktree", true);
         let human = human_report(&audit);

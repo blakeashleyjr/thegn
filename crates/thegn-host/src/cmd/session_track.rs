@@ -51,6 +51,7 @@ pub(crate) fn track_row<'a>(
 /// Canonicalize the identity, insert the plain row, and move it from queued
 /// to running. This is the database-only helper used by the host tests and by
 /// the opened-session compensation path.
+#[cfg(test)]
 pub(crate) fn insert_and_start(
     db: &Db,
     issue_id: &str,
@@ -281,6 +282,7 @@ pub(crate) fn qualify_track_account(
     }
 }
 
+#[cfg(test)]
 fn insert_and_start_with_status(
     db: &Db,
     issue_id: &str,
