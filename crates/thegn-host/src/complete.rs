@@ -59,14 +59,8 @@ use thegn_core::config::Config;
 
 /// Print registration for the invoked executable alias, without loading configuration.
 pub(crate) fn print_registration(shell: clap_complete::Shell, static_: bool) -> anyhow::Result<()> {
-    let bin = std::env::args()
-        .next()
-        .and_then(|p| {
-            std::path::Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "thegn".into());
+    // `args_os`, not `args()`: the latter panics on a non-UTF-8 argv[0].
+    let bin = bin_name();
     // Buffer first, both paths: the generators panic on write errors,
     // and a consumer like `… | head` closing the pipe early is normal
     // CLI life.
@@ -435,15 +429,18 @@ fn config() -> Option<&'static Config> {
 
 /// `argv[0]`'s file name, defaulting to `thegn`.
 fn bin_name() -> String {
-    std::env::args_os()
-        .next()
-        .and_then(|p| {
-            std::path::Path::new(&p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .filter(|n| !n.is_empty())
-        .unwrap_or_else(|| "thegn".into())
+    bin_name_from(std::env::args_os().next())
+}
+
+/// [`bin_name`] for an explicit argv[0]; lossy, so it never panics.
+fn bin_name_from(arg0: Option<std::ffi::OsString>) -> String {
+    arg0.and_then(|p| {
+        std::path::Path::new(&p)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+    })
+    .filter(|n| !n.is_empty())
+    .unwrap_or_else(|| "thegn".into())
 }
 
 #[cfg(test)]
@@ -459,6 +456,33 @@ mod tests {
         let name = bin_name();
         assert!(!name.is_empty());
         assert!(!name.contains('/'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bin_name_survives_a_non_utf8_argv0() {
+        use std::os::unix::ffi::OsStringExt;
+        // `thegn completions <shell>` derived the name with `args()`, which
+        // panics on an argv[0] such as `/opt/caf\xe9/thegn`.
+        let arg0 = std::ffi::OsString::from_vec(b"/opt/caf\xe9/tg\xe9".to_vec());
+        let name = bin_name_from(Some(arg0));
+        assert_eq!(name, "tg\u{fffd}");
+        assert_eq!(bin_name_from(None), "thegn");
+        assert_eq!(bin_name_from(Some("".into())), "thegn");
+        assert_eq!(bin_name_from(Some("/usr/bin/tg".into())), "tg");
+    }
+
+    /// `print_registration` must use the panic-free argv[0] helper.
+    #[test]
+    fn print_registration_does_not_read_argv_with_args() {
+        let src = include_str!("complete.rs");
+        let body = src
+            .split("pub(crate) fn print_registration")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("print_registration body");
+        assert!(body.contains("bin_name()"), "{body}");
+        assert!(!body.contains(concat!("std::env::", "args()")), "{body}");
     }
 
     #[test]

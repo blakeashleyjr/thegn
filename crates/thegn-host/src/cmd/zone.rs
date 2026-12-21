@@ -67,6 +67,7 @@ pub fn run(_cfg: &Config, action: Action) -> Result<()> {
                 assign(&db, &root, None)?;
                 outln!("unassigned {} from its zone", root.display());
             } else {
+                refuse_home(&root, crate::zone_ui::home_dir().as_deref())?;
                 assign(&db, &root, Some(&zone))?;
                 outln!("assigned {} → zone {zone}", root.display());
             }
@@ -88,6 +89,21 @@ fn validate_zone_name(name: &str) -> Result<()> {
     }
     if is_unassign(name) {
         bail!("zone name {name:?} is reserved: `zone assign {name}` means unassign");
+    }
+    Ok(())
+}
+
+/// The home directory cannot join a zone (the same rule as the zone picker's
+/// `zone_ui::target_for`), even when it is a git repo. Unassigning it stays
+/// allowed so an earlier assignment can be cleared.
+fn refuse_home(root: &Path, home: Option<&Path>) -> Result<()> {
+    let Some(home) = home else {
+        return Ok(());
+    };
+    // An unresolvable `$HOME` can only match by its literal spelling.
+    let canonical_matches = home.canonicalize().is_ok_and(|canonical| canonical == root);
+    if root == home || canonical_matches {
+        bail!("the home directory cannot join a zone: {}", root.display());
     }
     Ok(())
 }
@@ -168,6 +184,24 @@ mod tests {
 
         assign(&db, Path::new("/w/r"), None).unwrap();
         assert!(db.zone_of_workspace("/w/r").unwrap().is_none());
+    }
+
+    #[test]
+    fn assigning_the_home_directory_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let error = refuse_home(home.path(), Some(home.path()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("home directory cannot join a zone"),
+            "{error}"
+        );
+        // A canonical repo root still matches a non-canonical $HOME spelling.
+        let canonical = home.path().canonicalize().unwrap();
+        let spelled = home.path().join(".");
+        assert!(refuse_home(&canonical, Some(&spelled)).is_err());
+        assert!(refuse_home(&canonical.join("repo"), Some(home.path())).is_ok());
+        assert!(refuse_home(home.path(), None).is_ok());
     }
 
     #[test]
