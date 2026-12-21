@@ -36,7 +36,7 @@ mod test_probe {
     use std::cell::Cell;
 
     thread_local! {
-        static REQUEST_PARSES: Cell<usize> = Cell::new(0);
+        static REQUEST_PARSES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record_request_parse() {
@@ -1811,6 +1811,9 @@ mod tests {
                 assert_eq!(result.served_by, fallback_ident);
             }
         }
+    }
+
+    #[tokio::test]
     async fn per_route_last_resort_does_not_enable_fallback_for_other_routes() {
         use thegn_core::config_model_proxy::{
             ModelProviderKind, ModelProxyConfig, ProviderEntry, RouteBackend, RouteEntry,
@@ -1892,13 +1895,13 @@ mod tests {
         let backend = lane("openai", "", None);
         let streaming = br#"{"model":"client","stream":true,"messages":[]}"#;
         let parsed: Value = serde_json::from_slice(streaming).unwrap();
-        let transformed = apply_transforms(&backend, &parsed, streaming);
+        let transformed = apply_transforms(&backend, parsed, streaming);
         let sent: Value = serde_json::from_slice(&transformed).unwrap();
         assert_eq!(sent["stream_options"]["include_usage"], Value::Bool(true));
 
         let buffered = br#"{"model":"client","stream":false,"messages":[]}"#;
         let parsed: Value = serde_json::from_slice(buffered).unwrap();
-        let transformed = apply_transforms(&backend, &parsed, buffered);
+        let transformed = apply_transforms(&backend, parsed, buffered);
         let sent: Value = serde_json::from_slice(&transformed).unwrap();
         assert!(sent.get("stream_options").is_none());
     }

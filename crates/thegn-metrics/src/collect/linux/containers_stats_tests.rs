@@ -408,7 +408,7 @@ fn invalid_scope_path_drops_previously_sampled_baseline() {
     set_group(&mut fs, &root().join(&target_path), 1_000_000, 100, 200, 4096);
     let mut sampler = ContainerStatsSampler::new(fs, filter(), root());
     let start = Instant::now();
-    let valid_target = [scope("container-a", target_path)];
+    let valid_target = [scope("container-a", target_path.clone())];
     assert_eq!(sampler.sample(&valid_target, start).len(), 1);
 
     let mut healthy = Vec::new();

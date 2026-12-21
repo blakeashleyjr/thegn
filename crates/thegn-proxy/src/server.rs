@@ -60,7 +60,7 @@ mod request_parse_probe {
     use std::cell::Cell;
 
     thread_local! {
-        static PARSES: Cell<usize> = Cell::new(0);
+        static PARSES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn record() {

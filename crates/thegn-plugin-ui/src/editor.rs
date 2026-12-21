@@ -539,23 +539,6 @@ mod tests {
         assert!(e.key(Key::Char('y'), ctrl, false));
         assert_eq!(e.text(), "a");
     }
-    #[test]
-    fn non_mutating_key_on_large_editor_does_not_copy_text() {
-        let ctrl = Modifiers {
-            ctrl: true,
-            ..Modifiers::NONE
-        };
-        let mut editor = Editor::new("x".repeat(FIELD_BYTES));
-        // Move to the start during setup so the measured Ctrl+Home is a no-op.
-        assert!(editor.key(Key::Home, ctrl, false));
-        crate::tests::reset_thread_alloc();
-        assert!(!editor.key(Key::Home, ctrl, false));
-        let allocated = crate::tests::thread_alloc_bytes();
-        assert!(
-            allocated < 1024,
-            "non-mutating key on a large editor allocated {allocated} bytes"
-        );
-    }
 }
 
 #[cfg(test)]

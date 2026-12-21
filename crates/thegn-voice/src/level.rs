@@ -8,7 +8,7 @@ const PADDING_SAMPLES: usize = 200 * 16;
 
 #[cfg(test)]
 std::thread_local! {
-    pub(crate) static LEVEL_PASSES: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    pub(crate) static LEVEL_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Yield DC-removed RMS levels for successive 30 ms windows, in dBFS.

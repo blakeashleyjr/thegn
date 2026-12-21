@@ -32,6 +32,7 @@ impl WorkerThreads {
         }
     }
 
+    #[cfg(test)]
     fn threads(&self) -> i32 {
         self.threads
     }

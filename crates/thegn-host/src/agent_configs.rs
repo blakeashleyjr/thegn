@@ -1631,12 +1631,13 @@ pub(crate) fn upload_agent_configs(
                 total = walked,
                 "agent-config phase 2: allowlisted vs total files"
             );
+            let confine_roots = agent_config_roots(&src, &[]);
             for (abs, rel, exec) in collected {
                 let host_rel = format!("{d}/{rel}");
                 if already_uploaded.contains(&host_rel) {
                     continue;
                 }
-                let Ok(data) = std::fs::read(&abs) else {
+                let Ok(data) = read_confined_config_file(&abs, &confine_roots) else {
                     continue;
                 };
                 let data = strip_sandbox_hooks(&host_rel, data);
@@ -2043,8 +2044,9 @@ pub(crate) fn upload_agent_accounts(
             let is_claude = p.id == "claude";
             let mut files = Vec::new();
             let mut read_failure = None;
+            let confine_roots = agent_config_roots(&source_dir, &[]);
             for (abs, rel, exec) in collect_agent_config_files(&source_dir) {
-                match std::fs::read(&abs) {
+                match read_confined_config_file(&abs, &confine_roots) {
                     Ok(data) => {
                         // Account settings have a bare rel; normalize before stripping
                         // host-only hooks, as in the prior account upload path.

@@ -878,7 +878,7 @@ mod tests {
 
     #[test]
     fn cpu_onlined_after_discovery_joins_the_mean() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         policy(root.path(), 0, "0-1", "3000000");
         let online = root.path().join("sys/devices/system/cpu/online");
         fs::create_dir_all(online.parent().unwrap()).unwrap();
@@ -908,7 +908,7 @@ mod tests {
 
     #[test]
     fn incomplete_scan_retries_when_frequency_file_appears_for_same_online_set() {
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         let dir = root.path().join("sys/devices/system/cpu/cpufreq/policy0");
         let online = root.path().join("sys/devices/system/cpu/online");
         fs::create_dir_all(online.parent().unwrap()).unwrap();
@@ -1193,7 +1193,7 @@ mod tests {
         assert_eq!(parse_calls, 1);
         assert_eq!(held, 1);
 
-        let root = tempdir().unwrap();
+        let root = crate::collect::linux::private_tempdir();
         let path = root.path().join("scaling_cur_freq");
         fs::write(&path, "1800000\n").unwrap();
         let mut unheld = super::Attr::open(path, &mut held, 1);

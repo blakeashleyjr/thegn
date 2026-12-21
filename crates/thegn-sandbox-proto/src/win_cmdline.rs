@@ -298,7 +298,7 @@ mod tests {
     fn join_and_split_treat_control_whitespace_as_separators() {
         for separator in ['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x1f'] {
             let arg = format!("one{separator}two");
-            let line = join(&[arg.clone()]).unwrap();
+            let line = join(std::slice::from_ref(&arg)).unwrap();
             assert_eq!(line, format!("\"one{separator}two\""));
             assert_eq!(split(&line), vec![arg]);
             assert_eq!(split(&format!("one{separator}two")), ["one", "two"]);

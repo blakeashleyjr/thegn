@@ -1124,7 +1124,7 @@ mod tests {
                 upstreams.for_backend(&backend).dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    br#"{"model":"m","messages":[]}"#,
+                    Bytes::from_static(br#"{"model":"m","messages":[]}"#),
                     DispatchDeadlines {
                         first_byte: std::time::Duration::from_secs(2),
                         idle: std::time::Duration::from_millis(50),
@@ -1156,7 +1156,7 @@ mod tests {
                 upstreams.for_backend(&backend).dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    br#"{\"model\":\"m\",\"messages\":[]}"#,
+                    Bytes::from_static(br#"{\"model\":\"m\",\"messages\":[]}"#),
                     DispatchDeadlines {
                         first_byte: std::time::Duration::from_secs(2),
                         idle: std::time::Duration::from_millis(50),
@@ -1188,7 +1188,7 @@ mod tests {
                 .dispatch(
                     &thegn_svc::reqwest_client(),
                     &backend,
-                    br#"{\"model\":\"m\",\"messages\":[]}"#,
+                    Bytes::from_static(br#"{\"model\":\"m\",\"messages\":[]}"#),
                     quick_deadlines(),
                 )
                 .await
@@ -1348,7 +1348,7 @@ mod tests {
                 let upstreams = Upstreams::new();
                 let error = upstreams
                     .for_backend(&backend)
-                    .dispatch(&client, &backend, body, quick_deadlines())
+                    .dispatch(&client, &backend, Bytes::from_static(body), quick_deadlines())
                     .await
                     .err()
                     .expect("malformed base_url must be refused");
@@ -1358,10 +1358,9 @@ mod tests {
             }
             let backend = test_backend(base.into(), Wire::OpenAi);
             let error = OpenAiCompatUpstream
-                .open_stream(&client, &backend, body)
+                .open_stream(&client, &backend, Bytes::from_static(body))
                 .await
-                .err()
-                .expect("malformed base_url must be refused on streaming dispatch");
+                .expect_err("malformed base_url must be refused on streaming dispatch");
             let rendered = error.to_string();
             assert!(rendered.contains(expected), "{base} streaming: {rendered}");
             assert!(!rendered.contains("secret"), "{base} streaming: {rendered}");
