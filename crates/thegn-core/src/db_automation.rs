@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use crate::automation::EventKey;
 use crate::db::Db;
@@ -400,8 +400,9 @@ impl AutomationStore for Db {
         // This runs after every admitted event and every finished run, and
         // almost always has nothing to delete. One walk of the
         // (rule_id, started_at, id) index finds the rules over retention;
-        // only those pay for a cutoff seek and a ranged delete. (Counting
-        // the newer rows for every stored row was quadratic per rule.)
+        // only those pay for an immediate transaction, a cutoff seek and a
+        // ranged delete. (Counting the newer rows for every stored row was
+        // quadratic per rule.)
         let conn = self.conn();
         let over: Vec<rusqlite::types::Value> = conn
             .prepare("SELECT rule_id FROM automation_runs GROUP BY rule_id HAVING COUNT(*) > ?1")?
@@ -410,40 +411,50 @@ impl AutomationStore for Db {
         if over.is_empty() {
             return Ok(0);
         }
-        // The oldest row a rule keeps: its `retain`-th newest. Exactly the
-        // rows ordered after it have `retain` or more newer rows.
-        let mut cutoff = conn.prepare(
-            "SELECT started_at, id FROM automation_runs WHERE rule_id=?1 \
-             ORDER BY started_at DESC, id DESC LIMIT 1 OFFSET ?2",
-        )?;
-        // Never prune a row the budget still counts (6e): a spawn row inside
-        // the rolling 24 h window, or a run still in flight. Pruning one would
-        // free a budget slot that was really spent.
-        let mut delete = conn.prepare(&format!(
-            "DELETE FROM automation_runs \
-             WHERE rule_id=?1 \
-               AND (started_at < ?2 OR (started_at = ?2 AND id < ?3)) \
-               AND outcome <> 'started' \
-               AND NOT (action_cap IN ({}) \
-                        AND started_at >= CAST(strftime('%s','now') AS INTEGER) - ?4)",
-            sql_list(&SPAWN_CAPS)
-        ))?;
-        let mut deleted = 0;
-        for rule_id in over {
-            let oldest_kept = cutoff
-                .query_row(params![rule_id, retain - 1], |row| {
-                    Ok((
-                        row.get::<_, rusqlite::types::Value>(0)?,
-                        row.get::<_, i64>(1)?,
-                    ))
-                })
-                .optional()?;
-            // A concurrent prune already brought this rule under retention.
-            let Some((started_at, id)) = oldest_kept else {
-                continue;
-            };
-            deleted += delete.execute(params![rule_id, started_at, id, DAY_SECS])?;
-        }
+        // Cutoffs and deletes share one immediate transaction so each cutoff
+        // is calculated against the rows this pass deletes, another prune
+        // cannot slip in between them, and a failed delete rolls back every
+        // earlier rule's deletes too.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let deleted = {
+            // The oldest row a rule keeps: its `retain`-th newest. Exactly
+            // the rows ordered after it have `retain` or more newer rows.
+            let mut cutoff = tx.prepare(
+                "SELECT started_at, id FROM automation_runs WHERE rule_id=?1 \
+                 ORDER BY started_at DESC, id DESC LIMIT 1 OFFSET ?2",
+            )?;
+            // Never prune a row the budget still counts (6e): a spawn row
+            // inside the rolling 24 h window, or a run still in flight.
+            // Pruning one would free a budget slot that was really spent.
+            let mut delete = tx.prepare(&format!(
+                "DELETE FROM automation_runs \
+                 WHERE rule_id=?1 \
+                   AND (started_at < ?2 OR (started_at = ?2 AND id < ?3)) \
+                   AND outcome <> 'started' \
+                   AND NOT (action_cap IN ({}) \
+                            AND started_at >= CAST(strftime('%s','now') AS INTEGER) - ?4)",
+                sql_list(&SPAWN_CAPS)
+            ))?;
+            let mut deleted = 0;
+            for rule_id in over {
+                let oldest_kept = cutoff
+                    .query_row(params![rule_id, retain - 1], |row| {
+                        Ok((
+                            row.get::<_, rusqlite::types::Value>(0)?,
+                            row.get::<_, i64>(1)?,
+                        ))
+                    })
+                    .optional()?;
+                // A concurrent prune already brought this rule under
+                // retention.
+                let Some((started_at, id)) = oldest_kept else {
+                    continue;
+                };
+                deleted += delete.execute(params![rule_id, started_at, id, DAY_SECS])?;
+            }
+            deleted
+        };
+        tx.commit()?;
         Ok(deleted)
     }
 }
@@ -1403,6 +1414,63 @@ mod tests {
         assert_eq!(db.automation_runs(None, 10).unwrap().len(), 1);
     }
 
+    /// Skipped audits for an event no rule matches must not read any rule's
+    /// ledger. Deny reads of `automation_state` so a read fails loudly.
+    #[test]
+    fn unmatched_skipped_audit_does_not_read_automation_state() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let mut db = Db::open_memory().unwrap();
+        let rules = [admission_rule("r1")];
+        db.put_automation_state(&AutomationStateRow {
+            rule_id: "r1".into(),
+            updated_at: 7,
+            ..Default::default()
+        })
+        .unwrap();
+        let unmatched = admission_event("e1", "k1", Some("some-other-rule"));
+        let matched = admission_event("e2", "k2", None);
+        db.conn_mut()
+            .authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                AuthAction::Read {
+                    table_name: "automation_state",
+                    ..
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }))
+            .unwrap();
+        assert!(
+            db.admit_automation_event(&rules, &unmatched, 10_000)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.audit_paused_automation_event(&rules, &unmatched, 10_000)
+                .unwrap(),
+            0
+        );
+        assert!(db.automation_runs(None, 10).unwrap().is_empty());
+        // Matching audits still read the ledger (denied here), and still
+        // evaluate and write once the read is allowed again.
+        assert!(
+            db.audit_paused_automation_event(&rules, &matched, 10_000)
+                .is_err()
+        );
+        db.conn_mut()
+            .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        assert_eq!(
+            db.audit_paused_automation_event(&rules, &matched, 10_001)
+                .unwrap(),
+            1
+        );
+        let rows = db.automation_runs(Some("r1"), 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id, "e2");
+        assert_eq!(rows[0].outcome, "skipped");
+        assert_eq!(rows[0].skip_reason.as_deref(), Some("paused"));
+        assert_eq!(db.automation_state("r1").unwrap().unwrap().updated_at, 7);
+    }
+
     /// Pruning runs after every admitted event and every finished run, so a
     /// pass with nothing to delete must cost about one walk of the audit
     /// index, not a count of the newer rows for every stored row.
@@ -1487,6 +1555,114 @@ mod tests {
         assert_eq!(events("r1"), ["c", "b"]);
         assert_eq!(events("r2"), ["y", "x"]);
         assert_eq!(db.prune_automation_runs(2).unwrap(), 0);
+    }
+
+    /// All rules over retention are cleaned up atomically: a SQL error on a
+    /// later rule's delete rolls back the earlier rules' deletes.
+    #[test]
+    fn prune_rolls_back_earlier_rules_when_a_later_delete_aborts() {
+        let db = Db::open_memory().unwrap();
+        for rule in ["r1", "r2"] {
+            for n in 0..2 {
+                let id = db
+                    .start_automation_run(&run(rule, &format!("{rule}-{n}"), n))
+                    .unwrap();
+                db.finish_automation_run(id, "succeeded", None, None, n + 1)
+                    .unwrap();
+            }
+        }
+        // Abort on the second row deleted, so the first rule's one overflow
+        // row is already deleted when the trigger fires.
+        db.conn()
+            .execute_batch(
+                "CREATE TABLE prune_probe (deleted INTEGER NOT NULL); \
+                 INSERT INTO prune_probe VALUES (0); \
+                 CREATE TRIGGER prune_abort_second BEFORE DELETE ON automation_runs \
+                 BEGIN \
+                   UPDATE prune_probe SET deleted = deleted + 1; \
+                   SELECT RAISE(ABORT, 'abort prune') \
+                     WHERE (SELECT deleted FROM prune_probe) > 1; \
+                 END;",
+            )
+            .unwrap();
+        assert!(db.prune_automation_runs(1).is_err());
+        for rule in ["r1", "r2"] {
+            assert_eq!(
+                db.automation_runs(Some(rule), 99).unwrap().len(),
+                2,
+                "{rule}"
+            );
+        }
+    }
+
+    /// A retain-3 prune that waits behind a retain-1 prune must calculate its
+    /// cutoff after that prune commits, not delete a just-finished row against
+    /// a stale cutoff.
+    #[test]
+    fn competing_prune_keeps_started_row_against_a_stale_cutoff() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.db");
+        {
+            let db = Db::open_at(&path).unwrap();
+            db.start_automation_run(&run("r", "e1", 1)).unwrap();
+            for n in 2..=5 {
+                let id = db
+                    .start_automation_run(&run("r", &format!("e{n}"), n))
+                    .unwrap();
+                db.finish_automation_run(id, "succeeded", None, None, n + 1)
+                    .unwrap();
+            }
+        }
+        let writer = Db::open_at(&path).unwrap();
+        writer.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
+        static PRUNE_BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        PRUNE_BUSY_SEEN.store(false, Ordering::Release);
+        fn note_prune_busy(_: i32) -> bool {
+            PRUNE_BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        let mut pruner = Db::open_at(&path).unwrap();
+        pruner
+            .conn_mut()
+            .busy_handler(Some(note_prune_busy))
+            .unwrap();
+        let prune = std::thread::spawn(move || pruner.prune_automation_runs(3));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !PRUNE_BUSY_SEEN.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(
+            PRUNE_BUSY_SEEN.load(Ordering::Acquire),
+            "prune never blocked on the competing writer"
+        );
+        // A retain-1 prune deletes rows 2-4 and keeps the started row plus
+        // row 5; then the started row finishes.
+        writer
+            .conn()
+            .execute(
+                "DELETE FROM automation_runs \
+                 WHERE rule_id='r' AND outcome <> 'started' AND started_at < 5",
+                [],
+            )
+            .unwrap();
+        writer
+            .conn()
+            .execute(
+                "UPDATE automation_runs SET outcome='succeeded', finished_at=6 \
+                 WHERE event_id='e1'",
+                [],
+            )
+            .unwrap();
+        writer.conn().execute_batch("COMMIT").unwrap();
+        assert_eq!(prune.join().unwrap().unwrap(), 0);
+        let events: Vec<String> = writer
+            .automation_runs(Some("r"), 99)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.event_id)
+            .collect();
+        assert_eq!(events, ["e5", "e1"]);
     }
 
     /// THE-3389: Lead runs are read on their own, newest first, so other
