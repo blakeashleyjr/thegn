@@ -1960,6 +1960,25 @@ via an implicit anonymous host whose install consent is `never`.
 - **THEN** sandboxes spawn as before, with no runtime installation ever
   attempted on that machine
 
+### Requirement: Named SSH envs inherit missing connection knobs from the worktree target
+
+For a named `[env.<name>]` with an SSH or mosh placement and a blank
+`ssh.host`, the worktree's existing remote target SHALL supply the host, port
+and agent-forwarding settings, and SHALL also supply its `ssh_config`,
+`jump_host`, `identity` and `extra_args` wherever the env leaves them unset
+(an empty `extra_args` list counts as unset). Each populated env connection
+field SHALL take precedence over its corresponding target field. Without an
+existing remote target, the env SHALL fall back to the global
+`[sandbox.remote]` host, port and agent forwarding.
+
+#### Scenario: Blank-host SSH env inherits the target's connection knobs
+
+- **WHEN** a named SSH env leaves `ssh.host` blank over a worktree remote
+  target that sets `ssh_config`, `jump_host`, `identity` and `extra_args`
+- **THEN** the resolved placement keeps the target's host, port and
+  `forward_agent` plus all four connection knobs, and an env-set knob such as
+  `identity` overrides only its corresponding target field
+
 ### Requirement: SSH remote scripts are opaque to the login shell
 
 SSH control-plane commands, remote worktree commands, SSH build jobs, remote
