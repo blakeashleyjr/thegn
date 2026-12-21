@@ -670,40 +670,70 @@ name = \"worker\"
         value: &Value,
         out: &mut BTreeSet<String>,
     ) {
-        schema_leaf_names_on_path(defs, value, out, &mut Vec::new());
+        schema_leaf_names_inner(defs, value, out, &mut BTreeSet::new());
     }
 
-    /// `path` holds the definitions being walked, so a self-referential
-    /// config type (a definition reachable from itself) ends the walk
-    /// instead of recursing until the stack overflows.
-    fn schema_leaf_names_on_path<'a>(
-        defs: &'a serde_json::Map<String, Value>,
-        value: &'a Value,
+    /// Track active schema objects so recursive definitions terminate while
+    /// still allowing a shared definition to be visited from another branch.
+    fn schema_leaf_names_inner(
+        defs: &serde_json::Map<String, Value>,
+        value: &Value,
         out: &mut BTreeSet<String>,
-        path: &mut Vec<*const Value>,
+        active: &mut BTreeSet<usize>,
     ) {
         let value = resolve(defs, value);
-        let id: *const Value = value;
-        if path.contains(&id) {
+        let identity = value as *const Value as usize;
+        if !active.insert(identity) {
             return;
         }
-        path.push(id);
         if let Some(properties) = value.get("properties").and_then(Value::as_object) {
             for (name, child) in properties {
                 if table_like(defs, child) {
-                    schema_leaf_names_on_path(defs, child, out, path);
+                    if references_active(defs, child, active, &mut BTreeSet::new()) {
+                        out.insert(name.clone());
+                    } else {
+                        schema_leaf_names_inner(defs, child, out, active);
+                    }
                 } else {
                     out.insert(name.clone());
                 }
             }
         }
         if let Some(additional) = value.get("additionalProperties") {
-            schema_leaf_names_on_path(defs, additional, out, path);
+            schema_leaf_names_inner(defs, additional, out, active);
         }
         if let Some(items) = value.get("items") {
-            schema_leaf_names_on_path(defs, items, out, path);
+            schema_leaf_names_inner(defs, items, out, active);
         }
-        path.pop();
+        active.remove(&identity);
+    }
+
+    fn references_active(
+        defs: &serde_json::Map<String, Value>,
+        schema: &Value,
+        active: &BTreeSet<usize>,
+        seen: &mut BTreeSet<usize>,
+    ) -> bool {
+        let schema = resolve(defs, schema);
+        let identity = schema as *const Value as usize;
+        if active.contains(&identity) {
+            return true;
+        }
+        if !seen.insert(identity) {
+            return false;
+        }
+        ["items", "additionalProperties"]
+            .iter()
+            .filter_map(|key| schema.get(*key))
+            .any(|child| references_active(defs, child, active, seen))
+            || schema
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|properties| {
+                    properties
+                        .values()
+                        .any(|child| references_active(defs, child, active, seen))
+                })
     }
 
     fn generated_key_names(source: &str) -> BTreeSet<String> {
@@ -746,5 +776,20 @@ name = \"worker\"
             missing.is_empty(),
             "generated reference dropped keys: {missing:?}"
         );
+    }
+
+    #[test]
+    fn schema_leaf_walker_keeps_recursive_condition_keys_without_unbounded_descent() {
+        let schema = schemars::schema_for!(crate::config::Config);
+        let root = serde_json::to_value(&schema).expect("schema serializes");
+        let defs = root
+            .get("$defs")
+            .and_then(Value::as_object)
+            .expect("schema definitions");
+        let mut keys = BTreeSet::new();
+        schema_leaf_names(defs, &root, &mut keys);
+        for key in ["when", "all", "any", "not"] {
+            assert!(keys.contains(key), "recursive schema key {key:?} was lost");
+        }
     }
 }

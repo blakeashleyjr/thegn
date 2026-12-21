@@ -2133,7 +2133,7 @@ command = "git diff"
 # [[workflows.project.steps]]
 # name = "land"
 # kind = "land"
-
+#
 # Headless transport-error retry (THE-86): the daemon parks nonzero exits for
 # human review unless a future trusted typed exit signal is available. Final
 # terminal screen is ignored as exit evidence and never authorizes a relaunch.

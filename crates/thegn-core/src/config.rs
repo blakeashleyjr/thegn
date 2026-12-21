@@ -6934,6 +6934,10 @@ pub(crate) fn apply_json_overlay(
     cfg: &mut Config,
     overlay: serde_json::Value,
 ) -> Result<(), String> {
+    let explicitly_overlays_pipeline_chart = overlay
+        .get("workflows")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|workflows| workflows.contains_key("pipeline"));
     let explicit_model_credentials: Vec<String> = cfg
         .env
         .iter()
@@ -6948,6 +6952,9 @@ pub(crate) fn apply_json_overlay(
     let explicit = overlay.clone();
     deep_merge_json(&mut base, overlay);
     *cfg = serde_json::from_value(base).map_err(|e| e.to_string())?;
+    if !explicitly_overlays_pipeline_chart {
+        crate::config_workflow::install_pipeline_workflow(cfg);
+    }
     for name in explicit_model_credentials {
         if let Some(env) = cfg.env.get_mut(&name) {
             env.provider.mark_model_credentials_explicit();
@@ -7398,6 +7405,7 @@ impl Config {
     }
 
     fn post_process_inner(&mut self, emit_runtime_effects: bool, paths: &PathExpansionContext) {
+        crate::config_workflow::install_pipeline_workflow(self);
         if emit_runtime_effects {
             crate::config_drawer::warn_policy_issues(self);
         }

@@ -281,7 +281,11 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Read when `thegn job run` starts and when the daemon reconciles at start.
     ("jobs.*", NextUse, H::None),
     ("pipeline.*", NextUse, H::None),
-    // Workflow selection, pause policy, and charts are read on the next run.
+    // The event loop publishes `current_config = new_cfg` on reload, so the
+    // pause switch is observed from the shared snapshot by the active workflow.
+    ("workflow.paused", Live, H::None),
+    // Workflow selection and charts are read on the next run; the pause switch
+    // is applied live from the shared config snapshot above.
     ("workflow.*", NextUse, H::None),
     ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
@@ -797,6 +801,12 @@ mod tests {
         assert_eq!(Live.describe(), "applies live in a running thegn");
         assert_eq!(Restart.describe(), "takes effect after a restart");
         assert_eq!(NextUse.describe(), "used the next time it is needed");
+    }
+
+    #[test]
+    fn workflow_pause_is_live_via_the_republished_config_snapshot() {
+        assert_eq!(class_for("workflow.paused"), Some((Live, H::None)));
+        assert_eq!(class_for("workflow.default"), Some((NextUse, H::None)));
     }
 
     #[test]
