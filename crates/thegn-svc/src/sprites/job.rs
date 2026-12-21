@@ -2916,13 +2916,18 @@ impl SpritesSelectedRunner {
     /// The attempt's checkout, home and control file on the sprite, re-derived
     /// from this binding. Recovery reads the row back from disk and then runs a
     /// recursive delete and a process-group kill against these paths, so a row
-    /// whose key is not a plain attempt key, or whose recorded checkout is not
-    /// the one its key derives (`key: "../.."`, `checkout: "/"`), is refused:
-    /// `None`, and the caller leaves cleanup pending.
+    /// whose key is not a plain attempt key for this attempt and epoch, or
+    /// whose recorded checkout is not the one its key derives (`key: "../.."`,
+    /// `checkout: "/"`, or another attempt's key), is refused: `None`, and the
+    /// caller leaves cleanup pending.
     fn attempt_paths(&self, record: &AttemptRecord) -> Option<[String; 3]> {
         let root = &self.options.checkout_root;
         let checkout = self.binding.checkout(&record.key, root);
-        if !attempt_key_is_valid(&record.key) || record.checkout != checkout {
+        let key_prefix = format!("{}-{}-", record.attempt, record.epoch);
+        if !attempt_key_is_valid(&record.key)
+            || !record.key.starts_with(&key_prefix)
+            || record.checkout != checkout
+        {
             tracing::warn!(
                 target: "thegn::sprites::job",
                 attempt = record.attempt,
@@ -2953,6 +2958,14 @@ impl SpritesSelectedRunner {
         let Some([_, _, control]) = self.attempt_paths(record) else {
             return false;
         };
+        if hold_task(&record.project, &record.sprite, &record.key).as_deref() != Some(hold) {
+            tracing::warn!(
+                target: "thegn::sprites::job",
+                attempt = record.attempt,
+                "the ledger row names a hold task this attempt does not own; nothing is killed"
+            );
+            return false;
+        }
         let argv = kill_argv(&control, hold);
         match self
             .provider
@@ -3334,6 +3347,12 @@ impl SpritesSelectedRunner {
                 && record.account == self.binding.account(),
             "attempt {attempt} belongs to another project, account or sprite"
         );
+        if self.attempt_paths(&record).is_none() {
+            bail!(
+                "attempt {attempt} names per-attempt paths this binding does not own; \
+                 refusing to reattach"
+            );
+        }
         let now = thegn_core::util::now_ms();
         if !record.is_terminal()
             && record

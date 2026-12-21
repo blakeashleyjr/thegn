@@ -16,7 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use thegn_cas::{Digest, Entry, encode_directory};
-use thegn_core::sprite_hold::HOLD_SCRIPT;
+use sha2::{Digest as _, Sha256};
+use thegn_core::sprite_hold::{HOLD_SCRIPT, hold_name};
 use thegn_job_spec::{Recipe, RunnerRefusal, SelectedCancel, SelectedCompletion, SelectedRunner};
 use thegn_svc::provider::SpritesProvider;
 use thegn_svc::sprites::job::{
@@ -76,6 +77,7 @@ struct Mock {
     execs: Arc<Mutex<Vec<Exec>>>,
     writes: Arc<Mutex<Vec<Written>>>,
     deletes: Arc<Mutex<Vec<String>>>,
+    reads: Arc<Mutex<Vec<String>>>,
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
@@ -93,6 +95,7 @@ struct State {
     execs: Arc<Mutex<Vec<Exec>>>,
     writes: Arc<Mutex<Vec<Written>>>,
     deletes: Arc<Mutex<Vec<String>>>,
+    reads: Arc<Mutex<Vec<String>>>,
     write_status: Arc<Mutex<Option<u16>>>,
     stale: Arc<Mutex<bool>>,
     write_delay_ms: Arc<Mutex<u64>>,
@@ -112,6 +115,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
     let execs = Arc::new(Mutex::new(Vec::new()));
     let writes = Arc::new(Mutex::new(Vec::new()));
     let deletes = Arc::new(Mutex::new(Vec::new()));
+    let reads = Arc::new(Mutex::new(Vec::new()));
     let write_status = Arc::new(Mutex::new(None));
     let stale = Arc::new(Mutex::new(false));
     let write_delay_ms = Arc::new(Mutex::new(0));
@@ -126,6 +130,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         execs: Arc::clone(&execs),
         writes: Arc::clone(&writes),
         deletes: Arc::clone(&deletes),
+        reads: Arc::clone(&reads),
         write_status: Arc::clone(&write_status),
         stale: Arc::clone(&stale),
         write_delay_ms: Arc::clone(&write_delay_ms),
@@ -149,6 +154,7 @@ fn start_mock(scripts: Vec<Script>) -> Mock {
         execs,
         writes,
         deletes,
+        reads,
         write_status,
         stale,
         write_delay_ms,
@@ -356,6 +362,7 @@ fn serve(mut stream: TcpStream, state: State) {
         return;
     }
     if head.method == "GET" && head.target.contains("/fs/read?") {
+        state.reads.lock().unwrap().push(path.clone());
         let status = *state.read_status.lock().unwrap();
         if let Some(status) = status {
             respond(&mut stream, status, b"");
@@ -2342,7 +2349,17 @@ async fn an_owner_marker_read_failure_is_not_mistaken_for_absent_by_a_404_in_the
     assert!(mock.execs.lock().unwrap().is_empty());
 }
 
-const HOLD: &str = "thegn-hold-0123456789abcdef";
+/// The keep-awake hold task the runner derives for one attempt.
+fn hold_for(project: &str, sprite: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(project.as_bytes());
+    hasher.update([0]);
+    hasher.update(sprite.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    hold_name(&thegn_core::util::hex_lower(&digest.as_slice()[..8])).unwrap()
+}
 
 /// A ledger row as a crashed process would have left it.
 fn seeded(
@@ -2358,7 +2375,8 @@ fn seeded(
     record.state = state;
     record.cleanup = cleanup;
     record.deadline_ms = deadline_ms;
-    record.hold = Some(HOLD.to_owned());
+    let hold = hold_for(&record.project, &record.sprite, &record.key);
+    record.hold = Some(hold);
     if state == AttemptState::Running {
         record.session = Some("1847".to_owned());
     }
@@ -2427,7 +2445,10 @@ async fn the_reconciler_cleans_a_pending_row_and_never_reruns_an_unknown_dispatc
             argv[4],
             binding().control_file(&record.key, DEFAULT_CHECKOUT_ROOT)
         );
-        assert_eq!(argv[5], HOLD);
+        assert_eq!(
+            argv[5],
+            hold_for(&record.project, &record.sprite, &record.key)
+        );
     }
 }
 
@@ -2439,6 +2460,12 @@ async fn a_forged_ledger_row_never_steers_the_recursive_delete_or_the_kill() {
     // deletes of the home and control file outside the attempt directories.
     let mut traversing = seeded(&store, 1, AttemptState::TimedOut, Cleanup::Pending, 0);
     traversing.key = "../../../..".to_owned();
+    traversing.checkout = binding().checkout(&traversing.key, DEFAULT_CHECKOUT_ROOT);
+    traversing.hold = Some(hold_for(
+        &traversing.project,
+        &traversing.sprite,
+        &traversing.key,
+    ));
     store.mark(&traversing).unwrap();
     // A recorded checkout that is not the key's own would be deleted
     // recursively as it stands.
@@ -2478,6 +2505,85 @@ async fn a_forged_ledger_row_never_steers_the_recursive_delete_or_the_kill() {
         assert_eq!(row.cleanup, Cleanup::Pending);
         assert!(!row.checkout_removed);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_and_checkout_copied_from_another_attempt_are_refused() {
+    let mock = start_mock(vec![kill_reply(0), kill_reply(0)]);
+    let (_dir, store) = store();
+    // Attempt 2 is a genuinely valid, still-running attempt. Copying its key,
+    // checkout and hold into attempt 1's pending row must not aim attempt 1's
+    // cleanup at attempt 2's control file or directories.
+    let live_deadline = 2_000_000_000_000;
+    let running = seeded(
+        &store,
+        2,
+        AttemptState::Running,
+        Cleanup::NotNeeded,
+        live_deadline,
+    );
+    let mut copied = seeded(&store, 1, AttemptState::TimedOut, Cleanup::Pending, 0);
+    copied.key = running.key.clone();
+    copied.checkout = running.checkout.clone();
+    copied.hold = running.hold.clone();
+    store.mark(&copied).unwrap();
+    let runner = runner(&mock, store.clone(), AttemptOptions::default());
+
+    let touched = runner
+        .reconcile_pending_at(1_000_000_000_000)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        touched,
+        vec![Reconciled {
+            attempt: 1,
+            outcome: ReconcileOutcome::StillPending
+        }]
+    );
+    assert!(
+        mock.deletes.lock().unwrap().is_empty(),
+        "{:?}",
+        mock.deletes.lock().unwrap()
+    );
+    let (jobs, kills) = execs_of(&mock);
+    assert!(jobs.is_empty());
+    assert!(kills.is_empty());
+    let row = store.read(1).unwrap().unwrap();
+    assert_eq!(row.cleanup, Cleanup::Pending);
+    assert!(!row.checkout_removed);
+    assert_eq!(store.read(2).unwrap().unwrap().state, AttemptState::Running);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pending_row_with_a_substituted_hold_is_never_killed() {
+    let mock = start_mock(vec![kill_reply(0)]);
+    let (_dir, store) = store();
+    let mut before = seeded(&store, 1, AttemptState::TimedOut, Cleanup::Pending, 0);
+    before.hold = Some("unrelated-task".to_owned());
+    store.mark(&before).unwrap();
+    let runner = runner(&mock, store.clone(), AttemptOptions::default());
+
+    let touched = runner
+        .reconcile_pending_at(1_000_000_000_000)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        touched,
+        vec![Reconciled {
+            attempt: 1,
+            outcome: ReconcileOutcome::StillPending
+        }]
+    );
+    assert!(mock.deletes.lock().unwrap().is_empty());
+    let (jobs, kills) = execs_of(&mock);
+    assert!(jobs.is_empty());
+    assert!(kills.is_empty());
+    let row = store.read(1).unwrap().unwrap();
+    assert_eq!(row.cleanup, Cleanup::Pending);
+    assert!(!row.checkout_removed);
+    assert_eq!(row, before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2550,6 +2656,40 @@ async fn reattaching_to_a_finished_attempt_reads_the_exit_from_the_provider() {
     let execs = mock.execs.lock().unwrap().clone();
     assert_eq!(execs.len(), 1);
     assert!(execs[0].target.contains("/exec/1847"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reattach_refuses_a_forged_checkout_before_attaching_or_reading_outputs() {
+    let mock = start_mock(vec![script(vec![
+        session_info(),
+        Out::Info(r#"{"type":"exit","exit_code":0}"#),
+    ])]);
+    mock.fs
+        .lock()
+        .unwrap()
+        .insert("/etc/hostname".to_owned(), b"host-secret\n".to_vec());
+    let (_dir, store) = store();
+    let mut before = seeded(&store, 1, AttemptState::Running, Cleanup::NotNeeded, 0);
+    before.checkout = "/".to_owned();
+    store.mark(&before).unwrap();
+    let options = AttemptOptions {
+        outputs: vec!["etc/hostname".to_owned()],
+        ..AttemptOptions::default()
+    };
+    let runner = runner(&mock, store.clone(), options);
+
+    let error = runner.reattach(1).await.unwrap_err();
+
+    let message = format!("{error:#}");
+    assert!(message.contains("does not own"), "{message}");
+    assert!(mock.execs.lock().unwrap().is_empty());
+    assert!(
+        mock.reads.lock().unwrap().is_empty(),
+        "{:?}",
+        mock.reads.lock().unwrap()
+    );
+    assert!(mock.deletes.lock().unwrap().is_empty());
+    assert_eq!(store.read(1).unwrap().unwrap(), before);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
