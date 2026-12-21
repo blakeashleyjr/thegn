@@ -293,7 +293,11 @@ are served only by the running UI. The forge verbs `issue view` and
 
 Jira updates verify title and status against a refreshed issue. If no
 transition matches, a status already in the requested category succeeds; a
-different category is reported as unapplied. Refresh failures retain their
+different category is reported as unapplied. A transition POST rejected
+definitively (HTTP 400, 404, 409, 422, or an authentication or permission
+denial such as HTTP 403) is reported immediately without a refresh; when a
+preceding title update succeeded, title is reported as applied and status as
+unapplied with the rejection as the source. Refresh failures retain their
 error classification, and partial updates identify applied and unverified
 fields. Creating a Jira issue without a priority leaves the project default in
 place. Jira ADF inline text runs are returned without inserted spaces, and

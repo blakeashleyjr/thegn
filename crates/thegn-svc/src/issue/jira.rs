@@ -1388,6 +1388,13 @@ mod tests {
             })),
             "2023-11-14"
         );
+        assert_eq!(
+            extract_text(&json!({
+                "type": "date",
+                "attrs": { "timestamp": "2026-12-16T00:30:00.000+0100" }
+            })),
+            "2026-12-16"
+        );
     }
 
     #[test]
@@ -1576,6 +1583,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq)]
     struct RecordedRequest {
         call: String,
+        uri: String,
         body: serde_json::Value,
         authorization: String,
     }
@@ -1597,6 +1605,7 @@ mod tests {
                 let route_calls = Arc::clone(&route_calls);
                 async move {
                     let route = format!("{} {}", request.method(), request.uri().path());
+                    let uri = request.uri().to_string();
                     let authorization = request
                         .headers()
                         .get(reqwest::header::AUTHORIZATION)
@@ -1612,6 +1621,7 @@ mod tests {
                         let call = calls.len();
                         calls.push(RecordedRequest {
                             call: route,
+                            uri,
                             body,
                             authorization,
                         });
@@ -2081,6 +2091,12 @@ mod tests {
             "{}",
             requests[1]
         );
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2130,6 +2146,12 @@ mod tests {
             "{}",
             requests[1]
         );
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2169,6 +2191,12 @@ mod tests {
             other => panic!("expected capped partial search, got {other:?}"),
         }
         assert_eq!(requests.len(), MAX_LIST_PAGES);
+        assert!(
+            requests.iter().all(|request| {
+                request.contains("fields=summary") && !request.contains("comment")
+            }),
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
@@ -2352,6 +2380,11 @@ mod tests {
             requests[0]
         );
         assert!(!requests[0].contains("startAt="), "{}", requests[0]);
+        assert!(
+            requests[0].contains("fields=summary") && !requests[0].contains("comment"),
+            "{}",
+            requests[0]
+        );
     }
 
     #[tokio::test]
@@ -2634,21 +2667,29 @@ mod tests {
             vec![
                 RecordedRequest {
                     call: "PUT /rest/api/3/issue/PROJ-1".into(),
+                    uri: "/rest/api/3/issue/PROJ-1".into(),
                     body: json!({"fields": {"summary": "new title"}}),
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1/transitions".into(),
+                    uri: "/rest/api/3/issue/PROJ-1/transitions".into(),
                     body: serde_json::Value::Null,
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "POST /rest/api/3/issue/PROJ-1/transitions".into(),
+                    uri: "/rest/api/3/issue/PROJ-1/transitions".into(),
                     body: json!({"transition": {"id": "31"}}),
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
                 RecordedRequest {
                     call: "GET /rest/api/3/issue/PROJ-1".into(),
+                    uri: concat!(
+                        "/rest/api/3/issue/PROJ-1?fields=summary,description,status,",
+                        "priority,assignee,labels,updated,duedate"
+                    )
+                    .into(),
                     body: serde_json::Value::Null,
                     authorization: "Basic dXNlckBleGFtcGxlLnRlc3Q6amlyYS1zZWNyZXQ=".into(),
                 },
@@ -2721,6 +2762,12 @@ mod tests {
                 "POST /rest/api/3/issue/PROJ-1/transitions",
                 "GET /rest/api/3/issue/PROJ-1",
             ]
+        );
+        assert!(
+            requests[2].uri.contains("fields=summary")
+                && !requests[2].uri.contains("comment"),
+            "{}",
+            requests[2].uri
         );
     }
 
@@ -3125,6 +3172,13 @@ mod tests {
             fields.get("priority").is_none(),
             "an unset priority must not be forced to Medium: {fields}"
         );
+        assert!(
+            calls[1].call == "GET /rest/api/3/issue/PROJ-1"
+                && calls[1].uri.contains("fields=summary")
+                && !calls[1].uri.contains("comment"),
+            "{}",
+            calls[1].uri
+        );
 
         let (_, calls) = run_create_recorded(
             IssueDraft {
@@ -3179,6 +3233,11 @@ mod tests {
         assert_eq!(calls[0].body["fields"]["issuetype"]["name"], "Story");
         assert_eq!(calls[0].body["fields"]["description"], "plain description");
         assert_eq!(calls[1].call, "GET /rest/api/2/issue/PROJ-1");
+        assert!(
+            calls[1].uri.contains("fields=summary") && !calls[1].uri.contains("comment"),
+            "{}",
+            calls[1].uri
+        );
     }
 
     #[tokio::test]
