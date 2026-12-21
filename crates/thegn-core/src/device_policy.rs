@@ -3,6 +3,27 @@
 //! A phone token is held to a small explicit capability allowlist, regardless
 //! of the scopes on the token. The daemon resolves session worktree and pane
 //! facts before asking this module to check a session-targeted request.
+//!
+//! # Interactive attach
+//!
+//! The Lead is refused `sessions.attach` outright (`lead_confine`): an attach
+//! can type into any session, and the Lead reads screens with
+//! `sessions.snapshot` instead. A device is a person's own phone, and it needs a
+//! live terminal view to steer an agent. A device therefore gets a fenced
+//! attach, never a blanket one. The fence only applies when its policy lists
+//! [`ATTACH_CAPABILITY`] (`thegn pair phone --attach`):
+//!
+//! - Attach is refused for any session outside the device's worktrees, before
+//!   the WebSocket upgrade.
+//! - An interactive attach can type, so it follows the `sessions.input` rule:
+//!   agent panes only unless the policy allows input to every pane. An observer
+//!   attach only reads, so it follows the `sessions.snapshot` rule.
+//! - Every input frame on a device attach is held to the policy's
+//!   `max_input_bytes` and counted against an [`AttachInputBudget`]. A frame
+//!   that breaks either limit closes the stream.
+//! - A device attach resizes the pane only while it is the only attached
+//!   client, so a phone never reflows a desktop client's view.
+//! - Revoking the pairing closes the stream, as it does every pairing stream.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -17,6 +38,7 @@ use crate::lead_confine::RequestShape;
 enum DeviceRule {
     CapabilityOnly,
     Input,
+    Attach,
     Wait,
 }
 
@@ -24,6 +46,7 @@ fn rule(verb: Verb) -> DeviceRule {
     match verb {
         Verb::SendInput => DeviceRule::Input,
         Verb::Wait => DeviceRule::Wait,
+        Verb::Attach => DeviceRule::Attach,
         Verb::ListSessions
         | Verb::SearchSessions
         | Verb::FleetList
@@ -32,7 +55,6 @@ fn rule(verb: Verb) -> DeviceRule {
         | Verb::ListWorktrees
         | Verb::OpenSession
         | Verb::ForkSession
-        | Verb::Attach
         | Verb::Detach
         | Verb::Resize
         | Verb::Snapshot
@@ -170,6 +192,56 @@ pub const PHONE_CAPABILITIES: &[&str] = &[
     "sessions.input",
 ];
 
+/// The capability id that lets a device attach to a session's terminal.
+/// It is never part of the default phone policy; `thegn pair phone --attach`
+/// adds it with [`DevicePolicy::with_attach`].
+pub const ATTACH_CAPABILITY: &str = "sessions.attach";
+
+/// Burst size of a device attach's input-frame budget.
+pub const ATTACH_INPUT_BURST: u32 = 64;
+
+/// Sustained input frames per second a device attach may send.
+pub const ATTACH_INPUT_FRAMES_PER_SEC: u32 = 32;
+
+/// A token bucket that counts every input frame on one device attach.
+///
+/// The caller passes a monotonic clock reading in milliseconds, so this type
+/// stays pure and testable. The bucket starts full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachInputBudget {
+    /// Tokens left, in thousandths of a frame.
+    milli_tokens: u64,
+    last_ms: u64,
+}
+
+impl AttachInputBudget {
+    const SCALE: u64 = 1000;
+
+    /// A full budget whose clock starts at `now_ms`.
+    pub fn new(now_ms: u64) -> Self {
+        Self {
+            milli_tokens: u64::from(ATTACH_INPUT_BURST) * Self::SCALE,
+            last_ms: now_ms,
+        }
+    }
+
+    /// Count one input frame at `now_ms`. Returns false when the frame is
+    /// over budget; the frame is not counted then.
+    pub fn admit(&mut self, now_ms: u64) -> bool {
+        let elapsed = now_ms.saturating_sub(self.last_ms);
+        self.last_ms = self.last_ms.max(now_ms);
+        let cap = u64::from(ATTACH_INPUT_BURST) * Self::SCALE;
+        // `elapsed` ms at N frames/s refills N * elapsed milli-frames.
+        let refill = elapsed.saturating_mul(u64::from(ATTACH_INPUT_FRAMES_PER_SEC));
+        self.milli_tokens = self.milli_tokens.saturating_add(refill).min(cap);
+        if self.milli_tokens < Self::SCALE {
+            return false;
+        }
+        self.milli_tokens -= Self::SCALE;
+        true
+    }
+}
+
 /// A device's explicit capability, worktree, and input policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -202,6 +274,13 @@ impl DevicePolicy {
         }
     }
 
+    /// Add [`ATTACH_CAPABILITY`] to this policy (`thegn pair phone --attach`).
+    #[must_use]
+    pub fn with_attach(mut self) -> Self {
+        self.capabilities.insert(ATTACH_CAPABILITY.to_owned());
+        self
+    }
+
     /// Return whether this policy includes the canonical capability for `verb`.
     pub fn allows(&self, verb: Verb) -> bool {
         for_verb(verb).is_some_and(|capability| self.capabilities.contains(capability.id.as_str()))
@@ -229,6 +308,8 @@ pub struct TargetFacts<'a> {
     pub is_agent_pane: bool,
     /// Whether `sessions.wait` carries `output_matches`.
     pub wait_uses_regex: bool,
+    /// Whether a `sessions.attach` request is a read-only observer attach.
+    pub attach_observer: bool,
 }
 
 /// Why a device request was refused.
@@ -244,8 +325,15 @@ pub enum DeviceRefusal {
     WorktreeNotAllowed { verb: Verb },
     /// Input was sent to a non-agent pane while the policy is agent-only.
     NotAgentPane { verb: Verb },
+    /// An interactive attach targeted a non-agent pane while the policy is
+    /// agent-only.
+    AttachNotAgentPane { verb: Verb },
     /// The wait request attempted to send a regex to the daemon.
     WaitRegex { verb: Verb },
+    /// A device attach sent frames faster than its [`AttachInputBudget`].
+    InputOverBudget { verb: Verb },
+    /// A device attach asked to resize a pane other clients are attached to.
+    SharedResize { verb: Verb },
 }
 
 impl DeviceRefusal {
@@ -257,7 +345,10 @@ impl DeviceRefusal {
             | Self::NoWorktree { verb }
             | Self::WorktreeNotAllowed { verb }
             | Self::NotAgentPane { verb }
-            | Self::WaitRegex { verb } => *verb,
+            | Self::AttachNotAgentPane { verb }
+            | Self::WaitRegex { verb }
+            | Self::InputOverBudget { verb }
+            | Self::SharedResize { verb } => *verb,
         }
     }
 }
@@ -297,9 +388,24 @@ impl fmt::Display for DeviceRefusal {
                 "{REFUSAL_PREFIX}{}: this device may only type into agent panes",
                 verb_label(*verb)
             ),
+            Self::AttachNotAgentPane { verb } => write!(
+                f,
+                "{REFUSAL_PREFIX}{}: this device may only attach interactively to agent panes; attach as an observer instead",
+                verb_label(*verb)
+            ),
             Self::WaitRegex { verb } => write!(
                 f,
                 "{REFUSAL_PREFIX}{}: output_matches is refused; a device may not send a regex to the daemon",
+                verb_label(*verb)
+            ),
+            Self::InputOverBudget { verb } => write!(
+                f,
+                "{REFUSAL_PREFIX}{}: input frames arrived faster than this device's rate limit",
+                verb_label(*verb)
+            ),
+            Self::SharedResize { verb } => write!(
+                f,
+                "{REFUSAL_PREFIX}{}: other clients are attached; this device may not resize the pane",
                 verb_label(*verb)
             ),
         }
@@ -361,6 +467,13 @@ pub fn check_target(policy: &DevicePolicy, facts: &TargetFacts<'_>) -> Result<()
     if device_rule == DeviceRule::Input && policy.input_agent_panes_only && !facts.is_agent_pane {
         return Err(DeviceRefusal::NotAgentPane { verb });
     }
+    if device_rule == DeviceRule::Attach
+        && !facts.attach_observer
+        && policy.input_agent_panes_only
+        && !facts.is_agent_pane
+    {
+        return Err(DeviceRefusal::AttachNotAgentPane { verb });
+    }
     Ok(())
 }
 
@@ -400,6 +513,7 @@ mod tests {
             worktree,
             is_agent_pane: true,
             wait_uses_regex: false,
+            attach_observer: false,
         }
     }
 
@@ -558,6 +672,77 @@ mod tests {
     }
 
     #[test]
+    fn attach_needs_the_attach_capability() {
+        let facts = target(Verb::Attach, Some("/home/u/wt-a"));
+        assert_eq!(
+            check(&phone(), Verb::Attach, &RequestShape::Opaque),
+            Err(DeviceRefusal::Capability { verb: Verb::Attach })
+        );
+        assert_eq!(
+            check_target(&phone(), &facts),
+            Err(DeviceRefusal::Capability { verb: Verb::Attach })
+        );
+        let policy = phone().with_attach();
+        assert!(policy.capabilities.contains(ATTACH_CAPABILITY));
+        assert_eq!(policy.capabilities.len(), PHONE_CAPABILITIES.len() + 1);
+        assert_eq!(check(&policy, Verb::Attach, &RequestShape::Opaque), Ok(()));
+        assert_eq!(check_target(&policy, &facts), Ok(()));
+    }
+
+    #[test]
+    fn attach_outside_worktrees_is_refused_for_both_kinds() {
+        let policy = phone().with_attach();
+        for observer in [false, true] {
+            let mut facts = target(Verb::Attach, Some("/home/u/wt-c"));
+            facts.attach_observer = observer;
+            assert_eq!(
+                check_target(&policy, &facts),
+                Err(DeviceRefusal::WorktreeNotAllowed { verb: Verb::Attach }),
+                "observer={observer}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_attach_to_shell_is_refused_but_observer_is_allowed() {
+        let policy = phone().with_attach();
+        let mut facts = target(Verb::Attach, Some("/home/u/wt-a"));
+        facts.is_agent_pane = false;
+        assert_eq!(
+            check_target(&policy, &facts),
+            Err(DeviceRefusal::AttachNotAgentPane { verb: Verb::Attach })
+        );
+        facts.attach_observer = true;
+        assert_eq!(check_target(&policy, &facts), Ok(()));
+
+        let mut all_panes = policy;
+        all_panes.input_agent_panes_only = false;
+        facts.attach_observer = false;
+        assert_eq!(check_target(&all_panes, &facts), Ok(()));
+    }
+
+    #[test]
+    fn attach_input_budget_allows_a_burst_then_refills() {
+        let mut budget = AttachInputBudget::new(10_000);
+        for _ in 0..ATTACH_INPUT_BURST {
+            assert!(budget.admit(10_000));
+        }
+        assert!(!budget.admit(10_000));
+        // One frame refills after 1000 / ATTACH_INPUT_FRAMES_PER_SEC ms.
+        let one_frame_ms = 1000_u64.div_ceil(u64::from(ATTACH_INPUT_FRAMES_PER_SEC));
+        assert!(budget.admit(10_000 + one_frame_ms));
+        assert!(!budget.admit(10_000 + one_frame_ms));
+        // A long pause refills only up to the burst size.
+        let later = 10_000 + 3_600_000;
+        for _ in 0..ATTACH_INPUT_BURST {
+            assert!(budget.admit(later));
+        }
+        assert!(!budget.admit(later));
+        // A clock that steps backwards refills nothing.
+        assert!(!budget.admit(0));
+    }
+
+    #[test]
     fn policy_json_round_trips() {
         let policy = phone();
         let json = policy.to_json().unwrap();
@@ -589,7 +774,10 @@ mod tests {
             DeviceRefusal::NotAgentPane {
                 verb: Verb::SendInput,
             },
+            DeviceRefusal::AttachNotAgentPane { verb: Verb::Attach },
             DeviceRefusal::WaitRegex { verb: Verb::Wait },
+            DeviceRefusal::InputOverBudget { verb: Verb::Attach },
+            DeviceRefusal::SharedResize { verb: Verb::Attach },
         ];
         for refusal in refusals {
             let message = refusal.to_string();

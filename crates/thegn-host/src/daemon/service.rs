@@ -4177,15 +4177,23 @@ impl ControlApi for DaemonService {
             // During teardown an id may briefly exist in both maps; the live
             // entry is the fresher answer.
             let live = self.sessions.lock().await.get(session).map(|entry| {
-                let actor_identified = entry.live.lock().map(|live| live.agent).unwrap_or(false);
+                let (actor_identified, attached, rows, cols) = entry
+                    .live
+                    .lock()
+                    .map(|live| (live.agent, live.attached, live.rows, live.cols))
+                    .unwrap_or((false, 0, 0, 0));
                 (
                     entry.meta.worktree.clone(),
                     entry.meta.program.clone(),
                     entry.meta.agent_launch || actor_identified,
+                    (attached, rows, cols),
                 )
             });
-            let (worktree, program, agent_launch, live) = match live {
-                Some((worktree, program, agent_launch)) => (worktree, program, agent_launch, true),
+            let (worktree, program, agent_launch, live, (attached_clients, rows, cols)) = match live
+            {
+                Some((worktree, program, agent_launch, geometry)) => {
+                    (worktree, program, agent_launch, true, geometry)
+                }
                 None => {
                     let tombs = self.tombs.lock().await;
                     match tombs.get(session, now_ms()) {
@@ -4194,6 +4202,7 @@ impl ControlApi for DaemonService {
                             tomb.meta.program.clone(),
                             tomb.meta.agent_launch,
                             false,
+                            (0, 0, 0),
                         ),
                         None => return Err(Self::not_found(session)),
                     }
@@ -4205,6 +4214,9 @@ impl ControlApi for DaemonService {
                 worktree,
                 is_agent_pane,
                 live,
+                attached_clients,
+                rows,
+                cols,
             })
         })
     }
@@ -13584,6 +13596,7 @@ esac
         let mut entry = shutdown_test_entry(msg_tx);
         entry.meta.worktree = Some("/wt/a".into());
         entry.meta.program = "claude".into();
+        entry.live.lock().unwrap().attached = 2;
         svc.sessions.lock().await.insert("s1".into(), entry);
 
         let facts = svc.session_facts("s1").await.unwrap();
@@ -13593,6 +13606,9 @@ esac
                 worktree: Some("/wt/a".into()),
                 is_agent_pane: true,
                 live: true,
+                attached_clients: 2,
+                rows: 24,
+                cols: 80,
             }
         );
     }
@@ -13623,6 +13639,7 @@ esac
         assert_eq!(facts.worktree.as_deref(), Some("/wt/a"));
         assert!(facts.is_agent_pane);
         assert!(!facts.live);
+        assert_eq!(facts.attached_clients, 0, "a corpse has no clients");
     }
 
     #[tokio::test]

@@ -213,6 +213,16 @@ pub struct SessionFacts {
     pub is_agent_pane: bool,
     /// `false` when the facts come from a recently finished session's tombstone.
     pub live: bool,
+    /// Clients attached to the live session (observers included); 0 for a
+    /// tombstone. A device attach resizes the pane only when it is alone.
+    #[serde(default)]
+    pub attached_clients: u32,
+    /// The live PTY height, or 0 when unknown.
+    #[serde(default)]
+    pub rows: u16,
+    /// The live PTY width, or 0 when unknown.
+    #[serde(default)]
+    pub cols: u16,
 }
 
 /// One bounded terminal-history search hit.

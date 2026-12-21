@@ -86,6 +86,10 @@ struct FakeApi {
     /// Every daemon subscription id `attach` / `detach` saw (THE-3213).
     attached_ids: Mutex<Vec<String>>,
     detached_ids: Mutex<Vec<String>>,
+    /// What `session_facts` answers; `None` fails closed like the default.
+    session_facts: Mutex<Option<super::SessionFacts>>,
+    /// Every `(rows, cols)` an `attach` asked for, in call order.
+    attach_sizes: Mutex<Vec<(u16, u16)>>,
 }
 
 impl FakeApi {
@@ -108,6 +112,18 @@ impl FakeApi {
 }
 
 impl ControlApi for FakeApi {
+    fn session_facts<'a>(
+        &'a self,
+        _session: &'a str,
+    ) -> BoxFuture<'a, ControlResult<super::SessionFacts>> {
+        let facts = self.session_facts.lock().unwrap().clone();
+        Box::pin(async move {
+            facts.ok_or_else(|| {
+                super::ControlError::FailedPrecondition("session facts unavailable".into())
+            })
+        })
+    }
+
     fn session_model<'a>(
         &'a self,
         _ctx: &'a super::auth::AuthCtx,
@@ -555,11 +571,12 @@ impl ControlApi for FakeApi {
         client_id: &'a str,
         session: &'a str,
         _kind: AttachKind,
-        _rows: u16,
-        _cols: u16,
+        rows: u16,
+        cols: u16,
         _history: bool,
     ) -> BoxFuture<'a, ControlResult<AttachReply>> {
         Box::pin(async move {
+            self.attach_sizes.lock().unwrap().push((rows, cols));
             if self.hold_attach.load(std::sync::atomic::Ordering::Relaxed) {
                 self.attach_started.notify_one();
                 self.release_attach.notified().await;
@@ -2071,6 +2088,313 @@ async fn device_token_input_over_cap_is_403() {
         "device-policy: sessions.input: input is 513 bytes; this device's limit is 512"
     );
     assert_eq!(r.api.calls(), ["send_input"]);
+}
+
+/// A device token whose policy adds `sessions.attach` for `/work`, with the
+/// fake daemon reporting `facts` for every session.
+fn device_attach_rig(
+    facts: super::SessionFacts,
+    tune: impl FnOnce(&mut thegn_core::device_policy::DevicePolicy),
+) -> (Rig, String) {
+    let r = rig(false);
+    let mut policy =
+        thegn_core::device_policy::DevicePolicy::phone_default(["/work"]).with_attach();
+    tune(&mut policy);
+    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    *r.api.session_facts.lock().unwrap() = Some(facts);
+    (r, token)
+}
+
+fn work_facts(is_agent_pane: bool, attached_clients: u32) -> super::SessionFacts {
+    super::SessionFacts {
+        worktree: Some("/work".into()),
+        is_agent_pane,
+        live: true,
+        attached_clients,
+        rows: 30,
+        cols: 100,
+    }
+}
+
+/// Try a device attach; `Err` carries the refused upgrade's HTTP status.
+async fn try_device_attach(
+    url: &str,
+    token: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    StatusCode,
+> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = url.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((stream, _)) => Ok(stream),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(StatusCode::from_u16(response.status().as_u16()).unwrap())
+        }
+        Err(other) => panic!("unexpected attach error: {other}"),
+    }
+}
+
+/// Read the hello and snapshot frames a fresh attach sends first.
+async fn read_attach_bootstrap(
+    stream: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+) {
+    use futures_util::StreamExt as _;
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("attach bootstrap deadline")
+            .expect("attach bootstrap frame")
+            .unwrap();
+        assert!(frame.is_binary(), "{frame:?}");
+    }
+}
+
+/// Wait for the policy close frame a fenced stream ends with.
+async fn expect_policy_close(
+    stream: &mut tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    within: std::time::Duration,
+) -> String {
+    use futures_util::StreamExt as _;
+    use tokio_tungstenite::tungstenite::{Message, protocol::frame::coding::CloseCode};
+    let frame = tokio::time::timeout(within, async {
+        loop {
+            match stream.next().await {
+                Some(Ok(Message::Close(Some(frame)))) => break frame,
+                Some(Ok(_)) => {}
+                other => panic!("stream ended without a policy close frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("policy close deadline");
+    assert_eq!(frame.code, CloseCode::Policy);
+    frame.reason.to_string()
+}
+
+#[tokio::test]
+async fn device_attach_outside_allowlist_is_403_before_upgrade() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let mut facts = work_facts(true, 0);
+    facts.worktree = Some("/elsewhere".into());
+    let (r, token) = device_attach_rig(facts, |_| {});
+    let (url, server) = attach_server(&r).await;
+    for url in [url.clone(), format!("{url}&observer=true")] {
+        assert_eq!(
+            try_device_attach(&url, &token).await.err(),
+            Some(StatusCode::FORBIDDEN),
+            "{url}"
+        );
+    }
+    // Refused before the upgrade: the daemon never saw an attach.
+    assert!(r.api.calls().iter().all(|call| call != "attach"));
+    assert!(r.api.attach_sizes.lock().unwrap().is_empty());
+    assert!(
+        captured
+            .records()
+            .iter()
+            .any(|record| record.get("outcome").map(String::as_str) == Some("device_policy"))
+    );
+
+    // Without `sessions.attach` the policy refuses even an allowed worktree.
+    let r = rig(false);
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let token = device_token(&r, "phone", Some(&policy.to_json().unwrap()));
+    *r.api.session_facts.lock().unwrap() = Some(work_facts(true, 0));
+    let (url, server2) = attach_server(&r).await;
+    assert_eq!(
+        try_device_attach(&format!("{url}&observer=true"), &token)
+            .await
+            .err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert!(r.api.calls().iter().all(|call| call != "attach"));
+    server.abort();
+    server2.abort();
+}
+
+#[tokio::test]
+async fn device_interactive_attach_to_shell_is_403() {
+    let (r, token) = device_attach_rig(work_facts(false, 0), |_| {});
+    let (url, server) = attach_server(&r).await;
+    assert_eq!(
+        try_device_attach(&url, &token).await.err(),
+        Some(StatusCode::FORBIDDEN)
+    );
+    assert!(r.api.calls().iter().all(|call| call != "attach"));
+
+    // A policy that allows input to every pane allows the interactive attach.
+    let (r, token) = device_attach_rig(work_facts(false, 0), |policy| {
+        policy.input_agent_panes_only = false;
+    });
+    let (url, server2) = attach_server(&r).await;
+    let mut stream = try_device_attach(&url, &token)
+        .await
+        .expect("all-panes policy attaches");
+    read_attach_bootstrap(&mut stream).await;
+    server.abort();
+    server2.abort();
+}
+
+#[tokio::test]
+async fn device_observer_attach_is_ok() {
+    let (r, token) = device_attach_rig(work_facts(false, 0), |_| {});
+    let (url, server) = attach_server(&r).await;
+    let mut stream = try_device_attach(&format!("{url}&observer=true"), &token)
+        .await
+        .expect("observer attach to a shell in an allowed worktree");
+    read_attach_bootstrap(&mut stream).await;
+    assert!(r.api.calls().iter().any(|call| call == "attach"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_attach_input_over_cap_closes_stream() {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (r, token) = device_attach_rig(work_facts(true, 0), |policy| {
+        policy.max_input_bytes = 8;
+    });
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (url, server) = attach_server(&r).await;
+    let mut stream = try_device_attach(&url, &token).await.expect("attach");
+    read_attach_bootstrap(&mut stream).await;
+
+    // At the cap, the frame reaches the pane.
+    stream
+        .send(Message::Binary(vec![b'x'; 8].into()))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !r.api.calls().iter().any(|call| call == "send_input") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("at-cap input reaches the pane");
+
+    // One byte over (here as a JSON input frame) closes the stream unsent.
+    let over = serde_json::json!({
+        "type": "input",
+        "b64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [b'y'; 9]),
+    })
+    .to_string();
+    stream.send(Message::Text(over.into())).await.unwrap();
+    let reason = expect_policy_close(&mut stream, std::time::Duration::from_secs(2)).await;
+    assert!(reason.starts_with("device-policy: "), "{reason}");
+    assert!(reason.contains("9 bytes"), "{reason}");
+    assert_eq!(
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| *call == "send_input")
+            .count(),
+        1
+    );
+
+    // The rate budget is covered with a paused clock in
+    // `http::tests::device_attach_counts_every_frame_against_its_budget`.
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_attach_closes_on_revoke() {
+    use futures_util::SinkExt as _;
+    use thegn_core::store::ControlStore as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (r, token) = device_attach_rig(work_facts(true, 0), |_| {});
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (url, server) = attach_server(&r).await;
+    let mut stream = try_device_attach(&url, &token).await.expect("attach");
+    read_attach_bootstrap(&mut stream).await;
+
+    let pairing_id = thegn_core::control::parse_token(&token).unwrap().1.id;
+    assert!(
+        r.db.lock()
+            .unwrap()
+            .revoke_pairing(&pairing_id, super::http::now_ms())
+            .unwrap()
+    );
+    // Input after the revoke is refused at once, before the periodic check.
+    stream
+        .send(Message::Binary(b"rm -rf\r".to_vec().into()))
+        .await
+        .unwrap();
+    let reason = expect_policy_close(&mut stream, std::time::Duration::from_secs(3)).await;
+    assert!(reason.contains("revoked"), "{reason}");
+    assert!(r.api.calls().iter().all(|call| call != "send_input"));
+
+    // A revoked device cannot attach again.
+    assert_eq!(
+        try_device_attach(&url, &token).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_attach_does_not_resize_shared_pane() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (r, token) = device_attach_rig(work_facts(true, 2), |_| {});
+    r.api
+        .keep_attach_open
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (url, server) = attach_server(&r).await;
+    let mut stream = try_device_attach(&format!("{url}&rows=50&cols=200"), &token)
+        .await
+        .expect("attach");
+    read_attach_bootstrap(&mut stream).await;
+    // Joining a shared pane keeps the pane's size rather than the device's.
+    assert_eq!(*r.api.attach_sizes.lock().unwrap(), [(30, 100)]);
+
+    let resize = r#"{"type":"resize","rows":50,"cols":200}"#;
+    stream.send(Message::Text(resize.into())).await.unwrap();
+    let refusal = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+        .await
+        .expect("resize refusal deadline")
+        .expect("resize refusal frame")
+        .unwrap();
+    let Message::Text(text) = refusal else {
+        panic!("expected a text refusal, got {refusal:?}");
+    };
+    let body: super::ErrorBody = serde_json::from_str(&text).unwrap();
+    assert_eq!(body.code, super::ControlErrorCode::NoScope);
+    assert!(body.error.contains("may not resize"), "{}", body.error);
+    assert!(r.api.calls().iter().all(|call| call != "resize"));
+
+    // Once the device is the only client left, its resize applies.
+    r.api
+        .session_facts
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .attached_clients = 1;
+    stream.send(Message::Text(resize.into())).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !r.api.calls().iter().any(|call| call == "resize") {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a lone device resizes the pane");
+    server.abort();
 }
 
 #[tokio::test]

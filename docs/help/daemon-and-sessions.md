@@ -470,6 +470,14 @@ close within five seconds, terminates SSE and gRPC event/attach streams, and
 rejects attach input as soon as revocation is observed. Expiry has the same
 stream termination behavior.
 
+A phone pairing cannot attach to a pane unless its device policy lists
+`sessions.attach`. Even then, attach works only for sessions in the phone's
+worktrees. Typing into a pane through attach needs an agent pane unless the
+policy allows input to every pane; watching (an observer attach) works for any
+pane in those worktrees. Each attach input frame counts against the policy's
+byte limit and a rate limit, and breaking either closes the stream. A phone
+resizes the pane only when no other client is attached.
+
 > **The native backend is plaintext.** The control plane carries full PTY I/O
 > and bearer credentials, so direct mode is loopback-only. For remote access,
 > use `[serve] topology = "tls-terminated"` with a same-host TLS proxy, or

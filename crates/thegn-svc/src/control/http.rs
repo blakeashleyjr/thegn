@@ -1155,12 +1155,21 @@ async fn pairing_is_live(state: &ControlState, ctx: &AuthCtx) -> bool {
 }
 
 async fn close_revoked_socket(socket: &mut WebSocket) {
-    // best-effort: the peer may have disconnected before revocation was observed.
+    close_policy_socket(socket, "pairing revoked or expired".to_owned()).await;
+}
+
+/// Send a policy (1008) close frame. `reason` is cut to the 123-byte limit a
+/// close frame allows.
+async fn close_policy_socket(socket: &mut WebSocket, mut reason: String) {
+    while reason.len() > 123 {
+        reason.pop();
+    }
+    // best-effort: the peer may have disconnected before the close was sent.
     let _ = tokio::time::timeout(
         std::time::Duration::from_millis(250),
         socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
             code: axum::extract::ws::close_code::POLICY,
-            reason: "pairing revoked or expired".into(),
+            reason: reason.into(),
         }))),
     )
     .await;
@@ -3646,6 +3655,13 @@ enum AttachClientMsg {
 /// pump with a `no_scope` error frame and the stream stays open. Read scope
 /// therefore includes live terminal contents, as `sessions.snapshot` already
 /// does.
+///
+/// A paired device is fenced before the upgrade (THE-3189, see
+/// [`thegn_core::device_policy`]): the session must sit in one of its
+/// worktrees, and an interactive attach needs an agent pane unless the policy
+/// allows input to every pane. In the pump, every upstream frame counts
+/// against the device's rate budget, input is held to its byte cap, and a
+/// resize applies only while the device is the only attached client.
 pub(super) async fn attach_ws(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -3658,7 +3674,165 @@ pub(super) async fn attach_ws(
         Ok(c) => c,
         Err(r) => return r,
     };
-    ws.on_upgrade(move |socket| pump_attach(socket, state, ctx, s, q))
+    let device = match &ctx.device {
+        Some(device) => {
+            match device_attach_fence(&state, &ctx, &device.policy, &s, q.observer).await {
+                Ok(fence) => Some(fence),
+                Err(r) => return r,
+            }
+        }
+        None => None,
+    };
+    ws.on_upgrade(move |socket| pump_attach(socket, state, ctx, s, q, device))
+}
+
+/// Per-stream limits for a device attach, admitted by [`device_attach_fence`].
+struct DeviceAttach {
+    max_input_bytes: usize,
+    budget: thegn_core::device_policy::AttachInputBudget,
+    clock: tokio::time::Instant,
+    /// The pane's size when other clients were attached at admission, so the
+    /// interactive attach keeps it instead of resizing to the device.
+    shared_size: Option<(u16, u16)>,
+    resize_refused_once: bool,
+}
+
+impl DeviceAttach {
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.clock.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Count one upstream frame carrying `len` input bytes.
+    fn admit(&mut self, len: usize) -> Result<(), thegn_core::device_policy::DeviceRefusal> {
+        use thegn_core::device_policy::DeviceRefusal;
+        let now = self.elapsed_ms();
+        if !self.budget.admit(now) {
+            return Err(DeviceRefusal::InputOverBudget { verb: Verb::Attach });
+        }
+        if len > self.max_input_bytes {
+            return Err(DeviceRefusal::InputTooLarge {
+                verb: Verb::Attach,
+                len,
+                max: self.max_input_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the session's facts and hold a device attach to its policy before
+/// the WebSocket upgrade, so a refused device gets a plain 403.
+#[allow(clippy::result_large_err)]
+async fn device_attach_fence(
+    state: &ControlState,
+    ctx: &AuthCtx,
+    policy: &thegn_core::device_policy::DevicePolicy,
+    session: &str,
+    observer: bool,
+) -> Result<DeviceAttach, Response> {
+    let facts = state
+        .api
+        .session_facts(session)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let target = thegn_core::device_policy::TargetFacts {
+        verb: Verb::Attach,
+        worktree: facts.worktree.as_deref(),
+        is_agent_pane: facts.is_agent_pane,
+        wait_uses_regex: false,
+        attach_observer: observer,
+    };
+    if let Err(refusal) = thegn_core::device_policy::check_target(policy, &target) {
+        audit(
+            ctx,
+            Verb::Attach,
+            audit_resource(session),
+            AuditOutcome::DevicePolicy,
+        );
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            ControlErrorCode::NoScope,
+            &refusal.to_string(),
+        ));
+    }
+    let shared_size = (facts.attached_clients > 0 && facts.rows > 0 && facts.cols > 0)
+        .then_some((facts.rows, facts.cols));
+    let clock = tokio::time::Instant::now();
+    Ok(DeviceAttach {
+        max_input_bytes: policy.max_input_bytes,
+        budget: thegn_core::device_policy::AttachInputBudget::new(0),
+        clock,
+        shared_size,
+        resize_refused_once: false,
+    })
+}
+
+/// Count one upstream frame on a device attach. On a refusal, audit it and
+/// close the stream with a policy close frame; returns false then. A
+/// non-device attach always passes.
+async fn admit_device_frame(
+    socket: &mut WebSocket,
+    ctx: &AuthCtx,
+    session: &str,
+    device: &mut Option<DeviceAttach>,
+    len: usize,
+) -> bool {
+    let Some(device) = device.as_mut() else {
+        return true;
+    };
+    let Err(refusal) = device.admit(len) else {
+        return true;
+    };
+    audit(
+        ctx,
+        Verb::Attach,
+        audit_resource(session),
+        AuditOutcome::DevicePolicy,
+    );
+    close_policy_socket(socket, refusal.to_string()).await;
+    false
+}
+
+/// Whether a device attach may resize the pane now: only while it is the
+/// only attached client. A refusal sends a `no_scope` error frame (audited
+/// once) and keeps the stream open. Returns `None` when the socket is gone.
+async fn device_may_resize(
+    socket: &mut WebSocket,
+    state: &ControlState,
+    ctx: &AuthCtx,
+    session: &str,
+    device: &mut DeviceAttach,
+) -> Option<bool> {
+    let alone = state
+        .api
+        .session_facts(session)
+        .await
+        .is_ok_and(|facts| facts.attached_clients <= 1);
+    if alone {
+        return Some(true);
+    }
+    if !device.resize_refused_once {
+        audit(
+            ctx,
+            Verb::Resize,
+            audit_resource(session),
+            AuditOutcome::DevicePolicy,
+        );
+        device.resize_refused_once = true;
+    }
+    let message =
+        thegn_core::device_policy::DeviceRefusal::SharedResize { verb: Verb::Attach }.to_string();
+    let body = super::ErrorBody {
+        error: message.clone(),
+        code: ControlErrorCode::NoScope,
+        request_id: None,
+    };
+    let text = serde_json::to_string(&body).unwrap_or(message);
+    socket
+        .send(Message::Text(text.into()))
+        .await
+        .ok()
+        .map(|()| false)
 }
 
 async fn pump_attach(
@@ -3667,6 +3841,7 @@ async fn pump_attach(
     ctx: AuthCtx,
     session: String,
     q: AttachQuery,
+    mut device: Option<DeviceAttach>,
 ) {
     if !pairing_is_live(&state, &ctx).await {
         close_revoked_socket(&mut socket).await;
@@ -3699,16 +3874,14 @@ async fn pump_attach(
             }
         }
     };
+    // A device joining a pane other clients hold keeps the pane's size.
+    let (rows, cols) = match device.as_ref().and_then(|device| device.shared_size) {
+        Some(size) if !q.observer => size,
+        _ => (q.rows.unwrap_or(24), q.cols.unwrap_or(80)),
+    };
     let reply = match state
         .api
-        .attach(
-            &client_id,
-            &session,
-            kind,
-            q.rows.unwrap_or(24),
-            q.cols.unwrap_or(80),
-            q.history,
-        )
+        .attach(&client_id, &session, kind, rows, cols, q.history)
         .await
     {
         Ok(r) => r,
@@ -3770,16 +3943,25 @@ async fn pump_attach(
                 Some(Ok(Message::Text(text))) => {
                     match serde_json::from_str::<AttachClientMsg>(&text) {
                         Ok(AttachClientMsg::Input { .. }) if observer => {
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                                break;
+                            }
                             if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
                                 break;
                             }
                         }
                         Ok(AttachClientMsg::Paste { .. }) if observer => {
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                                break;
+                            }
                             if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
                                 break;
                             }
                         }
                         Ok(AttachClientMsg::Resize { .. }) if observer => {
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                                break;
+                            }
                             if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::Resize, &mut refused_once).await {
                                 break;
                             }
@@ -3789,25 +3971,55 @@ async fn pump_attach(
                                 close_revoked_socket(&mut socket).await;
                                 break;
                             }
-                            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&b64)
+                            let bytes = base64::engine::general_purpose::STANDARD.decode(&b64).ok();
+                            let len = bytes.as_ref().map_or(0, Vec::len);
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, len).await {
+                                break;
+                            }
+                            if let Some(bytes) = bytes
                                 && let Err(error) = state.api.send_typed_input(&session, bytes).await
                             {
                                 tracing::debug!(%error, session, "attach keystroke send failed");
                             }
                         }
-                        Ok(AttachClientMsg::Paste { .. }) => {} // paste is not an interactive attach message yet
+                        Ok(AttachClientMsg::Paste { text }) => {
+                            // Paste is not an interactive attach message yet,
+                            // but a device's frame still counts.
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, text.len()).await {
+                                break;
+                            }
+                        }
                         Ok(AttachClientMsg::Resize { rows, cols }) => {
                             if !pairing_is_live(&state, &ctx).await {
                                 close_revoked_socket(&mut socket).await;
                                 break;
                             }
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                                break;
+                            }
+                            if let Some(device) = device.as_mut() {
+                                match device_may_resize(&mut socket, &state, &ctx, &session, device).await {
+                                    Some(true) => {}
+                                    Some(false) => continue,
+                                    None => break,
+                                }
+                            }
                             let _ = state.api.resize(&session, rows, cols).await; // best-effort: session may be gone; loop exits on next frame
                         }
-                        Err(_) => {} // ignore malformed client frames
+                        Err(_) => {
+                            // Malformed client frames are ignored, but a
+                            // device's frame still counts.
+                            if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                                break;
+                            }
+                        }
                     }
                 }
                 // Raw binary from the client = stdin bytes (the CLI's path).
                 Some(Ok(Message::Binary(_))) if observer => {
+                    if !admit_device_frame(&mut socket, &ctx, &session, &mut device, 0).await {
+                        break;
+                    }
                     if !refuse_observer_upstream(&mut socket, &ctx, &session, Verb::SendInput, &mut refused_once).await {
                         break;
                     }
@@ -3815,6 +4027,9 @@ async fn pump_attach(
                 Some(Ok(Message::Binary(bytes))) => {
                     if !pairing_is_live(&state, &ctx).await {
                         close_revoked_socket(&mut socket).await;
+                        break;
+                    }
+                    if !admit_device_frame(&mut socket, &ctx, &session, &mut device, bytes.len()).await {
                         break;
                     }
                     if let Err(error) = state.api.send_typed_input(&session, bytes.to_vec()).await {
@@ -3890,6 +4105,35 @@ mod tests {
             Some(Message::Binary(bytes)) => assert_eq!(&bytes[..], &ok.encode()[..]),
             other => panic!("expected a binary frame, got {other:?}"),
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn device_attach_counts_every_frame_against_its_budget() {
+        use thegn_core::device_policy::{ATTACH_INPUT_BURST, AttachInputBudget, DeviceRefusal};
+        let mut device = DeviceAttach {
+            max_input_bytes: 8,
+            budget: AttachInputBudget::new(0),
+            clock: tokio::time::Instant::now(),
+            shared_size: None,
+            resize_refused_once: false,
+        };
+        for _ in 0..ATTACH_INPUT_BURST {
+            assert_eq!(device.admit(8), Ok(()));
+        }
+        assert_eq!(
+            device.admit(0),
+            Err(DeviceRefusal::InputOverBudget { verb: Verb::Attach })
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        assert_eq!(device.admit(1), Ok(()));
+        assert_eq!(
+            device.admit(9),
+            Err(DeviceRefusal::InputTooLarge {
+                verb: Verb::Attach,
+                len: 9,
+                max: 8,
+            })
+        );
     }
 
     #[test]
