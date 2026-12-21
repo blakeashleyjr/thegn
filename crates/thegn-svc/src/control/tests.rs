@@ -7830,6 +7830,85 @@ fn keyed_create(
     builder.body(Body::from(body.to_string())).unwrap()
 }
 
+/// A keyed request to a path the router does not serve (here a trailing
+/// slash) is a plain 404: it must not claim the key, or the caller's corrected
+/// retry is refused as a reuse of that key for a different request.
+#[tokio::test]
+async fn idempotency_key_is_not_claimed_by_an_unrouted_path() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let app = router(r.state.clone());
+
+    let send = |uri: &str| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({"branch": "feature-a", "repo": "/r"}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    let unrouted = app.clone().oneshot(send("/v1/worktrees/")).await.unwrap();
+    assert_eq!(unrouted.status(), StatusCode::NOT_FOUND);
+    assert_eq!(create_calls(&r), 0);
+
+    let corrected = app.clone().oneshot(send("/v1/worktrees")).await.unwrap();
+    assert_eq!(corrected.status(), StatusCode::OK);
+    assert!(corrected.headers().get("idempotent-replay").is_none());
+    assert_eq!(create_calls(&r), 1);
+}
+
+/// Matchit accepts an empty interior parameter, so `POST /v1/sessions//split`
+/// reaches the split handler with `s = ""`. The idempotency adapter resolves it
+/// by the router's matched template: a malformed key is still refused, and a
+/// valid key still claims and replays without dispatching twice.
+#[tokio::test]
+async fn idempotency_key_still_guards_an_empty_interior_parameter() {
+    let r = rig(false);
+    let bearer = token(&r, "admin");
+    let app = router(r.state.clone());
+    let body = serde_json::json!({"dir": "right"}).to_string();
+    let send = |key: &str, body: &str| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/sessions//split")
+            .header("authorization", format!("Bearer {bearer}"))
+            .header("idempotency-key", key)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap()
+    };
+    let split_calls = || {
+        r.api
+            .calls()
+            .iter()
+            .filter(|call| call.starts_with("split:"))
+            .count()
+    };
+
+    let malformed = app.clone().oneshot(send("short", &body)).await.unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(split_calls(), 0, "a malformed key never runs the handler");
+
+    let key = "AbCdEfGhIjKlMnOpQrStUv";
+    let first = app.clone().oneshot(send(key, &body)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::OK);
+    let replay = app.clone().oneshot(send(key, &body)).await.unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()["idempotent-replay"], "true");
+    assert_eq!(split_calls(), 1, "one split however many retries");
+
+    let other = serde_json::json!({"dir": "down"}).to_string();
+    let mismatch = app.oneshot(send(key, &other)).await.unwrap();
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(split_calls(), 1);
+}
+
 fn create_calls(r: &Rig) -> usize {
     r.api
         .calls()
@@ -8136,7 +8215,7 @@ async fn a_prior_daemon_epochs_claim_answers_outcome_unknown_and_is_not_rerun() 
     let body = serde_json::json!({"branch": "feature-a", "repo": "/r"});
     // Plant the row a crashed daemon left behind: claimed, never completed.
     // Same fingerprint as the real request, a DIFFERENT epoch.
-    let route = super::routes::route_row_for_request("POST", "/v1/worktrees").unwrap();
+    let route = super::routes::route_row_for_template("POST", "/v1/worktrees").unwrap();
     let fp = super::idempotency_http::request_fingerprint(
         "worktrees.create",
         body.to_string().as_bytes(),
