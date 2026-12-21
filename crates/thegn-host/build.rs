@@ -29,7 +29,13 @@ impl Git {
         command.env("GIT_NO_REPLACE_OBJECTS", "1");
         let output = command.args(args).output().ok()?;
         output.status.success().then_some(())?;
-        Some(String::from_utf8(output.stdout).ok()?.trim().to_owned())
+        let stdout = String::from_utf8(output.stdout).ok()?;
+        // Preserve significant whitespace (a Git directory may end in a space).
+        Some(
+            stdout
+                .trim_end_matches(|c| c == '\r' || c == '\n')
+                .to_owned(),
+        )
     }
 }
 
@@ -42,51 +48,42 @@ fn watch(path: &Path) {
 }
 
 fn watch_git_identity(git: &Git) {
-    // One `rev-parse` resolves every path we need, for ordinary and linked
-    // worktrees alike; output lines follow argument order.
-    let Some(paths) = git.run(&[
+    // Resolve the reference first so its path can join the batched query and
+    // Git itself resolves branch, per-worktree and non-branch refs alike.
+    let reference = git.run(&["symbolic-ref", "-q", "HEAD"]);
+    let mut args = vec![
         "rev-parse",
         "--path-format=absolute",
         "--git-path",
         "HEAD",
         "--git-path",
         "packed-refs",
-        "--git-common-dir",
-    ]) else {
+    ];
+    if let Some(reference) = reference.as_deref() {
+        args.push("--git-path");
+        args.push(reference);
+    }
+    // One `rev-parse` resolves every path we need, for ordinary and linked
+    // worktrees alike; output lines follow argument order.
+    let Some(paths) = git.run(&args) else {
         return;
     };
     let mut lines = paths.lines().map(PathBuf::from);
-    let (Some(head), Some(packed), Some(common)) = (lines.next(), lines.next(), lines.next())
-    else {
+    let (Some(head), Some(packed)) = (lines.next(), lines.next()) else {
         return;
     };
     watch(&head);
-    if let Some(reference) = git.run(&["symbolic-ref", "-q", "HEAD"]) {
-        // Branches live in the common dir (what `--git-path refs/heads/..`
-        // resolves to); anything else may be per-worktree, so ask git.
-        let path = if reference.starts_with("refs/heads/") {
-            Some(common.join(&reference))
-        } else {
-            git.run(&[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                &reference,
-            ])
-            .map(PathBuf::from)
-        };
-        if let Some(path) = path {
-            // A packed ref has no loose file. Watch the nearest existing refs
-            // directory for its creation, without watching objects/logs/index.
-            let mut existing = path.as_path();
-            while !existing.exists() {
-                let Some(parent) = existing.parent() else {
-                    break;
-                };
-                existing = parent;
-            }
-            watch(existing);
+    if let Some(path) = lines.next() {
+        // A packed ref has no loose file. Watch the nearest existing refs
+        // directory for its creation, without watching objects/logs/index.
+        let mut existing = path.as_path();
+        while !existing.exists() {
+            let Some(parent) = existing.parent() else {
+                break;
+            };
+            existing = parent;
         }
+        watch(existing);
     }
     watch(&packed);
 }
