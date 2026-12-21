@@ -194,9 +194,9 @@ mod tests {
 
     #[test]
     fn cell_truncation_never_leaves_a_trailing_space() {
-        // 128 wide words: 256 scalars but 383 cells, so the cell cut applies,
-        // and the longest fitting prefix ("界 " x 85, 255 cells) ends on the
-        // separator space.
+        // 128 wide words: 255 scalars (128 wide characters plus 127 spaces)
+        // but 383 cells, so the cell cut applies, and the longest fitting
+        // prefix ("界 " x 85, 255 cells) ends on the separator space.
         let raw = "界 ".repeat(300);
         let text = DisplayText::new(&raw, Field::Title);
         assert_eq!(text.as_str(), "界 ".repeat(85).trim_end());

@@ -623,6 +623,13 @@ pub fn parse_ics_admitted(
 /// series whose `UNTIL` (plus the event's own length) ends before it — are
 /// parsed, released, and not admitted. Anything that might reach the window
 /// (a `COUNT` or open-ended rule, an RDATE inside it) is admitted.
+///
+/// A detached recurrence override is also admitted when its original
+/// occurrence (its `RECURRENCE-ID`, extended by the series' length) could
+/// intersect the window, even if the override itself moves outside it: it is
+/// the only record that suppresses the original occurrence. Such an override
+/// counts against the admission budget like any other event and is still
+/// returned when its destination window is requested.
 pub fn parse_ics_window(
     input: &str,
     default_zone: &str,
@@ -673,7 +680,8 @@ pub fn parse_ics_window_reported(
     report.cancellations.clear();
     let first = out.len();
     let mut revisions: Vec<ComponentRevision> = Vec::new();
-    let timezone_bindings = prescan_timezones(input, &mut check, report)?;
+    let (timezone_bindings, master_spans) =
+        prescan_timezones(input, &mut check, report, window.is_some())?;
     let mut timezone_matches = BTreeMap::new();
     let mut cur: Option<Builder> = None;
     let mut components: Vec<ComponentName> = Vec::new();
@@ -817,7 +825,10 @@ pub fn parse_ics_window_reported(
                             report.record(IcsDiagnostic::EventWithoutStart);
                             meter.abandon_event();
                         }
-                        Some(b) if window.is_some_and(|w| !b.may_occur_in(w, default_zone)) => {
+                        Some(b)
+                            if window
+                                .is_some_and(|w| !b.may_occur_in(w, default_zone, &master_spans)) =>
+                        {
                             meter.abandon_event();
                         }
                         Some(b) if b.start.is_some() => {
@@ -1040,15 +1051,38 @@ struct RawObservance {
     duplicate: bool,
 }
 
+const MAX_MASTER_SPANS: usize = 1024;
+const MAX_MASTER_SPAN_UID_BYTES: usize = 256;
+const MAX_MASTER_SPAN_BYTES: usize = 128 * 1024;
+
+#[derive(Default)]
+struct RawEventSpan {
+    uid: Option<String>,
+    start: Option<NaiveDate>,
+    end: Option<NaiveDate>,
+    duration_days: Option<i64>,
+    has_recurrence_id: bool,
+    has_recurrence: bool,
+}
+
 /// Bind at most 64 VTIMEZONE definitions. Definitions beyond the cap, names
 /// over 128 bytes, and oversized lines inside a definition are skipped and
 /// reported as unmapped timezone metadata without failing the document.
+///
+/// When `collect_master_spans` is set, also remember each recurring master's
+/// occurrence length by UID (bounded) so window admission can recognise a
+/// detached override whose original occurrence reaches into the window.
 fn prescan_timezones(
     input: &str,
     check: &mut impl FnMut() -> Result<(), AdmissionError>,
     report: &mut IcsReport,
-) -> Result<BTreeMap<String, TimezoneBinding>, AdmissionError> {
+    collect_master_spans: bool,
+) -> Result<(BTreeMap<String, TimezoneBinding>, BTreeMap<String, i64>), AdmissionError> {
     let mut bindings = BTreeMap::new();
+    let mut master_spans: BTreeMap<String, i64> = BTreeMap::new();
+    let mut master_span_bytes = 0usize;
+    let mut event_span: Option<RawEventSpan> = None;
+    let mut event_span_depth = None;
     let mut stack = Vec::new();
     let mut timezone_depth = None;
     let mut definition: Option<(String, Option<String>, Vec<super::tz::VtzObservance>, bool)> =
@@ -1070,12 +1104,44 @@ fn prescan_timezones(
         let Some(line) = parse_line(&text) else {
             continue;
         };
+        if let Some(span) = event_span.as_mut()
+            && event_span_depth == Some(stack.len())
+        {
+            match line.name.as_str() {
+                "UID" if span.uid.is_none()
+                    && line.value.len() <= MAX_MASTER_SPAN_UID_BYTES =>
+                {
+                    span.uid = Some(line.value.clone());
+                }
+                "DTSTART" if span.start.is_none() => {
+                    span.start = parse_time(&line, "").as_ref().map(day_of);
+                }
+                "DTEND" if span.end.is_none() => {
+                    span.end = parse_time(&line, "").as_ref().map(day_of);
+                }
+                "DURATION" if span.duration_days.is_none() => {
+                    span.duration_days = parse_duration(&line.value).map(|d| d.num_days().max(0));
+                }
+                "RECURRENCE-ID" => span.has_recurrence_id = true,
+                "RRULE" | "RDATE" => span.has_recurrence = true,
+                _ => {}
+            }
+        }
         match line.name.as_str() {
             "BEGIN" => {
                 let component = ComponentName::parse(&line.value);
                 let pushed = stack.len() < MAX_COMPONENT_DEPTH;
                 if pushed {
                     stack.push(component);
+                }
+                if pushed
+                    && collect_master_spans
+                    && matches!(component, ComponentName::Event)
+                    && event_span_depth.is_none()
+                    && timezone_depth.is_none()
+                {
+                    event_span_depth = Some(stack.len());
+                    event_span = Some(RawEventSpan::default());
                 }
                 if pushed && matches!(component, ComponentName::Timezone) {
                     timezone_depth = Some(stack.len());
@@ -1093,6 +1159,35 @@ fn prescan_timezones(
                 }
             }
             "END" => {
+                if event_span_depth == Some(stack.len())
+                    && line.value.eq_ignore_ascii_case("VEVENT")
+                {
+                    event_span_depth = None;
+                    if let Some(raw) = event_span.take()
+                        && collect_master_spans
+                        && raw.has_recurrence
+                        && !raw.has_recurrence_id
+                        && let Some(start) = raw.start
+                    {
+                        let span = raw.end.map_or_else(
+                            || raw.duration_days.unwrap_or(0).max(0) + 1,
+                            |end| (end - start).num_days().max(0),
+                        );
+                        if let Some(uid) = raw.uid {
+                            if let Some(current) = master_spans.get_mut(&uid) {
+                                if span > *current {
+                                    *current = span;
+                                }
+                            } else if master_spans.len() < MAX_MASTER_SPANS
+                                && master_span_bytes.saturating_add(uid.len())
+                                    <= MAX_MASTER_SPAN_BYTES
+                            {
+                                master_span_bytes += uid.len();
+                                master_spans.insert(uid, span);
+                            }
+                        }
+                    }
+                }
                 let ending_timezone = line.value.eq_ignore_ascii_case("VTIMEZONE");
                 if ending_timezone {
                     if observance.take().is_some()
@@ -1197,7 +1292,7 @@ fn prescan_timezones(
             _ => {}
         }
     }
-    Ok(bindings)
+    Ok((bindings, master_spans))
 }
 
 /// `-PT15M` / `-PT1H` / `-P1D` → minutes before. A positive (after-start)
@@ -1310,7 +1405,12 @@ impl Builder {
 
     /// Whether any occurrence of this event can touch `[from, to]`. Errs on
     /// the side of "yes": only provably-outside events are excluded.
-    fn may_occur_in(&self, (from, to): (NaiveDate, NaiveDate), default_zone: &str) -> bool {
+    fn may_occur_in(
+        &self,
+        (from, to): (NaiveDate, NaiveDate),
+        default_zone: &str,
+        master_spans: &BTreeMap<String, i64>,
+    ) -> bool {
         let Some(start) = self.start.as_ref().map(day_of) else {
             return false;
         };
@@ -1341,12 +1441,23 @@ impl Builder {
         // An override is also the only record that its ORIGINAL slot no longer
         // holds the master's occurrence. Dropping one that was rescheduled out
         // of the window would let the expansion put the moved (or cancelled)
-        // instance back at the time named by its RECURRENCE-ID.
+        // instance back at the time named by its RECURRENCE-ID. The original
+        // instance can be as long as its master, not just the moved override.
+        let master_days = master_spans.get(&self.uid).copied().unwrap_or(0);
+        let master_span =
+            chrono::Duration::try_days(master_days).unwrap_or(chrono::Duration::MAX);
+        let suppression_span = if master_span > span { master_span } else { span };
         if self
             .recurrence_id
             .as_ref()
             .map(day_of)
-            .is_some_and(|slot| slot >= lo && slot <= hi)
+            .is_some_and(|slot| {
+                slot <= hi
+                    && slot
+                        .checked_add_signed(suppression_span)
+                        .unwrap_or(NaiveDate::MAX)
+                        >= lo
+            })
         {
             return true;
         }
