@@ -24,6 +24,7 @@ pub(crate) mod cr1_rows;
 pub(crate) mod cr2_rows;
 pub(crate) mod fork;
 mod git_facts_watch;
+mod health;
 pub(crate) mod in_process;
 pub(crate) mod inbox;
 pub(crate) mod info_rows;
@@ -1772,6 +1773,11 @@ async fn run(
     } else {
         None
     };
+    let health_bind = if serve.is_some() {
+        cfg.serve.health_bind_addr().map_err(anyhow::Error::msg)?
+    } else {
+        None
+    };
     // The pane daemon and `thegn serve` are long-lived sweep owners.
     thegn_core::db::enable_semantic_sweep();
     let db: service::SharedDb = Arc::new(Mutex::new(Db::open()?));
@@ -2288,10 +2294,28 @@ async fn run(
             let tcp_app = thegn_svc::control::http::normalize_assembled_router(tcp_app);
             let tcp_app = thegn_svc::control::http::apply_host_policy(tcp_app, tcp_host_policy);
             #[cfg(feature = "iroh")]
+            let mut relay_probe = health::probe(health::Check::disabled);
+            #[cfg(not(feature = "iroh"))]
+            let relay_probe = health::probe(health::Check::disabled);
+            #[cfg(feature = "iroh")]
             if let Some(policy) = iroh_policy {
                 let endpoint =
                     thegn_svc::control::iroh::bind_control(direct_control_secret()?, &policy)
                         .await?;
+                let relay_configured = policy != thegn_svc::control::iroh::RelayPolicy::Disabled;
+                let health_endpoint = endpoint.clone();
+                relay_probe = health::probe(move || {
+                    if !relay_configured {
+                        return health::Check::disabled();
+                    }
+                    use iroh::Watcher as _;
+                    let mut watcher = health_endpoint.home_relay_status();
+                    if watcher.get().iter().any(|status| status.is_connected()) {
+                        health::Check::ready()
+                    } else {
+                        health::Check::failed("configured Iroh relay is not connected")
+                    }
+                });
                 let address = thegn_svc::control::iroh::control_address(&endpoint, &policy).await?;
                 let addresses: Vec<String> = address.ip_addrs().map(ToString::to_string).collect();
                 let relay_urls: Vec<String> =
@@ -2335,6 +2359,61 @@ async fn run(
                         }
                     }
                 });
+            }
+            if let Some(health_bind) = health_bind {
+                let db_probe = {
+                    let db = db.clone();
+                    health::probe(move || {
+                        let db = match db.lock() {
+                            Ok(db) => db,
+                            Err(_) => {
+                                return health::Check::failed("state database lock is poisoned");
+                            }
+                        };
+                        match db.data_version() {
+                            Ok(_) => health::Check::ready(),
+                            Err(error) => health::Check::failed(format!(
+                                "state database query failed: {error}"
+                            )),
+                        }
+                    })
+                };
+                let daemon_probe = {
+                    let svc = svc.clone();
+                    let shutdown = shutdown.clone();
+                    health::probe(move || {
+                        if shutdown.is_cancelled() {
+                            return health::Check::failed("serve is shutting down");
+                        }
+                        if !svc.accepting.load(std::sync::atomic::Ordering::Acquire) {
+                            return health::Check::failed("daemon is not accepting sessions");
+                        }
+                        health::Check::ready()
+                    })
+                };
+                let health_listener = tokio::net::TcpListener::bind(health_bind)
+                    .await
+                    .with_context(|| format!("bind serve.health_bind {health_bind}"))?;
+                let health_actual = health_listener
+                    .local_addr()
+                    .context("serve health local_addr")?;
+                let health_app = health::router(health::HealthState::new(
+                    db_probe,
+                    daemon_probe,
+                    relay_probe,
+                ));
+                let shutdown_health = shutdown.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = axum::serve(health_listener, health_app)
+                        .with_graceful_shutdown(shutdown_health.cancelled_owned())
+                        .await
+                    {
+                        tracing::warn!(target: "thegn::daemon", %error, "serve health listener exited");
+                    }
+                });
+                thegn_core::outln!(
+                    "health probe listening on {health_actual} (GET /health, /ready)"
+                );
             }
             let shutdown_tcp = shutdown.clone();
             tokio::spawn(async move {

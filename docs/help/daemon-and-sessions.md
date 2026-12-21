@@ -473,6 +473,14 @@ machine (or another window) can attach.
    The code is printed **once**; only its hash is stored.
 3. The client redeems the URL for a token.
 
+When `[serve] health_bind` is set, `thegn serve` opens a second,
+unauthenticated listener that serves only `GET /health` and `GET /ready`. It is
+isolated from the control API, browser bundle, and pairing routes, so it
+cannot expose privileged routes or credentials. `/health` is liveness;
+`/ready` returns HTTP 503 unless the state database answers, the daemon is
+accepting sessions, and any configured Iroh relay is connected. Bind it only
+on a private interface.
+
 `thegn pair list` shows every pairing, its device kind (`phone`, or `-` for
 an ordinary token) and its state; `--json` also reports the device policy and
 the peer a device token is bound to. `thegn pair revoke
