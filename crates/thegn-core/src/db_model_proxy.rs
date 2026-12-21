@@ -1275,11 +1275,10 @@ impl ModelProxyStore for Db {
         now_ms: i64,
         window_len_ms: i64,
     ) -> Result<ModelProxyBudgetStateRow> {
-        // One upsert statement, so the window test and the accumulation see the
-        // row as it is when the write lands. A separate read followed by a write
-        // lost spend from concurrent writers and wrote back a stale `killed`,
-        // silently clearing a kill-switch set between the two statements. The
-        // lapse test mirrors `budget_alert::window_lapsed`: a positive window
+        // One upsert statement, so the window test and accumulation see the row
+        // as it is when the write lands. A separate read followed by a write can
+        // lose concurrent spend and overwrite a kill-switch set in between.
+        // The lapse test mirrors `budget_alert::window_lapsed`: a positive window
         // whose half-open span `[anchor, anchor + len)` no longer holds `now`.
         let row = self.conn().query_one(
             r#"INSERT INTO model_proxy_budget_state
@@ -1926,9 +1925,8 @@ mod tests {
     }
 
     /// A writer that lands between reading the accumulator and writing it back
-    /// (another process flipping the kill-switch and recording spend) must
-    /// keep its kill-switch and its spend. The TEMP trigger plays that writer:
-    /// it fires after any read the spend path does and before its write lands.
+    /// (another process flipping the kill-switch and recording spend) must keep
+    /// its kill-switch and spend. The TEMP trigger plays that writer.
     #[test]
     fn concurrent_kill_switch_and_spend_survive_a_spend_write() {
         let db = Db::open_memory().unwrap();
@@ -1952,31 +1950,31 @@ mod tests {
             .execute_batch("DROP TRIGGER temp.concurrent_writer")
             .unwrap();
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
-        assert!(
-            stored.killed,
-            "a concurrent kill-switch must not be cleared"
-        );
-        assert_eq!(
-            stored.spent_tokens, 1150,
-            "concurrent spend must not be lost"
-        );
+        assert!(stored.killed, "a concurrent kill-switch must not be cleared");
+        assert_eq!(stored.spent_tokens, 1150, "concurrent spend must not be lost");
         assert_eq!(stored.window_start_ms, 1000);
         assert_eq!(returned, stored, "the returned row is the stored row");
     }
 
     #[test]
-    fn token_spend_saturates_at_sqlite_integer_limit_and_keeps_kill_switch_readable() {
+    fn spend_accumulator_saturates_instead_of_overflowing() {
+        // THE-3458: a cumulative window fed huge/bogus usage must not overflow
+        // i64 (debug panic / release wrap-to-negative that resets the budget).
         let db = Db::open_memory().unwrap();
-        db.add_model_proxy_spend("global", i64::MAX, 0.0, 1000, 0)
+        db.add_model_proxy_spend("agent:big", i64::MAX - 10, 0.0, 0, 0)
             .unwrap();
-        db.set_model_proxy_kill_switch("global", true).unwrap();
-
-        let returned = db.add_model_proxy_spend("global", 1, 0.0, 1001, 0).unwrap();
-        let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
-
-        assert_eq!(stored.spent_tokens, i64::MAX);
-        assert!(stored.killed);
-        assert_eq!(returned, stored);
+        db.set_model_proxy_kill_switch("agent:big", true).unwrap();
+        let r = db
+            .add_model_proxy_spend("agent:big", 100, 0.0, 1, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let r = db
+            .add_model_proxy_spend("agent:big", i64::MAX, 0.0, 2, 0)
+            .unwrap();
+        assert_eq!(r.spent_tokens, i64::MAX);
+        let stored = db.model_proxy_budget_state("agent:big").unwrap().unwrap();
+        assert_eq!(stored.spent_tokens, i64::MAX, "row stays readable as i64");
+        assert!(stored.killed, "overflow saturation must preserve kill switch");
     }
 
     #[test]
@@ -2014,7 +2012,6 @@ mod tests {
         let stored = db.model_proxy_budget_state("global").unwrap().unwrap();
         assert_eq!(stored.spent_tokens, 10);
     }
-
     #[test]
     fn budget_state_getters() {
         let db = Db::open_memory().unwrap();

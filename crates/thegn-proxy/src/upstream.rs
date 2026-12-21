@@ -614,6 +614,7 @@ fn merge_anthropic_cache_tokens(anthropic: &serde_json::Value, openai: &mut serd
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn anthropic_backend(name: &str, base_url: String) -> Backend {
         Backend {

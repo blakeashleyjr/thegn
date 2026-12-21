@@ -452,6 +452,10 @@ block is open. It MUST kill and account a committed stream that goes silent past
 the idle timeout. When every lane of a route is exhausted and a `last_resort`
 tier is configured, the proxy SHALL borrow other routes' lanes as a final tier;
 otherwise it MUST return a classified error to the client rather than hanging.
+Health status surfaces (`/healthz`, `/stats`, and the Prometheus exhaustion
+gauges) SHALL report one unique identity per cooled `(backend, model)` lane,
+escaping `\` and `:` in the backend component so colon-ambiguous pairs stay
+distinct.
 
 #### Scenario: Provider outage fails over
 
@@ -484,6 +488,13 @@ otherwise it MUST return a classified error to the client rather than hanging.
   reading until the relay channel fills
 - **THEN** the oversized line is discarded or the stream terminates, and the
   total deadline still ends the relay without retaining unbounded line data
+
+#### Scenario: Colon-ambiguous lanes keep distinct health identities
+
+- **WHEN** a cooled lane with backend `p:a` and model `b` coexists with a cooled
+  lane with backend `p` and model `a:b`
+- **THEN** `/healthz`, `/stats`, and the exhaustion gauges report both lanes
+  under distinct identities, and recovering one leaves the other cooled
 
 ### Requirement: Usage-aware ordering respects account headroom without refusing service
 
