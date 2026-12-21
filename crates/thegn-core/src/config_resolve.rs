@@ -377,6 +377,29 @@ fn normalize_cpu_millis(millis: u64) -> String {
     format!("{whole}.{}", fraction.trim_end_matches('0'))
 }
 
+/// A positive cpu quota below the clamp's millicore precision (for example
+/// `0.0005`, which downstream still emits as `0.05%`) truncates to zero in
+/// `parse_cpu_millis`. It is not a disable sentinel, so a trusted ceiling in
+/// this range must not be treated as "no cap".
+fn cpu_below_millicore_precision(value: &str) -> bool {
+    let value = value.trim();
+    if value.ends_with('m') {
+        // `parse_cpu_millis` only accepts integers with an `m` suffix, so a
+        // parsed zero there is a real zero.
+        return false;
+    }
+    parse_plain_decimal(value)
+        .is_some_and(|cores| cores > 0.0 && (cores * 1000.0) < 1.0)
+}
+
+/// Whether the normalized spelling of `millis` resolves to a real systemd
+/// quota downstream. `resolve_cpu_total` caps the representable range at
+/// systemd's signed 32-bit permyriad, so granting a larger number would write
+/// a value the cap builder silently drops.
+fn cpu_millis_is_representable(millis: u64) -> bool {
+    crate::sandbox_cpucap::resolve_cpu_total(&normalize_cpu_millis(millis), 1).is_some()
+}
+
 fn is_disabled_limit(value: &str, parse: fn(&str) -> Option<u64>) -> bool {
     let value = value.trim();
     value.is_empty()
@@ -1161,7 +1184,10 @@ fn clamp_limits(
     if let Some(total) = cpu_total {
         let trusted_total = base.cpu_total.as_deref().map(str::trim);
         let trusted_is_auto = trusted_total.is_none_or(|t| t.eq_ignore_ascii_case("auto"));
-        let trusted_is_off = trusted_total.is_some_and(|t| is_disabled_limit(t, parse_cpu_millis));
+        let trusted_is_submillicore = trusted_total.is_some_and(cpu_below_millicore_precision);
+        let trusted_is_off = trusted_total.is_some_and(|t| {
+            is_disabled_limit(t, parse_cpu_millis) && !cpu_below_millicore_precision(t)
+        });
         match (
             parse_cpu_millis(total),
             trusted_total.and_then(parse_cpu_millis),
@@ -1173,17 +1199,38 @@ fn clamp_limits(
                 json!(total),
                 "a zero aggregate cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
             )),
+            (Some(r), _) if !cpu_millis_is_representable(r) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit is outside the range the sandbox cap builder can represent",
+            )),
+            (Some(_), _) if trusted_is_submillicore => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit cannot be compared with the trusted sub-millicore ceiling; the trusted cap is retained",
+            )),
             (Some(r), _) if trusted_is_off => out.cpu_total = Some(normalize_cpu_millis(r)),
             (Some(r), Some(b)) if r <= b => out.cpu_total = Some(normalize_cpu_millis(r)),
             (Some(r), None) if trusted_is_auto && r <= AUTO_CPU_TOTAL_MIN_MILLIS => {
                 out.cpu_total = Some(normalize_cpu_millis(r));
             }
-            (Some(_), None) => events.push(ClampEvent::deny(
+            (Some(_), None) if trusted_is_auto => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.cpu_total",
                 RepoFieldRule::CeilingIntersect,
                 json!(total),
                 "requested aggregate cpu limit cannot be compared with the trusted host-derived (auto) ceiling; a repo may request at most 1 core here",
+            )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate cpu limit cannot be compared with the trusted ceiling",
             )),
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
@@ -5388,7 +5435,12 @@ mod tests {
                 assert_eq!(events.len(), 1, "{trusted_total:?} {raise}: {events:?}");
                 assert_eq!(events[0].key, "sandbox.limits.cpu_total");
                 assert!(events[0].granted.is_null());
-                assert!(events[0].reason.contains("cannot be compared"));
+                let expected = if raise == "99999999" {
+                    "can represent"
+                } else {
+                    "cannot be compared"
+                };
+                assert!(events[0].reason.contains(expected), "{raise}: {events:?}");
             }
             // At or below the auto cap's one-core minimum is a tightening.
             let request = SandboxLimits {
@@ -5415,6 +5467,82 @@ mod tests {
         let tightened = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
         assert!(events.is_empty(), "{events:?}");
         assert_eq!(tightened.cpu_total.as_deref(), Some("8"));
+    }
+
+    /// HUNT2-sec-core-22 review: `parse_cpu_millis` truncates a positive
+    /// sub-millicore trusted ceiling (`0.0005` cores -> `0.05%` downstream) to
+    /// zero, which must not be mistaken for a disabled cap. A granted
+    /// aggregate CPU value must also stay inside the range downstream
+    /// `resolve_cpu_total` can represent, not silently resolve to no quota.
+    #[test]
+    fn repo_cpu_total_retains_submillicore_ceiling_and_rejects_unrepresentable_grants() {
+        let trusted = SandboxLimits {
+            cpu_total: Some("0.0005".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("8".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("0.0005"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu_total");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("cannot be compared"));
+        assert_eq!(
+            crate::sandbox_cpucap::resolve_cpu_total("0.0005", 8).as_deref(),
+            Some("0.05%")
+        );
+
+        // A repo may tighten an explicitly disabled cap, but only to a value
+        // the cap builder can represent; `99999999` cores exceeds systemd's
+        // quota range and would resolve to no cap at all.
+        let disabled = SandboxLimits {
+            cpu_total: Some("off".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu_total: Some("99999999".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &disabled, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("off"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.cpu_total");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("can represent"), "{events:?}");
+        assert!(crate::sandbox_cpucap::resolve_cpu_total("99999999", 8).is_none());
+
+        // A large but representable value is still granted and resolves.
+        let request = SandboxLimits {
+            cpu_total: Some("200000".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &disabled, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(granted.cpu_total.as_deref(), Some("200000"));
+        assert!(
+            crate::sandbox_cpucap::resolve_cpu_total(granted.cpu_total.as_deref().unwrap(), 8)
+                .is_some()
+        );
+
+        // An unparseable explicit non-auto ceiling gets a generic comparison
+        // denial, not the host-derived (auto) explanation.
+        let trusted = SandboxLimits {
+            cpu_total: Some("2e0".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu_total.as_deref(), Some("2e0"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].granted.is_null());
+        assert!(events[0].reason.contains("cannot be compared"));
+        assert!(!events[0].reason.contains("auto"), "{events:?}");
     }
 
     /// HUNT2-sec-core-22: the clamp parsers accept spellings the systemd cap

@@ -2310,11 +2310,15 @@ For resource limits, a `cpu`, `memory`, `cpu_total` or `memory_total` of `0`
 disables the cap, so a selected environment carrying `0` under a nonzero
 trusted cap weakens the base. An unset or `auto` trusted `cpu_total` is a
 host-derived ceiling of at least one core, so a repo `cpu_total` above one core
-cannot be compared with it and is denied. A selected environment whose
-`network_allow` is empty under a non-empty trusted list allows every host and
-therefore weakens the base. A repo `network_allow` entry is granted only when
-a trusted pattern covers it as a pattern: an exact `=host` ceiling covers only
-that exact entry, never the bare `host` that also reaches its subdomains.
+cannot be compared with it and is denied. A positive trusted `cpu_total` below
+millicore precision (such as `0.0005`) is a real ceiling, not a disabled cap;
+an unprovable comparison retains it and denies the repo request, and a grant
+outside the cap builder's representable range is denied. A selected
+environment whose `network_allow` is empty under a non-empty trusted list
+allows every host and therefore weakens the base. A repo `network_allow` entry
+is granted only when a trusted pattern covers it as a pattern: an exact `=host`
+ceiling covers only that exact entry, never the bare `host` that also reaches
+its subdomains.
 Byte-size limits accept the `k/m/g/t` suffixes
 and their `kb/mb/gb/tb` spellings; a `%` size cannot be compared with an
 absolute trusted ceiling and is denied with a reason saying so. For
@@ -2374,8 +2378,9 @@ the clamped repo base.
 
 #### Scenario: An uncomparable trusted resource ceiling is retained
 
-- **WHEN** the trusted CPU ceiling is `2e0` and the repo requests `8`, or the
-  trusted memory ceiling is `4gb` and the repo requests `8g`
+- **WHEN** the trusted CPU ceiling is `2e0` or a positive sub-millicore value
+  such as `0.0005` and the repo requests `8`, or the trusted memory ceiling is
+  `4gb` and the repo requests `8g`
 - **THEN** the trusted value remains effective and each repo request is denied
 
 #### Scenario: A granted resource limit reaches systemd
@@ -2385,12 +2390,13 @@ the clamped repo base.
 - **THEN** the granted limits are normalized to `0.5` cores and `32` bytes,
   and the systemd backend emits `CPUQuota=50%` and `MemoryMax=32`
 
-#### Scenario: A granted aggregate limit stays enforceable
+#### Scenario: A granted aggregate limit stays parseable downstream
 
 - **WHEN** the trusted limits are `cpu_total = "4"` and `memory_total = "8g"`,
   and the repo requests `cpu_total = "500m"` and `memory_total = "1024b"`
-- **THEN** the granted limits are normalized to `0.5` cores and `1024` bytes,
-  so the aggregate cap is tightened instead of dropped as an unreadable value
+- **THEN** the resolved config carries `0.5` cores and `1024` bytes, and the
+  aggregate limit parsers resolve them to a real quota (`50%` and `1024`)
+  rather than dropping an unreadable spelling
 
 ### Requirement: The sandbox shell override is a literal program behind a containing boundary
 
