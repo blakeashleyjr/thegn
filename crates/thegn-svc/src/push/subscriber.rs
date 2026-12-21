@@ -75,6 +75,7 @@ fn parse_raw(line: &str) -> Option<RawLine> {
 /// The length check happens before decoding so a huge frame cannot bypass the
 /// limit by including its newline in the same network chunk. Valid UTF-8 is
 /// borrowed from `buf` instead of copied into a fresh string.
+#[cfg(test)]
 fn complete_line(buf: &[u8], offset: usize) -> Result<Option<(usize, Cow<'_, str>)>, ()> {
     let mut scan_from = offset;
     complete_line_from(buf, offset, &mut scan_from)
@@ -395,6 +396,72 @@ mod tests {
             s.stream_url(Some(123)),
             "https://ntfy.sh/cmd/json?since=123"
         );
+    }
+
+    #[tokio::test]
+    async fn consume_rebases_scan_cursor_after_compacting_a_partial_line() {
+        use axum::body::Body;
+        use axum::http::Response;
+        use axum::routing::get;
+        use futures_util::StreamExt;
+        use std::convert::Infallible;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/t/json",
+                    get(|| async {
+                        let first = futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok::<_, Infallible>(axum::body::Bytes::from(
+                                [
+                                    &b"{\"event\":\"message\",\"time\":1,\"message\":\"a\"}\n"[..],
+                                    &b"{\"event\":\"message\",\"time\":2,\"message\":\"b"[..],
+                                ]
+                                .concat(),
+                            ))
+                        });
+                        let second = futures_util::stream::once(async {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            Ok::<_, Infallible>(axum::body::Bytes::from_static(b"\"}\n"))
+                        });
+                        Response::builder()
+                            .status(axum::http::StatusCode::OK)
+                            .body(Body::from_stream(first.chain(second)))
+                            .unwrap()
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let subscriber = NtfySubscriber::new(&format!("http://{address}"), "t", None);
+        let (tx, mut rx) = mpsc::channel(4);
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn({
+            let shutdown = Arc::clone(&shutdown);
+            async move { subscriber.run(tx, shutdown).await }
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("subscriber should deliver the complete first line")
+            .expect("channel stays open until shutdown");
+        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("subscriber should deliver the line completed after compaction")
+            .expect("channel stays open until shutdown");
+        assert_eq!(first, "a");
+        assert_eq!(second, "b");
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("subscriber shuts down")
+            .unwrap();
+        server.abort();
     }
 
     #[tokio::test]
