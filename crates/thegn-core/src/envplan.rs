@@ -232,7 +232,13 @@ pub fn detect(worktree: &Path) -> EnvRequirements {
 /// Deterministic variant of [`detect`] for callers that already captured the
 /// target's ambient `MISE_ENV` (and for tests that must not mutate process env).
 pub fn detect_with_mise_env(worktree: &Path, mise_env: Option<&str>) -> EnvRequirements {
-    let read = |name: &str| std::fs::read_to_string(worktree.join(name)).ok(); // best-effort: optional input: a missing/unreadable manifest just means 'not detected'
+    // Byte-wise (lossy) like the probe's `LC_ALL=C grep`: a non-UTF-8 byte in a
+    // comment must not hide a flake devShell or `use flake` locally.
+    let read = |name: &str| {
+        std::fs::read(worktree.join(name)) // best-effort: optional input: a missing/unreadable manifest just means 'not detected'
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    };
     let exists = |name: &str| worktree.join(name).exists();
 
     let flake = read("flake.nix");
@@ -241,7 +247,8 @@ pub fn detect_with_mise_env(worktree: &Path, mise_env: Option<&str>) -> EnvRequi
         .is_some_and(|s| s.contains("devShell") || s.contains("devShells"));
 
     let envrc = read(".envrc");
-    let direnv = envrc.is_some();
+    // Presence, not readability: the probe's `[ -f .envrc ]`.
+    let direnv = worktree.join(".envrc").is_file();
     let direnv_uses_flake = envrc
         .as_deref()
         .is_some_and(|s| s.contains("use flake") || s.contains("use_flake"));
@@ -1876,8 +1883,18 @@ fn agents_install_script(agents: &[String]) -> String {
         "hermes_pid=\"\"".to_string(),
         "missing=\"\"".to_string(),
     ];
-    let mut known_programs = Vec::new();
+    let mut known_programs: Vec<&str> = Vec::new();
     for a in agents {
+        // One installer per program: a repeated entry (or `claude` plus its
+        // `claude-code` alias) must not start a second concurrent npm install
+        // of the same package or a second, never-joined hermes installer.
+        let program = match a.trim() {
+            "claude" | "claude-code" => "claude",
+            other => other,
+        };
+        if known_programs.contains(&program) {
+            continue;
+        }
         let line = match a.trim() {
             "claude" | "claude-code" => {
                 known_programs.push("claude");
@@ -2139,10 +2156,12 @@ mod tests {
                 .collect::<std::collections::BTreeSet<_>>(),
             expected
         );
-        assert!(!remote
-            .toolchain_files
-            .config_files()
-            .contains(&"mise.other.toml".to_string()));
+        assert!(
+            !remote
+                .toolchain_files
+                .config_files()
+                .contains(&"mise.other.toml".to_string())
+        );
         assert_eq!(local.toolchain_files, remote.toolchain_files);
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
@@ -2284,6 +2303,43 @@ mod tests {
         assert!(r.direnv);
         assert!(r.direnv_uses_flake);
         assert_eq!(r.tier(), Tier::Nix);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn detect_reads_non_utf8_flake_and_envrc_like_the_probe() {
+        // The probe greps bytes (`LC_ALL=C`) and tests `.envrc` presence; local
+        // detection used `read_to_string`, so one Latin-1 byte made it report
+        // no devShell and no direnv where the remote probe reported both.
+        let d = tmp("non_utf8");
+        std::fs::write(
+            d.join("flake.nix"),
+            b"# caf\xe9\n{ outputs = { devShells.default = 1; }; }\n",
+        )
+        .unwrap();
+        std::fs::write(d.join(".envrc"), b"# caf\xe9\nuse flake\n").unwrap();
+        write(&d, "default.nix", "{ }: { }");
+        let r = detect_with_mise_env(&d, None);
+        assert!(r.nix_flake_devshell, "{r:?}");
+        assert!(r.direnv && r.direnv_uses_flake, "{r:?}");
+        assert!(!r.nix_classic, "flake devShell must outrank default.nix");
+        let probe =
+            detect_from_probe("FLAKE_DEVSHELL=1\nDIRENV=1\nDIRENV_FLAKE=1\nNIX_CLASSIC=1\n");
+        assert_eq!(
+            (
+                r.nix_flake_devshell,
+                r.direnv,
+                r.direnv_uses_flake,
+                r.nix_classic
+            ),
+            (
+                probe.nix_flake_devshell,
+                probe.direnv,
+                probe.direnv_uses_flake,
+                probe.nix_classic
+            )
+        );
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -3548,6 +3604,25 @@ mod tests {
         let s = agents_install_script(&["codex".into()]);
         assert!(!s.contains("} &"));
         assert!(!s.contains("hermes_pid=$!"));
+    }
+
+    #[test]
+    fn agents_installer_emits_one_installer_per_program() {
+        // Duplicates (and the `claude-code` alias) used to queue the same npm
+        // package twice for concurrent installs, and start a second hermes
+        // installer whose pid was overwritten and never waited for.
+        let s = agents_install_script(&[
+            "claude".into(),
+            "claude-code".into(),
+            "codex".into(),
+            " codex ".into(),
+            "hermes".into(),
+            "hermes".into(),
+        ]);
+        assert_eq!(s.matches("@anthropic-ai/claude-code").count(), 1, "{s}");
+        assert_eq!(s.matches("@openai/codex").count(), 1, "{s}");
+        assert_eq!(s.matches("hermes_pid=$!").count(), 1, "{s}");
+        assert_eq!(s.matches("have claude || missing").count(), 1, "{s}");
     }
 
     #[test]
