@@ -231,6 +231,16 @@ created owner-only.
   replace invalid UTF-8 rather than omitting the tail
 - **AND** a byte-truncated tail SHALL redact conservatively from an unknown
   initial PEM state through the first private-key end marker
+- **AND** a log sink that is a symlink or not a regular file SHALL contribute
+  an empty tail rather than the content it points at
+- **AND** each archive entry SHALL carry owner-only mode bits (0600)
+
+#### Scenario: A config string holds more than one URL
+
+- **WHEN** a config string joins URLs without whitespace (a comma-separated
+  list, or a proxy URL whose path is another URL) and a later URL carries
+  userinfo
+- **THEN** `config.redacted.toml` SHALL mask the userinfo of every URL in it
 
 #### Scenario: A persisted merge diagnostic contains a secret-bearing value
 

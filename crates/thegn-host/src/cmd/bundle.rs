@@ -200,6 +200,7 @@ fn redact_url_secrets(s: &str) -> String {
         let url_end = rest[authority_start..]
             .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
             .map_or(rest.len(), |end| authority_start + end);
+        let url_end = authority_start + first_url_len(&rest[authority_start..url_end]);
         let url = &rest[authority_start..url_end];
         out.push_str(&rest[..authority_start]);
         let (authority, tail) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
@@ -223,17 +224,45 @@ fn redact_url_secrets(s: &str) -> String {
     out
 }
 
+/// Length of the first URL in `run`, the text after a `scheme://` up to the
+/// next delimiter. A comma-joined list or a proxy-prefixed URL puts a second
+/// `scheme://` in what would otherwise be this URL's path, and that one's
+/// userinfo would be copied verbatim: end this URL where the next scheme
+/// starts, so the caller's next pass redacts it. A `://` after the query or
+/// fragment marker stays inside the query, which is masked whole.
+fn first_url_len(run: &str) -> usize {
+    let path_end = run.find(['?', '#']).unwrap_or(run.len());
+    let Some(nested) = run[..path_end].find("://") else {
+        return run.len();
+    };
+    let scheme_len = run[..nested]
+        .bytes()
+        .rev()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+        .count();
+    nested - scheme_len
+}
+
 /// Read the last `n` lines of a log file, running each through the text redactor
 /// as a belt-and-braces pass (lines are already redacted at emit time). Missing
-/// file ⇒ empty. Only the final `MAX_TAIL_READ_BYTES` are read, and invalid
+/// file ⇒ empty. A sink that is a symlink or not a regular file ⇒ empty too:
+/// the log writers never write through a symlink, so one at a sink path is not
+/// a log, and following it would archive whatever it points at. Only the
+/// final `MAX_TAIL_READ_BYTES` are read, and invalid
 /// UTF-8 (raw stderr capture can hold any bytes) is replaced rather than
 /// dropping the whole tail.
 fn redacted_tail(path: &std::path::Path, n: usize) -> String {
     use std::io::{Seek as _, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Ok(mut file) = crate::platform::open_read_nofollow(path) else {
         return String::new();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
+    };
+    if !metadata.file_type().is_file() {
+        return String::new();
+    }
+    let len = metadata.len();
     let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
     let starts_at_line_boundary = if start == 0 {
         true
@@ -411,7 +440,9 @@ impl TarBuilder {
         let nb = name.as_bytes();
         let nlen = nb.len().min(100);
         header[..nlen].copy_from_slice(&nb[..nlen]);
-        octal(&mut header[100..108], 0o644); // mode
+        // Owner-only: `tar -xp` (and root's default) restores this mode, and
+        // the entries are tails of owner-only logs and crash reports.
+        octal(&mut header[100..108], 0o600); // mode
         octal(&mut header[108..116], 0); // uid
         octal(&mut header[116..124], 0); // gid
         octal(&mut header[124..136], data.len() as u64); // size
@@ -486,6 +517,62 @@ mod tests {
         }
         let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
         assert_eq!(stored, sum);
+    }
+
+    #[test]
+    fn tar_entries_are_owner_only() {
+        let mut t = TarBuilder::new();
+        t.append("logs/thegn.log", b"tail");
+        let bytes = t.finish();
+        assert_eq!(&bytes[100..108], b"0000600\0");
+    }
+
+    #[test]
+    fn log_tail_does_not_follow_a_symlinked_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("outside.txt");
+        std::fs::write(&target, b"must not enter a bundle\n").unwrap();
+        let link = dir.path().join("thegn.log");
+        if crate::platform::symlink_file(&target, &link).is_err() {
+            return; // This platform or account cannot create symlinks.
+        }
+        assert_eq!(redacted_tail(&link, 500), "");
+        // The directory itself is not a log either.
+        assert_eq!(redacted_tail(dir.path(), 500), "");
+        // A regular sink beside it is still read.
+        let real = dir.path().join("thegn-daemon.log");
+        std::fs::write(&real, b"daemon line\n").unwrap();
+        assert_eq!(redacted_tail(&real, 500), "daemon line");
+    }
+
+    #[test]
+    fn url_redaction_covers_a_second_url_in_the_same_run() {
+        // A comma-joined list: the second URL's userinfo was copied verbatim.
+        assert_eq!(
+            redact_url_secrets(
+                "https://a.example.test/x,https://bob:list-sentinel@b.example.test/y"
+            ),
+            "https://a.example.test/x,https://***redacted***@b.example.test/y"
+        );
+        // A proxy-prefixed URL: the inner URL sits in the outer one's path.
+        assert_eq!(
+            redact_url_secrets(
+                "https://proxy.example.test/https://carol:nested-sentinel@origin.example.test/p?sig=q-sentinel"
+            ),
+            "https://proxy.example.test/https://***redacted***@origin.example.test/p?***redacted***"
+        );
+        // A URL inside a query stays inside the masked query.
+        assert_eq!(
+            redact_url_secrets(
+                "https://h.example.test/cb?next=https://dave:query-sentinel@x.example.test/"
+            ),
+            "https://h.example.test/cb?***redacted***"
+        );
+        // Userinfo before a list separator is still masked.
+        assert_eq!(
+            redact_url_secrets("https://erin:first-sentinel@a.example.test,https://b.example.test"),
+            "https://***redacted***@a.example.test,https://b.example.test"
+        );
     }
 
     #[test]
