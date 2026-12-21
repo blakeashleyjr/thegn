@@ -1215,9 +1215,11 @@ Hetzner, DigitalOcean, Fly and machine0; validation refuses uppercase ids.
 
 Machine0 `provision_flake` accepts an absolute local flake path or a pinned
 `github:`, `gitlab:`, or `sourcehut:` ref with a 40- or 64-digit hexadecimal
-revision. Relative paths, mutable branches and tags, and other remote ref forms
-are refused before upload or activation. Local paths are canonicalized before
-the flake tree is collected.
+revision. Relative paths, mutable branches and tags, other remote ref forms,
+and an explicit empty or whitespace-only output attribute after `#` on a local
+or remote ref are refused before upload or activation. A completely empty
+`provision_flake` skips provisioning. Local paths are canonicalized before the
+flake tree is collected.
 
 VPS and machine0 sandboxes pin their SSH host key on first contact with
 `accept-new` in a per-instance file under `$XDG_STATE_HOME/thegn/vps/known_hosts.d/`, moved once

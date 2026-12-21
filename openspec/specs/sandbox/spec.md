@@ -2918,7 +2918,9 @@ provider tool for provisioning). A local flake SHALL use an absolute path, be
 resolved to its canonical root, and be uploaded to the VM before rebuilding.
 Remote refs SHALL use a supported `github:`, `gitlab:`, or `sourcehut:` source
 with a 40- or 64-digit hexadecimal revision; mutable branches, tags, and
-unrecognized ref forms SHALL be rejected before deployment. A failed apply
+unrecognized ref forms SHALL be rejected before deployment. An explicit empty
+or whitespace-only output attribute after `#` SHALL be rejected on both local
+and remote refs. A failed apply
 SHALL fail create loudly and leave the VM for debugging. A cached host-side
 provisioning attestation SHALL match the vendor VM ID, canonical MCP provider
 authority, controller ID, and immutable flake identity before provisioning is
@@ -2940,13 +2942,14 @@ legacy record is absent or invalid.
 
 #### Scenario: A NixOS env without a provision flake skips the rebuild
 
-- **WHEN** `provision_flake` is empty
+- **WHEN** `provision_flake` is empty or whitespace-only
 - **THEN** create performs no `nixos-rebuild` step and returns the running VM
 
 #### Scenario: Mutable or ambiguous flake refs are refused
 
 - **WHEN** a machine0 `provision_flake` uses a relative local path, an unpinned
-  remote branch or tag, or an unsupported remote URL
+  remote branch or tag, an unsupported remote URL, or an explicit empty or
+  whitespace-only output attribute after `#` on a local or remote ref
 - **THEN** provisioning fails before upload or `nixos-rebuild`
 
 ### Requirement: machine0 supports snapshots and scale-to-zero
