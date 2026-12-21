@@ -355,6 +355,26 @@ pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc
 }
 
 #[cfg(target_os = "linux")]
+/// Merge the final shutdown descendant snapshot without the periodic tracking
+/// cap. Fresh shutdown targets must still be signalled and retained for the
+/// descendant wait even when earlier tracking has filled the set, alongside
+/// identities already retained there.
+fn merge_shutdown_tracked(
+    into: &mut Vec<(libc::pid_t, u64)>,
+    fresh: Vec<(libc::pid_t, u64)>,
+) {
+    let mut seen = into
+        .iter()
+        .copied()
+        .collect::<std::collections::HashSet<_>>();
+    for entry in fresh {
+        if seen.insert(entry) {
+            into.push(entry);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 /// SIGKILL every tracked descendant whose current start time still matches
 /// the snapshot (the pid-reuse guard), returning how many were signalled.
 pub(crate) fn kill_tracked(pids: &[(libc::pid_t, u64)]) -> usize {
@@ -871,7 +891,7 @@ impl Leader {
         };
         #[cfg(target_os = "linux")]
         let tracked = {
-            merge_tracked(&mut self.tracked_descendants, tracked);
+            merge_shutdown_tracked(&mut self.tracked_descendants, tracked);
             self.tracked_descendants.clone()
         };
         let group = -leader_pid;
@@ -1833,6 +1853,134 @@ mod tests {
             .arg("true")
             .status()
             .is_ok_and(|status| status.success())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_linux_terminate_keeps_fresh_descendants_when_tracked_cache_is_full() {
+        if !setsid_available() {
+            return;
+        }
+        let pid_dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_dir.path().join("grandchild.pid");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sh");
+        command
+            .args([
+                "-c",
+                r#"setsid sh -c 'echo $$ > "$1"; exec sleep 300' _ "$1" & wait"#,
+                "_",
+                pid_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let grandchild_pid = loop {
+            if let Ok(contents) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = contents.trim().parse::<libc::pid_t>()
+            {
+                break pid;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("setsid grandchild did not publish its pid");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let stat_path = format!("/proc/{grandchild_pid}/stat");
+        let start_time = loop {
+            if let Ok(stat) = fs::read_to_string(&stat_path)
+                && let Some((_, start_time)) = proc_stat_ppid_start(&stat)
+            {
+                break start_time;
+            }
+            if std::time::Instant::now() >= deadline {
+                process.leader.terminate().unwrap();
+                runtime.block_on(async {
+                    process.leader.wait_ready().await.unwrap();
+                });
+                process.leader.reap().unwrap();
+                panic!("setsid grandchild {grandchild_pid} vanished before its stat was read");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // Saturate the periodic tracking cache with historical exited
+        // identities, then hide the child from the periodic subtree walk so
+        // only terminate's final snapshot can discover it.
+        process.leader.tracked_descendants = (0..MAX_TRACKED_DESCENDANTS as libc::pid_t)
+            .map(|offset| (1_000_000 + offset, u64::MAX))
+            .collect();
+        let empty_proc = tempfile::tempdir().unwrap();
+        with_subtree_proc_root_for_test(empty_proc.path(), || {
+            process.leader.terminate().unwrap();
+        });
+
+        let wait_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut stopped = false;
+        while std::time::Instant::now() < wait_deadline {
+            match fs::read_to_string(&stat_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    stopped = true;
+                    break;
+                }
+                Ok(stat)
+                    if stat
+                        .rsplit_once(')')
+                        .and_then(|(_, fields)| fields.split_whitespace().next())
+                        == Some("Z") =>
+                {
+                    stopped = true;
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        if !stopped {
+            kill_tracked(&[(grandchild_pid, start_time)]);
+        }
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+        });
+        process.leader.reap().unwrap();
+
+        assert!(
+            process
+                .leader
+                .tracked_descendants
+                .contains(&(grandchild_pid, start_time)),
+            "fresh shutdown target was discarded by the full tracking cache"
+        );
+        assert!(
+            process.leader.tracked_descendants.len() > MAX_TRACKED_DESCENDANTS,
+            "shutdown snapshot must exceed the periodic tracking cap"
+        );
+        assert!(
+            stopped,
+            "setsid descendant {grandchild_pid} survived termination with a full tracking cache"
+        );
+        assert!(
+            runtime.block_on(
+                process
+                    .leader
+                    .wait_descendants_until(Instant::now() + Duration::from_secs(2))
+            ),
+            "fresh shutdown target was not retained for the descendant wait"
+        );
     }
 
     #[cfg(target_os = "linux")]
