@@ -37,6 +37,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static JOB_ACCOUNTING_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLEANUP_WAIT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PROCESS_RESUME_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, windows))]
@@ -53,19 +54,16 @@ fn take_spawn_failure(point: SpawnFailurePoint) -> bool {
 
 #[cfg(windows)]
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+    Foundation::CloseHandle,
     System::{
         IO::CancelSynchronousIo,
-        Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-        },
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        Threading::{CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        Threading::CREATE_SUSPENDED,
     },
 };
 
@@ -307,10 +305,10 @@ fn spawn_owned_with_setup(cmd: &mut Command) -> Result<(Child, GroupGuard), Spaw
     let resume_result = if take_spawn_failure(SpawnFailurePoint::Resume) {
         Err(io::Error::other("injected initial thread resume failure"))
     } else {
-        resume_initial_thread(child.id())
+        resume_suspended_process(child.as_raw_handle())
     };
     #[cfg(not(all(test, windows)))]
-    let resume_result = resume_initial_thread(child.id());
+    let resume_result = resume_suspended_process(child.as_raw_handle());
     if let Err(error) = resume_result {
         let terminated = guard.terminate();
         drop(guard);
@@ -452,45 +450,25 @@ fn active_containment() -> Containment {
 }
 
 #[cfg(windows)]
-fn resume_initial_thread(pid: u32) -> io::Result<()> {
-    // SAFETY: snapshot is an owned kernel handle and is closed on every path.
-    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE {
-        return Err(io::Error::last_os_error());
-    }
-    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
-    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
-    // SAFETY: `entry` has the required size and is writable.
-    let mut found = unsafe { Thread32First(snapshot, &mut entry) } != 0;
-    let mut thread_id = None;
-    while found {
-        if entry.th32OwnerProcessID == pid {
-            if thread_id.replace(entry.th32ThreadID).is_some() {
-                unsafe { CloseHandle(snapshot) };
-                return Err(io::Error::other(
-                    "suspended process has multiple startup threads",
-                ));
-            }
-        }
-        found = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
-    }
-    unsafe { CloseHandle(snapshot) };
-    let thread_id =
-        thread_id.ok_or_else(|| io::Error::other("suspended startup thread not found"))?;
-    // SAFETY: open and resume the unique startup thread, then close its handle.
-    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
-    if thread.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let previous = unsafe { ResumeThread(thread) };
-    unsafe { CloseHandle(thread) };
-    if previous == u32::MAX {
-        Err(io::Error::last_os_error())
-    } else if previous != 1 {
-        Err(io::Error::other("unexpected startup thread suspend count"))
-    } else {
+fn resume_suspended_process(process: std::os::windows::io::RawHandle) -> io::Result<()> {
+    #[cfg(all(test, windows))]
+    PROCESS_RESUME_CALLS.with(|calls| calls.set(calls.get() + 1));
+    // SAFETY: `process` is the live process handle owned by the suspended Child.
+    let status = unsafe { NtResumeProcess(process) };
+    if status == 0 {
         Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "NtResumeProcess failed with NTSTATUS 0x{:08X}",
+            status as u32
+        )))
     }
+}
+
+#[cfg(windows)]
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtResumeProcess(process_handle: std::os::windows::io::RawHandle) -> i32;
 }
 
 /// Write `payload` to `out`, returning how many bytes were accepted even when the write fails.
@@ -1215,7 +1193,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn setup_failure_payload_creates_its_relative_marker_when_uninjected() {
+    fn process_resume_path_launches_the_child_without_thread_enumeration() {
+        PROCESS_RESUME_CALLS.with(|calls| calls.set(0));
         let directory = tempfile::tempdir().unwrap();
         let marker = directory.path().join("child-ran.txt");
         let mut cmd = Command::new("cmd.exe");
@@ -1227,6 +1206,12 @@ mod tests {
             .stop(Duration::from_secs(1), Duration::from_secs(1));
         assert!(matches!(outcome.leader, crate::Leader::Reaped(status) if status.success()));
         assert_eq!(std::fs::read_to_string(marker).unwrap().trim(), "launched");
+        assert_eq!(PROCESS_RESUME_CALLS.with(std::cell::Cell::get), 1);
+        let snapshot_flag = ["TH32CS_", "SNAPTHREAD"].concat();
+        let snapshot_function = ["CreateToolhelp", "32Snapshot"].concat();
+        let source = include_str!("fallback.rs");
+        assert!(!source.contains(&snapshot_flag));
+        assert!(!source.contains(&snapshot_function));
     }
 
     #[cfg(windows)]
