@@ -122,11 +122,11 @@ fn fields_fit(value: &serde_json::Value) -> bool {
     }
 }
 
-fn valid_run(value: &serde_json::Value) -> Option<CiRun> {
-    if !fields_fit(value) {
+fn valid_run(value: serde_json::Value) -> Option<CiRun> {
+    if !fields_fit(&value) {
         return None;
     }
-    let run: CiRun = match serde_json::from_value(value.clone()) {
+    let run: CiRun = match serde_json::from_value(value) {
         Ok(run) => run,
         Err(_) => return None,
     };
@@ -165,9 +165,10 @@ fn valid_job(job: &CiJob) -> bool {
 }
 
 fn parse_runs(value: serde_json::Value, limit: usize) -> Result<CiRunList, CiError> {
-    let rows = value
-        .as_array()
-        .ok_or_else(|| CiError::Other("plugin runs reply is not an array".into()))?;
+    let rows = match value {
+        serde_json::Value::Array(rows) => rows,
+        _ => return Err(CiError::Other("plugin runs reply is not an array".into())),
+    };
     let cap = limit.max(1);
     let mut runs = Vec::with_capacity(rows.len().min(cap));
     let mut discarded_rows = 0;
@@ -194,17 +195,22 @@ fn parse_runs(value: serde_json::Value, limit: usize) -> Result<CiRunList, CiErr
 /// the field cap and carry an id `trigger` would accept; return them with the
 /// number of rows dropped.
 fn parse_workflows(value: serde_json::Value) -> Result<(Vec<CiWorkflow>, usize), CiError> {
-    let rows = value
-        .as_array()
-        .ok_or_else(|| CiError::Other("plugin workflows reply is not an array".into()))?;
+    let rows = match value {
+        serde_json::Value::Array(rows) => rows,
+        _ => {
+            return Err(CiError::Other(
+                "plugin workflows reply is not an array".into(),
+            ));
+        }
+    };
     let mut workflows = Vec::with_capacity(rows.len().min(MAX_PLUGIN_WORKFLOWS));
     let mut discarded_rows = 0;
     for row in rows {
-        if workflows.len() >= MAX_PLUGIN_WORKFLOWS || !fields_fit(row) {
+        if workflows.len() >= MAX_PLUGIN_WORKFLOWS || !fields_fit(&row) {
             discarded_rows += 1;
             continue;
         }
-        match serde_json::from_value::<CiWorkflow>(row.clone()) {
+        match serde_json::from_value::<CiWorkflow>(row) {
             Ok(workflow) if validate_workflow_selector(&workflow.id).is_ok() => {
                 workflows.push(workflow);
             }
@@ -214,20 +220,23 @@ fn parse_workflows(value: serde_json::Value) -> Result<(Vec<CiWorkflow>, usize),
     Ok((workflows, discarded_rows))
 }
 
-fn parse_detail(value: serde_json::Value, requested_id: &str) -> Result<CiRunDetail, CiError> {
-    let mut object = value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| CiError::Other("plugin run_detail reply is not an object".into()))?;
-    let jobs = object
-        .remove("jobs")
-        .unwrap_or_else(|| serde_json::json!([]));
-    if !fields_fit(&serde_json::Value::Object(object.clone())) {
+fn parse_detail(mut value: serde_json::Value, requested_id: &str) -> Result<CiRunDetail, CiError> {
+    let jobs = match value.as_object_mut() {
+        Some(object) => object
+            .remove("jobs")
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+        None => {
+            return Err(CiError::Other(
+                "plugin run_detail reply is not an object".into(),
+            ));
+        }
+    };
+    if !fields_fit(&value) {
         return Err(CiError::Other(
             "plugin run_detail reply contains an oversize field".into(),
         ));
     }
-    let mut run: CiRun = serde_json::from_value(serde_json::Value::Object(object))
+    let mut run: CiRun = serde_json::from_value(value)
         .map_err(|error| CiError::Other(format!("malformed plugin run_detail reply: {error}")))?;
     validate_ci_id(&run.id)?;
     if run.id != requested_id {
@@ -235,15 +244,23 @@ fn parse_detail(value: serde_json::Value, requested_id: &str) -> Result<CiRunDet
             "plugin run_detail reply names a different run".into(),
         ));
     }
-    let rows = jobs
-        .as_array()
-        .ok_or_else(|| CiError::Other("plugin run_detail jobs are not an array".into()))?;
-    let mut kept = Vec::with_capacity(rows.len());
+    let rows = match jobs {
+        serde_json::Value::Array(rows) => rows,
+        _ => {
+            return Err(CiError::Other(
+                "plugin run_detail jobs are not an array".into(),
+            ));
+        }
+    };
+    let mut kept = Vec::new();
     let mut discarded_jobs = 0;
     for row in rows {
-        let parsed = serde_json::from_value::<CiJob>(row.clone());
-        match parsed {
-            Ok(job) if fields_fit(row) && valid_job(&job) => kept.push(job),
+        if !fields_fit(&row) {
+            discarded_jobs += 1;
+            continue;
+        }
+        match serde_json::from_value::<CiJob>(row) {
+            Ok(job) if valid_job(&job) => kept.push(job),
             _ => discarded_jobs += 1,
         }
     }
@@ -592,6 +609,75 @@ done
         .unwrap();
         assert_eq!(detail.run.jobs.len(), 1);
         assert_eq!(detail.discarded_jobs, 2);
+    }
+
+    #[test]
+    fn detail_parse_rejects_oversize_run_field_without_cloning_the_reply() {
+        use crate::bridge::test_alloc::measure;
+        let reply = serde_json::json!({
+            "id": "1",
+            "name": "n".repeat(MAX_PROVIDER_FIELD_BYTES * 40),
+            "state": "pass"
+        });
+        let (result, counts) = measure(|| parse_detail(reply, "1"));
+        assert!(
+            matches!(result, Err(CiError::Other(message)) if message.contains("oversize field"))
+        );
+        assert!(
+            counts.requested_bytes < 16 * 1024,
+            "rejecting an oversize run field allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
+    fn detail_parse_discards_many_invalid_jobs_without_bulk_reservation() {
+        use crate::bridge::test_alloc::measure;
+        let mut rows = Vec::with_capacity(20_000);
+        for _ in 0..20_000 {
+            rows.push(serde_json::json!({
+                "id": "-bad",
+                "name": "compile",
+                "state": "pass"
+            }));
+        }
+        rows.push(serde_json::json!({"id": "2", "name": "compile", "state": "pass"}));
+        let mut reply = serde_json::json!({"id": "1", "name": "build", "state": "pass"});
+        reply["jobs"] = serde_json::Value::Array(rows);
+        let (result, counts) = measure(|| parse_detail(reply, "1"));
+        let detail = result.unwrap();
+        assert_eq!(detail.run.jobs.len(), 1);
+        assert_eq!(detail.discarded_jobs, 20_000);
+        assert!(
+            counts.requested_bytes < 256 * 1024,
+            "discarding 20000 invalid job rows allocated {} bytes",
+            counts.requested_bytes
+        );
+    }
+
+    #[test]
+    fn runs_parse_moves_rows_instead_of_cloning_them() {
+        use crate::bridge::test_alloc::measure;
+        let rows = serde_json::Value::Array(
+            (0..4)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": (index + 1).to_string(),
+                        "name": "n".repeat(60_000),
+                        "state": "pass"
+                    })
+                })
+                .collect(),
+        );
+        let (result, counts) = measure(|| parse_runs(rows, 4));
+        let list = result.unwrap();
+        assert_eq!(list.runs.len(), 4);
+        assert_eq!(list.discarded_rows, 0);
+        assert!(
+            counts.requested_bytes < 64 * 1024,
+            "parsing 4 large run rows allocated {} bytes",
+            counts.requested_bytes
+        );
     }
 
     #[test]
@@ -954,5 +1040,30 @@ done
         let (kept, discarded) = parse_workflows(many).unwrap();
         assert_eq!(kept.len(), MAX_PLUGIN_WORKFLOWS);
         assert_eq!(discarded, 10);
+    }
+
+    #[test]
+    fn workflows_parse_moves_rows_instead_of_cloning_them() {
+        use crate::bridge::test_alloc::measure;
+        let rows = serde_json::Value::Array(
+            (0..4)
+                .map(|index| {
+                    serde_json::json!({
+                        "id": format!("wf-{index}.yml"),
+                        "name": "n".repeat(60_000),
+                        "dispatchable": true
+                    })
+                })
+                .collect(),
+        );
+        let (result, counts) = measure(|| parse_workflows(rows));
+        let (workflows, discarded) = result.unwrap();
+        assert_eq!(workflows.len(), 4);
+        assert_eq!(discarded, 0);
+        assert!(
+            counts.requested_bytes < 64 * 1024,
+            "parsing 4 large workflow rows allocated {} bytes",
+            counts.requested_bytes
+        );
     }
 }
