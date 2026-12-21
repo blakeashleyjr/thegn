@@ -1348,10 +1348,13 @@ mod sprites {
     }
 
     fn safe_adopt_name(name: &str) -> bool {
-        (1..=63).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        let bytes = name.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
     }
 
     fn render_unrecorded(report: &SpritesReport) -> String {
@@ -2179,6 +2182,25 @@ mod sprites {
                 "{text}"
             );
             assert!(!text.contains("thegn env adopt Unsafe/name"), "{text}");
+        }
+
+        #[test]
+        fn unrecorded_render_never_suggests_an_option_like_name() {
+            let _state = crate::testenv::IsolatedState::new();
+            let fake = fake(Listing::Complete(vec![
+                row("--yes", Some(NOW_MS - HOUR_MS)),
+                row("-leading", Some(NOW_MS - 2 * HOUR_MS)),
+                row("trailing-", Some(NOW_MS - 3 * HOUR_MS)),
+            ]));
+            let report = unrecorded_report(&fake, false);
+            let text = render(&report);
+            for name in ["--yes", "-leading", "trailing-"] {
+                assert!(
+                    text.contains(&format!("  {name}: unusual name, adopt by hand")),
+                    "{text}"
+                );
+                assert!(!text.contains(&format!("thegn env adopt {name}")), "{text}");
+            }
         }
 
         #[test]

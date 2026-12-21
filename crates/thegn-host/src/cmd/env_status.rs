@@ -140,6 +140,12 @@ fn sprites_usage_cost_or_listed(
         .or(listed)
 }
 
+/// The Sprites usage API is addressed by the sprite name, which inventory
+/// carries in `id`; `name` is the provider's optional API id.
+fn sprites_usage_name(row: &SandboxInfo) -> &str {
+    &row.id
+}
+
 /// Build the report for `worktree` (or the resolved current one). Reads the
 /// provider inventory and runs one probe unless the sandbox is asleep.
 pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<EnvStatusReport> {
@@ -246,9 +252,7 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
             .unwrap_or_default()
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let reading = crate::agent::block_on_provider(|| async {
-            sprites
-                .usage_reading_since(i.name.as_deref().unwrap_or(&id), &since)
-                .await
+            sprites.usage_reading_since(sprites_usage_name(i), &since).await
         });
         let reading = reading.unwrap_or_default();
         sprites_usage_cost_or_listed(reading.as_ref(), listed, i.created_at_ms, now_ms)
@@ -272,23 +276,17 @@ pub(crate) fn build_report(cfg: &Config, worktree: Option<String>) -> Result<Env
 
 /// When a sprite's lifetime started: the later of the API `created_at` and
 /// the `created_at` of this scope's ledger record for `name`; either alone
-/// when the other is unknown. A record of another scope or provider, or an
-/// unreadable one, is ignored.
+/// when the other is unknown. A record of another scope or provider, a
+/// disowned record, or an unreadable one is ignored.
 fn sprite_lifetime_start_ms(
     scope: &thegn_svc::sprites::ledger::OwnerScope,
     name: &str,
     api_ms: Option<i64>,
 ) -> Option<i64> {
-    let record_ms = thegn_svc::vps::registry::read_checked(name)
+    let record_ms = thegn_svc::sprites::ledger::scoped_record(scope, name)
         .ok()
         .flatten()
-        .filter(|record| {
-            record.provider == thegn_svc::sprites::ledger::LEDGER_PROVIDER
-                && !scope.owner.is_empty()
-                && record.owner == scope.owner
-                && record.account == scope.account
-                && record.created_at > 0
-        })
+        .filter(|record| record.created_at > 0)
         .and_then(|record| record.created_at.checked_mul(1000));
     match (api_ms, record_ms) {
         (Some(api), Some(record)) => Some(api.max(record)),
@@ -744,6 +742,64 @@ mod tests {
         assert_eq!(
             serde_json::to_value(missing_row_report).unwrap()["lifetime_left_secs"],
             3000
+        );
+    }
+
+    #[test]
+    fn sprites_usage_is_looked_up_by_the_sprite_name_not_the_api_id() {
+        let row = SandboxInfo {
+            id: "sx-status-name".into(),
+            name: Some("api-id-differs".into()),
+            ..SandboxInfo::default()
+        };
+        assert_eq!(sprites_usage_name(&row), "sx-status-name");
+    }
+
+    #[test]
+    fn disowned_sprite_record_is_not_used_for_lifetime() {
+        use thegn_svc::sprites::ledger::{LEDGER_PROVIDER, OwnerScope};
+        use thegn_svc::vps::registry::{self, VpsRecord};
+        let _state = crate::testenv::IsolatedState::new();
+        let scope = OwnerScope {
+            owner: "ctl-status".into(),
+            account: "acct-status".into(),
+        };
+        registry::write(&VpsRecord {
+            name: "sx-status-disowned".into(),
+            provider: LEDGER_PROVIDER.into(),
+            state: "ready".into(),
+            instance_id: "sx-status-disowned".into(),
+            ip: String::new(),
+            created_at: 1_700_000_000,
+            intent_id: None,
+            owner: scope.owner.clone(),
+            account: scope.account.clone(),
+            worktree: String::new(),
+        })
+        .unwrap();
+        thegn_svc::sprites::ledger::disown("sx-status-disowned", &scope.owner).unwrap();
+        let provider = thegn_svc::provider::Provider::Sprites(
+            thegn_svc::provider::SpritesProvider::new("", "", "").with_scope(scope),
+        );
+        let row = SandboxInfo {
+            id: "sx-status-disowned".into(),
+            name: Some("api-id-differs".into()),
+            state: Some("warm".into()),
+            size: None,
+            region: None,
+            created_at_ms: Some(1_600_000_000_000),
+        };
+        let lifetime = status_lifetime_left(
+            &provider,
+            "sx-status-disowned",
+            Some(&row),
+            3600,
+            1_700_000_600_000,
+        );
+        // The disowned record's later timestamp must not age this sprite.
+        assert!(
+            lifetime.is_some_and(|left| left < 0),
+            "expected API creation only, got {lifetime:?}"
         );
     }
 
