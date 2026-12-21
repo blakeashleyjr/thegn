@@ -92,11 +92,7 @@ impl TreeOwnerInner {
         owner_group_empty(&self.guard, liveness)
     }
 
-    fn wait_group_empty(
-        &mut self,
-        deadline: Instant,
-        liveness: &mut LivenessScan,
-    ) -> Option<bool> {
+    fn wait_group_empty(&mut self, deadline: Instant, liveness: &mut LivenessScan) -> Option<bool> {
         let mut backoff = POLL_INTERVAL;
         loop {
             match self.group_empty(liveness) {
@@ -130,8 +126,7 @@ impl TreeOwnerInner {
                 TreeStopState::Terminated
             } else {
                 owner_signal_group(&self.guard, Signal::SIGKILL);
-                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true)
-                {
+                if self.wait_group_empty(owner_deadline(kill_settle), &mut liveness) == Some(true) {
                     TreeStopState::Terminated
                 } else {
                     TreeStopState::Unverified
@@ -341,7 +336,9 @@ impl Accumulator {
                             // buffer instead of growing to the full chunk size
                             // and shifting the old bytes out again.
                             self.capture.bytes.clear();
-                            self.capture.bytes.extend_from_slice(&bytes[bytes.len() - cap..]);
+                            self.capture
+                                .bytes
+                                .extend_from_slice(&bytes[bytes.len() - cap..]);
                         } else {
                             self.capture.bytes.extend_from_slice(bytes);
                             // Let the buffer grow to 2x cap before trimming so a
@@ -537,6 +534,47 @@ fn proc_read(path: &Path) -> io::Result<Vec<u8>> {
     std::fs::read(path)
 }
 
+/// Scratch space for one `/proc` walk: a single path buffer and a single stat
+/// buffer shared by every `<pid>/stat` read of the scan, so a walk over
+/// thousands of processes does not allocate two paths and a `Vec` per process.
+#[cfg(target_os = "linux")]
+struct ProcStatReader {
+    path: PathBuf,
+    stat: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl ProcStatReader {
+    /// Room for `/<pid>/stat` after the root without regrowing the path.
+    const PATH_SLACK: usize = 24;
+    /// A stat line is a few hundred bytes; `comm` is capped at 16.
+    const STAT_CAPACITY: usize = 512;
+
+    fn new(proc_root: &Path) -> Self {
+        let mut path = PathBuf::with_capacity(proc_root.as_os_str().len() + Self::PATH_SLACK);
+        path.push(proc_root);
+        Self {
+            path,
+            stat: Vec::with_capacity(Self::STAT_CAPACITY),
+        }
+    }
+
+    /// Read `<proc_root>/<name>/stat` into the shared buffer. The returned
+    /// bytes are valid until the next call.
+    fn read(&mut self, name: &std::ffi::OsStr) -> io::Result<&[u8]> {
+        #[cfg(test)]
+        PROC_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
+        self.path.push(name);
+        self.path.push("stat");
+        self.stat.clear();
+        let read = File::open(&self.path)
+            .and_then(|mut file| io::Read::read_to_end(&mut file, &mut self.stat));
+        self.path.pop();
+        self.path.pop();
+        read.map(|_| self.stat.as_slice())
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn proc_stat_state_pgrp(stat: &[u8]) -> Option<(u8, libc::pid_t)> {
     let rest = stat.rsplit(|byte| *byte == b')').next()?;
@@ -562,23 +600,24 @@ fn global_group_scan(proc_root: &Path, pid: libc::pid_t) -> bool {
     let Ok(entries) = proc_read_dir(proc_root) else {
         return true;
     };
+    let mut reader = ProcStatReader::new(proc_root);
     for entry in entries {
         let Ok(entry) = entry else {
             return true;
         };
-        let Some(member) = entry
-            .file_name()
+        let name = entry.file_name();
+        let Some(member) = name
             .to_str()
             .and_then(|name| name.parse::<libc::pid_t>().ok())
         else {
             continue;
         };
-        let stat = match proc_read(&entry.path().join("stat")) {
+        let stat = match reader.read(&name) {
             Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return true,
         };
-        let Some((state, pgrp)) = proc_stat_state_pgrp(&stat) else {
+        let Some((state, pgrp)) = proc_stat_state_pgrp(stat) else {
             return true;
         };
         let live = state != b'Z' && state != b'X';
@@ -594,23 +633,24 @@ fn owner_group_scan(proc_root: &Path, pid: libc::pid_t) -> Option<bool> {
     #[cfg(test)]
     GLOBAL_PROC_SCANS.with(|scans| scans.set(scans.get().saturating_add(1)));
     let entries = proc_read_dir(proc_root).ok()?;
+    let mut reader = ProcStatReader::new(proc_root);
     for entry in entries {
         let entry = entry.ok()?;
-        let Some(_member) = entry
-            .file_name()
+        let name = entry.file_name();
+        if !name
             .to_str()
-            .and_then(|name| name.parse::<libc::pid_t>().ok())
-        else {
+            .is_some_and(|name| name.parse::<libc::pid_t>().is_ok())
+        {
             continue;
-        };
-        let stat = match proc_read(&entry.path().join("stat")) {
+        }
+        let stat = match reader.read(&name) {
             Ok(stat) => stat,
             // A process can exit between readdir and stat. Treat ENOENT as a
             // vanished member; any other failure makes the observation incomplete.
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        let (state, pgrp) = proc_stat_state_pgrp(&stat)?;
+        let (state, pgrp) = proc_stat_state_pgrp(stat)?;
         if state != b'Z' && state != b'X' && pgrp == pid {
             return Some(true);
         }
@@ -635,8 +675,9 @@ fn owner_group_empty(guard: &Guard, liveness: &mut LivenessScan) -> Option<bool>
     match leader_exited(guard.pid) {
         Ok(false) => Some(false),
         Err(_) => None,
-        Ok(true) => cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness)
-            .map(|live| !live),
+        Ok(true) => {
+            cached_owner_group_scan(Path::new("/proc"), guard.pid, liveness).map(|live| !live)
+        }
     }
 }
 
@@ -737,15 +778,16 @@ fn group_confirmed_in(proc_root: &Path, pid: libc::pid_t, session: libc::pid_t) 
     let Ok(entries) = proc_read_dir(proc_root) else {
         return false;
     };
+    let mut reader = ProcStatReader::new(proc_root);
     entries.flatten().any(|entry| {
-        let numeric = entry
-            .file_name()
+        let name = entry.file_name();
+        let numeric = name
             .to_str()
             .is_some_and(|name| name.parse::<libc::pid_t>().is_ok());
         numeric
-            && proc_read(&entry.path().join("stat")).is_ok_and(|stat| {
-                proc_stat_live_in_session_group(&stat, pid, session) == Some(true)
-            })
+            && reader
+                .read(&name)
+                .is_ok_and(|stat| proc_stat_live_in_session_group(stat, pid, session) == Some(true))
     })
 }
 
@@ -1864,6 +1906,41 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn proc_stat_reader_reuses_one_path_and_one_stat_buffer_across_a_scan() {
+        let root = tempfile::tempdir().unwrap();
+        let long = fake_proc_stat(4_000_000, 'S', 4_000_000);
+        let short = fake_proc_stat(7, 'Z', 7);
+        fake_proc_process(root.path(), 4_000_000, &long, "");
+        fake_proc_process(root.path(), 7, &short, "");
+
+        let mut reader = ProcStatReader::new(root.path());
+        let path_capacity = reader.path.capacity();
+        let stat_buffer = (reader.stat.as_ptr(), reader.stat.capacity());
+
+        let name = std::ffi::OsStr::new("4000000");
+        assert_eq!(reader.read(name).unwrap(), long.as_bytes());
+        assert_eq!(reader.path, root.path(), "path restored after a read");
+        // A shorter stat after a longer one must not keep stale trailing bytes.
+        assert_eq!(
+            reader.read(std::ffi::OsStr::new("7")).unwrap(),
+            short.as_bytes()
+        );
+        // A vanished process still reports ENOENT and leaves the path reusable.
+        let gone = reader.read(std::ffi::OsStr::new("999")).unwrap_err();
+        assert_eq!(gone.kind(), io::ErrorKind::NotFound);
+        assert_eq!(reader.path, root.path(), "path restored after an error");
+        assert_eq!(reader.read(name).unwrap(), long.as_bytes());
+
+        assert_eq!(reader.path.capacity(), path_capacity, "path regrew");
+        assert_eq!(
+            (reader.stat.as_ptr(), reader.stat.capacity()),
+            stat_buffer,
+            "stat buffer was reallocated"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn reaped_group_live_skips_the_redundant_leader_stat_read() {
         let root = tempfile::tempdir().unwrap();
         let pid = fixture_group_pid();
@@ -1907,7 +1984,10 @@ mod tests {
             consume: false,
         };
         let mut consume = |_which: Which, _bytes: &[u8]| {};
-        assert_eq!(out.read(read.as_raw_fd(), &mut consume).unwrap(), (false, false));
+        assert_eq!(
+            out.read(read.as_raw_fd(), &mut consume).unwrap(),
+            (false, false)
+        );
         assert_eq!(out.capture.bytes, vec![7_u8; 64]);
         assert!(out.capture.truncated);
         assert!(
