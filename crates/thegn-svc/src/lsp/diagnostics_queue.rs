@@ -151,10 +151,16 @@ struct QueueState {
     health: LspHealth,
     /// A retirement the host has not yet reconciled its store against.
     retired_dirty: bool,
+    /// A stream carries an escalated loss mark that `take_loss_marks` must collect.
+    stream_loss_dirty: bool,
     wake_pending: bool,
     closed: bool,
     counters: QueueCounters,
     timing: bool,
+    #[cfg(test)]
+    loss_scan_visits: usize,
+    #[cfg(test)]
+    remove_scan_visits: usize,
 }
 
 impl Default for QueueState {
@@ -170,10 +176,15 @@ impl Default for QueueState {
             loss_marks: HashSet::new(),
             health: LspHealth::default(),
             retired_dirty: false,
+            stream_loss_dirty: false,
             wake_pending: false,
             closed: false,
             counters: QueueCounters::default(),
             timing: false,
+            #[cfg(test)]
+            loss_scan_visits: 0,
+            #[cfg(test)]
+            remove_scan_visits: 0,
         }
     }
 }
@@ -269,14 +280,27 @@ impl QueueState {
     fn remove_pending(&mut self, key: &DiagnosticKey) -> Option<PublishedDiagnostics> {
         let entry = self.pending.remove(key)?;
         self.bytes = self.bytes.saturating_sub(entry.cost);
+        #[cfg(test)]
+        let mut scanned = 0usize;
         let emptied = if let Some(queue) = self.per_root.get_mut(&key.root) {
-            if let Some(index) = queue.iter().position(|candidate| candidate == key) {
+            let position = queue.iter().enumerate().find_map(|(index, candidate)| {
+                #[cfg(test)]
+                {
+                    scanned += 1;
+                }
+                (candidate == key).then_some(index)
+            });
+            if let Some(index) = position {
                 queue.remove(index); // the order clone; its cost is in `entry.cost`
             }
             queue.is_empty()
         } else {
             false
         };
+        #[cfg(test)]
+        {
+            self.remove_scan_visits = self.remove_scan_visits.saturating_add(scanned);
+        }
         if emptied {
             self.drop_ready_root(&key.root);
         }
@@ -303,10 +327,18 @@ impl QueueState {
         {
             self.metadata_bytes = self.metadata_bytes.saturating_add(cost);
             self.loss_marks.insert(key);
-        } else if let Some(stream) = self.stream_mut(&key.root, &key.server_identity)
-            && stream.generation == key.generation
-        {
-            stream.lossy = true;
+        } else {
+            let escalated = if let Some(stream) = self.stream_mut(&key.root, &key.server_identity)
+                && stream.generation == key.generation
+            {
+                stream.lossy = true;
+                true
+            } else {
+                false
+            };
+            if escalated {
+                self.stream_loss_dirty = true;
+            }
         }
     }
 
@@ -540,8 +572,14 @@ impl DiagnosticsSender {
             }
             None => {
                 state.health.incomplete = state.health.incomplete.saturating_add(1);
-                if let Some(stream) = state.stream_mut(root, identity) {
+                let escalated = if let Some(stream) = state.stream_mut(root, identity) {
                     stream.lossy = true;
+                    true
+                } else {
+                    false
+                };
+                if escalated {
+                    state.stream_loss_dirty = true;
                 }
             }
         }
@@ -687,7 +725,17 @@ impl DiagnosticsSender {
 }
 
 fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation: u64) -> bool {
-    let Some(streams) = state.active.get_mut(root) else {
+    // Preserve the stored spelling of the root: `Path` equality accepts
+    // equivalent separators (`/r` and `/r/`), but the byte accounting charges
+    // the raw encoded path, so substituting the caller's spelling would drift.
+    let Some(stored_root) = state
+        .active
+        .get_key_value(root)
+        .map(|(key, _)| key.clone())
+    else {
+        return false;
+    };
+    let Some(streams) = state.active.get_mut(&stored_root) else {
         return false;
     };
     if streams.get(identity).map(|s| s.generation) != Some(generation) {
@@ -696,31 +744,33 @@ fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation
     let last_on_root = streams.len() == 1;
     streams.remove(identity); // cost released below
     if last_on_root {
-        state.active.remove(root);
+        state.active.remove(&stored_root);
     }
-    state.metadata_bytes =
-        state
-            .metadata_bytes
-            .saturating_sub(stream_cost(root, identity, last_on_root));
+    state.metadata_bytes = state
+        .metadata_bytes
+        .saturating_sub(stream_cost(&stored_root, identity, last_on_root));
     // When other streams remain on the root, the root's share of the cost
     // stays attributed to them (recompute attributes it to the first).
-    let doomed: Vec<DiagnosticKey> = state
-        .per_root
-        .get(root)
-        .map(|queue| {
-            queue
-                .iter()
-                .filter(|key| key.server_identity == identity && key.generation == generation)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    state.counters.purged_on_retire = state
-        .counters
-        .purged_on_retire
-        .saturating_add(doomed.len() as u64);
-    for key in doomed {
-        state.remove_pending(&key); // retired stream: nothing to deliver
+    if let Some((stored_root, mut queue)) = state.per_root.remove_entry(root) {
+        let mut purged = 0u64;
+        queue.retain(|key| {
+            if key.server_identity == identity && key.generation == generation {
+                if let Some(entry) = state.pending.remove(key) {
+                    state.bytes = state.bytes.saturating_sub(entry.cost);
+                    purged = purged.saturating_add(1);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        if queue.is_empty() {
+            state.bytes = state.bytes.saturating_sub(ready_root_cost(&stored_root));
+            state.ready.retain(|candidate| candidate != &stored_root);
+        } else {
+            state.per_root.insert(stored_root, queue);
+        }
+        state.counters.purged_on_retire = state.counters.purged_on_retire.saturating_add(purged);
     }
     let marks: Vec<DiagnosticKey> = state
         .loss_marks
@@ -881,16 +931,29 @@ impl DiagnosticsReceiver {
             .fold(0usize, usize::saturating_add);
         state.metadata_bytes = state.metadata_bytes.saturating_sub(released);
         let mut streams = Vec::new();
-        for (root, identities) in &mut state.active {
-            for (identity, stream) in identities.iter_mut() {
-                if std::mem::take(&mut stream.lossy) {
-                    streams.push(StreamKey {
-                        root: root.clone(),
-                        server_identity: identity.clone(),
-                        generation: stream.generation,
-                    });
+        if state.stream_loss_dirty {
+            #[cfg(test)]
+            let mut scanned = 0usize;
+            for (root, identities) in &mut state.active {
+                for (identity, stream) in identities.iter_mut() {
+                    #[cfg(test)]
+                    {
+                        scanned += 1;
+                    }
+                    if std::mem::take(&mut stream.lossy) {
+                        streams.push(StreamKey {
+                            root: root.clone(),
+                            server_identity: identity.clone(),
+                            generation: stream.generation,
+                        });
+                    }
                 }
             }
+            #[cfg(test)]
+            {
+                state.loss_scan_visits = state.loss_scan_visits.saturating_add(scanned);
+            }
+            state.stream_loss_dirty = false;
         }
         LossMarks { documents, streams }
     }
@@ -1356,6 +1419,124 @@ mod tests {
             "marks move to the host once"
         );
         assert_conserved(&rx);
+    }
+
+    #[test]
+    fn clean_loss_marks_take_skips_the_whole_registry_scan() {
+        let (tx, rx) = diagnostics_channel();
+        let g = tx.register(Path::new("/r1"), "rust").unwrap();
+        tx.register(Path::new("/r2"), "rust").unwrap();
+        rx.shared.lock().unwrap().loss_scan_visits = 0;
+
+        assert!(rx.take_loss_marks().is_empty());
+        assert_eq!(
+            rx.shared.lock().unwrap().loss_scan_visits,
+            0,
+            "an empty loss-mark take must not walk every active stream"
+        );
+
+        tx.mark_lost(Path::new("/r1"), "rust", g, None);
+        let marks = rx.take_loss_marks();
+        assert_eq!(marks.streams.len(), 1);
+        assert_eq!(marks.streams[0].root, Path::new("/r1"));
+        let after_clear = rx.shared.lock().unwrap().loss_scan_visits;
+        assert!(after_clear > 0, "the dirty stream was scanned once");
+
+        assert!(rx.take_loss_marks().is_empty());
+        assert_eq!(
+            rx.shared.lock().unwrap().loss_scan_visits,
+            after_clear,
+            "a cleared stream must not be rescanned on every drain"
+        );
+    }
+
+    #[test]
+    fn retiring_a_stream_purges_its_documents_without_rescanning_the_root_order() {
+        let (tx, rx) = diagnostics_channel();
+        let keep = tx.register(Path::new("/r"), "clang").unwrap();
+        let retire = tx.register(Path::new("/r"), "rust").unwrap();
+        let half = (limits::MAX_QUEUE_DOCUMENTS / 2) as u64;
+        for index in 0..half {
+            tx.publish(pd(
+                "/r",
+                "clang",
+                keep,
+                index + 1,
+                &format!("/r/keep-{index}"),
+                vec![],
+            ));
+        }
+        for index in 0..half {
+            tx.publish(pd(
+                "/r",
+                "rust",
+                retire,
+                index + 1,
+                &format!("/r/rust-{index}"),
+                vec![],
+            ));
+        }
+        rx.shared.lock().unwrap().remove_scan_visits = 0;
+        assert!(tx.retire(Path::new("/r"), "rust", retire));
+        let visits = rx.shared.lock().unwrap().remove_scan_visits;
+        assert!(
+            visits <= limits::MAX_QUEUE_DOCUMENTS,
+            "retire rescanned the root order {visits} times for {} documents",
+            limits::MAX_QUEUE_DOCUMENTS
+        );
+        let stats = rx.queue_stats().unwrap();
+        assert_eq!(stats.counters.purged_on_retire, half);
+        assert_eq!(stats.pending_documents, limits::MAX_QUEUE_DOCUMENTS - half as usize);
+        assert_conserved(&rx);
+    }
+
+    #[test]
+    fn retirement_preserves_stored_root_spelling_and_accounting() {
+        let (tx, rx) = diagnostics_channel();
+        let root = Path::new("/r");
+        let alt_root = Path::new("/r/");
+        let other = Path::new("/other");
+        let rust = tx.register(root, "rust").unwrap();
+        let clang = tx.register(root, "clang").unwrap();
+        let other_rust = tx.register(other, "rust").unwrap();
+        tx.publish(pd("/r", "rust", rust, 1, "/r/a.rs", vec![diag("rust")]));
+        tx.publish(pd("/r", "clang", clang, 1, "/r/b.rs", vec![diag("clang")]));
+        tx.publish(pd(
+            "/other",
+            "rust",
+            other_rust,
+            1,
+            "/other/c.rs",
+            vec![diag("other")],
+        ));
+        assert_conserved(&rx);
+
+        // Retire one of two streams on the root through an equivalent spelling.
+        assert!(tx.retire(alt_root, "rust", rust));
+        let after_first = assert_conserved(&rx);
+        assert_eq!(after_first.documents, 2);
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.server_identity, "clang");
+        assert_eq!(first.root, root);
+        assert_conserved(&rx);
+
+        // Retiring the last stream with the alternate spelling empties its
+        // queue and releases the stored root's cost, not the caller's.
+        tx.publish(pd("/r", "clang", clang, 2, "/r/b.rs", vec![diag("next")]));
+        assert!(tx.retire(alt_root, "clang", clang));
+        let after_second = assert_conserved(&rx);
+        assert_eq!(after_second.documents, 1);
+
+        let rest = rx.try_recv().unwrap();
+        assert_eq!(rest.root, other);
+        assert_conserved(&rx);
+        assert!(tx.retire(other, "rust", other_rust));
+        let empty = assert_conserved(&rx);
+        assert_eq!(
+            (empty.bytes, empty.documents, empty.metadata_bytes),
+            (0, 0, 0)
+        );
     }
 
     #[test]
