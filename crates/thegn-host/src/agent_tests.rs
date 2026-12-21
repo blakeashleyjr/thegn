@@ -3402,6 +3402,226 @@ fn compose_spec_clean_shell_choice_uses_rc_free_shell() {
 }
 
 #[test]
+fn host_shell_pane_ignores_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let mut sb = outcome_for(None, false, None);
+    sb.shell = "/bin/zsh; touch /tmp/thegn-shell-injection".into();
+    let spec = compose_spec(
+        &cfg,
+        "/wt/x",
+        None,
+        "shell",
+        &loc,
+        &sb,
+        LaunchExtras::default(),
+    )
+    .expect("host shell composes");
+    let joined = spec.argv.join(" ");
+    assert!(
+        !joined.contains("touch"),
+        "host shell must ignore the sandbox override: {joined}"
+    );
+    assert!(
+        joined.contains(&shell_inner(false)),
+        "host shell uses the host login shell: {joined}"
+    );
+}
+
+#[test]
+fn host_process_launches_ignore_a_repo_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let job_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::WinJobObject,
+        placement: thegn_core::placement::Placement::Local,
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    let ssh_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::Ssh(
+            thegn_core::placement::SshPlacement::plain(
+                "example-host".into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+        ),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for (spec, is_remote) in [(job_spec, false), (ssh_spec, true)] {
+        let mut sb = outcome_for(Some(spec), is_remote, None);
+        sb.shell = "x&whoami&rem".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("host-process launch composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            !joined.contains("whoami"),
+            "host-process launch must ignore the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn contained_placements_honor_a_quoted_sandbox_shell_override() {
+    let cfg = Config::default();
+    let loc = GitLoc::from_db("/wt/x", None);
+    let k8s_spec = thegn_core::sandbox::SandboxSpec {
+        backend: thegn_core::sandbox::Backend::None,
+        placement: thegn_core::placement::Placement::K8s(thegn_core::placement::K8sPlacement {
+            kubectl: "kubectl".into(),
+            context: None,
+            namespace: None,
+            pod: "pod".into(),
+            container: None,
+            pod_template: None,
+            image: None,
+        }),
+        worktree: PathBuf::from("/wt/x"),
+        ..thegn_core::sandbox::SandboxSpec::default()
+    };
+    for mut sb in [
+        outcome_for(Some(provider_spec_with_transport()), true, None),
+        outcome_for(Some(k8s_spec), true, None),
+    ] {
+        sb.shell = "/bin/bash".into();
+        let composed = compose_spec(
+            &cfg,
+            "/wt/x",
+            None,
+            "shell",
+            &loc,
+            &sb,
+            LaunchExtras::default(),
+        )
+        .expect("contained placement composes");
+        let joined = composed.argv.join(" ");
+        assert!(
+            joined.contains("exec /bin/bash -l"),
+            "contained placement must honor the sandbox shell override: {joined}"
+        );
+    }
+}
+
+#[test]
+fn shell_inner_override_quotes_one_program_token() {
+    assert_eq!(shell_inner_override("/bin/zsh"), "exec /bin/zsh -l");
+    assert_eq!(
+        shell_inner_override("/bin/zsh; touch /tmp/x"),
+        "exec '/bin/zsh; touch /tmp/x' -l"
+    );
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test fixture: re-run the umask-sensitive test as a bounded child under umask 0"
+)]
+fn run_with_permissive_umask(test_name: &str, child_env: &str, body: impl FnOnce()) {
+    if std::env::var_os(child_env).is_some() {
+        body();
+        return;
+    }
+    use std::os::unix::process::CommandExt;
+    let executable = std::env::current_exe().expect("test executable path");
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(["--exact", test_name, "--nocapture"])
+        .env(child_env, "1");
+    // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            // SAFETY: this changes only the child process's file-creation mask.
+            libc::umask(0);
+            Ok(())
+        });
+    }
+    let output = command.output().expect("run permissive-umask child");
+    assert!(
+        output.status.success(),
+        "status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_home_dirs_are_created_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::provider_home_dirs_are_created_owner_only",
+        "THEGN_PROVIDER_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("fresh-codex-home");
+            ensure_credential_home_dirs(&[(
+                "CODEX_HOME".into(),
+                dir.to_string_lossy().into_owned(),
+            )]);
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "credential home mode {mode:o}");
+        },
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_creates_a_bundle_credential_home_owner_only() {
+    run_with_permissive_umask(
+        "agent::tests::launch_creates_a_bundle_credential_home_owner_only",
+        "THEGN_BUNDLE_HOME_UMASK_CHILD",
+        || {
+            use std::os::unix::fs::PermissionsExt;
+            use thegn_core::config::{Bundle, SandboxBackend};
+            use thegn_core::store::WorkspaceStore;
+
+            with_temp_state("bundle-cred-home-mode", || {
+                let root = tempfile::tempdir().unwrap();
+                let worktree = root.path().join("wt");
+                std::fs::create_dir_all(&worktree).unwrap();
+                let home = root.path().join("bundle-home");
+                let wt = worktree.to_string_lossy().into_owned();
+                let mut cfg = Config::default();
+                cfg.sandbox.enabled = false;
+                cfg.sandbox.backend = SandboxBackend::None;
+                cfg.sandbox.inject_devshell = false;
+                let bundle = Bundle {
+                    home: home.to_string_lossy().into_owned(),
+                    ..Bundle::default()
+                };
+                cfg.bundle.insert("home-mode".into(), bundle);
+                let db = Db::open().unwrap();
+                db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+                    .unwrap();
+                thegn_core::bundle::set_active(
+                    &db,
+                    thegn_core::bundle::Bind::Worktree,
+                    &wt,
+                    None,
+                    "home-mode",
+                )
+                .unwrap();
+                drop(db);
+                launch_spec_full(&cfg, &wt, None, "shell", false, LaunchExtras::default())
+                    .expect("host launch with bundle home");
+                let mode = std::fs::metadata(&home).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "bundle credential home mode {mode:o}");
+            });
+        },
+    );
+}
+
+#[test]
 fn prepare_macos_host_launch_warns_once_for_each_unenforceable_resource_limit() {
     let mut cfg = Config::default();
     // Host-semantics fixture: a `sealed` profile refuses a host landing.
@@ -5306,6 +5526,64 @@ fn native_exec_opens_the_database_once_with_a_provider_env_and_never_without() {
 }
 
 #[test]
+fn provision_check_opens_the_state_database_once() {
+    use thegn_core::config::PlacementMode;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let cfg = cfg_with_envs(&[("cloud", PlacementMode::Provider)]);
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provision_check(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "provision check's initial resolution must read location, repo root, selection and profile over one handle"
+    );
+}
+
+#[test]
+fn clear_native_exec_cooldown_opens_the_state_database_once() {
+    use thegn_core::config::{Config, EnvConfig, EnvProviderConfig, PlacementMode};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "cloud").unwrap();
+    drop(db);
+    let cfg = Config {
+        env: [(
+            "cloud".into(),
+            EnvConfig {
+                placement: PlacementMode::Provider,
+                provider: EnvProviderConfig {
+                    provider: "cooldown-clear-test".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Config::default()
+    };
+    native_exec_report("cooldown-clear-test", false);
+    assert!(!native_exec_healthy("cooldown-clear-test"));
+
+    let before = thegn_core::db_open_stats::total_opens();
+    clear_native_exec_cooldown(&cfg, &wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "clearing the cooldown must resolve the location, repo root, selection and profile over one handle"
+    );
+    assert!(
+        native_exec_healthy("cooldown-clear-test"),
+        "clearing the cooldown must report the selected provider healthy"
+    );
+}
+
+#[test]
 fn remote_provider_exec_env_drops_host_provider_homes_but_keeps_other_passthrough() {
     let _env = crate::testenv::EnvVarGuard::set(&[
         ("CODEX_HOME", "/home/example/.codex"),
@@ -5361,6 +5639,20 @@ fn provider_proxy_refusal_names_an_unreadable_location() {
     assert!(
         refusal.contains("unrecognised worktree location"),
         "{refusal}"
+    );
+}
+
+#[test]
+fn provider_proxy_refusal_reuses_the_location_handle() {
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+
+    let before = thegn_core::db_open_stats::total_opens();
+    let _ = provider_proxy_refusal(&wt);
+    assert_eq!(
+        thegn_core::db_open_stats::total_opens() - before,
+        1,
+        "the location error and selection reads must share one handle"
     );
 }
 
@@ -5535,6 +5827,43 @@ fn launch_spec_full_keeps_a_local_only_config_local_on_an_unrecognised_location(
         )
         .is_ok()
     );
+}
+
+#[test]
+fn degraded_provider_fallback_uses_the_local_worktree_cwd() {
+    use thegn_core::config::{Config, SandboxBackend, SandboxConfig};
+    use thegn_core::store::WorkspaceStore;
+
+    let _state = crate::testenv::IsolatedState::new();
+    let (_dir, wt) = record_provider_worktree();
+    let db = Db::open().unwrap();
+    db.set_worktree_env(&wt, "ghost").unwrap();
+    drop(db);
+    let cfg = Config {
+        sandbox: SandboxConfig {
+            backend: SandboxBackend::None,
+            inject_devshell: false,
+            // Host-semantics fixture: a `sealed` profile refuses a host landing.
+            profile: thegn_core::config::SandboxProfile::Hardened,
+            ..SandboxConfig::default()
+        },
+        ..Config::default()
+    };
+
+    let spec = launch_spec_full(
+        &cfg,
+        &wt,
+        None,
+        "shell",
+        true,
+        LaunchExtras {
+            suppress_agent_record: true,
+            ..Default::default()
+        },
+    )
+    .expect("a dropped provider selection degrades to a local shell");
+    assert!(!spec.remote);
+    assert_eq!(spec.cwd, Some(PathBuf::from(&wt)));
 }
 
 #[test]

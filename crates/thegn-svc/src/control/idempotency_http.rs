@@ -170,6 +170,11 @@ pub(super) async fn middleware(
         Err(response) => return response,
     };
     if request_capability == "actions.invoke" {
+        // Same device policy the handler applies: a device caller is refused
+        // before a key is claimed, whatever the body says.
+        if let Err(response) = http::device_actions_invoke_gate(&ctx, &path) {
+            return response;
+        }
         let Ok(action) = serde_json::from_slice::<super::ActionInvokeReq>(&body) else {
             if let Err(error) = ctx.require(required_scope(request_cap.verb)) {
                 return error.into_response();
