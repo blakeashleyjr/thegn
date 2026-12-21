@@ -430,6 +430,9 @@ thread_local! {
     static POLL_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Fault injection: interrupt this many upcoming `poll_pipes` calls.
     static POLL_INTERRUPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Fault injection: the post-setup-failure group check never observes the
+    /// group empty (a member that outlives SIGKILL).
+    static SETUP_FORCE_GROUP_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Default)]
@@ -1063,6 +1066,33 @@ fn wait_empty(
     }
 }
 
+/// Poll the run's group until it is observed empty or `deadline` expires,
+/// without draining pipes (used when pipe setup failed, so the pipes may still
+/// be blocking). Returns whether the group was observed empty.
+fn wait_empty_after_kill(
+    guard: &mut Guard,
+    child: &mut Child,
+    deadline: PhaseDeadline,
+    liveness: &mut LivenessScan,
+) -> bool {
+    let mut backoff = POLL_INTERVAL;
+    loop {
+        #[cfg(test)]
+        let forced_live = SETUP_FORCE_GROUP_LIVE.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let forced_live = false;
+        if !forced_live && !own_group_live(guard, child, liveness) {
+            return true;
+        }
+        if deadline.expired() {
+            return false;
+        }
+        let remaining = deadline.remaining();
+        std::thread::sleep(backoff.min(remaining));
+        backoff = crate::next_backoff(backoff, remaining);
+    }
+}
+
 fn send_group_signal(pid: libc::pid_t, signal: Signal) {
     if let Err(_gone) = killpg(Pid::from_raw(pid), signal) {
         // ESRCH means the group drained between its liveness check and this
@@ -1336,22 +1366,30 @@ fn run_inner(
             pipes.feed.state.error = Some(error.kind());
         }
         pipes.feed.close();
+        // The leader is unreaped here, so its pid still pins the pgid.
         send_group_signal(pid, Signal::SIGKILL);
-        if let Err(_kill_error) = child.kill() {
-            // The group signal above is the primary cleanup; wait still reaps
-            // the leader.
-        }
-        let leader = match child.wait() {
-            Ok(status) => Leader::Reaped(status),
-            Err(wait_error) => Leader::ReapFailed(wait_error),
+        // THE-3794: `Terminated` means "observed empty". Observe the group for
+        // kill_settle before claiming it (a member in uninterruptible sleep, or
+        // one forked during the signal, can outlive the SIGKILL).
+        let mut liveness = LivenessScan::default();
+        let group = if wait_empty_after_kill(
+            &mut guard,
+            &mut child,
+            PhaseDeadline::from_now(limits.kill_settle),
+            &mut liveness,
+        ) {
+            GroupState::Terminated
+        } else {
+            GroupState::Survivors
         };
+        let leader = reap_after(&mut child, &mut guard, limits.kill_settle, true);
         guard.disarm();
         // The run never started supervising: report the setup failure itself,
         // not a timeout that never happened.
         return (
             Run {
                 end: End::Supervise(error),
-                group: GroupState::Terminated,
+                group,
                 leader,
                 leader_exited_first: false,
                 stdout: Capture::default(),
@@ -3579,6 +3617,62 @@ mod tests {
             Some(crate::ProcError::Supervise { .. })
         ));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// THE-3794: the setup-failure path observes the whole group empty (a
+    /// background descendant included) before reporting `Terminated`.
+    #[test]
+    fn pipe_setup_failure_observes_descendants_before_reporting_terminated() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & sleep 30"]);
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+        let started = Instant::now();
+
+        let outcome = run(
+            &mut command,
+            &limits(Duration::from_secs(60)),
+            &AtomicBool::new(false),
+        );
+
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Terminated);
+        assert!(matches!(outcome.leader, Leader::Reaped(_)));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// THE-3794: a group not observed empty within kill_settle after a pipe
+    /// setup failure is reported as `Survivors`, not `Terminated`.
+    #[test]
+    fn pipe_setup_failure_with_unobserved_group_reports_survivors() {
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        let limits = Limits {
+            kill_settle: Duration::from_millis(200),
+            ..limits(Duration::from_secs(10))
+        };
+        FAIL_PIPE_SETUP.with(|fail| fail.set(true));
+        SETUP_FORCE_GROUP_LIVE.with(|live| live.set(true));
+        let started = Instant::now();
+
+        let outcome = run(&mut command, &limits, &AtomicBool::new(false));
+
+        SETUP_FORCE_GROUP_LIVE.with(|live| live.set(false));
+        FAIL_PIPE_SETUP.with(|fail| fail.set(false));
+        assert!(
+            matches!(&outcome.end, End::Supervise(_)),
+            "{:?}",
+            outcome.end
+        );
+        assert_eq!(outcome.group, GroupState::Survivors);
+        assert!(matches!(outcome.leader, Leader::Reaped(_)));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     }
 
     /// THE-3319: one non-EINTR poll error used to close both pipes and drop
