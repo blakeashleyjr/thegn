@@ -747,12 +747,7 @@ fn schema_lock_path(database: &Path) -> PathBuf {
 
 fn open_schema_lock(database: &Path) -> Result<std::fs::File> {
     let path = schema_lock_path(database);
-    std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
+    crate::fsperm::open_or_create_owner_only_lock(&path)
         .map_err(|e| anyhow::anyhow!("open schema lease {}: {e}", path.display()))
 }
 
@@ -1270,6 +1265,7 @@ impl Db {
     /// Open another connection to the same backing store as this handle.
     /// Named in-memory databases stay alive while the original handle is held,
     /// which lets daemon workers release the service mutex before resolution.
+    /// A read-only handle yields a read-only peer.
     pub fn open_peer(&self) -> Result<Db> {
         if let Some(uri) = &self.memory_uri {
             let conn = Connection::open_with_flags(
@@ -1289,6 +1285,10 @@ impl Db {
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .ok_or_else(|| anyhow::anyhow!("database connection has no backing path"))?;
+            if self.conn.is_readonly("main")? {
+                return Self::open_read_only_wal_at(&path)?
+                    .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"));
+            }
             Self::open_existing_write_at(&path)?
                 .ok_or_else(|| anyhow::anyhow!("database backing file disappeared"))
         }
@@ -1298,6 +1298,7 @@ impl Db {
     /// changing journal mode, or running startup pruning. Callers must hold the
     /// shared maintenance lease before using the returned handle.
     pub fn open_existing_write_at(path: &std::path::Path) -> Result<Option<Db>> {
+        refuse_real_state_write(path);
         if !path.is_file() {
             return Ok(None);
         }
@@ -1920,6 +1921,9 @@ impl Db {
         let busy_timeout = std::time::Duration::from_millis(5000);
         let conn = Self::open_connection(&path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
+        // Restrict before SQLite creates WAL/SHM sidecars, which inherit the
+        // database file's mode.
+        let _ = crate::fsperm::restrict_to_owner(&path); // best-effort: hardening: a failed chmod must never block DB open
         let shared = shared_db_path(&path);
         let db = Self::init_shared(conn, &shared, &path, busy_timeout)
             .map_err(|error| add_open_context(error, &path))?;
@@ -1982,6 +1986,9 @@ impl Db {
         }
         let conn = Self::open_connection(path, busy_timeout)
             .map_err(|error| add_open_context(error, path))?;
+        // Restrict before SQLite creates WAL/SHM sidecars, which inherit the
+        // database file's mode.
+        let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
         if let Some(shared) = canonical_shared_database(path) {
             let db = Self::init_shared(conn, &shared, path, busy_timeout)
                 .map_err(|error| add_open_context(error, path))?;
@@ -2274,13 +2281,19 @@ impl Db {
         refuse_real_state_write(path);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| add_open_context(error.into(), path))?;
+            let _ = crate::fsperm::restrict_dir_to_owner(dir); // best-effort: hardening: a failed chmod must never block DB open
         }
         let busy_timeout = std::time::Duration::from_millis(5000);
         let conn = Self::open_connection(path, busy_timeout)
             .map_err(|error| add_open_context(error, path))?;
+        // Restrict before SQLite creates WAL/SHM sidecars, which inherit the
+        // database file's mode.
+        let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
         let shared = canonical_shared_database(path);
-        Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
-            .map_err(|error| add_open_context(error, path))
+        let db = Self::init_with(conn, true, shared.as_deref(), Some(path), busy_timeout)
+            .map_err(|error| add_open_context(error, path))?;
+        let _ = crate::fsperm::restrict_to_owner(path); // best-effort: hardening: a failed chmod must never block DB open
+        Ok(db)
     }
 
     fn init_with(

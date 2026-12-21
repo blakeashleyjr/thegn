@@ -20,6 +20,29 @@ fn peer_connection_shares_the_in_memory_state_store() {
 }
 
 #[test]
+fn read_only_handle_yields_a_read_only_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read-only-peer.db");
+    let writer = Db::open_at(&path).unwrap();
+    let reader = Db::open_read_only_wal_at(&path).unwrap().unwrap();
+
+    let peer = reader.open_peer().unwrap();
+    let error = peer
+        .conn()
+        .execute("CREATE TABLE peer_must_not_write(value TEXT)", [])
+        .expect_err("a peer of a read-only handle must not gain write access");
+    assert!(
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly
+        ),
+        "expected a read-only refusal, got {error}"
+    );
+    drop(writer);
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");
@@ -1171,6 +1194,69 @@ fn explicit_db_open_restricts_created_state_to_owner() {
     if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
         assert_eq!(mode, 0o600);
     }
+}
+
+#[test]
+fn tolerant_explicit_db_open_restricts_created_state_to_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("profile/state/thegn");
+    let path = state.join("thegn.db");
+    drop(Db::open_at_allowing_older_build(&path).unwrap());
+
+    if let Some(mode) = crate::fsperm::mode_bits(&state).unwrap() {
+        assert_eq!(mode, 0o700);
+    }
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600);
+    }
+}
+
+#[test]
+fn explicit_db_open_restricts_wal_and_shm_to_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile/state/thegn/thegn.db");
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("test", "key", "value").unwrap();
+
+    for (label, file) in [
+        ("database", path.clone()),
+        ("wal", wal_sidecar(&path)),
+        ("shm", shm_sidecar(&path)),
+    ] {
+        if !file.exists() {
+            continue;
+        }
+        if let Some(mode) = crate::fsperm::mode_bits(&file).unwrap() {
+            assert_eq!(mode, 0o600, "{label} mode");
+        }
+    }
+    drop(db);
+}
+
+#[test]
+fn schema_lock_is_owner_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("thegn.db");
+    let lock = open_schema_lock(&database).unwrap();
+
+    if let Some(mode) = crate::fsperm::mode_bits(&schema_lock_path(&database)).unwrap() {
+        assert_eq!(mode, 0o600);
+    }
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn schema_lock_refuses_a_planted_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("thegn.db");
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, b"keep").unwrap();
+    std::os::unix::fs::symlink(&victim, schema_lock_path(&database)).unwrap();
+
+    let error = open_schema_lock(&database).unwrap_err();
+    assert!(error.to_string().contains("schema lease"), "{error:#}");
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
 }
 
 #[test]

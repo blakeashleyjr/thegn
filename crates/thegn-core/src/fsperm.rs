@@ -788,6 +788,60 @@ pub fn create_owner_only_exclusive(path: &Path) -> std::io::Result<std::fs::File
     Ok(file)
 }
 
+/// Open or create an owner-only regular lock file without following a
+/// final-component symlink. The file is never truncated, and an existing
+/// file with wider permissions is tightened on the opened descriptor.
+pub fn open_or_create_owner_only_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use nix::fcntl::{OFlag, open};
+        use nix::sys::stat::{Mode, SFlag, fchmod, fstat};
+        use nix::unistd::geteuid;
+        let fd = open(
+            path,
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        )
+        .map_err(nix_io_error)?;
+        let stat = fstat(&fd).map_err(nix_io_error)?;
+        if !mode_is_file_type(stat.st_mode, SFlag::S_IFREG)
+            || stat.st_uid != geteuid().as_raw()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not an owned regular file",
+            ));
+        }
+        if stat.st_mode & 0o777 != 0o600 {
+            fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(nix_io_error)?;
+        }
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is a symlink",
+            ));
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock path is not a regular file",
+            ));
+        }
+        restrict_to_owner(path)?;
+        Ok(file)
+    }
+}
+
 /// Exclusively create an owner-only file while preventing other processes
 /// from opening it for reading until the returned handle closes. Windows
 /// allows rename sharing but denies read and write sharing during the brief
