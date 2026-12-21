@@ -853,6 +853,11 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::DispatchRow),
     ),
     slot(
+        "dispatch wait",
+        "rows",
+        SourceKind::Reserved(Reserved::DispatchRow),
+    ),
+    slot(
         "session open",
         "parent",
         SourceKind::Reserved(Reserved::DispatchRow),

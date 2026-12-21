@@ -1236,7 +1236,12 @@ The dispatch roster closes its own loop: `thegn dispatch verify <id>` checks
 a finished row's artifact (exists under the worktree, tracked by git — exit
 2 with the reasons when not), `thegn dispatch wait [--row <id>] [--any]
 [--timeout ms]` blocks until a row's session exits (first wake wins with
-`--any`, exit 2 on timeout), and `thegn dispatch set-status <id> done`
+`--any`, exit 2 on timeout), `thegn dispatch wait --rows <id>,<id>,… --all
+[--timeout ms] [--json]` joins a fan-out (it returns only once every listed
+row's session has exited and reports each row's exit status; a row that
+already finished counts as exited, an unknown row is refused before any
+waiting starts, and a timeout exits 2 naming the rows still running), and
+`thegn dispatch set-status <id> done`
 refuses a row whose artifact is missing or untracked unless you pass
 `--force --why '<reason>'`; that reason is stored on the row and shown by
 `dispatch list` and `dispatch status`. An untracked artifact is not a handoff.
