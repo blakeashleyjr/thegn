@@ -231,8 +231,9 @@ created owner-only.
   replace invalid UTF-8 rather than omitting the tail
 - **AND** a byte-truncated tail SHALL redact conservatively from an unknown
   initial PEM state through the first private-key end marker
-- **AND** a log sink that is a symlink or not a regular file SHALL contribute
-  an empty tail rather than the content it points at
+- **AND** a log sink that is a symlink or not a regular file SHALL not
+  contribute the content it resolves to; it SHALL contribute an empty tail or
+  be omitted when unavailable
 - **AND** each archive entry SHALL carry owner-only mode bits (0600)
 
 #### Scenario: A config string holds more than one URL

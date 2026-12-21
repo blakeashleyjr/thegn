@@ -293,29 +293,32 @@ fn redacted_tail(path: &std::path::Path, n: usize) -> String {
         // The first line was cut mid-way by the byte window.
         lines.remove(0);
     }
-    let start = lines.len().saturating_sub(n);
-    let tail = lines[start..].join("\n");
     // The window may begin inside a PEM body: a closing marker before any
-    // opening one means it did. Then redact through that first closing marker.
-    let starts_inside_private_key = len > MAX_TAIL_READ_BYTES
-        && tail
-            .lines()
-            .map(|line| line.trim_end_matches('\r'))
+    // opening one means it did. Decide this over the whole bounded window,
+    // before the line limit can drop a BEGIN marker whose body is still
+    // selected. Match the shared redactor's whitespace handling.
+    let starts_inside_private_key = start > 0
+        && lines
+            .iter()
+            .map(|line| line.trim())
             .find(|line| {
                 (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
                     && line.ends_with(" PRIVATE KEY-----")
             })
             .is_some_and(|marker| marker.starts_with("-----END "));
-    if starts_inside_private_key {
-        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
-        let redacted = thegn_core::log_redact::redact_text(&guarded);
-        redacted
+    let window = lines.join("\n");
+    let redacted = if starts_inside_private_key {
+        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{window}");
+        thegn_core::log_redact::redact_text(&guarded)
             .split_once('\n')
             .map(|(_, remainder)| remainder.to_string())
             .unwrap_or_default()
     } else {
-        thegn_core::log_redact::redact_text(&tail)
-    }
+        thegn_core::log_redact::redact_text(&window)
+    };
+    let redacted_lines: Vec<&str> = redacted.lines().collect();
+    let tail_start = redacted_lines.len().saturating_sub(n);
+    redacted_lines[tail_start..].join("\n")
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -533,10 +536,9 @@ mod tests {
         let target = dir.path().join("outside.txt");
         std::fs::write(&target, b"must not enter a bundle\n").unwrap();
         let link = dir.path().join("thegn.log");
-        if crate::platform::symlink_file(&target, &link).is_err() {
-            return; // This platform or account cannot create symlinks.
+        if crate::platform::symlink_file(&target, &link).is_ok() {
+            assert_eq!(redacted_tail(&link, 500), "");
         }
-        assert_eq!(redacted_tail(&link, 500), "");
         // The directory itself is not a log either.
         assert_eq!(redacted_tail(dir.path(), 500), "");
         // A regular sink beside it is still read.
@@ -625,6 +627,37 @@ mod tests {
         assert!(!tail.contains(key_body.as_str()));
         assert!(!tail.contains("key-body-sentinel-7f31"));
         assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_line_limit_drops_the_begin_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-lines.log");
+        let mut body = String::from("-----BEGIN PRIVATE KEY-----\n");
+        body.push_str("line-cutoff-sentinel-4a8c\n");
+        body.push_str("-----END PRIVATE KEY-----\n");
+        for _ in 0..497 {
+            body.push_str("ordinary line\n");
+        }
+        body.push_str("after-cutoff-safe\n");
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("line-cutoff-sentinel-4a8c"), "{tail:?}");
+        assert!(tail.contains("after-cutoff-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_from_an_indented_byte_truncated_end_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem-indented.log");
+        let mut body = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(b"\nindented-key-body-sentinel-5d92\n");
+        body.extend_from_slice(b"    -----END PRIVATE KEY-----\nindented-after-safe\n");
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(!tail.contains("indented-key-body-sentinel-5d92"), "{tail:?}");
+        assert!(tail.contains("indented-after-safe"), "{tail:?}");
     }
 
     #[test]
