@@ -3512,12 +3512,19 @@ async fn grpc_refuses_device_credentials_for_tcp_and_matching_unix_peer() {
             ));
         }
         let status = grpc.me(request).await.unwrap_err();
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
-        assert_eq!(
-            status.message(),
-            "device-policy: device tokens are HTTP-only"
-        );
+        // fint-16 review (F): indistinguishable from a garbage bearer, so gRPC
+        // is no oracle for valid device tokens (the audit keeps the reason).
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+        assert_eq!(status.message(), "invalid or revoked token");
     }
+    let mut garbage = tonic::Request::new(proto::MeRequest {});
+    garbage.metadata_mut().insert(
+        "authorization",
+        "Bearer tgp1_0123456789abcdef_00".parse().unwrap(),
+    );
+    let garbage = grpc.me(garbage).await.unwrap_err();
+    assert_eq!(garbage.code(), tonic::Code::Unauthenticated);
+    assert_eq!(garbage.message(), "invalid or revoked token");
     assert!(r.api.calls().is_empty());
 }
 
@@ -3545,7 +3552,7 @@ async fn device_token_is_refused_on_every_grpc_method() {
         request
     }
 
-    let expected_message = "device-policy: device tokens are HTTP-only";
+    let expected_message = "invalid or revoked token";
     let statuses = [
         grpc.list_sessions(request(&token, proto::ListSessionsRequest::default()))
             .await
@@ -3561,7 +3568,7 @@ async fn device_token_is_refused_on_every_grpc_method() {
             .unwrap_err(),
     ];
     for status in statuses {
-        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
         assert_eq!(status.message(), expected_message);
     }
 
