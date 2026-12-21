@@ -1,6 +1,10 @@
 # thegn
 
-**A terminal-native Git worktree IDE that is its own multiplexer.**
+**A terminal workspace with one tab per Git worktree.**
+
+One session brings your repositories, worktrees, terminal panes, and branch review into one
+place. Its daemon keeps pane processes running when you detach, and interactive panes run in a
+sandbox by default.
 
 > **Status: public alpha** (`0.1.0-alpha.183`). **x86_64 Linux and macOS on
 > Apple silicon are supported;** on macOS install with `brew install blakeashleyjr/thegn/thegn`,
@@ -11,52 +15,37 @@
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
-![thegn workspace overview](docs/assets/demo/01-overview.png)
+[![Latest release](https://img.shields.io/github/v/release/blakeashleyjr/thegn)](https://github.com/blakeashleyjr/thegn/releases)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](LICENSE-MIT)
+[![CI](https://github.com/blakeashleyjr/thegn/actions/workflows/ci.yml/badge.svg)](https://github.com/blakeashleyjr/thegn/actions/workflows/ci.yml)
 
-Open a repository with `thegn open <repo>`.
+![Thegn demo: worktree navigation, split panes, and diff review](docs/assets/demo/hero.gif)
 
-More launch stills and the GitHub social preview are in
-[`docs/assets/demo/`](docs/assets/demo/). The set uses synthetic fixture data;
-no live paths or personal data are captured.
+[Open the MP4 version](docs/assets/demo/hero.mp4).
 
-A terminal-native git-worktree IDE that is **its own terminal multiplexer**.
-One session: each git repo is a **project**, and each git **worktree** gets
-its own tabs — a shell, or any configured `[[agents]]` / `[[tools]]` entry
-(claude, aider, …) launched as an ordinary command. The chrome — a left
-sidebar tree, a right diff/PR panel, masthead, statusbar, and a pinned-program
-strip — is rendered in-process by a native compositor, and a **local merge
-queue** is built in and on by default (`[merge_queue] enabled = true`; it is
-only useful once you set a `gate_command` — see the
-[merge queue help page](docs/help/merge-queue.md)). It has no external
-multiplexer; `[[plugins]]` extensions run as native processes inside an OS
-sandbox unless marked `trusted_native` (see the [plugins help page](docs/help/plugins.md)). (thegn was originally
-built on zellij; that architecture was fully stripped and it is now a
-from-scratch native compositor.)
+The 19-second preview shows worktree switching, panes, and diff review; it does not show a
+sandboxed agent or branch landing.
 
-Worktree panes run **sandboxed by default** with the `standard` profile. It is
-an accident guard: it hides well-known credential files and sibling
-repositories, blocks accidental writes outside the worktree except for
-approved state paths, and leaves the rest of `$HOME` readable with network
-access available. The opt-in `sealed` profile
-hides `$HOME`, denies network access and drops capabilities. On macOS, use
-podman or docker for `sealed`; Apple's `container` backend cannot enforce its
-offline requirement. What is protected, what is not, and which launches still
-run on the host is in the
-[sandbox security model](docs/help/sandbox-security-model.md); see also the
-sandbox-and-credentials note under [First run](#3-first-run).
+## What it is
 
-## Quickstart (Linux x86_64)
+Each repository is a project; each Git worktree is a tab with its own terminal panes. Open and
+switch between worktrees from the sidebar, without losing track of which branch is in view.
 
 Linux x86_64 and macOS on Apple silicon are supported. Native Windows remains
 under development and is not a supported install path; use the Linux build
 inside WSL2 on Windows. See [`docs/help/wsl2.md`](docs/help/wsl2.md) for the
 Ubuntu 24.04 steps and [Install](#install) for platform details.
 
-### 1. Install
+Thegn is its own terminal multiplexer, written in Rust. A background daemon owns pane processes
+so they can keep running while you detach and reattach.
 
-For a no-build Linux x86_64 install, use the published release tarball (the same commands as
-[Prebuilt binary](#prebuilt-binary-no-nix) below). Use the musl archive on older
-distributions, and put `$HOME/.local/bin` on `PATH`:
+The right panel follows the focused worktree with its diff, pull request, and CI state. A local
+merge queue can fold and gate finished branches without checking the target branch out.
+
+Interactive panes run in a sandbox by default. The default `standard` profile is an accident
+guard; it hides known credential paths and known adjacent repositories, with backend-specific
+limits. It is not a hostile-agent boundary. See the [sandbox threat model](docs/help/sandbox-security-model.md)
+for what it does and does not protect.
 
 ```sh
 set -e
@@ -87,166 +76,93 @@ install -m 755 extract/thegn "$HOME/.local/bin/thegn"
 install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
+## Try it
+
 Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
 page][releases]. Set `VERIFY_ATTESTATION=1` to require `gh attestation verify`
 before extraction and installation; this requires an authenticated GitHub CLI.
 
-With Nix, you can also run it straight from the flake. There is no public binary
-cache yet, so this compiles the workspace from source (expect a long first run):
+With Nix and flakes enabled, run the stable app directly:
 
 ```sh
 nix run github:blakeashleyjr/thegn
 ```
 
-That builds the stable host and starts it. The bare reference resolves the
-flake's default app, so it is the same wrapper `nix profile install` gives you;
-the first run compiles the workspace, so it is a build, not a download. See
-[One-command try](#one-command-try-nix) for the pinned-ref and dev-channel
-variants. Otherwise install it with Nix:
+The first Nix run compiles the workspace and its dependencies; on x86_64 Linux it also builds
+the musl bridge. Later runs reuse those store paths.
+
+On macOS with Apple silicon, install with Homebrew:
 
 ```sh
-nix profile install github:blakeashleyjr/thegn
+brew install blakeashleyjr/thegn/thegn
 ```
 
-### 2. Prerequisites
+## Why a worktree workspace
 
-| Tool                                              | Needed                         | What for                                                                                                     |
-| ------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `git`                                             | required                       | worktrees and git operations                                                                                 |
-| a sandbox backend (`bwrap`, `podman` or `docker`) | needed for the default sandbox | panes launch inside it; without one a sandboxed launch is refused unless you set `[sandbox] enabled = false` |
-| `fzf` or `gum`                                    | optional                       | interactive pickers (a numbered prompt is used without them)                                                 |
-| `lazygit`                                         | optional                       | `Alt-g`                                                                                                      |
-| `yazi`                                            | optional                       | files drawer (`Alt-y`)                                                                                       |
-| `gdu`                                             | optional                       | worktree-size inspector                                                                                      |
-| `gh`                                              | optional                       | GitHub fallback for PR/CI views                                                                              |
-| `delta`                                           | not needed                     | diff highlighting is built in                                                                                |
+Parallel branches and agent sessions are easy to start and hard to keep in view. Thegn keeps
+each worktree attached to its own tabs and panes, with the branch diff and review state
+alongside the terminal. You can see what is running, return to its output, and decide what is
+ready to land.
 
-Only `git` is required. For a tarball install, put any optional tools you want
-to use on `PATH`. The Nix package wraps `git`, `fzf`, `gum`, `lazygit`, `yazi`,
-`gh` and `gdu` onto `PATH` for you.
+## A day with thegn
 
-### 3. First run
+| Task | Plain Git and terminal tools | In thegn |
+| --- | --- | --- |
+| Create a branch workspace and start a program | `git worktree add -b feature ../feature`; start a shell or agent in a terminal | `Alt-w`, then choose a shell, configured agent, or tool |
+| See your open worktrees | Track terminal windows and directories yourself | Projects and worktrees appear in the sidebar; `Alt-1..9` jumps to a worktree |
+| Read the branch diff and PR state | `git diff`; open your forge separately | `Alt-.` opens the diff and PR panel |
+| Keep a process running while detached | In tmux, press `Ctrl-b d` | Open the command palette and choose `detach`; the pane daemon keeps processes available to reattach |
+| Isolate an interactive pane | Start it with `bwrap ...` or `podman run ...` | Set `[sandbox] profile = "standard"` for the default accident guard |
+| Land a finished branch | Run `git merge --no-ff feature` and your configured gate | Configure a `gate_command`, then run `thegn merge add` and `thegn merge drain` ([gate requirements](docs/help/merge-queue.md#the-gate)) |
 
-1. Run `thegn` (or `tg` from the flake or `./install.sh`) in a terminal where
-   Alt reaches the application. On macOS, set Option as Meta; see the
-   [terminal compatibility help page](docs/help/terminal-compatibility.md).
-2. Run `thegn doctor` to see the resolved terminal capabilities and sandbox
-   backend.
-3. Press `Alt-W` to open or clone a repo as a project.
-4. Press `Alt-w` to create a worktree and pick what to run in it.
-5. Use `Alt-1..9` to jump to a worktree, `Ctrl-Space` for the command palette,
-   `F1` for help, `Alt-x` to close a pane or tab, and `Ctrl-q` to quit. Panes
-   keep running; relaunch to reattach.
+The demo uses `Alt-p` for a smart split, `Alt-n` to split down, and `Alt-x` to close the focused
+pane or tab. `Alt-X` removes the worktree while keeping its branch.
 
-`Alt-X` (Shift) removes the whole worktree after a confirm prompt; the branch
-is kept.
+## Features
 
-More: press `F1`, or see [getting started](docs/help/getting-started.md).
+| | |
+| --- | --- |
+| **Worktrees and panes** — a project sidebar, worktree tabs, and split terminals in one session. | ![Parallel worktrees](docs/assets/demo/02-worktrees.png) |
+| **Review in context** — the focused branch's diff, pull request, and CI state. | ![Diff and pull request review](docs/assets/demo/04-review.png) |
+| **Sandboxed panes** — interactive processes run under a selected sandbox profile. | ![Sandbox admission and policy](docs/assets/demo/07-sandbox.png) |
+| **Local merge queue** — fold branches one at a time and advance the target only after the configured gate passes. | ![Merge queue](docs/assets/demo/05-merge-queue.png) |
+| **Search terminal output** — search across panes in the active worktree and jump to a match. | ![Cross-pane search](docs/assets/demo/08-search.png) |
 
-> **Sandbox and credentials.** Worktree panes use `standard` by default. It is
-> an accident guard that hides well-known credential files and sibling
-> repositories and blocks accidental writes outside the worktree except for
-> approved state paths, while the rest of `$HOME` stays readable and network
-> access remains available. The opt-in `sealed` profile hides `$HOME`, denies network
-> access and drops capabilities. On macOS, `sealed` requires podman or docker;
-> Apple's `container` backend cannot enforce offline networking. Headless agents
-> and other automation still have separate
-> admission paths; see the [sandbox security model](docs/help/sandbox-security-model.md).
-> `[[plugins]]` extensions are sandboxed (bwrap on Linux, `sandbox-exec` on
-> macOS) unless marked `trusted_native`. The merge gate runs sealed when Podman
-> or Docker is available. See the
-> [sandboxing help page](docs/help/sandboxing.md) and the
-> [security model](docs/help/sandbox-security-model.md).
+## Sandbox: what it does and does not stop
 
-## Mental model
+- `standard`, the default, is an **accident guard**, not a boundary against a hostile agent. It
+  blocks writes outside the worktree and approved paths, hides known credential locations and
+  known adjacent repositories where the backend can, and keeps agent settings read-only.
+- The rest of `$HOME` remains readable, including agent login data outside hidden locations.
+  Network access is direct by default. Linux shared-kernel backends (`bwrap`, `systemd`, and
+  default Podman/Docker runtimes) use the host kernel. On Apple silicon, Apple `container` uses
+  a guest VM; macOS OCI can also use a VM-mediated runtime. macOS sandbox support remains
+  best-effort and unverified.
+- `sealed` hides `$HOME`, denies network access, and drops capabilities where the selected
+  backend can enforce those controls. Apple `container` cannot provide sealed or offline panes;
+  use Podman or Docker for those on macOS. Shared-kernel backends still share host toolchain and
+  package caches read-only.
+- The standard profile hides known adjacent repositories, not every repository on the machine.
+  The systemd backend has additional visibility gaps when hiding a path would also hide the
+  worktree or a mount.
+- A private-copy workspace is not available yet. Headless `thegn agent run`, autopilot, test
+  discovery and test runs, repo lifecycle hooks, headless tools, headless provider exec, and
+  language servers run on the host in this alpha; language servers have a CPU and memory slice.
+  Queue agents are held by default and run on the host only under an explicit lower isolation
+  policy. The merge gate runs sealed by default with local bwrap; if admission fails, the gate
+  is held. Setting `[merge_queue] gate_sandbox = "off"` runs the gate and its setup command on
+  the host. Code from a branch also runs on the host when you build or test it there.
+- A sandbox cannot protect against kernel exploits.
 
-thegn is **one session**; switching repos or worktrees is a tab switch,
-never a session change.
-
-| Concept       | Maps to                       | Created / toggled by                                                    |
-| ------------- | ----------------------------- | ----------------------------------------------------------------------- |
-| **Project**   | a repo                        | `Alt-W` — pick/clone a repo                                             |
-| **Worktree**  | git worktree (its own tabs)   | `Alt-w` — new worktree off the base branch, then a "what to run" picker |
-| **Pane**      | a terminal split within a tab | `Alt-p` smart split (`Alt-n` down, `Alt-N` right)                       |
-| **Sidebar**   | native left tree              | repo → worktree; tabs in tabbar; `Alt-s` focus, `Ctrl-Alt-s` hide       |
-| **Diff / PR** | native right panel            | tracks the focused worktree; `Alt-.` focus, `Ctrl-Alt-p` hide           |
-| **Pins**      | daemon panes in a top strip   | `Ctrl-Alt-1..9` launch/focus a `[[pins]]` program                       |
-
-- **Worktree tabs.** `Alt-w` creates a new git worktree off the base branch,
-  opens a tab named after the branch, and prompts for what to run there — a
-  plain shell, or any configured `[[agents]]` / `[[tools]]` entry (claude,
-  aider, …) launched as an ordinary command — inside a sandbox by default
-  (see below; you can opt out per worktree).
-- **Right panel.** For the focused worktree: the git diff and the branch's PR —
-  state, CI check rollup, review decision — plus CI runs, the merge and PR
-  queues, notifications, and shares, organized in panel tabs.
-- **Tools, scoped to the focused worktree:**
-  `Alt-g` lazygit · `Alt-e` `$EDITOR` · `Alt-/` git diff ·
-  `Ctrl-Alt-f` / `Alt-y` bottom files drawer.
-- **Quick-jump digits:** `Alt-1..9` jump to a worktree, `Ctrl-1..9` to a
-  project, by their slot in sidebar order. `Ctrl-Alt-1..9` launch or focus
-  pinned programs.
-- **Cleanup.** `Alt-x` is one smart **close** — the focused pane if the tab is
-  split, otherwise the tab. `Alt-X` (Shift) escalates to removing the whole
-  worktree and its tab (branch kept). Close never deletes a worktree unless you
-  reach for the Shift variant.
-
-## Keys
-
-Context-relevant keys are shown in the bottom **status bar**, and
-**Ctrl-Space** opens the universal **command palette** for actions and
-available results from worktrees, files, issues, and help. Its All mode groups
-matching results; action rows show their effective chords. Terminal output,
-pull requests / CI, and settings are empty source slots in the current palette
-snapshot. Type a prefix to search one mode, or press Tab to cycle modes. A
-leading `~` opens the **frecency opener**: projects and worktrees ranked by how
-often and how recently you use them — type a fragment, Enter lands in that
-worktree's tab.
-The palette also carries **Connect to root** (jump from a shell nested deep in
-a subdir straight to the owning worktree's tab) and **Clone and open** (paste
-a git URL; it clones off-loop and opens as a project). Existing
-tmuxinator/sesh project files show up automatically as new-worktree templates.
-Defaults (override via `[keybinds]`):
-
-| Key                     | Action                                                                                  |
-| ----------------------- | --------------------------------------------------------------------------------------- |
-| Ctrl-Space              | universal palette (actions and searchable modes)                                        |
-| Alt-←/→                 | focus the neighbouring pane (then sidebar / panel); at the edge, previous / next tab    |
-| Alt-↑/↓                 | focus the neighbouring pane; at the edge, previous / next worktree (within the project) |
-| Shift-Alt-↑/↓           | previous / next project                                                                 |
-| Ctrl-←/↓/↑/→ (h/j/k/l)  | move focus: sidebar ↔ panes ↔ panel (↑/↓ reach the bars)                                |
-| Alt-\`                  | bounce between projects region and terminals region                                     |
-| Alt-w / Alt-W           | new worktree ("what to run" picker) / new project                                       |
-| Alt-t / Alt-T           | new tab on the _same_ worktree / new terminal tab                                       |
-| Alt-p / Alt-n / Alt-N   | new pane: smart split / split down / split right                                        |
-| Alt-o                   | switch project                                                                          |
-| Alt-s / Alt-.           | focus sidebar / focus panel                                                             |
-| Ctrl-Alt-s / Ctrl-Alt-p | hide/show sidebar / diff-PR panel                                                       |
-| Ctrl-Alt-f · Alt-y      | toggle files drawer (bundled yazi, bottom)                                              |
-| Alt-g · Alt-e · Alt-/   | lazygit · `$EDITOR` · git diff                                                          |
-| Alt-1..9 / Ctrl-1..9    | jump to worktree N / project N (sidebar order)                                          |
-| Ctrl-Alt-1..9           | launch / focus pinned programs (`[[pins]]`)                                             |
-| Ctrl-Alt-↑/↓            | reorder the selected project / worktree                                                 |
-| Ctrl-Alt-/ · Ctrl-/     | search pane history · search across panes                                               |
-| Ctrl-Alt-z              | zoom the focused pane / zone                                                            |
-| Alt-r                   | time-travel replay of the focused pane (`[replay]`)                                     |
-| Ctrl-g                  | keybind lock (pass every chord through to the pane)                                     |
-| Alt-x / Alt-X           | close (pane if split, else tab) / remove worktree                                       |
-| Ctrl-q                  | quit                                                                                    |
-
-The defaults follow one modifier grammar, so a chord is predictable from its
-modifiers: **Ctrl** moves focus only (and never creates/destroys, so `Ctrl-w`
-stays free for the shell's delete-word); **Alt** is object lifecycle + tools
-(create is `Alt-<letter>`); **Alt-Shift** is one level up (`Alt-w` worktree →
-`Alt-W` project; `Alt-x` close → `Alt-X` remove worktree); **Ctrl-Alt** is
-chrome toggles.
-
-_The above is the `Normal` mode. Native `VimNormal` (with a `Space` leader
-layer) and `Emacs` presets ship too; switch with `Ctrl-Alt-v` / `Ctrl-Alt-e`
-(`Ctrl-Alt-n` back to Normal). `keymap_preset = "vscode"|"jetbrains"` overlays
-familiar IDE chords._
+See the full [sandbox security model](docs/help/sandbox-security-model.md), including the backend and launch-class details.
 
 ## Install
+
+Choose an install path:
+
+- **Homebrew (macOS Apple silicon):** `brew install blakeashleyjr/thegn/thegn`.
+- **Nix:** `nix profile install github:blakeashleyjr/thegn`, or use the [Home Manager module and package options](docs/nix-packages.md).
+- **Release archive:** download a Linux x86_64 or macOS Apple silicon archive from [GitHub Releases](https://github.com/blakeashleyjr/thegn/releases). The archive includes a SHA-256 sidecar; macOS archives are unsigned and unnotarized.
 
 ### Windows (native, experimental)
 
@@ -266,15 +182,9 @@ validation status and development notes.
 
 ### One-command try (Nix)
 
-`nix run github:blakeashleyjr/thegn` builds the stable host from the flake and
-starts it, with nothing added to a Nix profile. It resolves the flake's default
-app (`apps.default`), which names the same wrapped `thegn` binary
-`nix profile install` would put on your `PATH`: the wrapper supplies the pinned
-yazi and the CLI tools it shells out to (`git`, `fzf`, `gum`, `lazygit`,
-`delta`, `gh`, `gdu`), so a bare run needs nothing preinstalled beyond Nix
-itself. It needs Nix with flakes enabled, and the first run compiles the
-workspace — on x86_64 Linux that includes the musl bridge the default package
-carries — so expect a long build rather than a download.
+`nix run github:blakeashleyjr/thegn` builds and starts the stable app without
+adding it to a Nix profile. The first run builds the workspace and dependencies;
+on x86_64 Linux it also builds the musl bridge.
 
 Pin a published release with `nix run github:blakeashleyjr/thegn/v<version>`,
 or run the experimental channel with
@@ -420,11 +330,6 @@ page][releases]; the following downloads the GNU archive and its checksum
 without GitHub CLI:
 
 ```sh
-set -e
-TAG=vREPLACE_WITH_RELEASE_TAG
-TARGET=x86_64-unknown-linux-gnu
-ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
-CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' 0
 trap 'exit 1' 1 2 15
@@ -448,6 +353,9 @@ install -m 755 extract/thegn "$HOME/.local/bin/thegn"
 install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
+The commands above stop at the first failed download or checksum check, before extraction or
+installation. Add `$HOME/.local/bin` to `PATH` in a fresh shell before running `thegn`.
+
 The musl build is statically linked and works on any Linux distribution. The
 GNU build needs glibc 2.28 or newer (Debian 10+, Ubuntu 18.10+, RHEL 8+); on
 anything older, use the musl archive. The archive contains `thegn`,
@@ -461,6 +369,11 @@ when you have the authenticated GitHub CLI installed. Put `$HOME/.local/bin` on
 `gh` are optional for their related pickers, files drawer, worktree-size
 inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff
 highlighting is built in. The flake wraps these optional tools onto `PATH`.
+
+`git` is required. Linux sandboxed launches need `bwrap`, Podman, or Docker. On macOS, Apple
+`container`, Podman, or Docker can provide the best-effort sandbox; Apple's backend cannot
+provide sealed or offline panes. See [installation details](docs/help/getting-started.md) and
+[known issues](KNOWN_ISSUES.md) for platform-specific notes.
 
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
 installs `thegn`, `thegn-musl`, and the `tg` symlink. `thegn-musl` is a Linux
@@ -481,46 +394,45 @@ not quarantined, so neither hits that. The reasoning is in
 [`RELEASING.md`](RELEASING.md), which also covers the release process and the
 crates.io / `cargo binstall` status.
 
-**The macOS sandbox is best-effort:** a sandboxed pane needs Apple
-`container`, podman or docker installed, and the `sealed` profile needs
-podman or docker — the `apple` backend cannot run a sealed, offline sandbox
-(see [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)).
+## First five minutes
 
-[releases]: https://github.com/blakeashleyjr/thegn/releases
+1. Start `thegn` in a terminal where Alt reaches the application. On macOS, configure Option to send Alt/Meta.
+2. Run `thegn doctor` to check terminal capabilities and the sandbox backend.
+3. Press `Alt-W` to open or clone a repository.
+4. Press `Alt-w` to create a worktree and choose what to run in it.
+5. Press `Ctrl-Space` for the command palette, or `F1` for help.
 
-### Standalone
+For the full walkthrough, see [Getting started](docs/help/getting-started.md).
 
-```sh
-./install.sh    # from a thegn source checkout; not included in the release archive
-tg              # thegn in the current terminal
-tg --standalone # dedicated Alacritty window with the bundled profile (also: tg -s)
-tg-tui          # same as plain `tg` — always the current terminal
-```
+## Compared with other tools
 
-`./install.sh` runs from a thegn source checkout and needs Rust/Cargo; it is not
-included in the release archive. It builds and installs `thegn`, `tg`, `tg-tui`
-and an owl app-launcher entry. `tg` and `tg-tui` run directly in the current
-terminal, whatever it is; `tg --standalone` (`-s`) opens thegn in its own
-Alacritty window using the bundled hermetic profile (`config/alacritty.toml`),
-so Alacritty is only needed for that path. The installer also registers thegn
-with your launcher, detecting which kind you have: a `thegn.desktop` entry with
-the owl icon on Linux/BSD (Exec `tg --standalone`; searchable/pinnable in
-GNOME/KDE/rofi/wofi), or a `thegn.app` bundle on macOS (see below).
-thegn shells out to `git` (and `gh`/`ssh` as fallbacks where native support has
-gaps); `lazygit` is optional.
+Thegn combines worktree navigation, terminal panes, and branch review in one terminal app. It
+does not replace your shell, tmux configuration, or graphical editor. It can also run inside
+tmux. See [the comparison guide](docs/help/comparison.md) for where tmux, Zellij, lazygit, or
+VS Code may fit better.
 
-`./install.sh --uninstall [--dry-run]` removes files recorded in
-`$XDG_DATA_HOME/thegn/install-manifest` inside the install roots only when
-their SHA-256 still matches. Changed files are kept and reported, your
-config is never removed, and a malformed or forged manifest is refused before
-removal. Dry-run prints what would be removed or kept. Pass
-the same bindir used for installation; uninstall cannot be combined with
-`--batteries`.
-On Linux, the installer checks the generated desktop entry's structure and
-runs `desktop-file-validate` when available before publishing it. A rejected
-entry stops installation and restores the previous installation.
+## Privacy and network use
 
-### macOS app launcher
+The source has no analytics or crash-upload client. Stable builds check for releases daily by
+default; AI usage gathering and its network requests are off by default. Background Git fetches
+and forge PR/CI refreshes can occur by default when their corresponding local setup exists:
+configured remotes for Git, and the local CLI and provider setup for forge refreshes. Cover art
+can be fetched by default when media is enabled and a player supplies an artwork URL. See
+[Privacy and network use](docs/help/privacy.md) for the client inventory; the first-frame trace
+does not establish that the whole application makes no network calls.
+
+## Known rough edges
+
+- The application is public alpha; configuration and CLI surfaces can change before 1.0.
+- Some terminals do not send Alt chords as expected; on macOS, set Option as Alt/Meta.
+- macOS is supported on Apple silicon, but its Apple `container` backend cannot provide offline
+  networking or the `sealed` profile.
+- Windows is under development and has no published release binary. Remote offload and provider
+  features have separate channel and verification limits.
+
+See [KNOWN_ISSUES.md](KNOWN_ISSUES.md) for the current list.
+
+### macOS app launcher details
 
 thegn is a TUI, so on macOS the launcher entry is a generated `thegn.app` in
 `~/Applications` that opens a terminal emulator running thegn — Spotlight,
@@ -529,25 +441,11 @@ automatically; for Nix installs or Homebrew, generate it from a
 checkout. Safe staging requires Python 3.9 or newer (`python3`); batteries
 release verification requires Python 3.11 or newer because it uses `tomllib`.
 The generator checks the applicable minimum before it pins or changes the app
-destination:
-
-```sh
-just macos-app                                  # points at `thegn` on PATH
-just macos-app "$(command -v thegn)" /Applications
-./packaging/macos/make-app.sh --help            # the generator's own options
-```
-
-The opt-in batteries bundle stages an enabled Darwin executable through the
-shared release verifier before promotion. The verifier uses the pinned
-`https://github.com/blakeashleyjr/thegn` repository, obtains the signed release
-manifest attestation and workflow run from GitHub CLI, checks the current
-annotated tag through Git, and compares the release source commit with the
-checked-out source independently of the manifest. Pass `--batteries`, the
-Alacritty and font inputs, `--release-tag`, `--release-assets`,
-`--release-manifest`, and the exact Darwin `--target`; the builder carries the
-verified executable and `Contents/Resources/thegn-release-identity.json` into
-the staged app before promotion. Ordinary `--bin` launches remain available
-for development and local installs.
+destination. The opt-in batteries bundle stages an enabled Darwin executable
+through the shared release verifier before promotion. The verifier checks the
+signed release manifest, workflow run, annotated tag, and source commit before
+promotion. Ordinary `--bin` launches remain available for development and
+local installs.
 
 It picks the first terminal it finds — Ghostty, WezTerm, kitty, Alacritty, then
 Terminal.app — and runs thegn through a login shell so the tools it shells out
@@ -555,8 +453,9 @@ to are on `PATH`. Pin one with `--terminal /path/to/binary`. The bundle is
 generated on your machine rather than downloaded, so it carries no
 `com.apple.quarantine` xattr and Gatekeeper does not block it; a shipped
 prebuilt `.app` would need Developer ID signing and notarization first. Re-run
-after moving or reinstalling the binary (the launcher falls back to searching
-the usual prefixes, but the baked path is what it prefers).
+after moving or reinstalling the binary.
+
+### Platform setup notes
 
 **macOS (Apple silicon) is supported; native Windows remains under
 development.** Use the release tarball, the flake or the source setup; pull
@@ -564,17 +463,24 @@ requests run lean CI checks, the full gate runs nightly and on demand, and the
 interactive on-device checklist is unfinished (see
 [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no published release
 binary; its source build path is for contributors and early testers, not a
-supported install path:
+supported install path.
 
 - **macOS:** `./setup-macos.sh` checks every prerequisite (Xcode CLT, Nix or
   rustup + Homebrew deps) and offers to install what's missing, then builds.
   Nothing is installed without asking.
 - **Windows (native, no WSL):** use the experimental source path above and
-  contributor build notes in CONTRIBUTING "Windows (native) notes". For the
-  suggested Windows-host path, use the supported Linux binary inside WSL2;
-  maintainers have not yet verified WSL2.
+  contributor build notes in [CONTRIBUTING.md](CONTRIBUTING.md#windows-native-notes).
+  The Linux binary inside WSL2 is the suggested Windows-host path; maintainers
+  have not yet verified WSL2.
 
 Reports from either platform are welcome.
+
+## Docs and contributing
+
+Use `F1` in the app or browse the [help pages](docs/help/). Configuration is described in
+[Configuration](docs/help/configuration.md). Development instructions are in
+[CONTRIBUTING.md](CONTRIBUTING.md). Report security issues privately as described in
+[SECURITY.md](SECURITY.md).
 
 ## How it works
 
@@ -817,13 +723,5 @@ dependency and its licence.
 
 ## License
 
-Dual-licensed under either
-
-- [MIT](LICENSE-MIT) ([summary](https://opensource.org/licenses/MIT)), or
-- [Apache License 2.0](LICENSE-APACHE) ([summary](https://opensource.org/licenses/Apache-2.0))
-
-at your option.
-
-Unless you state otherwise, any contribution you intentionally submit for
-inclusion in thegn is dual-licensed under those same terms, with no additional
-terms or conditions (per Apache-2.0 §5).
+Licensed under either [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
+option.

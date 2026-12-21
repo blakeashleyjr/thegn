@@ -253,7 +253,7 @@ mod tests {
         let s = to_state(&status, &[]);
         assert_eq!(s.volume, None);
         assert_eq!(s.state, PlaybackState::Stopped);
-        // single overrides repeat → repeat-one.
+        // repeat with single → repeat-one.
         assert_eq!(s.loop_mode, Some(LoopMode::Track));
         assert!(!s.state.is_active());
     }
@@ -294,8 +294,16 @@ mod tests {
         assert_eq!(parse_loop(true, false), LoopMode::Playlist);
         assert_eq!(parse_loop(true, true), LoopMode::Track);
 
-        let status = pairs(&["state: play", "repeat: 0", "single: 1"]);
-        assert_eq!(to_state(&status, &[]).loop_mode, Some(LoopMode::None));
+        let cases = [
+            ("repeat: 0", "single: 0", LoopMode::None),
+            ("repeat: 0", "single: 1", LoopMode::None),
+            ("repeat: 1", "single: 0", LoopMode::Playlist),
+            ("repeat: 1", "single: 1", LoopMode::Track),
+        ];
+        for (repeat, single, expected) in cases {
+            let status = pairs(&["state: play", repeat, single]);
+            assert_eq!(to_state(&status, &[]).loop_mode, Some(expected));
+        }
     }
 
     #[test]

@@ -1234,6 +1234,24 @@ fn spawn_semantic_sweep(path: PathBuf) -> std::io::Result<std::thread::JoinHandl
     })
 }
 
+/// Keep a decoded notification row, or log and return its decode error. A
+/// legacy or hand-edited row with an unexpected NULL or type must not vanish
+/// from the inbox, unread feed or badge counts without a trace.
+fn log_undecodable_notification_row<T>(row: rusqlite::Result<T>, query: &str) -> Result<T> {
+    match row {
+        Ok(row) => Ok(row),
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::db",
+                query,
+                %error,
+                "notification row failed to decode"
+            );
+            Err(error.into())
+        }
+    }
+}
+
 impl Db {
     fn read_only_file_exists(path: &std::path::Path) -> Result<bool> {
         let link = match std::fs::symlink_metadata(path) {
@@ -3586,10 +3604,8 @@ impl Db {
             ))
         })?;
         let mut out = Vec::new();
-        // Propagate decode/step errors: silently skipping a bad row would
-        // return a short inbox with no indication anything was lost.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "list")?;
             if out.len() >= limit {
                 break;
             }
@@ -3633,9 +3649,8 @@ impl Db {
         let rows = stmt.query_map(rusqlite::params_from_iter(kinds.iter()), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
         })?;
-        // Propagate decode/step errors rather than under-counting the badge.
         for row in rows {
-            let row = row?;
+            let row = log_undecodable_notification_row(row, "unread_counts")?;
             counts.insert(row.0, row.1 as usize);
         }
         Ok(counts)

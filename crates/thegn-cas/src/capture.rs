@@ -140,6 +140,10 @@ pub fn capture_worktree(
             if excluded(relative, _policy) {
                 continue;
             }
+            if !ensure_directory_ancestry(&worktree, relative)? {
+                absent.insert(relative.clone());
+                continue;
+            }
             if stamps.get(relative).is_some_and(Option::is_none) {
                 absent.insert(relative.clone());
                 continue;
@@ -181,7 +185,7 @@ pub fn capture_worktree(
         let captured_paths = files.keys().cloned().collect::<BTreeSet<_>>();
         for (link, target) in &links {
             ensure!(
-                safe_link(link, target, _policy, &links, &captured_paths),
+                safe_link(&worktree, link, target, _policy, &links, &captured_paths),
                 "unsafe symlink target: {}",
                 link.display()
             );
@@ -238,12 +242,41 @@ pub fn capture_worktree(
         Ok(captured)
     }
 }
-
 fn is_absent(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
     )
+}
+
+fn ensure_directory_ancestry(worktree: &Path, relative: &Path) -> Result<bool> {
+    let Some(parent) = relative.parent() else {
+        return Ok(true);
+    };
+    let mut prefix = PathBuf::new();
+    for component in parent.components() {
+        match component {
+            Component::Normal(name) => prefix.push(name),
+            Component::CurDir => continue,
+            _ => bail!("invalid worktree path: {}", relative.display()),
+        }
+        let path = worktree.join(&prefix);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "refusing to capture through symlinked directory: {}",
+                    prefix.display()
+                );
+            }
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if is_absent(&error) => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("stat {}", prefix.display()));
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -299,7 +332,6 @@ fn unsupported_kind(metadata: &fs::Metadata) -> std::io::Error {
         "unsupported workspace input kind",
     )
 }
-
 fn validate_policy(policy: &CapturePolicy) -> Result<()> {
     for excluded in &policy.excluded {
         ensure!(
@@ -834,6 +866,7 @@ fn excluded(path: &Path, policy: &CapturePolicy) -> bool {
 }
 
 fn safe_link(
+    _worktree: &Path,
     link: &Path,
     target: &str,
     policy: &CapturePolicy,
@@ -856,6 +889,7 @@ fn safe_link(
     if target_path.is_absolute() {
         return false;
     }
+    let mut requires_directory = target.ends_with('/') || target.ends_with("/.") || target == ".";
     let Some(parent) = link.parent() else {
         return false;
     };
@@ -870,13 +904,13 @@ fn safe_link(
     let mut hops = 0;
     while let Some(component) = pending.pop_front() {
         if component == "." {
-            if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             continue;
         }
         if component == ".." {
-            if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
+            if !captured_directory(&resolved, captured_paths) {
                 return false;
             }
             if !resolved.pop() {
@@ -884,7 +918,7 @@ fn safe_link(
             }
             continue;
         }
-        if !resolved.as_os_str().is_empty() && !captured_directory(&resolved, captured_paths) {
+        if !captured_directory(&resolved, captured_paths) {
             return false;
         }
         resolved.push(component);
@@ -901,26 +935,39 @@ fn safe_link(
             if !push_components(&mut target_components, Path::new(link_target)) {
                 return false;
             }
+            if target_components.is_empty() {
+                return false;
+            }
+            if pending.is_empty()
+                && (link_target.ends_with('/') || link_target.ends_with("/.") || link_target == ".")
+            {
+                requires_directory = true;
+            }
             target_components.append(&mut pending);
             pending = target_components;
-        } else if !pending.is_empty() && !captured_directory(&resolved, captured_paths) {
-            // A file cannot be traversed as a directory, even if a later
-            // lexical `..` would otherwise make the final path look safe.
+        } else if captured_paths.contains(&resolved) {
+            // A captured regular file cannot be traversed as a directory, even
+            // if a later lexical `..` would otherwise make the final path safe.
+            if !pending.is_empty() || requires_directory {
+                return false;
+            }
+        } else if !captured_directory(&resolved, captured_paths) {
             return false;
         }
     }
-    // A final target must exist in the captured tree. Directories are implicit
-    // in the tree encoding, so any captured descendant represents the path.
-    if resolved.as_os_str().is_empty() {
+    // Final directories are implicit in the captured tree.
+    if resolved.as_os_str().is_empty() || captured_directory(&resolved, captured_paths) {
         return true;
     }
-    captured_paths.contains(&resolved) || captured_directory(&resolved, captured_paths)
+    captured_paths.contains(&resolved) && !links.contains_key(&resolved) && !requires_directory
 }
 
 fn captured_directory(path: &Path, captured_paths: &BTreeSet<PathBuf>) -> bool {
-    captured_paths
-        .iter()
-        .any(|candidate| candidate != path && candidate.starts_with(path))
+    path.as_os_str().is_empty()
+        || (!captured_paths.contains(path)
+            && captured_paths
+                .iter()
+                .any(|captured| captured.starts_with(path)))
 }
 
 #[cfg(unix)]
@@ -938,9 +985,47 @@ fn executable(metadata: &fs::Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::CapturedRoot;
+    use super::{CapturePolicy, CapturedRoot, safe_link};
     use crate::{Digest, Entry, ObjectStore, encode_directory};
-    use std::collections::BTreeMap;
+    use std::{
+        collections::{BTreeMap, BTreeSet},
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    #[test]
+    fn safe_link_rejects_escape_when_live_directory_replaces_captured_symlink() {
+        let worktree = tempfile::tempdir().unwrap();
+        fs::create_dir(worktree.path().join("x")).unwrap();
+        fs::write(worktree.path().join("payload"), b"captured payload").unwrap();
+        let links = BTreeMap::from([
+            (PathBuf::from("x"), ".".to_owned()),
+            (PathBuf::from("escape"), "x/../payload".to_owned()),
+        ]);
+        let captured_paths = BTreeSet::from([
+            PathBuf::from("escape"),
+            PathBuf::from("payload"),
+            PathBuf::from("x"),
+        ]);
+        let policy = CapturePolicy::default();
+
+        assert!(safe_link(
+            worktree.path(),
+            Path::new("x"),
+            ".",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+        assert!(!safe_link(
+            worktree.path(),
+            Path::new("escape"),
+            "x/../payload",
+            &policy,
+            &links,
+            &captured_paths,
+        ));
+    }
 
     #[test]
     fn store_into_persists_root_and_file_objects() {
