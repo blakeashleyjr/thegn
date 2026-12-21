@@ -167,9 +167,7 @@ pub fn requests_from_merged(
                     .and_then(|repo| repo.get("mounts"))
                     .and_then(Value::as_array)
                     .is_some_and(|mounts| {
-                        mounts.iter().any(|m| {
-                            mount_sources(m).iter().any(|candidate| candidate == &source)
-                        })
+                        mounts.iter().any(|m| mount_sources(m).contains(&source))
                     });
                 let origin = if in_repo {
                     RequestOrigin::RepoFile
@@ -572,6 +570,7 @@ mod tests {
             json!("type=bind,source=/safe,source=/run/docker.sock,target=/s"),
             json!("type=bind,src=/safe,source=/run/docker.sock,target=/s"),
             json!({ "source": "/safe", "src": "/run/docker.sock", "target": "/s" }),
+            json!({ "src": "/run/docker.sock", "target": "/s" }),
         ] {
             let merged = json!({ "mergedConfiguration": { "mounts": [mount.clone()] } });
             let requests = requests_from_merged(&merged, std::slice::from_ref(&socket)).unwrap();

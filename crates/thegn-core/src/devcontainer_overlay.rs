@@ -230,9 +230,8 @@ pub fn apply_gated_with_policy(
     }
 
     // env always applies (literal values); postStart/postAttach + initialize +
-    // the one-time steps are all part of the single lifecycle category. Emit
-    // postStart before env so the env exports, prepended last, run first in
-    // init_script.
+    // the one-time steps are all part of the single lifecycle category.
+    fold_env(dc, sb, ctx, local_env_allowed, &mut o.substitution);
     if let Some(req) = lifecycle_request(dc)
         && ok(&req, &mut o)
     {
@@ -241,7 +240,6 @@ pub fn apply_gated_with_policy(
         o.steps =
             lifecycle_steps_with_policy(dc, workdir, ctx, local_env_allowed, &mut o.substitution);
     }
-    fold_env(dc, sb, ctx, local_env_allowed, &mut o.substitution);
 
     // features: gate only — the install steps are emitted by the provisioner
     // via `gated_feature_steps` (they run in-container, not at overlay time).
@@ -352,11 +350,7 @@ fn fold_source(dc: &DevContainer, sb: &mut SandboxConfig) -> Vec<String> {
             sb.auto_caches = false;
             w
         }
-        ImageSource::Compose(c) => {
-            let w = fold_compose(dc, c, sb);
-            sb.auto_caches = false;
-            w
-        }
+        ImageSource::Compose(c) => fold_compose(dc, c, sb),
     }
 }
 
@@ -706,9 +700,7 @@ fn fold_poststart(
     prepend_init(sb, lines);
 }
 
-/// Convenience for the ungated all-in-one path: postStart + env together.
-/// postStart is prepended first so the env exports, prepended after it, run
-/// before the postStart commands in `init_script`.
+/// Convenience for the ungated all-in-one path: env + postStart together.
 fn fold_env_and_poststart(
     dc: &DevContainer,
     sb: &mut SandboxConfig,
@@ -716,8 +708,8 @@ fn fold_env_and_poststart(
     local_env_allowed: &dyn Fn(&str) -> bool,
     report: &mut SubstitutionReport,
 ) {
-    fold_poststart(dc, sb, ctx, local_env_allowed, report);
     fold_env(dc, sb, ctx, local_env_allowed, report);
+    fold_poststart(dc, sb, ctx, local_env_allowed, report);
 }
 
 /// `initializeCommand` → host-side `prepare` (one-time, before the container).
@@ -2503,19 +2495,6 @@ mod tests {
         let o2 = apply_gated(&dc, &mut sb2, &ctx(), "/w", &approvals_for(&dc));
         assert!(sb2.build.is_some());
         assert!(o2.pending.is_empty());
-    }
-
-    #[test]
-    fn compose_disables_host_toolchain_injection() {
-        let (_temp, config_dir) = real_config_dir("");
-        let dc = parse_with_dir(
-            r#"{ "dockerComposeFile": "compose.yml", "service": "app" }"#,
-            config_dir.to_str().unwrap(),
-        );
-        let mut sb = SandboxConfig::default();
-        apply_to_sandbox(&dc, &mut sb, &ctx());
-        assert!(sb.compose.is_some());
-        assert!(!sb.auto_caches, "compose source must disable host-toolchain inject");
     }
 
     #[test]
