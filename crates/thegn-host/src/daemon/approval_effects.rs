@@ -156,11 +156,13 @@ pub(crate) fn describe(db: &Db, issue: &str, stage: &str, sha: &str) -> String {
 
 /// A lane approval is trusted when the roster has a dispatch row for that
 /// issue at that stage (the executor raised it); its text names the land.
+///
+/// Hydration calls this once per approval row in the inbox, so it asks an
+/// indexed existence probe rather than loading the whole roster (with its
+/// report and note bodies) per row.
 fn lane_description(db: &Db, issue: &str, stage: &str, sha7: &str) -> Option<String> {
-    use thegn_core::store::NotificationStore;
-    let rows = db.list_dispatches().ok()?;
-    rows.iter()
-        .any(|row| row.issue_id == issue && row.stage.as_deref() == Some(stage))
+    db.has_dispatch_for_issue_stage(issue, stage)
+        .ok()?
         .then(|| format!("land {issue} after stage {stage} @ {sha7}"))
 }
 
@@ -253,6 +255,15 @@ mod tests {
         assert_eq!(
             describe(&db, "linear:THE-1", "coder", "abcdef0123"),
             "land linear:THE-1 after stage coder @ abcdef0"
+        );
+        // The roster row vouches only for its own issue and stage.
+        assert_eq!(
+            describe(&db, "linear:THE-1", "review", "abcdef0123"),
+            "unverified request: linear:THE-1 review @ abcdef0"
+        );
+        assert_eq!(
+            describe(&db, "linear:THE-2", "coder", "abcdef0123"),
+            "unverified request: linear:THE-2 coder @ abcdef0"
         );
     }
 }
