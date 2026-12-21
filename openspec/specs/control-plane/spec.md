@@ -353,6 +353,41 @@ remain discoverable through the catalog or generated schemas.
 - **THEN** it receives the stable unknown-capability or HTTP 404 behavior and
   the operation is absent from gRPC and generated schema discovery
 
+### Requirement: Untrusted session input and replies are bounded and sanitized
+
+The CLI and MCP session paste paths SHALL refuse text containing the
+bracketed-paste end marker in either its 7-bit `ESC[201~` or 8-bit C1
+`U+009B` `201~` spelling in both bracketed and unbracketed modes. In bracketed
+mode they SHALL pass the payload through the shared paste sanitizer, removing
+complete `ESC[200~` start markers and every control character except tab,
+newline and carriage return before wrapping it, while leaving unbracketed
+paste of other text raw. Control clients SHALL reject a snapshot reply whose
+geometry lies outside `1..=MAX_PTY_ROWS` by `1..=MAX_PTY_COLS` before sizing
+an emulator, and CLI session fork human output SHALL render daemon-supplied
+session identity and lineage through the terminal-safe cell renderer.
+
+#### Scenario: Hostile bracketed paste input
+
+- **WHEN** a CLI or MCP paste payload contains an embedded end marker, or a
+  bracketed payload contains a complete start marker or terminal control
+  characters
+- **THEN** the end marker is refused in either mode, while the bracketed
+  payload has the start marker removed and other controls stripped before it
+  is wrapped
+
+#### Scenario: Out-of-range snapshot geometry is rejected
+
+- **WHEN** a control snapshot response reports zero rows or columns, or more
+  than `MAX_PTY_ROWS` rows or `MAX_PTY_COLS` columns
+- **THEN** the client rejects the response without allocating an emulator
+
+#### Scenario: Fork output stays on one terminal-safe line
+
+- **WHEN** a daemon fork reply carries control characters, newlines or bidi
+  overrides in the session id or lineage
+- **THEN** the human fork output renders them through the terminal-safe cell
+  renderer as one printable line
+
 ### Requirement: Serve mode pairs thin clients over a pairing URL
 
 `thegn serve` SHALL advertise a pairing URL that desktop, web, or mobile thin clients use to pair and attach over the control API, where each pairing issues a scoped token stored hashed in the `pairings` table, and the pairing/approval prompt MUST render as a chrome overlay (resolving to a `Full` frame) without adding any polling timeout to the event loop.

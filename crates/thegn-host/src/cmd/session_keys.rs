@@ -339,6 +339,14 @@ mod tests {
         let bytes = paste_bytes("a\x1b[31mb\u{9b}2Jc", true).unwrap();
         assert_eq!(bytes, b"\x1b[200~a[31mb2Jc\x1b[201~");
         assert_eq!(paste_bytes("a\x1b[31mb", false).unwrap(), b"a\x1b[31mb");
+        assert_eq!(
+            paste_bytes("a\x1b[200~b", true).unwrap(),
+            b"\x1b[200~ab\x1b[201~"
+        );
+        assert_eq!(
+            paste_bytes("a\x1b[200~b", false).unwrap(),
+            b"a\x1b[200~b"
+        );
     }
 
     #[test]
