@@ -859,6 +859,33 @@ pub(super) async fn authed_shaped(
     .await
 }
 
+/// `authed_shaped` for a verb whose handler demands one scope more than its
+/// `required_scope` row (`workers.approve`: a write capability only an
+/// admin may use). The catalog scope and the device-policy and Lead gates
+/// keep their original order; `also` is enforced after them and before the
+/// `ok` audit, so an operator-scope refusal is audited as `no_scope` without
+/// replacing a policy or confinement refusal.
+#[allow(clippy::result_large_err)]
+pub(super) async fn authed_shaped_also(
+    state: &ControlState,
+    headers: &HeaderMap,
+    verb: Verb,
+    also: Scope,
+    target: &str,
+    shape: &RequestShape<'_>,
+) -> Result<AuthCtx, Response> {
+    authed_with(
+        state,
+        headers,
+        verb,
+        &[required_scope(verb), also],
+        target,
+        false,
+        shape,
+    )
+    .await
+}
+
 /// [`authed_target`] for a WebSocket upgrade: additionally accepts a
 /// single-use ticket (`auth.ws_ticket`) offered in `Sec-WebSocket-Protocol`
 /// when no bearer header is present — the only credential a browser can attach
@@ -1170,11 +1197,15 @@ async fn authed_with(
 ) -> Result<AuthCtx, Response> {
     let audit_target = audit_resource(target);
     let ctx = authenticate(state, headers, verb, target, allow_ticket).await?;
-    for need in needs {
-        if let Err(error) = ctx.require(*need) {
-            audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
-            return Err(error.into_response());
-        }
+    // `needs` is positional: the first entry is the verb's catalog (or
+    // caller-decided) scope, enforced here; any later entries are additional
+    // operator scopes enforced after the device-policy and Lead gates below,
+    // so those refusals keep precedence.
+    if let Some((first, _)) = needs.split_first()
+        && let Err(error) = ctx.require(*first)
+    {
+        audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+        return Err(error.into_response());
     }
     // THE-111: the semantic session model carries pane content, so it needs a
     // real read (or write/admin) grant; the read that git and exec scopes
@@ -1216,6 +1247,14 @@ async fn authed_with(
         ));
     }
     lead_gate(&ctx, verb, audit_target, shape)?;
+    if let Some((_, extra)) = needs.split_first() {
+        for need in extra {
+            if let Err(error) = ctx.require(*need) {
+                audit(&ctx, verb, audit_target, AuditOutcome::NoScope);
+                return Err(error.into_response());
+            }
+        }
+    }
     // A mutating call that authorized: record its attribution. (The action's
     // own errors surface in the handler's response; this record proves who was
     // allowed to invoke what, against which resource.)
@@ -2291,9 +2330,10 @@ pub(super) async fn search_sessions(
     headers: HeaderMap,
     Query(query): Query<SessionSearchQuery>,
 ) -> Response {
-    if let Err(response) = authed(&state, &headers, Verb::SearchSessions).await {
-        return response;
-    }
+    let ctx = match authed(&state, &headers, Verb::SearchSessions).await {
+        Ok(ctx) => ctx,
+        Err(response) => return response,
+    };
     let worktree = match query.scope.as_str() {
         "workspace" if query.worktree.is_none() => None,
         "worktree"
@@ -2325,7 +2365,7 @@ pub(super) async fn search_sessions(
         .search_sessions(&query.query, worktree, query.regex)
         .await
     {
-        Ok(reply) => axum::Json(reply).into_response(),
+        Ok(reply) => axum::Json(redact_search_for(&ctx, reply)).into_response(),
         Err(error) => error.into_response(),
     }
 }
@@ -3907,6 +3947,27 @@ fn redact_for(ctx: &AuthCtx, bytes: Vec<u8>) -> Vec<u8> {
             std::borrow::Cow::Borrowed(_) => None,
         };
     redacted.map_or(bytes, String::into_bytes)
+}
+
+/// A Lead-confined `sessions.search` reply has complete credential shapes
+/// replaced in every hit line, as a Lead-confined snapshot does: the hits are
+/// lines of the same pane history, so an unredacted hit line could read back
+/// a credential the snapshot hides. A credential split across retained
+/// history entries is not covered here.
+pub(super) fn redact_search_for(
+    ctx: &AuthCtx,
+    mut reply: super::SessionSearchReply,
+) -> super::SessionSearchReply {
+    if ctx.lead_confined {
+        for hit in &mut reply.hits {
+            if let std::borrow::Cow::Owned(redacted) =
+                thegn_core::lead_confine::redact_credentials(&hit.line)
+            {
+                hit.line = redacted;
+            }
+        }
+    }
+    reply
 }
 
 /// The issues verbs' Lead shape: the daemon's `issues_*_confined` path

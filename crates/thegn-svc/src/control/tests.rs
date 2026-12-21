@@ -434,6 +434,29 @@ impl ControlApi for FakeApi {
         let sessions = self.sessions.lock().unwrap().clone();
         Box::pin(async move { Ok(sessions) })
     }
+    /// One history hit whose line shows a pairing-code-shaped string, as a
+    /// pane that printed one would.
+    fn search_sessions<'a>(
+        &'a self,
+        _query: &'a str,
+        _worktree: Option<&'a str>,
+        _regex: bool,
+    ) -> BoxFuture<'a, ControlResult<super::SessionSearchReply>> {
+        self.record("search_sessions");
+        Box::pin(async {
+            Ok(super::SessionSearchReply {
+                hits: vec![super::SessionSearchHit {
+                    session_id: "s1".into(),
+                    worktree: None,
+                    pane: "s1".into(),
+                    line: format!("code {SNAPSHOT_SECRET}."),
+                    captured_at_ms: None,
+                    closed_at_ms: None,
+                }],
+                truncated: false,
+            })
+        })
+    }
     fn overview_get(
         &self,
         request: serde_json::Value,
@@ -8889,6 +8912,87 @@ async fn worker_verbs_have_routes_exact_scopes_and_lead_gates() {
     );
 }
 
+/// A write token refused `workers.approve` (it lacks admin) must leave a
+/// `no_scope` audit record and no `ok` one: the trail may never say a caller
+/// was allowed to grant an approval the handler then refused.
+#[tokio::test]
+async fn refused_worker_approval_is_audited_as_no_scope_never_ok() {
+    let captured = audit_capture::Captured::default();
+    let _guard = audit_capture::install(&captured);
+    let r = rig(false);
+    let write = token(&r, "write");
+    let id = serde_json::json!({ "id": format!("wk-{}", "a".repeat(32)) });
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &write, id.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let outcomes = |records: &[std::collections::BTreeMap<String, String>]| -> Vec<String> {
+        records
+            .iter()
+            .filter(|record| {
+                record.get("capability").map(String::as_str) == Some("workers.approve")
+            })
+            .filter_map(|record| record.get("outcome").cloned())
+            .collect()
+    };
+    assert_eq!(outcomes(&captured.records()), ["no_scope"]);
+
+    // A normal Lead (read,write, no Admin) is refused by confinement, not by
+    // the operator scope check: the `lead-confined:` refusal and its
+    // `lead_confined` audit outcome are preserved.
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let (status, body) = post_json(&r, "/v1/workers/approve", &lead, id.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(
+        refusal_text(&body).starts_with(thegn_core::lead_confine::REFUSAL_PREFIX),
+        "{body}"
+    );
+    assert_eq!(outcomes(&captured.records()), ["no_scope", "lead_confined"]);
+
+    // A peer-bound Write device whose policy forbids `workers.approve` keeps
+    // its `device_policy` refusal and audit outcome.
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"])
+        .to_json()
+        .unwrap();
+    let device = device_token_with_scopes(&r, "phone-write", "write", Some(&policy));
+    let device_body = id.to_string();
+    let response = device_call_response(
+        &r,
+        "POST",
+        "/v1/workers/approve",
+        Some(&device),
+        Some(&device_body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let error: super::ErrorBody = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        error
+            .error
+            .starts_with(thegn_core::device_policy::REFUSAL_PREFIX),
+        "{}",
+        error.error
+    );
+    assert_eq!(
+        outcomes(&captured.records()),
+        ["no_scope", "lead_confined", "device_policy"]
+    );
+
+    // An admin caller is still recorded as allowed.
+    let admin = token(&r, "admin");
+    assert_eq!(
+        post_json(&r, "/v1/workers/approve", &admin, id).await.0,
+        StatusCode::NOT_IMPLEMENTED
+    );
+    let seen = outcomes(&captured.records());
+    assert_eq!(seen, ["no_scope", "lead_confined", "device_policy", "ok"]);
+}
+
 /// THE-2197: pause is Write, resume is Admin, and a Lead token is refused
 /// resume even when it somehow holds admin scope.
 #[tokio::test]
@@ -10254,6 +10358,69 @@ async fn lead_confined_snapshot_is_redacted() {
     let (status, body) = get_json(&r, "/v1/sessions/s1/snapshot", &read).await;
     assert_eq!(status, StatusCode::OK);
     assert!(snapshot_text(&body).contains(SNAPSHOT_SECRET));
+}
+
+/// A Lead-confined `sessions.search` hit line has complete credential shapes
+/// redacted as the snapshot line does, so a complete pairing code or control
+/// token within a hit line cannot be read back. An ordinary caller sees the
+/// line unchanged.
+#[tokio::test]
+async fn lead_confined_session_search_hits_are_redacted() {
+    let r = rig(false);
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let read = token(&r, "read");
+    let path = "/v1/sessions/search?query=tgp1_";
+    let (status, body) = get_json(&r, path, &lead).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let line = body["hits"][0]["line"].as_str().expect("hit line");
+    assert!(!line.contains(SNAPSHOT_SECRET), "{line}");
+    assert!(
+        line.contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
+        "{line}"
+    );
+    let (status, body) = get_json(&r, path, &read).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["hits"][0]["line"]
+            .as_str()
+            .expect("hit line")
+            .contains(SNAPSHOT_SECRET),
+        "{body}"
+    );
+}
+
+/// The gRPC `SearchSessions` carries the same Lead redaction as HTTP.
+#[cfg(feature = "control-grpc")]
+#[tokio::test]
+async fn grpc_lead_confined_session_search_hits_are_redacted() {
+    use super::grpc::proto;
+    use proto::control_server::Control;
+
+    let r = rig(false);
+    let grpc = grpc_rig(&r);
+    let search = || proto::SearchSessionsRequest {
+        query: "tgp1_".into(),
+        ..Default::default()
+    };
+    let lead = token_with_label(&r, "read,write", LEAD_LABEL.to_string());
+    let mut request = tonic::Request::new(search());
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {lead}").parse().unwrap());
+    let reply = grpc.search_sessions(request).await.unwrap().into_inner();
+    assert!(!reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
+    assert!(
+        reply.hits[0]
+            .line
+            .contains(thegn_core::lead_confine::REDACTED_CREDENTIAL),
+        "{reply:?}"
+    );
+    let reply = grpc
+        .search_sessions(grpc_request(&r, "read", search()))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(reply.hits[0].line.contains(SNAPSHOT_SECRET), "{reply:?}");
 }
 
 /// b155: redeem is Write and refused for the Lead; halt is Admin (a Write
