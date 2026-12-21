@@ -4458,6 +4458,19 @@
       "summary": "Unsafe reused-gate directory refusals retain the path, owner UID and octal mode in the fallback diagnostic; ARM VM cause verification remains open."
     },
     {
+      "change": "the-3137-pair-direct-qr",
+      "lifecycle": "delivered-awaiting-archive",
+      "disposition": "alpha-delivery",
+      "owners": [
+        {
+          "issue": "THE-3137",
+          "project": "Client API & Remote Access"
+        }
+      ],
+      "summary": "Direct Iroh invitations can be printed as a terminal QR code; the shared invitation QR text uses compact JSON and fits an 80-column terminal.",
+      "delivered_at": "2026-12-21"
+    },
+    {
       "change": "the-3316-metrics-hunt-followups",
       "lifecycle": "delivered-awaiting-archive",
       "disposition": "alpha-delivery",

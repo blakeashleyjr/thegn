@@ -273,6 +273,8 @@ mod provision_overlap;
 mod provision_recover;
 mod pty_drain;
 mod push_notify;
+#[cfg(feature = "iroh")]
+mod qr;
 mod queries;
 mod quit_cancel;
 mod rasterize;

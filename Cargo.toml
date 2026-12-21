@@ -51,6 +51,9 @@ repository = "https://github.com/blakeashleyjr/thegn"
 rust-version = "1.96"
 
 [workspace.dependencies]
+# Terminal QR rendering for `thegn pair direct new --qr` (THE-3137); defaults off
+# drop the image/svg renderers — only the module matrix is used.
+qrcode = { version = "0.14", default-features = false }
 unicode-segmentation = "1"
 unicode-width = "0.2"
 # --- shared domain/runtime deps ---
