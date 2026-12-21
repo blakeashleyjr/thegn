@@ -1227,6 +1227,44 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }
     }
+    // The other tables that name an SSH destination reach the same ssh argv
+    // as `[host.<n>.ssh]`. They keep their wider grammar (IPv6 literals), but
+    // must never be parsed by ssh as an option.
+    let mut destinations = vec![(
+        "sandbox.remote.host".to_string(),
+        cfg.sandbox.remote.host.as_str(),
+    )];
+    for (name, profile) in &cfg.profiles {
+        if let Some(host) = profile
+            .sandbox
+            .remote
+            .as_ref()
+            .and_then(|r| r.host.as_deref())
+        {
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("profiles", name)),
+                host,
+            ));
+        }
+    }
+    for (name, env) in &cfg.env {
+        destinations.push((
+            format!("{}.ssh.host", join_key("env", name)),
+            env.ssh.host.as_str(),
+        ));
+        if let Some(host) = env.sandbox.remote.as_ref().and_then(|r| r.host.as_deref()) {
+            destinations.push((
+                format!("{}.sandbox.remote.host", join_key("env", name)),
+                host,
+            ));
+        }
+    }
+    for (key, host) in destinations {
+        if let Err(error) = validate_ssh_destination_setting(&key, host) {
+            errs.push(error);
+            stop!();
+        }
+    }
     macro_rules! batch {
         ($errors:expr $(,)?) => {{
             errs.extend($errors);
@@ -1507,6 +1545,26 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
 pub fn validate_path_setting(key: &str, value: &str) -> Result<(), String> {
     if value.chars().any(char::is_control) {
         Err(format!("{key} must not contain control characters"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The minimum every configured SSH destination must satisfy before it is
+/// appended to an ssh argv: no leading `-` after trimming (ssh would read it
+/// as an option, e.g. `-oProxyCommand=…`), no inner whitespace after trimming
+/// and no control characters. Surrounding whitespace is tolerated: some
+/// consumers trim it, while the global `[sandbox.remote] host` reaches ssh
+/// verbatim. An empty value means "unset".
+fn validate_ssh_destination_setting(key: &str, value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if value.chars().any(char::is_control)
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        Err(format!(
+            "{key}: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace"
+        ))
     } else {
         Ok(())
     }
@@ -2927,6 +2985,79 @@ mod tests {
             validate_ssh_host_setting("host.sample.ssh.host", "-oProxyCommand=id@example.invalid")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn validate_rejects_option_shaped_ssh_destinations_outside_host_tables() {
+        let cases = [
+            (
+                "sandbox.remote.host",
+                "[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+            ),
+            (
+                "env.build.ssh.host",
+                "[env.build]\nplacement = \"ssh\"\n[env.build.ssh]\nhost = \" -oProxyCommand=id\"\n",
+            ),
+            (
+                "env.build.sandbox.remote.host",
+                "[env.build.sandbox.remote]\nhost = \"-oProxyCommand=id\"\n",
+            ),
+            (
+                "profiles.work.sandbox.remote.host",
+                "[profiles.work.sandbox.remote]\nhost = \"box -oProxyCommand=id\"\n",
+            ),
+            (
+                "sandbox.remote.host",
+                "[sandbox.remote]\nhost = \"box\\u001b[2J\"\n",
+            ),
+        ];
+        for (key, body) in cases {
+            let errors = validate_str(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(key) && error.contains("SSH destination")),
+                "{key}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_destination_errors_keep_key_and_location_for_quoted_map_names() {
+        assert_eq!(
+            validate_str("[sandbox.remote]\nhost = \"-oProxyCommand=id\"\n"),
+            vec![
+                "sandbox.remote.host: must be an SSH destination without control characters and, after trimming, without a leading '-' or inner whitespace (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        let errors = validate_str("[env.\"a.b\".ssh]\nhost = \"-oProxyCommand=id\"\n");
+        assert!(
+            errors.iter().any(|error| {
+                error.starts_with("env.\"a.b\".ssh.host: must be an SSH destination")
+                    && error.contains("(line 2, column 8)")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_keeps_ordinary_ssh_destinations_outside_host_tables() {
+        for host in [
+            "build-host-1",
+            "deploy@build-host-1",
+            "user@2001:db8::1",
+            " build-host-1 ",
+        ] {
+            let body = format!(
+                "[sandbox.remote]\nhost = \"{host}\"\n[env.build]\nplacement = \"ssh\"\n[env.build.ssh]\nhost = \"{host}\"\n"
+            );
+            let errors = validate_str(&body);
+            assert!(
+                !errors.iter().any(|error| error.contains("SSH destination")),
+                "{host}: {errors:?}"
+            );
+        }
     }
 
     fn audit_cfg(backend: crate::config::SandboxBackend, chain: &[&str]) -> Config {
