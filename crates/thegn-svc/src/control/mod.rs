@@ -502,12 +502,32 @@ pub struct PushedNote {
 /// Extract the worktree encoded in an agent-hook notification source.
 ///
 /// The source format is `agent-hook:<agent>@<worktree>` for legacy notes that
-/// do not provide the separate worktree field.
+/// do not provide the separate worktree field. An agent name is one path
+/// component, so it holds no `/` or `\` but may hold an `@` (`claude@work`).
+/// The delimiter is an `@` in the agent-name portion whose remainder is an
+/// absolute path (`/…`, `\…`, or a Windows drive prefix); when none matches,
+/// the first `@` splits the source, preserving the legacy relative-path form.
 pub fn agent_hook_worktree(source: &str) -> Option<&str> {
-    source
-        .strip_prefix("agent-hook:")
-        .and_then(|rest| rest.split_once('@'))
-        .map(|(_, worktree)| worktree)
+    let rest = source.strip_prefix("agent-hook:")?;
+    let agent_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    for (at, _) in rest[..agent_end].match_indices('@') {
+        let worktree = &rest[at + 1..];
+        if is_absolute_worktree(worktree) {
+            return Some(worktree);
+        }
+    }
+    rest.split_once('@').map(|(_, worktree)| worktree)
+}
+
+fn is_absolute_worktree(path: &str) -> bool {
+    if path.starts_with('/') || path.starts_with('\\') {
+        return true;
+    }
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
 }
 /// One trusted automation rule projected for control clients.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

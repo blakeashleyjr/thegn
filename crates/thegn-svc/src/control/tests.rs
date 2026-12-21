@@ -11072,6 +11072,47 @@ fn agent_hook_source_extracts_worktree_for_audit_attribution() {
     assert_eq!(super::agent_hook_worktree("api"), None);
 }
 
+/// Regression (HUNT2-bug-svc-11): an agent name may hold an `@`, so the
+/// delimiter is an `@` in the agent-name portion followed by an absolute
+/// worktree path; a relative path keeps the legacy first-`@` split.
+#[test]
+fn agent_hook_source_with_an_at_in_the_agent_name_keeps_the_whole_worktree() {
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@/work/tree"),
+        Some("/work/tree")
+    );
+    // An `@` inside the worktree path stays part of the path.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@/work/a@/b"),
+        Some("/work/a@/b")
+    );
+    // A `/` or `@/` inside a legacy relative path is not a delimiter.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative/dir@/child"),
+        Some("relative/dir@/child")
+    );
+    // A Windows absolute path is split at its opening `@`, not a later `@/`.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@C:/work/a@/b"),
+        Some("C:/work/a@/b")
+    );
+    // An agent name may hold `@` before either Windows path spelling.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:/work/tree"),
+        Some("C:/work/tree")
+    );
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@work@C:\\work\\tree"),
+        Some("C:\\work\\tree")
+    );
+    // No absolute path after an `@`: the legacy first-`@` split still applies.
+    assert_eq!(
+        super::agent_hook_worktree("agent-hook:claude@relative"),
+        Some("relative")
+    );
+    assert_eq!(super::agent_hook_worktree("agent-hook:claude@"), Some(""));
+}
+
 /// Regression (THE-3416): RFC 9110 auth schemes are case-insensitive, so the
 /// HTTP adapter accepts `bearer`/`BEARER` like `Bearer`.
 #[tokio::test]
