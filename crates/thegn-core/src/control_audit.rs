@@ -16,6 +16,9 @@ use crate::control::{Scope, Verb, required_scope};
 pub enum AuditOutcome {
     /// The call was authorized and dispatched.
     Ok,
+    /// A previously completed idempotent request was returned without
+    /// dispatching the action again.
+    Replayed,
     /// The caller's token lacked the capability's required scope.
     NoScope,
     /// No credential, or an invalid/revoked/expired one.
@@ -25,26 +28,29 @@ pub enum AuditOutcome {
     /// A Lead-confined caller asked for something the Lead may not do
     /// (`thegn_core::lead_confine`).
     LeadConfined,
+    /// A device credential's stored policy refused the request.
+    DevicePolicy,
 }
 
 impl AuditOutcome {
     pub fn as_str(self) -> &'static str {
         match self {
             AuditOutcome::Ok => "ok",
+            AuditOutcome::Replayed => "replayed",
             AuditOutcome::NoScope => "no_scope",
             AuditOutcome::Unauthorized => "unauthorized",
             AuditOutcome::Error => "error",
             AuditOutcome::LeadConfined => "lead_confined",
+            AuditOutcome::DevicePolicy => "device_policy",
         }
     }
 }
 
 /// Whether a verb's invocations are audited: every call whose required scope is
-/// `write`, `git` or `admin`, plus the read-scoped `preview.fetch` network
-/// operation. Other read verbs are not audited; auth rejections are audited
-/// separately at the adapter.
+/// anything other than `read`. Other read verbs are not audited; auth
+/// rejections are audited separately at the adapter.
 pub fn is_audited(verb: Verb) -> bool {
-    required_scope(verb) != Scope::Read || verb == Verb::PreviewFetch
+    required_scope(verb) != Scope::Read
 }
 
 /// One audit record. Borrows its strings — built at the handler and emitted
@@ -126,9 +132,15 @@ mod tests {
     #[test]
     fn outcome_strings_are_stable() {
         assert_eq!(AuditOutcome::Ok.as_str(), "ok");
+        assert_eq!(AuditOutcome::Replayed.as_str(), "replayed");
         assert_eq!(AuditOutcome::NoScope.as_str(), "no_scope");
         assert_eq!(AuditOutcome::Unauthorized.as_str(), "unauthorized");
         assert_eq!(AuditOutcome::Error.as_str(), "error");
         assert_eq!(AuditOutcome::LeadConfined.as_str(), "lead_confined");
+    }
+
+    #[test]
+    fn device_policy_outcome_has_a_stable_string() {
+        assert_eq!(AuditOutcome::DevicePolicy.as_str(), "device_policy");
     }
 }

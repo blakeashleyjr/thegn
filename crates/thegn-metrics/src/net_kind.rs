@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::collect::policy::net_scope::{self, IfaceFacts, Scope};
-use crate::{IfaceFact, MediumSelection, NetMedium, select_medium_explained};
+use crate::net_medium::select_medium_explained_by;
+use crate::{IfaceFact, MediumSelection, NetMedium};
 
 pub use net_scope::IfaceKind;
 
@@ -25,6 +26,14 @@ pub(crate) struct IfaceClass {
     pub bond_slave: bool,
     pub has_device: bool,
     pub medium: NetMedium,
+}
+
+fn is_loopback(name: &str, class: Option<IfaceClass>) -> bool {
+    match class.map(|class| class.kind) {
+        Some(IfaceKind::Loopback) => true,
+        Some(IfaceKind::Unknown) | None => crate::net_medium::is_loopback(name),
+        Some(_) => false,
+    }
 }
 
 #[cfg_attr(not(any(test, target_os = "linux")), expect(dead_code))]
@@ -123,7 +132,12 @@ pub(crate) fn probe_links_at(
             }
         })
         .collect::<Vec<_>>();
-    (select_medium_explained(&facts), up)
+    (
+        select_medium_explained_by(&facts, |fact| {
+            is_loopback(&fact.name, cache.get(&fact.name).copied())
+        }),
+        up,
+    )
 }
 
 pub(crate) fn aggregate<'a>(
@@ -136,12 +150,12 @@ pub(crate) fn aggregate<'a>(
     let mut physical = (0u64, 0u64);
     let mut all = (0u64, 0u64);
     for (name, rx_bps, tx_bps) in readings {
-        if name == "lo" || name.starts_with("lo") {
+        let class = classes.get(name).copied();
+        if is_loopback(name, class) {
             continue;
         }
         all.0 += rx_bps;
         all.1 += tx_bps;
-        let class = classes.get(name).copied();
         let kind = if classified {
             class.map_or(IfaceKind::Unknown, |class| class.kind)
         } else {
@@ -372,5 +386,68 @@ mod tests {
         assert!(rows.iter().all(|row| row.physical && row.up.is_none()));
         assert_eq!(physical, all);
         assert_eq!(all, (6, 11));
+    }
+
+    /// A real link whose name merely starts with `lo` (6LoWPAN's `lowpan0`)
+    /// must be listed and counted; only `lo` and `lo0`-style names are loopback.
+    #[test]
+    fn lo_prefixed_real_link_is_listed_and_counted() {
+        let (rows, physical, all) = aggregate(
+            [("lowpan0", 4, 8), ("lo0", 100, 100), ("lo", 100, 100)].into_iter(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            false,
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["lowpan0"]
+        );
+        assert_eq!((physical, all), ((4, 8), (4, 8)));
+    }
+
+    #[test]
+    fn linux_classification_controls_loopback_aggregation_and_medium_selection() {
+        let temp = root();
+        let root = temp.path();
+        iface(root, "lo-local", "772", "", "up", "0x9");
+        iface(root, "lo1", "1", "", "up", "0x1003");
+        std::fs::create_dir(root.join("lo1/device")).unwrap();
+        let mut classes = ["lo-local", "lo1"]
+            .into_iter()
+            .map(|name| (name.to_owned(), classify_at(root, name)))
+            .collect::<BTreeMap<_, _>>();
+
+        let routes = vec!["lo-local".to_owned()];
+        let (selection, up) = probe_links_at(root, &routes, &mut classes);
+        assert_eq!(selection.reason, crate::MediumReason::SoleActiveLink);
+        assert_eq!(selection.medium, NetMedium::Ethernet);
+        assert_eq!(selection.iface.as_deref(), Some("lo1"));
+
+        let routes = vec!["lo1".to_owned()];
+        let selection = probe_links_at(root, &routes, &mut classes).0;
+        assert_eq!(selection.reason, crate::MediumReason::DefaultRoute);
+        assert_eq!(selection.medium, NetMedium::Ethernet);
+        assert_eq!(selection.iface.as_deref(), Some("lo1"));
+
+        let (rows, physical, all) = aggregate(
+            [("lo-local", 900, 900), ("lo1", 5, 7)].into_iter(),
+            &classes,
+            &up,
+            true,
+        );
+        assert_eq!(
+            rows.iter().map(|row| row.name.as_str()).collect::<Vec<_>>(),
+            ["lo1"]
+        );
+        assert_eq!((physical, all), ((5, 7), (5, 7)));
+
+        let (rows, physical, all) = aggregate(
+            [("lo-local", 900, 900)].into_iter(),
+            &classes,
+            &up,
+            true,
+        );
+        assert!(rows.is_empty());
+        assert_eq!((physical, all), ((0, 0), (0, 0)));
     }
 }

@@ -54,7 +54,9 @@ impl AutopilotConfig {
         if self.assignee.trim() != "me" {
             errors.push(format!("{}: only \"me\" is supported", key("assignee")));
         }
-        if self.trigger_label.is_empty() {
+        // Matched exactly against provider labels, so a blank label can never
+        // select an issue: autopilot would be enabled yet silently inert.
+        if self.trigger_label.trim().is_empty() {
             errors.push(format!("{}: must not be empty", key("trigger_label")));
         }
         if self.max_concurrent == 0 {
@@ -146,7 +148,11 @@ impl AutopilotOverlay {
         {
             errors.push(format!("{prefix}.assignee: only \"me\" is supported"));
         }
-        if self.trigger_label.as_deref() == Some("") {
+        if self
+            .trigger_label
+            .as_deref()
+            .is_some_and(|value| value.trim().is_empty())
+        {
             errors.push(format!("{prefix}.trigger_label: must not be empty"));
         }
         if self.max_concurrent == Some(0) {
@@ -184,5 +190,31 @@ mod tests {
             ..Default::default()
         };
         assert!(!c.validate("autopilot").is_empty());
+    }
+    #[test]
+    fn blank_trigger_label_is_rejected_in_config_and_overlay() {
+        for label in ["", " ", "\t "] {
+            let c = AutopilotConfig {
+                trigger_label: label.into(),
+                ..Default::default()
+            };
+            assert!(
+                c.validate("autopilot")
+                    .iter()
+                    .any(|e| e == "autopilot.trigger_label: must not be empty"),
+                "{label:?}"
+            );
+            let o = AutopilotOverlay {
+                trigger_label: Some(label.into()),
+                ..Default::default()
+            };
+            assert!(
+                o.validate("workspace.x.autopilot")
+                    .iter()
+                    .any(|e| e == "workspace.x.autopilot.trigger_label: must not be empty"),
+                "{label:?}"
+            );
+        }
+        assert!(AutopilotConfig::default().validate("autopilot").is_empty());
     }
 }

@@ -53,7 +53,11 @@ Every forge operation (pull-request status, list, search, create, merge, draft/a
 
 The GitHub forge SHALL be a ladder of a native GraphQL layer (over the shared tracker HTTP client) above the `gh` CLI layer. The native layer MUST answer only the operations it implements and MUST fall through (`NotConfigured`, `Unsupported`) when it has no token, the location is remote, or its circuit breaker was opened by transport failures. When the circuit holds an API-side `RateLimited` or other HTTP/body (`Other`) error, the native layer SHALL return it for `pr_status`/`pr_list`, for `issue_rows`/`search_prs` on a local `github.com` origin, and for Actions run listing; these GitHub pollers and Actions run listing do not spawn `gh` for those held errors. Only `pr_status`/`pr_list` also return a held authentication error. `Auth`, `NotFound`, `RateLimited` and `Transient` answers are final and MUST NOT be retried on the CLI layer. HTTP 401/403/429, 5xx responses, and undecodable 2xx bodies count as circuit failures. The circuit opens after three consecutive failures for 60 seconds, doubles its duration for each further failure up to 900 seconds, and adds up to 20% deterministic jitter. A usable `Retry-After` opens it immediately for that delay.
 
-On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, and `search_prs`) share a circuit that opens on rate limits, HTTP 5xx responses, or unparseable output, using the same failure window; while open, those polls and Actions run listing return the held error without running `gh`. Enterprise hosts are not wrapped.
+On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, `search_prs`, and the background `mentions` poll) share a circuit that opens on rate limits, HTTP 5xx responses, or unparseable output, using the same failure window; while open, those polls and Actions run listing return the held error without running `gh`. Enterprise hosts are not wrapped.
+
+The `mentions` poll SHALL return a parse failure for malformed JSON or a
+non-array notification payload. A valid empty array SHALL return an empty
+mention list and count as a successful poll.
 
 #### Scenario: No token falls through
 
@@ -75,6 +79,11 @@ On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, and 
 - **WHEN** three consecutive `pr_list` CLI polls fail with HTTP 502
 - **THEN** the next `issue_rows` returns the held error and `gh` is not run
 
+#### Scenario: Malformed mention output counts as a poll failure
+
+- **WHEN** the CLI `mentions` poll returns malformed JSON or a non-array payload
+- **THEN** it returns a parse error and records a circuit failure; a valid empty array succeeds and resets the circuit
+
 ### Requirement: Forge errors are seam errors
 
 `ForgeError` SHALL implement `SeamError`, classifying `NotInstalled`, `NotAuthenticated` (Auth), `NoPr` (NotFound), `RateLimited`, `Offline` (Transient), `Unsupported` and `Other`, and SHALL render a user-facing message via `describe()`. The panel state cached in `pr_cache` MUST be produced only by `PrPanel::from_result`, so transport errors and panel states never round-trip through each other.
@@ -88,6 +97,8 @@ On `github.com`, CLI poll operations (`pr_status`, `pr_list`, `issue_rows`, and 
 
 A `ForgeSet` SHALL hold one forge per `[[forges]]` entry keyed by host plus the GitHub default, SHALL select by the worktree's `origin` host, and every forge SHALL implement `Probe` so `thegn doctor` lists it. Reserved kinds (`forgejo`, `gitea`) MUST NOT produce a forge; doctor reports them as reserved.
 
+Configured authorities SHALL normalize to the bare, lowercase host used by origin routing; ports and IPv6 brackets are discarded. If a port-qualified entry and a bare-host entry normalize to the same key, the bare-host entry SHALL win regardless of config order; remaining duplicate normalized entries use their first config entry.
+
 #### Scenario: Default routing without configuration
 
 - **WHEN** no `[[forges]]` are configured
@@ -97,6 +108,12 @@ A `ForgeSet` SHALL hold one forge per `[[forges]]` entry keyed by host plus the 
 
 - **WHEN** `[[forges]] kind = "forgejo"` is configured
 - **THEN** `thegn doctor --json` lists it as unavailable/reserved and `ForgeSet` holds no entry for it
+
+#### Scenario: Bare host wins over a port-qualified alias
+
+- **WHEN** `[[forges]]` configures `github.com:8443` as GHE before `github.com` as GitHub
+- **AND** a worktree origin is `https://github.com/org/repo`
+- **THEN** the worktree selects the bare `github.com` entry
 
 ### Requirement: One identity probe
 
@@ -196,6 +213,16 @@ use a host-aware implementation rather than a same-name public repository.
 
 - **WHEN** an enterprise repository has the same owner/name as a public repository
 - **THEN** the native public GitHub layer does not query or return that repository
+
+#### Scenario: CLI API calls match the selected GitHub host
+
+- **WHEN** the `gh` CLI layer reads or writes through `gh api` for a worktree
+  routed to the GitHub default or a configured GitHub Enterprise host
+- **THEN** repository-scoped calls require an origin authority matching that
+  selected forge and pass it as `--hostname`, including `github.com` when
+  selected, so ambient `GH_HOST` cannot redirect the request
+- **AND** the default account probe does not use the checkout origin to select
+  its host
 
 #### Scenario: Foreign URL path resembles a GitHub authority
 

@@ -22,12 +22,39 @@ The plugin API contract (`plugin_api`) SHALL carry `API_VERSION`, and a committe
 
 ### Requirement: Requests and responses are expressible on the wire
 
-Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message.
+Plugin API v0.2 SHALL add a `RpcResponse` carrying `id` plus either `result` or an `RpcError { code, message, data }`, with `RpcErrorCode` ∈ {`unsupported`, `not_found`, `denied`, `auth`, `rate_limited`, `timeout`, `invalid`, `other`}, and a `Frame` that decodes one NDJSON line as either a message or a response. A bare `{"method": …}` line MUST still decode as a message. `Frame::parse_line` MUST reject a response line that carries both or neither of `result` and `error` (a present `"result": null` counts as a result; `"error": null` does not count as an error).
+
+The native SDK's frame writer SHALL emit each validated frame and its newline
+with one `write_all` call and become unusable after any output error. Encoding
+errors caused by invalid JSON data SHALL be distinguishable from its size
+budget. A late response SHALL leave its request pending until `expire` reports
+the request ID. Stopped sessions SHALL receive a distinct denial from a
+different-session denial. SDK session activation SHALL reject missing, empty,
+oversized, or control-bearing session identities. The SDK's private-state names
+SHALL reject its filesystem helper's temporary-file prefixes (`.secret.tmp-`
+and `.thegn-tmp-`) and Windows-invalid filename characters and device names.
+Browser opener reaping SHALL log wait failures, and failure to start the reaper
+SHALL be returned without launching an opener.
+
+#### Scenario: A partial frame write cannot corrupt the next frame
+
+- **WHEN** the output stream fails after writing part of a frame
+- **THEN** the SDK reports the write error and refuses later frames on that writer
+
+#### Scenario: An expired response remains observable
+
+- **WHEN** a response arrives at or after its request deadline before `expire`
+- **THEN** completion ignores the response and `expire` later reports the request ID
 
 #### Scenario: Response line decodes
 
 - **WHEN** the line `{"id":7,"result":{"ok":true}}` is decoded as a `Frame`
 - **THEN** it is a `Response` with id 7 and the given result
+
+#### Scenario: Null result decodes as a successful response
+
+- **WHEN** the line `{"id":7,"result":null}` is decoded as a `Frame`
+- **THEN** it is a successful `Response` with id 7 and a present null result
 
 #### Scenario: Legacy message line decodes
 
@@ -74,6 +101,8 @@ required surface capability or control scope, permitted mode, and owner for
 reserved work. Loader negotiation, `plugin check`, schema/docs assertions, and
 runtime dispatch MUST agree with it. Decoding an enum variant MUST NOT by itself
 mark that surface supported.
+For host verbs, `modes` lists only modes that may enter live dispatch; reserved
+verbs have no permitted modes, even when their wire vocabulary is decodable.
 
 #### Scenario: Reserved PanelSection is declared
 
@@ -138,6 +167,13 @@ matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host has a bounded implementation that
 performs the requested operation. A request MUST NOT produce a success-shaped
 response for work that did not occur.
+The current host MUST refuse `io` before evaluating its payload or any grants.
+`IoRequest::required_capability` is legacy vocabulary and has no live
+authorization role while the verb is reserved. Enabling I/O requires THE-536's
+bounded target and operation contract, exact egress enforcement through
+resolution and redirects, byte, time, and cancellation budgets, and typed
+terminal outcomes for performed, denied, unsupported, timed-out, or cancelled
+work. Network and command requests are both covered by this requirement.
 
 #### Scenario: An I/O request has no implementation
 
@@ -151,6 +187,9 @@ The `host.value` host verb SHALL be advertised as `reserved` in the host verb
 support matrix and SHALL be refused with an `unsupported` RPC error naming it as
 reserved before dispatch, until the host seeds the values it answers. A request
 MUST NOT receive a success-shaped `null` for a value the host never provides.
+The current host MUST refuse the verb before evaluating its payload or any
+grants. Activation requires explicit provenance, initialization and refresh
+rules, redaction behavior, and an absence policy for every value.
 
 #### Scenario: A plugin reads a host value
 
@@ -168,15 +207,26 @@ process execution only under the plugin's own paths, its state directory,
 declared `fs:` paths and read-only system paths that hold no user data; file
 writes only under its state directory and `fs:rw:` paths; signals only within
 the sandbox; and no sockets unless `network:any`, which grants IP traffic and
-name resolution but never Unix-domain sockets. On Linux bwrap presents the
+name resolution but never Unix-domain sockets. Filesystem capability paths
+SHALL be absolute, SHALL NOT be the root path, and SHALL reject explicit `.`
+or `..` components. A filesystem grant SHALL NOT overlap a protected directory,
+including when that directory does not yet exist; checks SHALL account for
+symlinked parents and for both a protected symlink's target and its directory
+entry. On Linux bwrap presents the
 host read-only; `$HOME`, thegn's own config, state, data and
 cache dirs, the agent harness homes, the runtime dir and the daemon
-control-socket dirs hidden; only the plugin's own directory and program
-(read-only), its private state directory (read-write) and the paths named by
-its `fs:/path` / `fs:rw:/path` capabilities bound back; a private network
+control-socket dirs hidden; host sockets that grant host command authority
+hidden behind `/dev/null`, with `fs:` grants and plugin-owned paths refused
+when they equal, contain or lie beneath one of those masked sockets; only the
+plugin's own directory and program (read-only), its private state directory
+(read-write) and the paths named by its `fs:/path` / `fs:rw:/path`
+capabilities bound back; a private network
 namespace unless it declares `network:any`; and its own PID namespace and
-session, dying with its launcher. Admission and launch SHALL refuse such a
-plugin, naming the missing piece and the `trusted_native = true` escape hatch,
+session, dying with its launcher. For bwrap, a relative configured `cwd`
+SHALL resolve against the host working directory; the sandbox SHALL start the
+plugin in that directory and bind the resolved plugin start directory
+read-only. Admission and launch SHALL refuse such a plugin, naming the missing
+piece and the `trusted_native = true` escape hatch,
 when no sandbox backend is usable on the host or when it declares a capability
 the sandbox cannot enforce (a
 per-destination `network:` target, `process:`, or a kind other than `surface`,
@@ -185,6 +235,29 @@ back to an unsandboxed process. Invalid plugin specifications SHALL retain
 their validation diagnostics. A `trusted_native` value from a plugin directory
 manifest SHALL NOT grant trust.
 
+#### Scenario: bwrap resolves a relative plugin cwd
+
+- **WHEN** a sandboxed plugin configures a relative `cwd`
+- **THEN** bwrap resolves it against the host working directory and starts the
+  plugin in the resolved directory
+- **AND** the resolved plugin start directory is bound read-only
+
+For sandboxed plugins, manifest environment variables SHALL be applied only
+inside the operating-system sandbox. The outer launcher SHALL receive only the
+fixed ambient environment allowlist; Linux bwrap and macOS Seatbelt SHALL start
+a helper inside containment that applies manifest values before executing the
+plugin. Sandboxed manifests SHALL reject `LD_*` and `DYLD_*` environment keys
+because they configure dynamic loaders.
+
+Every own path (the effective cwd, plugin directory and resolved program)
+SHALL be refused when it overlaps a hidden control or private directory or a
+canonical protected file masked by the sandbox. The only private-directory
+exception is a discovered directory plugin whose canonical directory is an
+immediate child of the canonical `<config>/plugins` directory; only paths
+inside that plugin directory may use the exception. A redirected `plugins`
+root does not qualify, and the exception does not apply to home, control
+directories, protected files or other private directories.
+
 #### Scenario: A surface-only plugin loads sandboxed
 
 - **WHEN** an enabled plugin declares only `surface:*` capabilities, has no
@@ -192,6 +265,27 @@ manifest SHALL NOT grant trust.
 - **THEN** admission accepts it and it launches under bwrap or sandbox-exec
 - **AND** it cannot read a file in `$HOME`, connect to a host listener, or run
   a host binary the sandbox hides
+
+#### Scenario: Plugin environment does not affect the outer launcher
+
+- **WHEN** a sandboxed plugin declares environment variables in its manifest
+- **THEN** the bwrap or `sandbox-exec` launcher does not receive those values
+- **AND** the plugin receives them only after the sandbox boundary is active
+- **AND** a sandboxed manifest with an `LD_*` or `DYLD_*` key is refused by
+  specification validation
+
+#### Scenario: A plugin own path cannot re-expose a private directory
+
+- **WHEN** a plugin cwd or program path is inside or contains a hidden private
+  directory
+- **THEN** the plugin launch is refused before the path is bound read-only
+
+#### Scenario: A directory plugin re-exposes only its own config subtree
+
+- **WHEN** a discovered directory plugin's own path is inside its canonical
+  `<config>/plugins/<id>` directory
+- **THEN** the path may be bound read-only
+- **AND** another private directory remains hidden
 
 #### Scenario: A missing backend refuses with the escape hatch
 
@@ -205,6 +299,20 @@ manifest SHALL NOT grant trust.
 - **THEN** admission may start the plugin unsandboxed with the user's full OS
   authority
 
+### Requirement: Worktree field values resolve only against live worktree identity
+
+The host SHALL project a `WorktreeField` value onto a sidebar row when its key
+matches that worktree's path or its currently scanned live branch. The host
+MUST NOT use the tab label or other stale row metadata as a branch key. A
+detached HEAD has no branch key and SHALL resolve path-keyed values only.
+
+#### Scenario: Detached worktree label matches another worktree's branch
+
+- **WHEN** a detached worktree's tab label matches a live worktree branch
+- **AND** a plugin stores a field value under that branch name
+- **THEN** the value appears only on the worktree whose live branch matches
+- **AND** the detached row receives no value from its tab label
+
 ### Requirement: Event verbs have observable direction and delivery semantics
 
 The host SHALL accept `subscribe` only for the host-to-plugin
@@ -214,7 +322,9 @@ delivery SHALL be coalesced per plugin and worktree in the bounded resident
 writer queue, and queue-full or closed delivery SHALL drop the event. The host
 SHALL refuse plugin-to-host `emit` with a typed `unsupported` error until a
 host consumer exists. This direction boundary prevents a plugin event from
-being fed back as a host event.
+being fed back as a host event. A `thegn.worktree_scanned` subscription SHALL
+belong to the resident session that created it; replacing that session after a
+crash SHALL clear its subscriptions.
 
 #### Scenario: An eligible plugin subscribes to a scan event
 
@@ -229,3 +339,12 @@ being fed back as a host event.
   or sends `emit`
 - **THEN** the host returns `unsupported` or `denied` and creates no event
   effect
+
+#### Scenario: A respawned session must subscribe again
+
+- **WHEN** a resident session subscribed to `thegn.worktree_scanned` crashes
+  and the host replaces it
+- **AND** a scan changes a worktree before the replacement subscribes
+- **THEN** the replacement receives no event for that scan
+- **AND** after the replacement subscribes to `thegn.worktree_scanned`, changed
+  scans are delivered to it

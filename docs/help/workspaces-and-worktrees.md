@@ -68,7 +68,11 @@ does not infer removals.
   `post_create` hooks run after registration and existing provisioning.
 - Saved `[[worktree_templates]]` presets (and existing tmuxinator/sesh
   project files) appear in the "what to run" picker and the
-  [[command-palette]].
+  [[command-palette]]. An imported window that sets its own `root` starts
+  in the matching directory of the new worktree (or the path as written,
+  when it is outside the project). Relative paths resolve from the worktree,
+  and the startup command runs only if changing directory succeeds. Sesh
+  templates use the selected worktree as their root.
 
 With `[git] submodules = "auto"` (the default), a clone or newly-added
 worktree that has a root `.gitmodules` initializes its submodules recursively
@@ -88,6 +92,8 @@ A pasted git URL is cloned into a private staging directory beside the
 destination, then renamed into place only after the clone validates. A failed
 or cancelled clone leaves no destination; a destination with an origin but no
 HEAD is refused as an incomplete clone (`remove it and retry`).
+Relative and empty `projects_dir` values place URL clones under your home
+directory.
 If a clone crashed and left its staging directory behind, a later clone to the
 same destination reclaims it only when its process is gone and the directory
 is owned by you. Live clones, symlinks and other paths are left alone, and a
@@ -102,7 +108,9 @@ removed when cloning ends.
 A clone keeps the destination's parent directory open while it runs and
 promotes the staged clone relative to that directory without replacing an
 existing destination. If the parent is replaced during the clone, promotion
-is refused and the staging directory is left for the startup sweep. A
+is refused and thegn attempts to remove the staging directory through the
+original parent directory it still holds open. A failed removal is logged
+and can leave the staging directory behind. A
 configured workspace directory that is itself a symlink still works; thegn
 resolves it first. The parent directory must be owned by you.
 
@@ -214,9 +222,17 @@ aliases; their chords do not change.
 ## Closing and deleting
 
 - `Alt-x` closes the focused pane if the tab is split, else the tab.
-- `Alt-X` removes the worktree and its tab; **the branch is kept**.
-- Deleting from disk is always an explicit second step in the [[sidebar]]
-  delete menu — nothing destructive rides on a single keystroke.
+- `Alt-X` removes the targeted worktree and its tab; **the branch is kept**.
+  When the sidebar has focus and its cursor is on a live tab, that tab is the
+  target; otherwise Alt-X targets the active tab. For a clean worktree, the
+  `confirm_delete` setting controls whether Alt-X asks for confirmation. A
+  dirty worktree always gets a warning confirmation. If edits appear after a
+  clean status snapshot, Git refuses the background removal and keeps the
+  checkout and its edits unless force-delete was explicitly chosen. The Lead
+  terminal cannot be closed when Alt-X targets it.
+- The sidebar `d` delete chooser offers separate close and delete choices.
+  Alt-X uses its own confirmation flow, which follows `confirm_delete` for a
+  clean worktree.
 
 Deleting from disk stops the worktree's programs first. After the
 `pre_destroy` hook passes, thegn stops every pane in the worktree, including
@@ -226,14 +242,19 @@ to 5 seconds for any other process using the folder to exit. Only then is the
 folder deleted. If another process is still there, the delete goes ahead and
 the status line names its pid.
 
+Choosing “keep files” removes the worktree's `.git` marker and prunes its Git
+registration. If detaching fails, the worktree stays registered and the status
+line and warning include the operating system's error.
+
 The repository's main checkout and a worktree locked with `git worktree lock`
 are refused before anything is stopped or closed. The status line gives the
 reason and, for a locked worktree, the `git worktree unlock` command to run.
 The same refusal applies to `thegn wt rm`.
 
-For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling a
-provider sandbox fails or it has uncommitted changes, the command keeps both
-the sandbox and its worktree row. Add `--discard-sandbox` to allow that loss;
+For `thegn wt rm`, `--yes` skips only the confirmation prompt. If pulling
+commits or synced files from a provider sandbox fails, or it has uncommitted
+changes, the command keeps both the sandbox and its worktree row. Add
+`--discard-sandbox` to allow that loss;
 without `--yes`, the confirmation names the sandbox and the work that may be
 lost. Deprecated `--force` acts as `--yes --discard-sandbox` and prints a
 warning. The combined flags retain the legacy hook-veto override and offline
@@ -289,11 +310,21 @@ for every knob.
 `thegn wt prune --merged` inventories lane worktrees against the target and
 classifies each branch as `ancestor`, `patch-equivalent`, `empty`, `unique`, or
 `unknown`. It removes ancestor worktrees by default and leaves their branches.
+Prune reads the selected repository's worktree and merged-branch inventories
+once, reports progress while it inspects and applies a large plan, and keeps
+per-worktree safety checks immediately before removal.
 Add `--cherry` to also allow
 patch-equivalent branches (all branch-only commits have equivalent patches in
 the target) and empty branches (the branch tip equals the target). Cherry
 classification is limited to 256 branch-only commits; branches without a merge
-base or above that limit are `unknown`. `--apply` performs removals; without it
+base or above that limit are `unknown`. `--merged-into A,B` selects multiple
+protected bases and treats a branch as merged when either resolved base
+contains its exact tip.
+When supplied, the list replaces the default base; `--target` still selects the
+classification target. `--ignore-thegn-metadata` opts into pruning untracked
+files beneath its root `.thegn/` directory. Tracked changes remain dirty. Prune rechecks
+checkout identity, dirt, holds, locks and base tips under teardown admission,
+then asks Git to remove the worktree without force. `--apply` performs removals; without it
 the command is a dry run. `--target <branch>` overrides the target (default:
 the repo's merge target). `--json` emits one JSON object with each worktree's
 class. A bare `wt prune` is refused.
@@ -302,10 +333,14 @@ A worktree is kept when it is the primary checkout, holds the target branch,
 has a detached HEAD, has patch-equivalent, unique, or unknown commits without
 `--cherry`, has unique or unknown commits with `--cherry`, has a branch tip
 equal to the target without `--cherry`, has uncommitted or untracked files, or
-has a process running inside it (Linux only). Live sessions and merge-queue
-rows are not checked. Each worktree is re-checked just before its removal and
-skipped if it changed meanwhile. A removal that fails is reported and the rest
-continue; the exit status is non-zero if any failed.
+has a process running inside it (Linux only), is held by a live session or
+dispatch, or is referenced by a queued or running fleet lane or a merge-queue
+row. Changes under the worktree's
+`.thegn/` metadata directory are treated as disposable; on apply, that directory
+is removed only after its canonical path is confirmed inside the worktree, then
+Git removes the clean worktree without force. Each worktree is re-checked just
+before removal and skipped if it changed meanwhile. A removal that fails is
+reported and the rest continue; the exit status is non-zero if any failed.
 Git-registered worktrees whose directories are already gone are skipped with
 reason `missing` and do not stop the command.
 
@@ -348,6 +383,9 @@ available as the palette actions `placement-plan` and `placement-explain`.
 The plan shows the chosen placement plus every candidate's eligibility reason;
 the recorded view shows the last broker trace. Disabled placement and empty
 history are labeled as unavailable data rather than presented as a fresh plan.
+An explicitly configured `[env.<name>] placement = "local"` stays local when
+`[placement] enabled = true`, unless that environment also has an explicit
+`host` pin.
 
 `--json` prints the same report the screen renders, with `"schema": 1`. The
 shape is a stable API: changes are additive only.

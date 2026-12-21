@@ -33,7 +33,7 @@
 //!
 //! # Cadence
 //!
-//! A slow timer, deliberately unlike [`super::HEARTBEAT_SECS`]: each pass reads
+//! A slow timer, deliberately unlike `super::HEARTBEAT_SECS`: each pass reads
 //! every active artifact-bearing row's worktree and may run four `git`
 //! commands per row (index, root, artifact diff, and status), so it
 //! runs on its own long interval and does that work inside `spawn_blocking` —
@@ -87,11 +87,27 @@ async fn reap_loop(svc: Arc<DaemonService>) {
             let fresh_live = move || -> Option<Vec<String>> {
                 Some(fresh.sessions.blocking_lock().keys().cloned().collect())
             };
-            let in_flight = spawning_relaunches.lock().ok().map(|ids| ids.clone());
-            reap_pass_with_in_flight(&db, &live_ids, &in_flight.unwrap_or_default(), &fresh_live)
+            let in_flight = in_flight_relaunches(&spawning_relaunches);
+            reap_pass_with_in_flight(&db, &live_ids, &in_flight, &fresh_live)
         })
         .await;
+        // A pass can close or park rows; the pipeline topic follows them.
+        svc.views.poke(&thegn_core::view::TopicId::Pipeline);
     }
+}
+
+/// Snapshot the in-process relaunch guard set. A poisoned mutex still holds
+/// the ids of relaunches in progress (a panicking holder does not clear them),
+/// so recover the data like the other daemon locks: reading it as empty would
+/// leave a slow relaunch protected only by the status-age check.
+fn in_flight_relaunches(
+    ids: &std::sync::Mutex<std::collections::HashMap<i64, usize>>,
+) -> std::collections::HashSet<i64> {
+    ids.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .copied()
+        .collect()
 }
 
 fn reap_pass_with_in_flight(
@@ -178,7 +194,7 @@ fn reap_running(
     // Snapshot under the shared mutex, then release it before any filesystem
     // or git work. A large stale roster must not stop unrelated daemon DB
     // operations for the duration of hundreds of subprocesses.
-    let (rows, runs, attestations) = match db.lock() {
+    let (rows, runs, evidence) = match db.lock() {
         Ok(db) => {
             // Never include `Spawning`: a retry reserves the row that way
             // mid-relaunch without bumping `run_gen`, so its old session and
@@ -195,19 +211,8 @@ fn reap_running(
                     // Same lock as the roster snapshot: the generation each plan
                     // entry is fenced on. A row we cannot fence is not planned.
                     let runs = db.running_dispatch_run_refs().unwrap_or_default();
-                    let mut attestations = std::collections::HashMap::new();
-                    for row in &rows {
-                        match db.latest_gate_attestation(row.id) {
-                            Ok(Some(attestation)) => {
-                                attestations.insert(row.id, attestation);
-                            }
-                            Ok(None) => {}
-                            Err(error) => {
-                                tracing::debug!(target: "thegn::pipeline", row = row.id, %error, "reap could not read latest gate attestation")
-                            }
-                        }
-                    }
-                    (rows, runs, attestations)
+                    let evidence = crate::cmd::dispatch::reap_row_evidence(&db, &rows);
+                    (rows, runs, evidence)
                 }
                 Err(e) => {
                     tracing::debug!(target: "thegn::pipeline", error = %e, "reap pass could not snapshot");
@@ -217,7 +222,7 @@ fn reap_running(
         }
         Err(_) => return,
     };
-    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &attestations);
+    let plan = crate::cmd::dispatch::reap_plan_rows(&rows, Some(live_ids), &evidence);
     // One fresh liveness read for the whole apply phase.
     let fresh: Option<std::collections::HashSet<String>> =
         fresh_live().map(|v| v.into_iter().collect());
@@ -249,11 +254,19 @@ fn reap_running(
         };
         match &r.verdict {
             ReapVerdict::CloseDone => {
+                let Some(fence) = evidence.get(&r.id).and_then(|row| row.done_fence.as_ref())
+                else {
+                    tracing::debug!(
+                        target: "thegn::pipeline", row = r.id,
+                        "reap skipped: done-gate evidence unavailable at apply"
+                    );
+                    continue;
+                };
                 if matches!(
-                    db.compare_and_set_dispatch_status_run(
+                    db.compare_and_set_dispatch_status_run_fenced(
                         run,
                         r.observed_status,
-                        AgentDispatchStatus::Done,
+                        fence,
                         None,
                     ),
                     Ok(true)
@@ -328,6 +341,23 @@ mod tests {
     use thegn_core::pipeline_gate_attest::{GateAttestation, GateOutcome, GateRunner};
     use thegn_core::store::NotificationStore;
 
+    #[test]
+    fn in_flight_relaunches_survive_a_poisoned_guard_mutex() {
+        let ids = std::sync::Arc::new(Mutex::new(std::collections::HashMap::from([(
+            7_i64, 1_usize,
+        )])));
+        let poisoner = ids.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = poisoner.lock().unwrap();
+            panic!("poison the relaunch guard set");
+        })
+        .join();
+        assert!(ids.is_poisoned());
+        // The relaunch of row 7 is still in progress: the stale-spawning pass
+        // must keep skipping it rather than read the set as empty.
+        assert!(in_flight_relaunches(&ids).contains(&7));
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "test fixture setup is synchronous and runs no production or event-loop code"
@@ -343,6 +373,16 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "git {args:?} failed");
+    }
+
+    /// A committed repository, so an absent artifact is an observed negative
+    /// rather than an unobservable Git probe (which the reaper leaves alone).
+    fn observed_worktree(wt: &std::path::Path) {
+        std::fs::create_dir(wt).unwrap();
+        git(wt, &["init", "-q"]);
+        git(wt, &["config", "user.email", "test@example.com"]);
+        git(wt, &["config", "user.name", "Test"]);
+        git(wt, &["commit", "-q", "--allow-empty", "-m", "base"]);
     }
 
     fn row(db: &Db, wt: &std::path::Path, artifact: &str) -> i64 {
@@ -370,7 +410,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         let wt = dir.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        observed_worktree(&wt);
         let older = row(&db, &wt, "older.md");
         let newer = row(&db, &wt, "newer.md");
         let shared = Arc::new(Mutex::new(db));
@@ -388,7 +428,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
         let wt = dir.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
+        observed_worktree(&wt);
         let id = row(&db, &wt, ".thegn/pipeline/THE-1/code/1.md");
         let shared = Arc::new(Mutex::new(db));
 
@@ -416,6 +456,65 @@ mod tests {
             1,
             "a parked row is not reaped again"
         );
+    }
+
+    #[test]
+    fn cli_reaps_the_real_daemon_park_and_releases_the_issue_for_tracking() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db = Db::open_at(&dir.path().join("thegn.db")).unwrap();
+        let wt = dir.path().join("wt");
+        observed_worktree(&wt);
+        let id = db
+            .put_agent_dispatch(NewDispatch {
+                issue_id: "linear:THE-3688",
+                worktree_path: wt.to_str().unwrap(),
+                agent_name: "worker",
+                stage: Some("code"),
+                parent_id: None,
+                session_id: Some("gone-session"),
+                artifact_path: Some("missing-handoff.md"),
+                chunk_path: None,
+            })
+            .unwrap();
+        db.update_dispatch_status(id, AgentDispatchStatus::Running)
+            .unwrap();
+        let run = db.dispatch_run_ref(id).unwrap().unwrap();
+        db.stamp_dispatch_exit(&run, Some(1)).unwrap();
+        let shared = Arc::new(Mutex::new(db));
+
+        reap_running(&shared, &[], 10, &|| Some(Vec::new()));
+        let (plan, run_refs, evidence) = {
+            let db = shared.lock().unwrap();
+            let note = db.dispatch_notes(id, None, 0).unwrap();
+            assert!(
+                note.last()
+                    .is_some_and(|note| note.text.starts_with("reaped (daemon): "))
+            );
+            crate::cmd::dispatch::reap_plan(&db, Some(&[])).unwrap()
+        };
+        assert!(matches!(
+            &plan[0].verdict,
+            thegn_core::pipeline_reap::ReapVerdict::MarkFailed { .. }
+        ));
+        {
+            let db = shared.lock().unwrap();
+            crate::cmd::dispatch::apply_reap_plan(&db, &plan, &run_refs, &evidence).unwrap();
+            let notes = db.dispatch_notes(id, None, 0).unwrap();
+            assert_eq!(
+                notes.last().unwrap().text,
+                "reaped: daemon-parked worker session no longer exists; close the interrupted run"
+            );
+            assert_eq!(
+                db.get_dispatch(id).unwrap().unwrap().status,
+                AgentDispatchStatus::Failed
+            );
+            crate::cmd::session_track::refuse_duplicate_track(
+                &db,
+                "linear:THE-3688",
+                wt.to_str().unwrap(),
+            )
+            .expect("the failed row no longer blocks tracking the same issue");
+        }
     }
 
     #[test]

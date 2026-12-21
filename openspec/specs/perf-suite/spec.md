@@ -4,9 +4,10 @@
 
 thegn ships a performance toolkit — a runtime self-profiler, a steady-state
 idle harness, micro-benchmarks, a live telemetry overlay, and an in-process
-flame-graph profiler — that is entirely free when disabled. The machine-dependent
-benchmarks are excluded from CI; the render-decision invariants are instead locked
-as pure unit tests that CI does run.
+flame-graph profiler — that is entirely free when disabled. Most machine-dependent
+benchmarks are excluded from CI; the release flood gate is an explicit exception
+on x86_64 Linux and Apple silicon macOS. The render-decision invariants are also
+locked as pure unit tests that CI runs.
 
 ## Requirements
 
@@ -35,6 +36,18 @@ use its procfs resource sampler.
 
 - **WHEN** the five-minute idle benchmark runs on Linux
 - **THEN** host and daemon resources continue to be read from procfs
+
+### Requirement: Startup Git healing does not delay the first frame
+
+The interactive host SHALL start its startup Git heal only after the first
+terminal frame has been written successfully. The heal SHALL request a model
+refresh if it changes repository state after that frame.
+
+#### Scenario: Startup checkout needs healing
+
+- **WHEN** the launch checkout needs the defensive Git heal
+- **THEN** the first terminal frame is written before the heal starts
+- **AND** the repaired model is refreshed after the heal completes
 
 ### Requirement: Daemon idle resources are bounded and recovered after sessions
 
@@ -82,9 +95,25 @@ Profiling SHALL be gated (e.g. `THEGN_PERF` / a build feature) so it imposes zer
 - **THEN** a `thegn::perf` rollup with wake-source and per-subsystem CPU
   attribution is produced, warning on a wake storm
 
+### Requirement: In-process profiler reports use the state directory
+
+When the in-process profiler publishes a flamegraph, thegn SHALL write it under
+`$XDG_STATE_HOME/thegn/profiles/`. An unset, empty, or relative
+`XDG_STATE_HOME` SHALL resolve to `$HOME/.local/state` before appending that
+directory, so profiler publication never targets a path relative to the launch
+working directory.
+
+#### Scenario: Invalid state-home values use the home-state default
+
+- **WHEN** `XDG_STATE_HOME` is empty or relative while the profiler publishes a report
+- **THEN** the report is written under `$HOME/.local/state/thegn/profiles/`
+
 ### Requirement: Slow-frame warning on cost-per-frame regressions
 
-The runtime SHALL emit a slow-frame warning when `render_p50_us` exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and report a render busy ratio.
+The runtime SHALL emit a slow-frame warning when the exact median rank of
+observed render durations exceeds `THEGN_FRAME_BUDGET_US` (default 16ms) and
+report a render busy ratio. The emitted `render_p50_us` is a histogram bucket
+lower bound and may be below the threshold even when the exact median exceeds it.
 
 #### Scenario: Frames exceed the budget
 
@@ -281,7 +310,24 @@ RSS sample is unavailable, enforce the fixed 0.12-core CPU ceiling and the
 caller-provided RSS ceiling, and emit exactly one JSON result on stdout even
 when a ceiling is exceeded. The existing shorter idle recipe SHALL remain
 available to its current callers. Darwin CPU output SHALL require the target in
-both `top` samples and use the second sample for the measured interval.
+both `top` samples and use the second sample for the measured interval. The
+five-minute recipe SHALL count host and daemon child execs in each of the five
+settled minutes. Linux SHALL retain the `strace` trace; Darwin SHALL use
+Endpoint Security exec events so short-lived children are observed. Darwin
+collection SHALL run in its own process group, prove event delivery before the
+window, verify sequence continuity through a delivered post-window event, and
+fail closed when coverage is missing, dropped, or truncated. It SHALL seed
+existing in-scope descendants and preserve process identity across PID reuse.
+Every minute SHALL have zero launches across the measured process trees. Darwin
+SHALL report host and daemon minute arrays separately. The gate SHALL apply only
+to the exact five-minute idle recipe; shorter Darwin soak runs SHALL not require
+Endpoint Security. Linux CPU rates SHALL use the elapsed time around the CPU
+counter reads, independently of the explicit five-minute spawn buckets. The
+five-minute idle gate SHALL count fixture pane shells launched during the
+window, while the legacy soak report SHALL retain its pane-shell subtree
+exclusion. Already-open pane descendants SHALL remain in scope on both
+platforms. Missing or unavailable collector evidence SHALL fail the run instead
+of passing as zero.
 
 #### Scenario: Five-minute idle result respects its configured fixture
 
@@ -292,6 +338,48 @@ both `top` samples and use the second sample for the measured interval.
 - **AND** stdout contains one JSON result for that window
 - **AND** missing required samples, a missing Darwin end sample, or an exceeded
   ceiling fails the recipe while preserving the one JSON result
+- **AND** spawn counts report zero launches in each of the five minutes
+- **AND** Darwin reports separate host and daemon minute arrays
+- **AND** missing spawn collector evidence fails the recipe while preserving
+  the one JSON result
+
+#### Scenario: Darwin evidence or a required process is incomplete
+
+- **WHEN** Endpoint Security emits only collector markers, has a sequence gap,
+  ends before a confirmed post-window event, or the host or daemon root exits
+  before the window ends
+- **THEN** the spawn receipt is failed and the benchmark exits nonzero
+- **AND** no missing event is interpreted as a zero-spawn minute
+
+#### Scenario: A pane descendant predates the measurement window
+
+- **WHEN** a host or daemon descendant exists before the collector starts and
+  launches a child during one of the five measured minutes
+- **THEN** the ancestry seed attributes that child to the correct root
+- **AND** that minute fails the zero-spawn gate
+
+### Requirement: Remote-configured idle work has fixed spawn and wake budgets
+
+The opt-in remote idle bench SHALL load fixture-controlled SSH, Sprites, and
+Vercel environments plus a launchable resident plugin over a 40-worktree
+fixture. It SHALL fail setup if the resident plugin is skipped or exits before
+the sample ends. It SHALL measure both the client and an isolated daemon, with
+the daemon's first pipeline-reaper deadline inside the measured window. On
+Linux, it SHALL fail if any process is spawned during the measured idle window
+or if client event-loop wakeups exceed 20 per second. Its output SHALL report
+the event-loop rollup, per-thread context-switch-derived rates with thread and
+process attribution, wake sources, and the parent thread and command for any
+counted spawn.
+
+#### Scenario: Remote environments and a plugin remain idle
+
+- **WHEN** `just bench-idle-remote` runs
+- **THEN** the sample uses isolated state, a local SSH stub, loopback provider
+  endpoints, and synthetic credentials
+- **AND** it confirms the plugin remains alive and traces the client and daemon
+- **AND** its measured process spawn rate is zero per minute
+- **AND** it enforces the event-loop wake budget and prints per-thread,
+  context-switch-derived rates and wake-source attribution
 
 ### Requirement: Idle event-loop expiry uses the shared deadline
 
@@ -306,3 +394,39 @@ retryable failed host is eligible for work.
 - **WHEN** a toast is evicted before its expiry
 - **THEN** the event loop SHALL have no deadline for that removed toast
 - **AND** the remaining live toast deadlines SHALL still be observed
+
+### Requirement: Pane request traces correlate spec work and spawn
+
+When profiling is enabled, each pane-opening request SHALL receive an opaque ID
+that remains distinguishable across TUI processes and restarts. The ID SHALL be
+carried through spec resolution, the pane bridge, the daemon open request, and
+the host spawn path. Request trace events SHALL contain only the request ID,
+phase, and timing fields; command arguments, environment values, and credential
+identifiers MUST NOT be included. A stale worker completion SHALL retain its
+own request ID and MUST NOT be attributed to another request. The optional
+control DTO field is telemetry-only and MUST NOT affect launch idempotency.
+
+#### Scenario: Two pane requests complete out of order
+
+- **WHEN** two pane-opening requests overlap and their spec workers complete
+  in the opposite order
+- **THEN** each completion and spawn phase carries its originating request ID
+- **AND** a canceled or stale completion cannot settle the other request
+- **AND** each daemon spawn and bridge phase carries the same originating ID
+
+#### Scenario: Pane request trace is enabled
+
+- **WHEN** pane request tracing is enabled
+- **THEN** trace fields contain only the opaque ID, phase, and timing
+- **AND** no argv, environment value, or credential identifier is emitted
+
+### Requirement: Worktree listing stays responsive with a large registry
+
+The performance suite SHALL provide an end-to-end `wt list --json` benchmark
+with 1,600 registered worktrees and a five-second command budget. Fixture
+construction SHALL be outside the timed interval.
+
+#### Scenario: Listing 1,600 registered worktrees
+
+- **WHEN** the worktree-list benchmark runs against its isolated 1,600-row registry
+- **THEN** `wt list --json` emits at least 1,600 rows within five seconds

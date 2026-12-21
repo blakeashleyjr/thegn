@@ -64,14 +64,16 @@ per member repo, whose branches share the same name.
 
 - **Identity = exact branch-name equality.** `thegn wt new payments-retry
 --program shop` resolves ONE final branch name once — the configured
-  `branch_prefix` + slug (e.g. `tg/payments-retry`) — and creates that exact
-  branch verbatim in every member repo. Per-repo `branch_prefix` overrides
+  `branch_prefix` + literal feature name (e.g. `tg/payments-retry`) — and
+  creates that exact branch verbatim in every member repo. Per-repo
+  `branch_prefix` overrides
   are deliberately NOT re-applied per member: identity must be literal.
   _Alternative considered_: tail-equality after stripping each repo's own
   prefix — rejected as ambiguous (which prefix produced `tg/x` vs `feat/x`?)
   and fragile under prefix reconfiguration.
 - **Derivation is pure core logic.** `thegn_core::project::feature_sets(
-members: &[WorkspaceRef], worktrees: &[WorktreeRef]) -> Vec<FeatureSet>`
+members: &[(String, String)],
+worktrees: &[(String, Vec<WorktreeEntry>)]) -> Vec<FeatureSet>`
   groups by branch name over data the model already holds; deterministic
   order (branch name, then member repo order). No new git calls, no
   persisted link rows — git stays the sole source of truth per repo, and a
@@ -190,7 +192,8 @@ generated keybindings page picks up new binds automatically.
 
 ## Testability
 
-- Pure core (95% line gate): `feature_sets` derivation, batched-create
+- Pure core (95% line gate, including the `project.rs` table-test coverage
+  gate): `feature_sets` derivation, batched-create
   name resolution + plan (which members, exists/skip classification),
   `ProjectStore` SQL, program-scoped aggregation model, sidebar row
   partition with program headers. All table-testable without I/O.

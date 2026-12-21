@@ -32,7 +32,9 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -49,6 +51,39 @@ use crate::cmd::supervise::Lane;
 
 pub(crate) type DbOpener = Arc<dyn Fn() -> anyhow::Result<Db> + Send + Sync>;
 pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+type StagePreflight = Arc<dyn Fn(&Config, &str) -> Option<String> + Send + Sync>;
+type StageLauncher = Arc<
+    dyn Fn(
+            StageLaunchRequest,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<StageLaunched>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a stage launcher did with an admitted advance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StageLaunched {
+    /// The child dispatch row that was opened.
+    Opened(i64),
+    /// The daemon's launch registry had no capacity; nothing was opened.
+    RegistryFull,
+}
+
+/// The launch data passed from an admitted stage advance to its launcher.
+#[derive(Debug, Clone)]
+struct StageLaunchRequest {
+    stage: String,
+    issue: String,
+    worktree: String,
+    parent: i64,
+    automation_origin: Option<thegn_svc::control::AutomationOrigin>,
+}
+
+#[derive(Clone)]
+struct StageEffects {
+    preflight: StagePreflight,
+    launch: StageLauncher,
+}
 
 /// The most plan/act passes one kick may run. Each pass that changed
 /// something re-plans; a lane that keeps changing past this is left for the
@@ -74,6 +109,7 @@ struct Handles {
     permits: Arc<tokio::sync::Semaphore>,
     open_db: DbOpener,
     clock: Clock,
+    stage_effects: StageEffects,
 }
 
 static HANDLES: OnceLock<Handles> = OnceLock::new();
@@ -88,6 +124,9 @@ static INFLIGHT: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
 static SLOTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 /// The cancel flag of each in-flight sandboxed validation, keyed by slot.
 static CANCELS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
+
+#[cfg(test)]
+static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Tasks spawned by kicks; the disabled-supervisor test asserts it stays put.
 #[cfg(test)]
@@ -111,6 +150,66 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
         return;
     };
     let permits = Arc::new(tokio::sync::Semaphore::new(validate_permits(&cfg)));
+    let preflight: StagePreflight = Arc::new(|cfg, worktree| {
+        floor_refusal(crate::agent_run::agent_floor_gate(
+            cfg,
+            worktree,
+            true,
+            thegn_core::config::IsolationFloor::SharedKernel,
+            thegn_core::config::OnFloorMiss::Fail,
+        ))
+    });
+    let launch_cfg = Arc::clone(&cfg);
+    let launch_rt = rt.clone();
+    let launch_svc = Arc::clone(&svc);
+    let launch: StageLauncher = Arc::new(move |request| {
+        let launch_cfg = Arc::clone(&launch_cfg);
+        let launch_rt = launch_rt.clone();
+        let launch_svc = Arc::clone(&launch_svc);
+        Box::pin(async move {
+            let Some(launch_id) = crate::daemon::stage_launch::mint_launch_id() else {
+                anyhow::bail!("no entropy for a stage launch id");
+            };
+            let reserved = launch_svc
+                .launches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .reserve(&launch_id, thegn_core::util::now_ms());
+            if !reserved {
+                return Ok(StageLaunched::RegistryFull);
+            }
+            let opened = async {
+                // Client discovery uses spawn_blocking internally. Await it
+                // before reserving a blocking worker for the non-Send opener.
+                let client = crate::automation_executor::client().await?;
+                let open_launch_id = launch_id.clone();
+                tokio::task::spawn_blocking(move || {
+                    let mut open_request = crate::cmd::session::StageOpenRequest::fresh(
+                        &request.stage,
+                        &request.issue,
+                        &request.worktree,
+                    );
+                    open_request.parent = Some(request.parent);
+                    open_request.automation_origin = request.automation_origin;
+                    open_request.launch_id = Some(&open_launch_id);
+                    let opened = launch_rt.block_on(crate::cmd::session::open_stage_dispatch(
+                        &launch_cfg,
+                        &client,
+                        open_request,
+                    ))?;
+                    Ok(opened.row_id)
+                })
+                .await?
+            }
+            .await;
+            launch_svc
+                .launches
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release_reservation(&launch_id);
+            opened.map(StageLaunched::Opened)
+        })
+    });
     if HANDLES
         .set(Handles {
             svc,
@@ -119,6 +218,7 @@ pub(crate) fn install(svc: Arc<DaemonService>, cfg: Arc<Config>) {
             permits,
             open_db: Arc::new(Db::open),
             clock: Arc::new(thegn_core::util::now_ms),
+            stage_effects: StageEffects { preflight, launch },
         })
         .is_err()
     {
@@ -213,9 +313,10 @@ pub(crate) fn kick_issue(issue_id: &str) {
     if !claim(&key) {
         return;
     }
+    let flight = ClaimedFlight::new(key);
     let issue = issue_id.to_owned();
     note_spawn();
-    h.rt.spawn(async move { run_claimed(h, key, issue).await });
+    h.rt.spawn(async move { run_claimed(h, flight, issue).await });
 }
 
 /// Take the single flight for `key` (see [`flight_key`]). `false` = already being driven; the
@@ -252,12 +353,56 @@ fn finish_pass(key: &str) -> bool {
     }
 }
 
-async fn run_claimed(h: &'static Handles, key: String, issue: String) {
+async fn run_claimed(h: &'static Handles, flight: ClaimedFlight, issue: String) {
+    run_flight(flight, || drive(h, &issue)).await;
+}
+
+/// Drive passes for a claimed key until no kick arrived meanwhile. The claim
+/// is released however the loop ends: a pass that panics (tokio catches it
+/// at the task boundary) or a task dropped at runtime shutdown must not leave
+/// the key claimed, or every later kick for the issue would only mark it
+/// dirty and the lane would never be driven again in this daemon's life.
+struct ClaimedFlight {
+    key: String,
+    released: bool,
+}
+
+impl ClaimedFlight {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            released: false,
+        }
+    }
+}
+
+impl Drop for ClaimedFlight {
+    fn drop(&mut self) {
+        if !self.released {
+            release(&self.key);
+        }
+    }
+}
+
+async fn run_flight<F, Fut>(mut flight: ClaimedFlight, mut pass: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     loop {
-        drive(h, &issue).await;
-        if !finish_pass(&key) {
+        pass().await;
+        if !finish_pass(&flight.key) {
+            flight.released = true;
             break;
         }
+    }
+}
+
+/// Drop the single flight for `key` outright (an abnormal end of its driver).
+fn release(key: &str) {
+    let mut guard = INFLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.remove(key);
     }
 }
 
@@ -305,7 +450,7 @@ async fn reconcile() {
     for issue in issues {
         let key = flight_key(&issue);
         if claim(&key) {
-            run_claimed(h, key, issue).await;
+            run_claimed(h, ClaimedFlight::new(key), issue).await;
         }
     }
 }
@@ -370,10 +515,9 @@ async fn drive(h: &Handles, issue: &str) {
         let open_db = Arc::clone(&h.open_db);
         let clock = Arc::clone(&h.clock);
         let want = issue.to_owned();
-        let planned = tokio::task::spawn_blocking(
-            move || planning_input(&open_db, &clock, &cfg, &want),
-        )
-        .await;
+        let planned =
+            tokio::task::spawn_blocking(move || planning_input(&open_db, &clock, &cfg, &want))
+                .await;
         let planned = match planned {
             Ok(Ok(Some(planned))) => planned,
             Ok(Ok(None)) => {
@@ -467,7 +611,18 @@ async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
         } => validate(h, lane, *row, tasks, commit_sha).await,
         SuperviseAction::Advance {
             row, next_stage, ..
-        } => advance(h, lane, *row, next_stage).await,
+        } => {
+            advance(
+                &h.cfg,
+                &h.open_db,
+                &h.clock,
+                &h.stage_effects,
+                lane,
+                *row,
+                next_stage,
+            )
+            .await
+        }
         SuperviseAction::Enqueue { .. } => terminal(h, lane, action).await,
         SuperviseAction::Escalate {
             why: EscalationReason::AwaitingApproval { stage, .. },
@@ -484,15 +639,7 @@ async fn act(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
                 Some(ctx) => ctx,
                 None => return Step::Unchanged,
             };
-            match super::stage_land::on_escalate(
-                &h.svc,
-                &h.cfg,
-                &h.open_db,
-                &ctx,
-                why,
-            )
-            .await
-            {
+            match super::stage_land::on_escalate(&h.svc, &h.cfg, &h.open_db, &ctx, why).await {
                 Ok(()) => log_action(issue, row, why.token(), "escalated"),
                 Err(error) => {
                     tracing::warn!(target: "thegn::supervise", issue, row, error = %format!("{error:#}"), "stage executor escalation failed");
@@ -545,6 +692,32 @@ fn slots_insert(slot: &str) -> Arc<AtomicBool> {
     cancel
 }
 
+/// Register `slot`, then re-check pause before `run` starts, and unregister
+/// when it ends (also on unwind). `automations.halt` sets the pause flag
+/// *before* it calls `cancel_all`, so a validation that registers after
+/// `cancel_all` drained the slots still sees the flag here and never starts;
+/// one that registered before has its cancel flag set. The loop-top pause
+/// check alone left a window (the sandbox resolve sits between them) in which
+/// a halted daemon still ran worker code for the full timeout. Blocking.
+fn armed_run(
+    slot: &str,
+    paused: impl FnOnce() -> bool,
+    run: impl FnOnce(&AtomicBool) -> SandboxedRun,
+) -> SandboxedRun {
+    struct Registered<'a>(&'a str);
+    impl Drop for Registered<'_> {
+        fn drop(&mut self) {
+            slots_remove(self.0);
+        }
+    }
+    let cancel = slots_insert(slot);
+    let _registered = Registered(slot);
+    if paused() {
+        return SandboxedRun::Cancelled;
+    }
+    run(&cancel)
+}
+
 fn slots_remove(slot: &str) {
     let mut guard = SLOTS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(set) = guard.as_mut() {
@@ -567,10 +740,14 @@ enum SandboxedRun {
     Refused(String),
     /// Cancelled by pause/halt: record nothing.
     Cancelled,
-    /// The command ran to an end (a timeout reads as exit 124).
+    /// The command ran to an end (a timeout reads as exit 124, with
+    /// `timed_out` set so the classifier never reads its partial output as a
+    /// verdict about the code).
     Done {
         exit_code: Option<i32>,
+        timed_out: bool,
         text: String,
+        truncated: bool,
     },
 }
 
@@ -613,7 +790,7 @@ async fn validation_sandbox(
 /// Run `command` inside `spec` (blocking): the guarded sandbox entry (which
 /// masks the daemon control socket dir, the state run dir, the runtime dir and
 /// the Lead control dir exactly as for worker panes), the `thegn.slice` CPU
-/// cap, the drain's credential scrub and a git-env scrub, in the lane's own
+/// cap, the sealed environment scrub and a git-env scrub, in the lane's own
 /// worktree, with the configured timeout. The child's process group is owned
 /// by the platform's bounded runner (`platform::bounded_validation`): waited
 /// on, killed on timeout or cancel, fully reaped. Where no bounded runner
@@ -651,39 +828,65 @@ fn run_in_sandbox(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    scrub_validation_env(&mut cmd, &spec.env);
+    let run = match run_if_not_cancelled(cancel, || {
+        bounded_validation::run(&mut cmd, timeout_secs, cancel)
+    }) {
+        Some(run) => run,
+        None => return SandboxedRun::Cancelled,
+    };
+    if let Some(reason) = scope_setup_failure(&argv, &run.end, run.truncated, &run.text) {
+        return SandboxedRun::Refused(reason);
+    }
+    sandboxed_end(run.end, timeout_secs, run.text, run.truncated)
+}
+
+/// Check cancellation immediately before the bounded runner can spawn the
+/// child; its own first check happens after `Command::spawn`.
+fn run_if_not_cancelled<T>(cancel: &AtomicBool, launch: impl FnOnce() -> T) -> Option<T> {
+    if cancel.load(Ordering::Acquire) {
+        None
+    } else {
+        Some(launch())
+    }
+}
+
+fn scrub_validation_env(cmd: &mut std::process::Command, keep: &[(String, String)]) {
+    crate::gate_sandbox::scrub_sealed_env(cmd, keep);
     for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
         cmd.env_remove(var);
     }
     for var in thegn_core::util::GIT_ENV_VARS {
         cmd.env_remove(var);
     }
-    let run = bounded_validation::run(&mut cmd, timeout_secs, cancel);
-    if let Some(reason) = scope_setup_failure(&argv, &run.end, &run.text) {
-        return SandboxedRun::Refused(reason);
-    }
-    sandboxed_end(run.end, timeout_secs, run.text)
 }
 
 fn scope_setup_failure(
     argv: &[String],
     end: &crate::platform::bounded_validation::ValidationEnd,
+    truncated: bool,
     text: &str,
 ) -> Option<String> {
     use crate::platform::bounded_validation::ValidationEnd;
-    if !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
+    if truncated || !matches!(end, ValidationEnd::Exited(Some(code)) if *code != 0) {
         return None;
     }
     let wrapper = argv
         .iter()
         .position(|word| word == "systemd-run")
         .is_some_and(|index| argv[index..].iter().any(|word| word == "--scope"));
+    // systemd-run prints its bring-up diagnostic before the payload starts,
+    // so a failed scope leaves it at the head of the output (stdout is empty,
+    // stderr follows). The same line later in the output is the payload's
+    // own (e.g. a D-Bus client test failing in the sandbox): a code failure.
+    let head = text.trim_start();
     let diagnostic = [
         "Failed to connect to bus:",
         "Failed to start transient scope unit:",
         "Failed to start scope:",
     ]
     .iter()
-    .any(|needle| text.contains(needle));
+    .any(|needle| head.starts_with(needle));
     (wrapper && diagnostic).then(|| format!("systemd scope could not start validation: {text}"))
 }
 
@@ -692,21 +895,61 @@ fn sandboxed_end(
     end: crate::platform::bounded_validation::ValidationEnd,
     timeout_secs: u64,
     text: String,
+    truncated: bool,
 ) -> SandboxedRun {
     use crate::platform::bounded_validation::ValidationEnd;
     match end {
         ValidationEnd::Exited(Some(125)) => {
             SandboxedRun::Refused("the validation sandbox refused to start (exit 125)".to_owned())
         }
-        ValidationEnd::Exited(exit_code) => SandboxedRun::Done { exit_code, text },
+        ValidationEnd::Exited(exit_code) => SandboxedRun::Done {
+            exit_code,
+            timed_out: false,
+            text,
+            truncated,
+        },
+        // The note goes LAST: a timed-out run classifies as an environment
+        // error, whose digest is the output's tail, so the reason it stopped
+        // must be in that tail rather than buried above the partial output.
+        // Redact the captured prefix before appending structured text: an
+        // interrupted PEM block would otherwise consume the timeout reason.
         ValidationEnd::TimedOut => SandboxedRun::Done {
             exit_code: Some(124),
+            timed_out: true,
             text: format!(
-                "validation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped\n{text}"
+                "{}\nvalidation exceeded {timeout_secs}s ([limits] test_timeout_secs) and was stopped",
+                thegn_core::ci_log::redact(&text)
             ),
+            truncated,
         },
         ValidationEnd::Cancelled => SandboxedRun::Cancelled,
         ValidationEnd::Failed(why) => SandboxedRun::Refused(why),
+    }
+}
+
+/// Build the stored report digest while keeping bounded-run truncation
+/// visible. The marker consumes one slot from the digest's existing line cap.
+fn validation_digest(
+    text: &str,
+    class: thegn_core::pipeline_validate::ValidationClass,
+    matcher: Option<&str>,
+    truncated: bool,
+) -> String {
+    use thegn_core::pipeline_validate::{DIGEST_MAX_LINES, digest};
+
+    let digest = digest(text, class, matcher);
+    if !truncated || digest.is_empty() {
+        return digest;
+    }
+    let details = digest
+        .lines()
+        .take(DIGEST_MAX_LINES.saturating_sub(1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if details.is_empty() {
+        "[earlier output truncated]".to_owned()
+    } else {
+        format!("[earlier output truncated]\n{details}")
     }
 }
 
@@ -718,13 +961,7 @@ fn paused_now(open_db: &DbOpener) -> bool {
     }
 }
 
-async fn validate(
-    h: &Handles,
-    lane: &Lane,
-    row: i64,
-    tasks: &[String],
-    commit_sha: &str,
-) -> Step {
+async fn validate(h: &Handles, lane: &Lane, row: i64, tasks: &[String], commit_sha: &str) -> Step {
     let issue = lane.facts.issue_id.as_str();
     let Ok(_permit) = Arc::clone(&h.permits).acquire_owned().await else {
         return Step::Stop;
@@ -761,15 +998,18 @@ async fn validate(
                         SandboxedRun::Refused(NEEDS_SEALED.to_owned())
                     }
                     Ok(spec) => {
-                        let cancel = slots_insert(&slot);
                         let wt = worktree.clone();
                         let command = test.command.clone();
                         let secs = h.cfg.limits.test_timeout_secs;
+                        let open_db = Arc::clone(&h.open_db);
                         let joined = tokio::task::spawn_blocking(move || {
-                            run_in_sandbox(&spec, &wt, &command, secs, &cancel)
+                            armed_run(
+                                &slot,
+                                || paused_now(&open_db),
+                                |cancel| run_in_sandbox(&spec, &wt, &command, secs, cancel),
+                            )
                         })
                         .await;
-                        slots_remove(&slot);
                         match joined {
                             Ok(run) => run,
                             Err(error) => {
@@ -780,21 +1020,29 @@ async fn validate(
                     }
                 };
                 match run {
-                    SandboxedRun::Refused(why) => (ValidationClass::EnvironmentError, None, why),
+                    SandboxedRun::Refused(why) => {
+                        let digest = validation_evidence(&why, Some(&matcher));
+                        (ValidationClass::EnvironmentError, None, digest)
+                    }
                     SandboxedRun::Cancelled => {
                         // Cancelled (pause/halt): the run established nothing.
                         log_action(issue, row, "validate", "cancelled");
                         return Step::Stop;
                     }
-                    SandboxedRun::Done { exit_code, text } => {
-                        let class = thegn_core::pipeline_validate::classify(
+                    SandboxedRun::Done {
+                        exit_code,
+                        timed_out,
+                        text,
+                        truncated,
+                    } => {
+                        let class = thegn_core::pipeline_validate::classify_run(
                             exit_code,
                             false,
+                            timed_out,
                             Some(&matcher),
                             &text,
                         );
-                        let digest =
-                            thegn_core::pipeline_validate::digest(&text, class, Some(&matcher));
+                        let digest = validation_digest(&text, class, Some(&matcher), truncated);
                         (class, exit_code, digest)
                     }
                 }
@@ -845,6 +1093,13 @@ async fn validate(
         }
     }
     Step::Changed
+}
+
+/// Store refusal evidence through the same redacted, bounded digest path as a
+/// completed validation run. Scope setup diagnostics can include tool output
+/// and credentials, so they must never be persisted verbatim.
+fn validation_evidence(reason: &str, matcher: Option<&str>) -> String {
+    thegn_core::pipeline_validate::digest(reason, ValidationClass::EnvironmentError, matcher)
 }
 
 // --- advance ----------------------------------------------------------------
@@ -918,27 +1173,35 @@ enum Admission {
     Refused(String),
 }
 
-async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
+async fn advance(
+    cfg: &Arc<Config>,
+    open_db: &DbOpener,
+    clock: &Clock,
+    effects: &StageEffects,
+    lane: &Lane,
+    row: i64,
+    next: &str,
+) -> Step {
     let issue = lane.facts.issue_id.clone();
     let worktree = lane.row.worktree_path.clone();
 
     // 1. Pause + budget.
-    let cfg = Arc::clone(&h.cfg);
-    let open_db = Arc::clone(&h.open_db);
-    let clock = Arc::clone(&h.clock);
+    let admission_cfg = Arc::clone(cfg);
+    let admission_db = Arc::clone(open_db);
+    let admission_clock = Arc::clone(clock);
     let (n_next, n_wt) = (next.to_owned(), worktree.clone());
     let admission = tokio::task::spawn_blocking(move || -> anyhow::Result<Admission> {
-        let db = open_db()?;
+        let db = admission_db()?;
         if thegn_core::automation_control::paused_fail_closed(&db) {
             return Ok(Admission::Paused);
         }
         let budgets = thegn_core::automation_budget::Budgets::from_config(
-            &cfg.effective_automations(),
+            &admission_cfg.effective_automations(),
         );
         match crate::automation_budget::admit_at(
             &db,
             &budgets,
-            clock(),
+            admission_clock(),
             thegn_core::automation_budget::SpawnKind::NextStage,
         ) {
             Ok(()) => Ok(Admission::Admitted),
@@ -979,27 +1242,19 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     }
 
     // 2. The sandbox floor, fail closed.
-    let gate_cfg = Arc::clone(&h.cfg);
+    let gate_cfg = Arc::clone(cfg);
     let gate_wt = worktree.clone();
-    let gate = tokio::task::spawn_blocking(move || {
-        crate::agent_run::agent_floor_gate(
-            &gate_cfg,
-            &gate_wt,
-            true,
-            thegn_core::config::IsolationFloor::SharedKernel,
-            thegn_core::config::OnFloorMiss::Fail,
-        )
-    })
-    .await;
+    let preflight = Arc::clone(&effects.preflight);
+    let gate = tokio::task::spawn_blocking(move || preflight(&gate_cfg, &gate_wt)).await;
     let refusal = match gate {
-        Ok(gate) => floor_refusal(gate),
+        Ok(refusal) => refusal,
         Err(error) => Some(format!(
             "stage advance refused: floor check failed ({error})"
         )),
     };
     if let Some(reason) = refusal {
         let (n_next, n_wt) = (next.to_owned(), worktree.clone());
-        let open_db = Arc::clone(&h.open_db);
+        let open_db = Arc::clone(open_db);
         let filed = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             open_db()?.put_notification_once(
                 "automation_failed",
@@ -1035,7 +1290,7 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
     let origin = match live_origin {
         Some(origin) => Some(origin),
         None => {
-            let open_db = Arc::clone(&h.open_db);
+            let open_db = Arc::clone(open_db);
             let rule = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<String>> {
                 Ok(open_db()?.dispatch_automation(row)?.1)
             })
@@ -1052,44 +1307,34 @@ async fn advance(h: &Handles, lane: &Lane, row: i64, next: &str) -> Step {
             }
         }
     };
-    let client = match crate::automation_executor::client().await {
-        Ok(client) => client,
-        Err(error) => {
-            tracing::warn!(target: "thegn::supervise", %issue, row, error = %format!("{error:#}"), "stage advance: no control client");
+    let request = StageLaunchRequest {
+        stage: next.to_owned(),
+        issue: issue.clone(),
+        worktree: worktree.clone(),
+        parent: row,
+        automation_origin: origin,
+    };
+    let launch = Arc::clone(&effects.launch);
+    let opened = match launch(request).await {
+        Ok(StageLaunched::Opened(child)) => Ok(child),
+        Ok(StageLaunched::RegistryFull) => {
+            tracing::info!(target: "thegn::supervise", %issue, row, next, "stage advance waiting for launch registry capacity");
+            log_action(&issue, row, "advance", "launch_registry_full");
             return Step::Stop;
         }
+        Err(error) => Err(error),
     };
-    let dispatch_cfg = Arc::clone(&h.cfg);
-    let (d_next, d_issue, d_wt) = (next.to_owned(), issue.clone(), worktree.clone());
-    let handle = h.rt.clone();
-    // `open_stage_dispatch` holds a `Db` borrow across awaits (`!Send`): drive
-    // it on a blocking thread so this future stays `Send`.
-    let opened = tokio::task::spawn_blocking(move || {
-        let mut request = crate::cmd::session::StageOpenRequest::fresh(&d_next, &d_issue, &d_wt);
-        request.parent = Some(row);
-        request.automation_origin = origin;
-        handle.block_on(crate::cmd::session::open_stage_dispatch(
-            &dispatch_cfg,
-            &client,
-            request,
-        ))
-    })
-    .await;
     let child = match opened {
-        Ok(Ok(opened)) => opened.row_id,
-        Ok(Err(error)) => {
+        Ok(child) => child,
+        Err(error) => {
             tracing::warn!(target: "thegn::supervise", %issue, row, next, error = %format!("{error:#}"), "stage advance failed to open the next stage");
             log_action(&issue, row, "advance", "open_failed");
-            return Step::Stop;
-        }
-        Err(error) => {
-            tracing::warn!(target: "thegn::supervise", %issue, row, %error, "stage advance open task failed");
             return Step::Stop;
         }
     };
 
     // 4. Carry the lane's autonomy ceiling and rule onto the child.
-    let open_db = Arc::clone(&h.open_db);
+    let open_db = Arc::clone(open_db);
     let copied = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
         let db = open_db()?;
         let (autonomy, rule) = db.dispatch_automation(row)?;
@@ -1188,16 +1433,7 @@ async fn terminal(h: &Handles, lane: &Lane, action: &SuperviseAction) -> Step {
     let Some(ctx) = lane_ctx(&h.open_db, lane).await else {
         return Step::Unchanged;
     };
-    match super::stage_land::on_terminal(
-        &h.svc,
-        &h.cfg,
-        &h.open_db,
-        &h.clock,
-        &ctx,
-        action,
-    )
-    .await
-    {
+    match super::stage_land::on_terminal(&h.svc, &h.cfg, &h.open_db, &h.clock, &ctx, action).await {
         Ok(TerminalOutcome::Landed { drain_started }) => log_action(
             issue,
             row,
@@ -1280,6 +1516,56 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
+    fn validation_environment_drops_a_sensitive_parent_token() {
+        let output =
+            std::process::Command::new(std::env::current_exe().expect("test executable path"))
+                .args([
+                    "--exact",
+                    "daemon::stage_executor::tests::validation_environment_child_probe",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("THE3649_ENV_PROBE", "run")
+                .env("FOO_API_TOKEN", "sentinel")
+                .env("PATH", "/bin:/usr/bin")
+                .output()
+                .expect("start isolated validation probe");
+        assert!(
+            output.status.success(),
+            "isolated validation probe failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn validation_environment_child_probe() {
+        if std::env::var_os("THE3649_ENV_PROBE").is_none() {
+            return;
+        }
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'FOO_API_TOKEN=%s\\nPATH=%s\\n' \"${FOO_API_TOKEN-unset}\" \"$PATH\"",
+        ]);
+        scrub_validation_env(&mut command, &[]);
+        let run =
+            crate::platform::bounded_validation::run(&mut command, 10, &AtomicBool::new(false));
+        assert!(
+            matches!(
+                run.end,
+                crate::platform::bounded_validation::ValidationEnd::Exited(Some(0))
+            ),
+            "validation launch failed: {}",
+            run.text
+        );
+        assert_eq!(run.text, "FOO_API_TOKEN=unset\nPATH=/bin:/usr/bin\n");
+    }
+
+    #[test]
     fn terminal_is_the_stage_with_no_next() {
         let cfg = staged(
             true,
@@ -1297,31 +1583,84 @@ mod tests {
     fn a_sandboxed_validation_end_maps_timeouts_refusals_and_cancels() {
         use crate::platform::bounded_validation::ValidationEnd;
         assert_eq!(
-            sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into()),
+            sandboxed_end(ValidationEnd::Exited(Some(0)), 60, "ok".into(), false),
             SandboxedRun::Done {
                 exit_code: Some(0),
-                text: "ok".into()
+                timed_out: false,
+                text: "ok".into(),
+                truncated: false,
             }
         );
         assert!(matches!(
-            sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new()),
+            sandboxed_end(ValidationEnd::Exited(Some(125)), 60, String::new(), false),
             SandboxedRun::Refused(_)
         ));
-        match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into()) {
-            SandboxedRun::Done { exit_code, text } => {
+        // THE-3511: the timeout is flagged (so the classifier treats it as an
+        // environment error) and its note ends the text (so the tail digest
+        // says why the run stopped). The note used to lead the text.
+        match sandboxed_end(ValidationEnd::TimedOut, 60, "out".into(), true) {
+            SandboxedRun::Done {
+                exit_code,
+                timed_out,
+                text,
+                truncated,
+            } => {
                 assert_eq!(exit_code, Some(124));
-                assert!(text.contains("60s") && text.ends_with("out"));
+                assert!(timed_out, "a timeout must be flagged as one");
+                assert!(truncated);
+                assert!(text.starts_with("out") && text.ends_with("and was stopped"));
+                let partial =
+                    format!("        FAIL [  59.9s] thegn-core slow::under_contention\n{text}");
+                let class = thegn_core::pipeline_validate::classify_run(
+                    exit_code,
+                    false,
+                    timed_out,
+                    Some("nextest"),
+                    &partial,
+                );
+                assert_eq!(class, ValidationClass::EnvironmentError);
+                let digest =
+                    thegn_core::pipeline_validate::digest(&partial, class, Some("nextest"));
+                assert!(
+                    digest.contains("exceeded 60s"),
+                    "digest lost the cause: {digest}"
+                );
             }
             other => panic!("a timeout is a failed run, got {other:?}"),
         }
         assert_eq!(
-            sandboxed_end(ValidationEnd::Cancelled, 60, String::new()),
+            sandboxed_end(ValidationEnd::Cancelled, 60, String::new(), false),
             SandboxedRun::Cancelled
         );
         assert!(matches!(
-            sandboxed_end(ValidationEnd::Failed("unsettled".into()), 60, String::new()),
+            sandboxed_end(
+                ValidationEnd::Failed("unsettled".into()),
+                60,
+                String::new(),
+                false
+            ),
             SandboxedRun::Refused(_)
         ));
+    }
+
+    #[test]
+    fn truncated_failed_validation_digest_keeps_marker_within_line_cap() {
+        use thegn_core::pipeline_validate::{DIGEST_MAX_LINES, ValidationClass};
+
+        let output = (0..DIGEST_MAX_LINES)
+            .map(|line| format!("test result: FAILED finding {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let digest = validation_digest(
+            &output,
+            ValidationClass::TestFailure,
+            Some("cargo-test"),
+            true,
+        );
+
+        assert!(digest.starts_with("[earlier output truncated]\n"));
+        assert_eq!(digest.lines().count(), DIGEST_MAX_LINES);
+        assert!(digest.contains("test result: FAILED finding 0"));
     }
 
     #[test]
@@ -1337,6 +1676,7 @@ mod tests {
         let reason = scope_setup_failure(
             &argv,
             &ValidationEnd::Exited(Some(1)),
+            false,
             "Failed to connect to bus: No medium found",
         )
         .expect("scope bring-up failure must be refused");
@@ -1345,6 +1685,7 @@ mod tests {
             scope_setup_failure(
                 &["command".into()],
                 &ValidationEnd::Exited(Some(1)),
+                false,
                 "Failed to connect to bus: No medium found",
             )
             .is_none()
@@ -1352,7 +1693,100 @@ mod tests {
     }
 
     #[test]
+    fn a_payload_printing_a_bus_diagnostic_is_a_code_failure() {
+        // THE-3428: a worker's own test printing the systemd line anywhere in
+        // its output was retried as an environment error.
+        use crate::platform::bounded_validation::ValidationEnd;
+        let argv = ["systemd-run", "--scope", "--", "cargo", "test"].map(str::to_owned);
+        let text = "running 1 test\ntest dbus_client ... FAILED\n\
+                    Failed to connect to bus: No such file or directory\n";
+        assert!(
+            scope_setup_failure(&argv, &ValidationEnd::Exited(Some(101)), false, text,).is_none()
+        );
+        // Retained tails can begin with the bus line after earlier stderr is clipped.
+        assert!(
+            scope_setup_failure(
+                &argv,
+                &ValidationEnd::Exited(Some(101)),
+                true,
+                "Failed to connect to bus: payload test output",
+            )
+            .is_none()
+        );
+        // Leading whitespace before systemd-run's own line is still bring-up.
+        assert!(
+            scope_setup_failure(
+                &argv,
+                &ValidationEnd::Exited(Some(1)),
+                false,
+                "\nFailed to start transient scope unit: Access denied\n",
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn refusal_evidence_is_redacted_and_obeys_digest_limits() {
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let refusal = format!(
+            "systemd scope could not start validation: Failed to start scope: {token}\n{}",
+            "diagnostic detail ".repeat(100)
+        );
+        let stored = validation_evidence(&refusal, Some("nextest"));
+        assert!(
+            !stored.contains(token),
+            "credential stored in refusal: {stored}"
+        );
+        assert!(
+            stored.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "refusal evidence has too many lines"
+        );
+        assert!(
+            stored
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "refusal evidence has an overlong line"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_pem_does_not_redact_the_structured_timeout_reason() {
+        use crate::platform::bounded_validation::ValidationEnd;
+        let run = sandboxed_end(
+            ValidationEnd::TimedOut,
+            60,
+            "-----BEGIN PRIVATE KEY-----\nsecret prefix".into(),
+            false,
+        );
+        let SandboxedRun::Done { text, .. } = run else {
+            panic!("timeout must preserve a validation result")
+        };
+        let digest = thegn_core::pipeline_validate::digest(
+            &text,
+            ValidationClass::EnvironmentError,
+            Some("nextest"),
+        );
+        assert!(
+            digest.contains("exceeded 60s"),
+            "timeout reason lost: {digest}"
+        );
+        assert!(
+            digest.lines().count() <= thegn_core::pipeline_validate::DIGEST_MAX_LINES,
+            "timeout digest has too many lines"
+        );
+        assert!(
+            digest
+                .lines()
+                .all(|line| line.chars().count()
+                    <= thegn_core::pipeline_validate::DIGEST_MAX_LINE_CHARS),
+            "timeout digest has an overlong line"
+        );
+    }
+
+    #[test]
     fn cancel_all_sets_a_sandboxed_validation_flag() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let slot = "/wt/cancel-flag-test:job:validate:nextest";
         let flag = slots_insert(slot);
         assert!(cancel_all() >= 1);
@@ -1361,6 +1795,141 @@ mod tests {
             "halt must stop the sandboxed run"
         );
         slots_remove(slot);
+    }
+
+    /// A halt that lands after the loop-top pause check but before the slot
+    /// is registered (its `cancel_all` drained nothing) must still stop the
+    /// run: the post-registration pause re-check refuses it.
+    #[test]
+    fn a_validation_armed_after_a_halt_never_starts() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = "/wt/armed-after-halt-test:job:validate:nextest";
+        let mut ran = false;
+        let out = armed_run(
+            slot,
+            || true,
+            |_| {
+                ran = true;
+                SandboxedRun::Done {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    text: String::new(),
+                    truncated: false,
+                }
+            },
+        );
+        assert!(!ran, "worker code ran after automations.halt");
+        assert_eq!(out, SandboxedRun::Cancelled);
+        let registered = SLOTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|set| set.contains(slot));
+        assert!(!registered, "a refused run leaves no slot behind");
+    }
+
+    #[test]
+    fn a_cancel_after_pause_read_prevents_the_child_launch() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = "/wt/cancel-before-launch-test:job:validate:nextest";
+        let mut launched = false;
+        let out = armed_run(
+            slot,
+            || false,
+            |cancel| {
+                assert_eq!(cancel_all(), 1, "the running validation is registered");
+                let run = run_if_not_cancelled(cancel, || {
+                    launched = true;
+                    SandboxedRun::Done {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        text: String::new(),
+                        truncated: false,
+                    }
+                });
+                assert!(run.is_none(), "cancelled validation reached child launch");
+                SandboxedRun::Cancelled
+            },
+        );
+        assert!(!launched, "child launch closure ran after halt");
+        assert_eq!(out, SandboxedRun::Cancelled);
+    }
+
+    #[test]
+    fn an_armed_validation_is_cancellable_while_it_runs() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = "/wt/armed-run-test:job:validate:nextest";
+        let out = armed_run(
+            slot,
+            || false,
+            |cancel| {
+                let flag = CANCELS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(|map| map.get(slot).cloned())
+                    .expect("the running slot is registered for cancel_all");
+                flag.store(true, Ordering::Release);
+                assert!(cancel.load(Ordering::Acquire), "the run sees halt's flag");
+                SandboxedRun::Cancelled
+            },
+        );
+        assert_eq!(out, SandboxedRun::Cancelled);
+        let registered = CANCELS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|map| map.contains_key(slot));
+        assert!(!registered, "the slot is unregistered when the run ends");
+    }
+
+    /// A drive pass that panics must not leak the issue's single flight:
+    /// otherwise every later kick only marks it dirty and the lane is never
+    /// driven again until the daemon restarts.
+    #[tokio::test]
+    async fn a_panicking_pass_releases_the_single_flight() {
+        let key = flight_key("linear:THE-panic-flight-test");
+        assert!(claim(&key));
+        let owned = key.clone();
+        let joined = tokio::spawn(run_flight(ClaimedFlight::new(owned), || async {
+            panic!("a drive pass panicked");
+        }))
+        .await;
+        assert!(joined.is_err(), "the pass panicked");
+        assert!(claim(&key), "the panicked driver released its claim");
+        assert!(!finish_pass(&key));
+    }
+
+    #[tokio::test]
+    async fn a_flight_reruns_once_per_kick_then_releases() {
+        let key = flight_key("linear:THE-rerun-flight-test");
+        assert!(claim(&key));
+        let passes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&passes);
+        let kick_key = key.clone();
+        run_flight(ClaimedFlight::new(key.clone()), move || {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            let kick_key = kick_key.clone();
+            async move {
+                if n == 0 {
+                    assert!(!claim(&kick_key), "a kick mid-pass joins the flight");
+                }
+            }
+        })
+        .await;
+        assert_eq!(passes.load(Ordering::Relaxed), 2);
+        assert!(claim(&key), "released after the last pass");
+        assert!(!finish_pass(&key));
+    }
+
+    #[test]
+    fn a_dropped_unpolled_driver_releases_its_claim() {
+        let key = flight_key("linear:THE-unpolled-flight-test");
+        assert!(claim(&key));
+        let driver = run_flight(ClaimedFlight::new(key.clone()), || async {});
+        drop(driver);
+        assert!(claim(&key), "dropping the unpolled task releases its claim");
+        assert!(!finish_pass(&key));
     }
 
     #[test]
@@ -1394,6 +1963,7 @@ mod tests {
 
     #[test]
     fn a_disabled_executor_spawns_nothing_on_any_kick() {
+        let _registry = REGISTRY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Nothing in the test binary installs an enabled executor.
         assert!(active().is_none());
         let before = SPAWNED.load(Ordering::Relaxed);
@@ -1531,5 +2101,181 @@ mod tests {
         let manual = db.put_agent_dispatch(new(None)).unwrap();
         let (autonomy, rule) = db.dispatch_automation(manual).unwrap();
         assert_eq!(child_automation(autonomy, rule), ChildAutomation::None);
+    }
+
+    #[test]
+    fn advance_uses_replaceable_preflight_and_launch_effects() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("exec.db");
+            let open_db: DbOpener = Arc::new(move || Db::open_at(&db_path));
+            let db = open_db().unwrap();
+            let parent = db
+                .put_agent_dispatch(thegn_core::issue::NewDispatch {
+                    issue_id: "linear:THE-2843",
+                    worktree_path: "/tmp/stage-executor-fixture",
+                    agent_name: "codex",
+                    stage: Some("implement"),
+                    ..thegn_core::issue::NewDispatch::new(
+                        "linear:THE-2843",
+                        "/tmp/stage-executor-fixture",
+                        "codex",
+                    )
+                })
+                .unwrap();
+            assert!(
+                db.set_dispatch_automation(parent, "merge", "lead:nightly")
+                    .unwrap()
+            );
+            let mut row = db.get_dispatch(parent).unwrap().unwrap();
+            row.status = AgentDispatchStatus::Done;
+            row.exit_code = Some(0);
+            row.exited_at_ms = Some(1);
+            let lane = Lane {
+                row,
+                facts: thegn_core::pipeline_supervise::LaneFacts {
+                    row: parent,
+                    issue_id: "linear:THE-2843".into(),
+                    stage: "implement".into(),
+                    status: AgentDispatchStatus::Done,
+                    worker_live: false,
+                    head_sha: String::new(),
+                    merged_into_target: false,
+                    enqueued: false,
+                    artifact_tracked: true,
+                    worktree_unknown: false,
+                    report_present: true,
+                    validations: Vec::new(),
+                    approval: None,
+                    child_stages: Vec::new(),
+                },
+                approval: thegn_core::pipeline_approval::ApprovalState::Absent,
+            };
+
+            let refused = Arc::new(AtomicBool::new(true));
+            let preflight_state = Arc::clone(&refused);
+            let preflight: StagePreflight = Arc::new(move |_, _| {
+                preflight_state
+                    .load(Ordering::Relaxed)
+                    .then(|| "fixture sandbox refusal".to_owned())
+            });
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen_requests = Arc::clone(&requests);
+            let launch_db = Arc::clone(&open_db);
+            let launch: StageLauncher = Arc::new(move |request| {
+                let seen_requests = Arc::clone(&seen_requests);
+                let launch_db = Arc::clone(&launch_db);
+                Box::pin(async move {
+                    seen_requests
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(request.clone());
+                    // Model production's asynchronous client discovery, followed
+                    // by the blocking stage opener, on a one-thread blocking pool.
+                    tokio::task::spawn_blocking(|| Ok::<_, anyhow::Error>(())).await??;
+                    tokio::task::spawn_blocking(move || {
+                        let db = launch_db()?;
+                        db.put_agent_dispatch(thegn_core::issue::NewDispatch {
+                            issue_id: &request.issue,
+                            worktree_path: &request.worktree,
+                            agent_name: "codex",
+                            stage: Some(&request.stage),
+                            parent_id: Some(request.parent),
+                            ..thegn_core::issue::NewDispatch::new(
+                                &request.issue,
+                                &request.worktree,
+                                "codex",
+                            )
+                        })
+                        .map(StageLaunched::Opened)
+                    })
+                    .await?
+                })
+            });
+            let effects = StageEffects { preflight, launch };
+            let clock: Clock = Arc::new(|| 1_000);
+            let cfg = Arc::new(staged(
+                false,
+                vec![stage("implement", Some("review")), stage("review", None)],
+            ));
+            let next = cfg
+                .pipeline
+                .stage("implement")
+                .and_then(|stage| stage.next.as_deref())
+                .unwrap();
+
+            assert_eq!(
+                advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+                Step::Stop
+            );
+            assert!(
+                db.has_notification("automation_failed", &format!("floor:{parent}:review"))
+                    .unwrap()
+            );
+            assert!(requests.lock().unwrap().is_empty());
+
+            refused.store(false, Ordering::Relaxed);
+            thegn_core::automation_control::set_paused(&db, true).unwrap();
+            assert_eq!(
+                advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+                Step::Stop
+            );
+            thegn_core::automation_control::set_paused(&db, false).unwrap();
+            assert!(requests.lock().unwrap().is_empty());
+
+            let mut budget_cfg = Config::default();
+            budget_cfg.automations.max_spawns_per_day = 0;
+            let budget_cfg = Arc::new(budget_cfg);
+            assert_eq!(
+                advance(&budget_cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+                Step::Stop
+            );
+            assert!(requests.lock().unwrap().is_empty());
+
+            assert_eq!(
+                advance(&cfg, &open_db, &clock, &effects, &lane, parent, next).await,
+                Step::Changed
+            );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].stage, "review");
+            assert_eq!(requests[0].issue, "linear:THE-2843");
+            assert_eq!(requests[0].worktree, "/tmp/stage-executor-fixture");
+            assert_eq!(requests[0].parent, parent);
+            assert_eq!(
+                requests[0].automation_origin,
+                Some(thegn_svc::control::AutomationOrigin {
+                    root_event_id: format!("dispatch:{parent}"),
+                    rule_id: "lead:nightly".into(),
+                    run_id: format!("advance:{parent}"),
+                })
+            );
+            drop(requests);
+
+            let (children, _) = db
+                .list_roster_dispatches_with_status(
+                    &[
+                        AgentDispatchStatus::Queued,
+                        AgentDispatchStatus::Running,
+                        AgentDispatchStatus::Done,
+                    ],
+                    10,
+                )
+                .unwrap();
+            let child = children
+                .iter()
+                .find(|row| row.parent_id == Some(parent) && row.stage.as_deref() == Some("review"))
+                .unwrap();
+            assert_eq!(
+                db.dispatch_automation(child.id).unwrap(),
+                (Some("merge".into()), Some("lead:nightly".into()))
+            );
+        });
     }
 }

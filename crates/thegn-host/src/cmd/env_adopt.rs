@@ -156,7 +156,22 @@ pub(crate) fn adopt(
     let Some(info) = api.inspect(name)? else {
         bail!("no sprite named {name} in this Sprites account");
     };
-    let already = ledger::prove_owned(&scope, name, &[]).is_ok();
+    // A record held by another controller, account or provider (or an
+    // unreadable one) makes `ledger::adopt` refuse: refuse here, before the
+    // typed confirmation, rather than after it.
+    let already = ledger::check_adoptable(&scope, name).map_err(|error| {
+        let detail = format!("{error:#}");
+        if detail.contains("another controller/account")
+            || detail.contains("another provider")
+        {
+            crate::public_refusal(format!(
+                "env adopt: {} is recorded under another controller, account, or provider; refusing to adopt it",
+                cell(name)
+            ))
+        } else {
+            error.context(format!("env adopt: cannot adopt {}", cell(name)))
+        }
+    })?;
     let recorded = ledger::owned(&scope)
         .map(|view| view.recorded.len().to_string())
         .unwrap_or_else(|_| "?".into());
@@ -355,6 +370,25 @@ mod tests {
     }
 
     #[test]
+    fn adopt_refuses_a_foreign_record_before_the_typed_confirmation() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let other = OwnerScope {
+            owner: "ctl-other".into(),
+            account: scope().account,
+        };
+        ledger::adopt(&other, "sx-dash", 0).unwrap();
+        let (result, shown, asked) = run_with(&fake(), &args(false), 0, Some("sx-dash\n"));
+        let text = crate::user_error_message(&result.unwrap_err());
+        assert_eq!(
+            text,
+            "env adopt: sx-dash is recorded under another controller, account, or provider; refusing to adopt it"
+        );
+        assert_eq!(asked, 0, "a guaranteed refusal never asks for the name");
+        assert!(shown.is_empty(), "nothing to confirm: {shown:?}");
+        assert_eq!(records(), 1, "the foreign record is untouched");
+    }
+
+    #[test]
     fn adopt_refuses_a_missing_sprite_and_no_scope() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let mut gone = fake();
@@ -380,6 +414,7 @@ mod tests {
                 name.into(),
                 EnvConfig {
                     provider: EnvProviderConfig {
+                        api_version: None,
                         provider: kind.into(),
                         ..Default::default()
                     },

@@ -88,7 +88,7 @@ pub fn probe_outer_terminal_cli() -> Option<thegn_core::termcaps::ProbeResult> {
 
 #[cfg(unix)]
 mod unix {
-    use std::io::{IsTerminal as _, Read as _};
+    use std::io::IsTerminal as _;
     use std::os::fd::AsRawFd as _;
     use std::time::{Duration, Instant};
 
@@ -99,15 +99,31 @@ mod unix {
     /// overridable via `THEGN_PROBE_MS` (0 disables the probe entirely).
     const PROBE_BUDGET: Duration = Duration::from_millis(80);
 
+    /// Ceiling on a `THEGN_PROBE_MS` override: a terminal that never answers
+    /// must not stall startup for longer than this, however large the value.
+    const PROBE_BUDGET_MAX: Duration = Duration::from_secs(2);
+
     fn budget() -> Option<Duration> {
-        match std::env::var("THEGN_PROBE_MS") {
-            Ok(v) => match v.trim().parse::<u64>() {
-                Ok(0) => None, // explicitly disabled
-                Ok(ms) => Some(Duration::from_millis(ms)),
-                Err(_) => Some(PROBE_BUDGET),
-            },
-            Err(_) => Some(PROBE_BUDGET),
+        budget_from(std::env::var("THEGN_PROBE_MS").ok().as_deref())
+    }
+
+    /// Parse a `THEGN_PROBE_MS` value: `0` disables the probe, a number is
+    /// clamped to [`PROBE_BUDGET_MAX`], and anything else falls back to the
+    /// default budget.
+    fn budget_from(value: Option<&str>) -> Option<Duration> {
+        match value.map(|v| v.trim().parse::<u64>()) {
+            Some(Ok(0)) => None, // explicitly disabled
+            Some(Ok(ms)) => Some(Duration::from_millis(ms).min(PROBE_BUDGET_MAX)),
+            Some(Err(_)) | None => Some(PROBE_BUDGET),
         }
+    }
+
+    /// Deadline `budget` after `now`, falling back to the default budget when
+    /// the sum would overflow the platform's `Instant`.
+    fn deadline_after(now: Instant, budget: Duration) -> Instant {
+        now.checked_add(budget)
+            .or_else(|| now.checked_add(PROBE_BUDGET))
+            .unwrap_or(now)
     }
 
     /// Query the outer terminal and interpret its reply. Returns `None` when the
@@ -142,22 +158,41 @@ mod unix {
         out.write_all(b"\x1b[>q\x1b[c").ok()?;
         out.flush().ok()?;
 
-        let deadline = Instant::now() + deadline_budget;
+        let deadline = deadline_after(Instant::now(), deadline_budget);
+        let buf = read_reply(&mut stdin.lock(), deadline, |remaining| {
+            wait_readable(in_fd, remaining)
+        });
+        Some(interpret_probe(&buf))
+    }
+
+    /// Collect the terminal's reply until the Primary DA terminator, EOF, an
+    /// error, or the deadline. `wait` polls the underlying fd.
+    ///
+    /// `reader` is std's buffered stdin: one `fill_buf` can pull a whole
+    /// multi-reply burst into its internal buffer. Everything buffered is
+    /// consumed at once, because the fd poll cannot see bytes that already left
+    /// the kernel — reading a small fixed chunk would strand the rest (often
+    /// the DA reply itself) behind a poll that never fires again.
+    fn read_reply<R: std::io::BufRead>(
+        reader: &mut R,
+        deadline: Instant,
+        mut wait: impl FnMut(Duration) -> bool,
+    ) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
-        let mut chunk = [0u8; 64];
-        let mut handle = stdin.lock();
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 break;
             }
-            if !wait_readable(in_fd, remaining) {
+            if !wait(remaining) {
                 break; // timeout or error → stop, interpret what we have
             }
-            match handle.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    buf.extend_from_slice(&chunk[..n]);
+            match reader.fill_buf() {
+                Ok([]) => break,
+                Ok(bytes) => {
+                    let n = bytes.len();
+                    buf.extend_from_slice(bytes);
+                    reader.consume(n);
                     // The DA reply (`ESC [ ? … c`) is the last thing we asked
                     // for, and `has_primary_da` matches it strictly: the kitty
                     // reply shares its `ESC [ ?` prefix and an XTVERSION name is
@@ -172,8 +207,7 @@ mod unix {
                 Err(_) => break,
             }
         }
-
-        Some(interpret_probe(&buf))
+        buf
     }
 
     /// Block until `fd` is readable or `timeout` elapses. Returns true if readable.
@@ -187,5 +221,50 @@ mod unix {
         // SAFETY: single valid pollfd, count 1.
         let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
         rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn probe_budget_override_is_clamped() {
+            assert_eq!(budget_from(None), Some(PROBE_BUDGET));
+            assert_eq!(budget_from(Some("0")), None);
+            assert_eq!(budget_from(Some("nope")), Some(PROBE_BUDGET));
+            assert_eq!(budget_from(Some(" 150 ")), Some(Duration::from_millis(150)));
+            assert_eq!(budget_from(Some("999999999")), Some(PROBE_BUDGET_MAX));
+            assert_eq!(
+                budget_from(Some(&u64::MAX.to_string())),
+                Some(PROBE_BUDGET_MAX)
+            );
+        }
+
+        #[test]
+        fn probe_deadline_does_not_panic_on_overflow() {
+            let now = Instant::now();
+            assert_eq!(deadline_after(now, PROBE_BUDGET), now + PROBE_BUDGET);
+            // `Instant + Duration::MAX` panics; the deadline must not.
+            let deadline = deadline_after(now, Duration::MAX);
+            assert_eq!(deadline, now + PROBE_BUDGET);
+        }
+
+        #[test]
+        fn read_reply_takes_a_whole_buffered_burst_longer_than_one_chunk() {
+            // A realistic WezTerm-style reply: kitty flags, XTQMODKEYS,
+            // XTVERSION, then Primary DA — over 64 bytes in one burst.
+            let reply: &[u8] = b"\x1b[?0u\x1b[>4;2m\x1bP>|WezTerm 20240203-110809-5046fc22\x1b\\\x1b[?65;4;6;18;22c";
+            assert!(reply.len() > 64);
+            let mut reader = std::io::BufReader::with_capacity(8192, reply);
+            // The fd reports readable once: afterwards every byte already sits
+            // in the std buffer, invisible to poll.
+            let mut polls = 0;
+            let got = read_reply(&mut reader, Instant::now() + Duration::from_secs(5), |_| {
+                polls += 1;
+                polls == 1
+            });
+            assert_eq!(got, reply);
+            assert!(thegn_core::termcaps::has_primary_da(&got));
+        }
     }
 }

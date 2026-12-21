@@ -248,6 +248,60 @@ fn a_path_named_after_a_runtime_is_not_containment() {
 }
 
 #[test]
+fn a_quoted_path_holding_shell_separators_is_not_containment() {
+    // Regression: the script splitter cut at `;`, `|` and `&&` inside single
+    // quotes, so the tail of a quoted worktree path landed in command position
+    // and a host shell was labelled as a container.
+    for path in [
+        "/home/me/a;docker",
+        "/srv/R&D|podman",
+        "/srv/x&&bwrap",
+        "/srv/y||systemd-run",
+    ] {
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-lc".into(),
+            format!("cd '{path}' && exec zsh"),
+        ];
+        assert_eq!(observed(&argv), Backend::None, "path {path}");
+        let argv = vec![
+            "/bin/sh".to_string(),
+            "-lc".into(),
+            format!("cd \"{path}\" && exec zsh"),
+        ];
+        assert_eq!(observed(&argv), Backend::None, "double-quoted path {path}");
+    }
+    // Unquoted separators still split, so a real runtime after one is seen.
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "cd '/wt/a b' && exec podman exec -it c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Podman);
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "true; docker exec c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
+}
+
+#[test]
+fn shell_comments_do_not_hide_runtime_commands_or_change_quoted_hashes() {
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-lc".into(),
+        "# user's setup\nexec docker exec c zsh".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
+
+    for script in ["echo foo#docker && exec zsh", "printf '#' && exec zsh"] {
+        let argv = vec!["/bin/sh".to_string(), "-lc".into(), script.into()];
+        assert_eq!(observed(&argv), Backend::None, "{script}");
+    }
+}
+
+#[test]
 fn rootful_podman_is_distinguished_from_rootless() {
     let rootless = enter_argv(&spec(Backend::Podman), "zsh").expect("valid volume names");
     let rootful = enter_argv(&spec(Backend::PodmanRootful), "zsh").expect("valid volume names");
@@ -267,6 +321,17 @@ fn remote_placement_still_reports_the_runtime() {
         "podman exec -it thegn-repo-feat /bin/sh -lc 'exec zsh'".into(),
     ];
     assert_eq!(observed(&argv), Backend::Podman);
+}
+
+#[test]
+fn remote_placement_decodes_a_quoted_shell_handoff() {
+    let argv = vec![
+        "ssh".to_string(),
+        "-t".into(),
+        "build-host-1".into(),
+        "/bin/sh -lc 'cd /wt && exec docker exec c zsh'".into(),
+    ];
+    assert_eq!(observed(&argv), Backend::Docker);
 }
 
 #[test]
@@ -401,4 +466,34 @@ fn truth_container_exe_not_apple_on_windows() {
     assert_eq!(observed(&argv1(r"C:\bin\container.exe")), Backend::None);
     assert_eq!(observed(&argv1("container.exe")), Backend::None);
     assert_eq!(observed(&argv1("container")), Backend::Apple);
+}
+
+#[test]
+fn passthrough_option_values_do_not_hide_the_runtime() {
+    for (argv, expected) in [
+        (vec!["sudo", "-u", "root", "podman", "run"], Backend::PodmanRootful),
+        (vec!["sudo", "-g", "wheel", "podman", "run"], Backend::PodmanRootful),
+        (vec!["nice", "-n", "5", "bwrap", "--ro-bind"], Backend::Bwrap),
+        (vec!["env", "-u", "HOME", "docker", "run"], Backend::Docker),
+        (vec!["env", "-C", "/tmp", "bwrap", "--ro-bind"], Backend::Bwrap),
+    ] {
+        let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+        assert_eq!(observed(&argv), expected, "{argv:?}");
+    }
+    assert_eq!(
+        observed(&["sh", "-lc", "sudo -u root podman run"]
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()),
+        Backend::PodmanRootful
+    );
+}
+
+#[test]
+fn quoted_env_chdir_value_cannot_become_a_runtime_command() {
+    let argv = ["sh", "-lc", "env -C \"/tmp/path with podman\" sh"]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    assert_eq!(observed(&argv), Backend::None);
 }

@@ -108,6 +108,7 @@ pub struct SearchReplaceOverlay {
     current: Arc<AtomicU64>,
     searching: bool,
     truncated: bool,
+    skipped_errors: usize,
     regex_error: Option<String>,
     dirty: bool,
     status: Option<String>,
@@ -153,6 +154,7 @@ impl SearchReplaceOverlay {
             current: Arc::new(AtomicU64::new(0)),
             searching: false,
             truncated: false,
+            skipped_errors: 0,
             regex_error: None,
             dirty: false,
             status: None,
@@ -182,9 +184,13 @@ impl SearchReplaceOverlay {
         self.scroll = 0;
         self.total_matches = 0;
         self.truncated = false;
+        self.skipped_errors = 0;
         self.status = None;
         self.validate();
-        self.searching = !self.query.is_empty() && self.regex_error.is_none();
+        // Only a textual search yields a worker (`take_search_request`); a
+        // structural query has none, so it must not leave the spinner up
+        // forever.
+        self.searching = self.has_search_spec();
         self.dirty = self.searching;
     }
 
@@ -210,10 +216,14 @@ impl SearchReplaceOverlay {
         }
     }
 
+    fn has_search_spec(&self) -> bool {
+        !self.query.is_empty() && self.regex_error.is_none() && !self.structural
+    }
+
     /// The valid search spec, or `None` when empty / invalid regex / structural
     /// (structural search is not driven by this textual worker).
     pub fn spec(&self) -> Option<SearchSpec> {
-        if self.query.is_empty() || self.regex_error.is_some() || self.structural {
+        if !self.has_search_spec() {
             return None;
         }
         Some(self.spec_raw())
@@ -461,6 +471,7 @@ impl SearchReplaceOverlay {
                 self.truncated = true;
             }
             if batch.done {
+                self.skipped_errors = batch.skipped_errors;
                 self.searching = false;
                 dirty = true;
             }
@@ -500,6 +511,10 @@ impl SearchReplaceOverlay {
 
     pub fn set_status(&mut self, status: impl Into<String>) {
         self.status = Some(status.into());
+    }
+
+    pub fn set_structural_available(&mut self, available: bool) {
+        self.structural_available = available;
     }
 
     pub fn is_structural(&self) -> bool {
@@ -633,7 +648,9 @@ impl SearchReplaceOverlay {
             }
         }
         if rows.is_empty() && !self.searching {
-            let msg = if self.query.is_empty() {
+            let msg = if self.structural && !self.query.is_empty() {
+                "AST search runs via CLI: thegn search --structural …"
+            } else if self.query.is_empty() {
                 "type a pattern"
             } else {
                 "no matches"
@@ -650,18 +667,22 @@ impl SearchReplaceOverlay {
 
         // Footer.
         let fy = inner.y + inner.rows - 1;
-        let mut foot = format!(
+        let totals = format!(
             "{} match(es) in {} file(s) · {} selected",
             self.total_matches,
             self.files.len(),
             self.selected_count()
         );
+        let mut summary = totals;
         if self.truncated {
-            foot.push_str(" · truncated");
+            summary.push_str(" · truncated");
         }
-        if let Some(st) = &self.status {
-            foot = st.clone();
-        }
+        let foot = match (&self.status, self.skipped_errors) {
+            (Some(st), n) if n > 0 => format!("{n} errors skipped · {st}"),
+            (Some(st), _) => st.clone(),
+            (None, n) if n > 0 => format!("{n} errors skipped · {summary}"),
+            (None, _) => summary,
+        };
         let footer = Line::split(
             vec![
                 seg(Tok::Slot(S::Ghost2), "↵"),
@@ -749,6 +770,7 @@ mod tests {
             matches,
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
     }
@@ -832,6 +854,7 @@ mod tests {
             matches: vec![m("a.rs", 1, "x", 0, 1)],
             done: true,
             truncated: false,
+            skipped_errors: 0,
         });
         o.drain();
         assert_eq!(o.total_matches, 0);
@@ -900,6 +923,7 @@ mod tests {
             path: "a.rs".into(),
             applied: 1,
             skipped_drift: 0,
+            skipped_invalid: 0,
             error: None,
         });
         let _ = o.apply_tx.send(r); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
@@ -921,6 +945,45 @@ mod tests {
     }
 
     #[test]
+    fn structural_query_does_not_leave_spinner_running() {
+        let mut o = overlay();
+        o.toggle_structural();
+        o.push_char('x');
+        // No textual worker is spawned for a structural query…
+        assert!(o.take_search_request().is_none());
+        // …so nothing would ever send `done`: the surface must not be
+        // "searching".
+        assert!(!o.searching);
+        // Leaving structural mode searches textually again.
+        o.toggle_structural();
+        assert!(o.searching);
+        assert!(o.take_search_request().is_some());
+    }
+
+    #[test]
+    fn structural_query_renders_cli_handoff_without_overlay_worker() {
+        let mut o = overlay();
+        o.toggle_structural();
+        o.push_char('x');
+        assert!(o.take_search_request().is_none());
+        let mut surface = Surface::new(100, 24);
+        o.render(
+            &mut surface,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 24,
+            },
+        );
+        assert!(
+            surface
+                .screen_chars_to_string()
+                .contains("thegn search --structural")
+        );
+    }
+
+    #[test]
     fn truncation_flag_set() {
         let mut o = overlay();
         o.push_char('x');
@@ -930,8 +993,44 @@ mod tests {
             matches: vec![m("a", 1, "x", 0, 1)],
             done: true,
             truncated: true,
+            skipped_errors: 0,
         });
         o.drain();
         assert!(o.truncated);
+    }
+
+    #[test]
+    fn skipped_error_count_is_kept_from_the_final_batch() {
+        let mut o = overlay();
+        o.push_char('x');
+        assert!(
+            o.tx.send(SearchBatch {
+                sg: o.search_gen,
+                matches: Vec::new(),
+                done: true,
+                truncated: false,
+                skipped_errors: 2,
+            })
+            .is_ok()
+        );
+        o.drain();
+        assert_eq!(o.skipped_errors, 2);
+    }
+
+    #[test]
+    fn narrow_footer_keeps_skipped_count_with_status() {
+        let mut o = overlay();
+        o.skipped_errors = 2;
+        o.status = Some("1 replacement applied".into());
+        let mut surface = Surface::new(40, 20);
+        o.render(&mut surface, Rect::full(40, 20));
+        let rendered: String = surface
+            .screen_cells()
+            .iter()
+            .flat_map(|line| line.iter())
+            .map(|cell| cell.str())
+            .collect();
+        assert!(rendered.contains("2 errors skipped"), "{rendered:?}");
+        assert!(rendered.contains("1 replacement"), "{rendered:?}");
     }
 }

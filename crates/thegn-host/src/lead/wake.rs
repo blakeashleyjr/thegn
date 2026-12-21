@@ -77,6 +77,7 @@ const ESCALATION_TOKENS: &[&str] = &[
     "awaiting-approval",
     "handoff-incomplete",
     "validation-not-permitted",
+    "validation-tasks-missing",
     "stage-missing",
 ];
 
@@ -147,18 +148,17 @@ async fn deliver(
     text: String,
     timeout_secs: u64,
 ) -> anyhow::Result<()> {
-    // A missing notes dir means no tab can be open there.
-    let notes = tokio::task::spawn_blocking(move || std::fs::canonicalize(notes).ok())
-        .await
-        .context("resolving the Lead notes dir")?;
+    // A missing notes dir means no tab can be open there. Resolve paths and
+    // build the process marker off the async executor; the marker needs no
+    // control directory to exist.
+    let (notes, marker) = tokio::task::spawn_blocking(move || {
+        tab_lookup_paths(notes, thegn_core::util::xdg_state_home())
+    })
+    .await
+    .context("resolving the Lead wake paths")?;
 
     let client = crate::automation_executor::client().await?;
-    if let Some(notes) = notes.as_deref().and_then(|n| n.to_str()) {
-        let marker = crate::lead::mcp::control_dir_in(&thegn_core::util::xdg_state_home())?
-            .path()
-            .join("mcp-lead_")
-            .to_string_lossy()
-            .into_owned();
+    if let Some(notes) = notes.as_deref() {
         let sessions = client.sessions().await?;
         let sessions = tokio::task::spawn_blocking(move || {
             sessions
@@ -221,6 +221,24 @@ async fn deliver(
     })
     .await
     .context("joining the headless Lead turn")?
+}
+
+fn marker_prefix(state_home: &std::path::Path) -> String {
+    state_home
+        .join(crate::lead::mcp::CONTROL_DIR_REL)
+        .join("mcp-lead_")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn tab_lookup_paths(
+    notes: std::path::PathBuf,
+    state_home: std::path::PathBuf,
+) -> (Option<std::path::PathBuf>, String) {
+    (
+        std::fs::canonicalize(notes).ok(),
+        marker_prefix(&state_home),
+    )
 }
 
 /// The Lead's notes dir and the wake envelope, or the fail-closed refusal
@@ -290,6 +308,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tab_lookup_paths_with_missing_state_home_do_not_create_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let notes = temp.path().join("notes");
+        std::fs::create_dir(&notes).unwrap();
+        let state_home = temp.path().join("missing-state-home");
+        let (canonical_notes, marker) = tab_lookup_paths(notes.clone(), state_home.clone());
+        let expected_notes = notes.canonicalize().unwrap();
+        assert_eq!(canonical_notes.as_deref(), Some(expected_notes.as_path()));
+        assert_eq!(
+            marker,
+            state_home
+                .join(crate::lead::mcp::CONTROL_DIR_REL)
+                .join("mcp-lead_")
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert!(!state_home.exists());
+    }
+
+    #[test]
     fn single_flight_refuses_a_second_turn_until_the_first_ends() {
         static SLOT: AtomicBool = AtomicBool::new(false);
         let first = Flight::acquire(&SLOT).unwrap();
@@ -314,10 +352,12 @@ mod tests {
             argv: vec!["bwrap".into(), "--".into(), "true".into()],
             cwd: Some(std::path::PathBuf::from("/notes")),
             env: vec![("THEGN_CALLER".into(), "lead:wake/0".into())],
+            secret_env_file: None,
             backend: "bwrap".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let cmd = cmd_from(&spec).unwrap();
         assert_eq!(cmd.get_program(), "bwrap");
@@ -385,6 +425,7 @@ mod tests {
             },
             EscalationReason::StageMissing { name: "x".into() },
             EscalationReason::ValidationNotPermitted { stage: "s".into() },
+            EscalationReason::ValidationTasksMissing { stage: "s".into() },
         ];
         for why in reasons {
             assert!(ESCALATION_TOKENS.contains(&why.token()), "{}", why.token());

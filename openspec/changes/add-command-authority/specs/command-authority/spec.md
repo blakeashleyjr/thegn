@@ -41,6 +41,9 @@ A finite command SHALL be admitted with a deadline (default 30 minutes, at most 
 admitted with a readiness window (default 2 minutes) and a TTL (default 1 hour, at most 8 hours).
 The receipt key MUST include the admitted lifetime and normalized service ports, so requests that produce
 different execution lifetimes or expose different ports cannot alias the same receipt.
+An explicitly supplied zero service readiness window or TTL MUST be refused
+rather than clamped to a positive value. A declared output that normalizes to
+the workspace root (including an empty path or `.`) MUST be refused.
 
 #### Scenario: Bounded long build
 
@@ -57,6 +60,25 @@ different execution lifetimes or expose different ports cannot alias the same re
 - **WHEN** the same service command is requested with different ports or lease bounds
 - **THEN** the requests receive different receipt keys; equivalent port sets in a different order receive
   the same key
+
+#### Scenario: Zero service bounds are refused
+
+- **WHEN** a service request explicitly supplies zero for its readiness window or TTL
+- **THEN** command admission refuses the request with `ZeroDeadline`
+
+#### Scenario: Workspace root is not a declared output
+
+- **WHEN** a command declares an output path that normalizes to the workspace root
+- **THEN** command admission refuses it with `BadOutput`
+
+Output paths in the receipt key SHALL preserve directory-only trailing `/` syntax, so a path that may name
+an ordinary file does not alias one that requires a directory. Rejected paths SHALL remain distinct from
+admitted paths after canonicalization.
+
+#### Scenario: File and directory outputs have distinct receipts
+
+- **WHEN** otherwise identical commands declare outputs `artifact` and `artifact/`
+- **THEN** their receipt keys differ
 
 #### Scenario: Unsupported service
 

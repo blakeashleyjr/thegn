@@ -1,7 +1,8 @@
 //! Tracker (Issues/Mine) section glue: the issue↔worktree link toggle,
-//! branch-from-issue, the Issues action keys (`o/r/a/D`), and the
-//! `pending_issue_link` resolution that runs when a branched-from-issue
-//! worktree finishes creating. Extracted from the ratchet-pinned `run.rs`.
+//! branch-from-issue, start-from-issue (`s`), the Issues action keys
+//! (`o/r/a/D`), and the `pending_issue_starts` resolution that runs when a
+//! branched or started worktree finishes creating. Extracted from the
+//! ratchet-pinned `run.rs`.
 //!
 //! Threading contract: provider calls and worktree creation run on
 //! `spawn_blocking`; DB mutations use `db_task`. Functions here execute ON the
@@ -17,18 +18,15 @@ use tokio::sync::mpsc as tokio_mpsc;
 use crate::actions::open_url_detached;
 use crate::chrome::FrameModel;
 use crate::hydrate::active_tab_path;
-use crate::naming::issue_branch_tail;
 
 pub(crate) fn panel_issue_router(
     app_cfg: &thegn_core::config::Config,
     repo_root: &Path,
     cwd: &Path,
 ) -> thegn_svc::issue::IssueRouter {
-    let mut router = thegn_svc::issue::IssueRouter::from_config_at(
-        &app_cfg.repo_issues(Some(repo_root)),
-        Some(cwd),
-    );
-    crate::plugin_providers::extend_issue_router(&mut router);
+    let issues_cfg = app_cfg.repo_issues(Some(repo_root));
+    let mut router = thegn_svc::issue::IssueRouter::from_config_at(&issues_cfg, Some(cwd));
+    crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
     router
 }
 
@@ -36,6 +34,13 @@ async fn self_assign_issue(
     router: &thegn_svc::issue::IssueRouter,
     issue: &thegn_core::issue::Issue,
 ) -> Result<thegn_core::issue::Issue, thegn_svc::issue::IssueError> {
+    // The caller already showed "Assigning…": an unconfigured tracker must
+    // come back as an error toast, never as a silent no-op.
+    if !router.is_configured() {
+        return Err(thegn_svc::issue::IssueError::Policy(
+            "no issue tracker is configured",
+        ));
+    }
     let patch = thegn_core::issue::IssuePatch {
         assignee_me: Some(true),
         ..Default::default()
@@ -48,6 +53,26 @@ async fn self_assign_issue(
         Err(thegn_svc::issue::IssueError::Policy(
             "issue row has an invalid account reference",
         ))
+    }
+}
+
+fn self_assign_worker(
+    router: &thegn_svc::issue::IssueRouter,
+    issue: &thegn_core::issue::Issue,
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: &TerminalWaker,
+) -> bool {
+    match thegn_svc::issue::block_on_tracker(self_assign_issue(router, issue)) {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) | Err(error) => {
+            crate::hydrate_tracker::send_tracker_toast(
+                refresh_tx,
+                waker,
+                format!("Issue assignment failed: {error}"),
+                thegn_core::notification::Priority::Alert,
+            );
+            false
+        }
     }
 }
 
@@ -68,9 +93,42 @@ pub(crate) struct TrackerCtx<'a> {
     pub create_tx: &'a tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
     pub inflight: &'a mut crate::handlers::creating::InFlight,
     pub wizard_ui: &'a mut Option<crate::wizard::NewWorktreeWizard>,
-    pub pending_issue_link: &'a mut Option<(u64, String)>,
+    pub pending_issue_starts: &'a mut std::collections::HashMap<u64, PendingIssueStart>,
     pub host_input: &'a mut Option<(crate::menu::InputOverlay, crate::run::HostInputKind)>,
     pub active_menu: &'a mut Option<crate::menu::MenuOverlay>,
+}
+
+/// The issue fields a started worktree's agent is seeded with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IssueAgentContext {
+    pub number: String,
+    pub title: String,
+    pub body: String,
+    pub url: String,
+}
+
+/// A worktree creation waiting to be linked to an issue when its
+/// `CreateEvent::Done` lands. Both `b` (branch) and `s` (start) set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingIssueStart {
+    pub issue_id: String,
+    /// The account-scoped identity recorded by `s`; `None` keeps `b`'s
+    /// legacy unscoped link.
+    pub issue_ref: Option<thegn_core::issue::IssueRef>,
+    /// Seed for the agent `s` launched (`[issues.start] auto_launch_agent`);
+    /// `None` for `b` and for a start without an agent.
+    pub agent: Option<IssueAgentContext>,
+}
+
+impl PendingIssueStart {
+    /// The `b` (branch-from-issue) entry: link only, no agent seeding.
+    pub(crate) fn link_only(issue_id: String) -> Self {
+        Self {
+            issue_id,
+            issue_ref: None,
+            agent: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,18 +238,16 @@ pub(crate) fn submit_kaneo_action(
                         .map(|_| None)
                 }
                 KaneoPanelAction::Label(issue_ref) => {
-                    let label = text.trim();
-                    if label.is_empty() {
-                        return Err(thegn_svc::issue::IssueError::Parse("label is empty".into()));
-                    }
-                    if let Some(label) = label.strip_prefix('-') {
+                    let (detach, label) = parse_kaneo_label_input(&text)
+                        .map_err(|error| thegn_svc::issue::IssueError::Parse(error.into()))?;
+                    if detach {
                         router
-                            .detach_label_ref(&issue_ref, label.trim())
+                            .detach_label_ref(&issue_ref, &label)
                             .await
                             .map(|_| None)
                     } else {
                         router
-                            .attach_label_ref(&issue_ref, label)
+                            .attach_label_ref(&issue_ref, &label)
                             .await
                             .map(|_| None)
                     }
@@ -246,6 +302,49 @@ pub(crate) fn submit_kaneo_action(
             ),
         }
     });
+}
+
+fn parse_kaneo_label_input(text: &str) -> Result<(bool, String), &'static str> {
+    let label = text.trim();
+    if label.is_empty() {
+        return Err("label is empty");
+    }
+    if let Some(label) = label.strip_prefix('-') {
+        let label = label.trim();
+        if label.is_empty() {
+            return Err("label is empty");
+        }
+        Ok((true, label.to_string()))
+    } else {
+        Ok((false, label.to_string()))
+    }
+}
+
+fn active_repo_root(session: &crate::session::Session) -> Option<PathBuf> {
+    session.repo_root().map(Path::to_path_buf).or_else(|| {
+        session
+            .worktrees
+            .iter()
+            .find(|group| group.kind == crate::session::GroupKind::Home)
+            .map(|group| PathBuf::from(&group.path))
+    })
+}
+
+pub(crate) fn resolve_issue_branch_root(candidate: &Path) -> Result<PathBuf, String> {
+    thegn_core::repo::main_worktree(candidate)
+        .ok_or_else(|| "branch-from-issue: repository root could not be resolved".to_string())
+}
+
+fn send_dispatch_failure_alert(
+    refresh_tx: &tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    message: String,
+) {
+    if let Err(error) = refresh_tx.send(crate::hydrate::RefreshKind::Toast {
+        message: crate::hydrate_tracker::prepare_tracker_toast_message(&message),
+        priority: thegn_core::notification::Priority::Alert,
+    }) {
+        tracing::debug!(%error, "failed to send tracker toast");
+    }
 }
 
 pub(crate) fn next_issue_project_filter(
@@ -791,20 +890,12 @@ pub(crate) fn toggle_link(ctx: &mut TrackerCtx) {
 /// `b` on Mine or Issues: branch-a-worktree-from-this-issue — the keystone
 /// that turns the dashboard into a launchpad. Reuses the headless
 /// worktree-create preset and links the new worktree to the issue on
-/// completion (via `pending_issue_link` → [`on_worktree_created`]).
+/// completion (via `pending_issue_starts` → `on_worktree_created`).
 pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
     let mine = ctx.panel_ui.open == crate::panel::Section::Mine;
-    let active_root = ctx
-        .session
-        .active_group()
-        .map(|g| g.path.clone())
-        .filter(|p| !p.is_empty())
-        .and_then(|p| thegn_core::repo::main_worktree(Path::new(&p)))
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .and_then(|p| thegn_core::repo::main_worktree(&p))
-        });
+    // `Session::repo_root` is hydrated from the workspace identity and is
+    // safe to read on the event loop; resolving `main_worktree` here can fork git.
+    let active_root = active_repo_root(ctx.session);
     let fields: Option<(String, String, String, Option<String>)> =
         if ctx.panel_ui.open == crate::panel::Section::Mine {
             let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
@@ -843,29 +934,364 @@ pub(crate) fn branch_from_issue(ctx: &mut TrackerCtx) {
             active_root.ok_or_else(|| "branch-from-issue: not inside a git repository".to_string())
         };
         match root_result {
-            Ok(root) => {
-                let tail = issue_branch_tail(&number, &title, hint.as_deref());
-                crate::run::begin_worktree_preset(
-                    root,
-                    crate::keymap::NameSpec::Fixed(tail),
-                    None,
-                    None,
-                    None,
-                    ctx.cfg,
-                    ctx.create_gen,
-                    ctx.create_tx,
-                    ctx.waker,
-                    ctx.inflight,
-                    ctx.wizard_ui,
-                    ctx.model,
-                );
-                *ctx.pending_issue_link = Some((*ctx.create_gen, issue_id));
-                ctx.model.status = format!("Branching worktree for {number}…");
+            Ok(candidate) => {
+                let tx = ctx.refresh_tx.clone();
+                let waker = ctx.waker.clone();
+                ctx.model.status = format!("Resolving repository for {number}…");
+                tokio::task::spawn_blocking(move || {
+                    let result = resolve_issue_branch_root(&candidate);
+                    if let Err(error) =
+                        tx.send(crate::hydrate::RefreshKind::IssueBranchRootResolved {
+                            issue_id,
+                            number,
+                            title,
+                            hint,
+                            result,
+                        })
+                    {
+                        tracing::debug!(%error, "failed to send branch-from-issue root");
+                    }
+                    if let Err(error) = waker.wake() {
+                        tracing::debug!(%error, "failed to wake after branch-from-issue root");
+                    }
+                });
             }
             Err(error) => ctx.model.status = error,
         }
     } else if mine {
         ctx.model.status = "b branches from an issue row".into();
+    }
+}
+
+/// A path candidate for Start. Git validation runs on the worktree worker.
+fn active_repo_candidate(session: &crate::session::Session) -> Option<PathBuf> {
+    session
+        .active_group()
+        .filter(|g| !g.path.is_empty())
+        .map(|g| PathBuf::from(&g.path))
+        .or_else(|| std::env::current_dir().ok())
+}
+
+/// What `s` (start) does for the selected issue, decided from config and the
+/// link store alone so the decision is testable off the loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartPlan {
+    /// The issue already has a worktree that resolves to a tab or workspace.
+    Focus { path: String },
+    /// Create a worktree with this branch tail; launch `agent` when `Some`.
+    Create {
+        tail: String,
+        agent: Option<String>,
+        /// `auto_launch_agent` is on but only the shell is configured.
+        agent_missing: bool,
+    },
+    /// Nothing to do; the message says why.
+    Refuse(String),
+}
+
+/// Decide the start action. `linked` is the first linked worktree path that
+/// resolves to something focusable; `default_agent` is the configured agent
+/// (`Config::default_agent_name`).
+pub(crate) fn plan_issue_start(
+    start: &thegn_core::config::IssueStartConfig,
+    default_agent: Option<&str>,
+    provider: &str,
+    number: &str,
+    title: &str,
+    linked: Option<&str>,
+) -> StartPlan {
+    if let Some(path) = linked {
+        return StartPlan::Focus {
+            path: path.to_string(),
+        };
+    }
+    if !start.auto_create_worktree {
+        return StartPlan::Refuse(format!(
+            "{} has no linked worktree and [issues.start] auto_create_worktree is off — b branches one",
+            thegn_core::pipeline_report::display_cell(number)
+        ));
+    }
+    let tail = thegn_core::worktree::issue_branch_name(
+        &start.session_name_template,
+        provider,
+        number,
+        title,
+    );
+    let agent = start
+        .auto_launch_agent
+        .then_some(default_agent)
+        .flatten()
+        .map(str::to_string);
+    StartPlan::Create {
+        agent_missing: start.auto_launch_agent && agent.is_none(),
+        tail,
+        agent,
+    }
+}
+
+/// Worktree paths linked to `issue_id`, most recently linked first. A link
+/// stored under another account never matches an account-scoped issue; a
+/// legacy (unscoped) link matches by id.
+pub(crate) fn linked_worktree_paths(
+    links: &[thegn_core::store::RepoIssueLink],
+    issue_id: &str,
+    issue_ref: Option<&thegn_core::issue::IssueRef>,
+) -> Vec<String> {
+    let accounts: std::collections::HashSet<thegn_core::issue::IssueRef> = links
+        .iter()
+        .filter_map(|(_, id, issue_ref, _)| {
+            (id == issue_id)
+                .then_some(issue_ref.as_ref())
+                .flatten()
+                .cloned()
+        })
+        .collect();
+    let legacy_is_unambiguous = accounts.len() <= 1;
+    let mut hits: Vec<&thegn_core::store::RepoIssueLink> = links
+        .iter()
+        .filter(|(_, id, link, _)| {
+            id == issue_id
+                && match (link, issue_ref) {
+                    (Some(link), Some(want)) => link == want,
+                    (None, Some(_)) => legacy_is_unambiguous,
+                    _ => true,
+                }
+        })
+        .collect();
+    hits.sort_by_key(|(_, _, _, at)| std::cmp::Reverse(*at));
+    let mut out: Vec<String> = Vec::new();
+    for (path, ..) in hits {
+        if !out.contains(path) {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+fn mine_issue_id_has_multiple_accounts(rows: &[thegn_core::work::WorkRow], issue_id: &str) -> bool {
+    rows.iter()
+        .filter(|row| row.issue_id.as_deref() == Some(issue_id))
+        .filter_map(|row| {
+            row.account
+                .as_deref()
+                .map(|account| (row.provider.as_str(), account))
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        > 1
+}
+
+fn issue_start_is_pending(
+    pending: &std::collections::HashMap<u64, PendingIssueStart>,
+    issue_id: &str,
+    issue_ref: Option<&thegn_core::issue::IssueRef>,
+) -> bool {
+    pending
+        .values()
+        .any(|start| start.issue_id == issue_id && start.issue_ref.as_ref() == issue_ref)
+}
+
+/// The selected issue as `s` needs it.
+struct StartSubject {
+    issue_id: String,
+    issue_ref: Option<thegn_core::issue::IssueRef>,
+    provider: String,
+    number: String,
+    title: String,
+    body: String,
+    url: String,
+    /// Linked worktree candidates, best first.
+    linked: Vec<String>,
+}
+
+fn start_subject(ctx: &TrackerCtx) -> Result<StartSubject, String> {
+    const NOT_AN_ISSUE: &str = "s starts an issue row";
+    if ctx.panel_ui.open == crate::panel::Section::Mine {
+        let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
+        let row = rows.get(ctx.panel_ui.cursor).ok_or(NOT_AN_ISSUE)?;
+        let Some(issue_id) = row
+            .issue_id
+            .clone()
+            .filter(|_| row.kind == thegn_core::work::WorkKind::Issue)
+        else {
+            return Err(NOT_AN_ISSUE.into());
+        };
+        let issue_ref = row.account.as_deref().and_then(|account| {
+            thegn_core::issue::IssueRef::new(row.provider.as_str(), account, issue_id.as_str()).ok()
+        });
+        // The Mine row carries no body; the Issues cache has it when loaded.
+        let body = ctx
+            .model
+            .panel
+            .tracker_issues
+            .iter()
+            .find(|i| i.id == issue_id && i.account == row.account)
+            .and_then(|i| i.body.clone())
+            .unwrap_or_default();
+        let ambiguous = mine_issue_id_has_multiple_accounts(&rows, &issue_id);
+        let mut linked: Vec<String> = if ambiguous {
+            Vec::new()
+        } else {
+            row.worktree_path.iter().cloned().collect()
+        };
+        for path in linked_worktree_paths(
+            &ctx.model.panel.tracker_link_metadata,
+            &issue_id,
+            issue_ref.as_ref(),
+        ) {
+            if !linked.contains(&path) {
+                linked.push(path);
+            }
+        }
+        return Ok(StartSubject {
+            issue_ref,
+            provider: row.provider.clone(),
+            number: row.number.clone(),
+            title: row.title.clone(),
+            body,
+            url: row.url.clone(),
+            linked,
+            issue_id,
+        });
+    }
+    let issue = cursor_issue(ctx).ok_or(NOT_AN_ISSUE)?;
+    let issue_ref = thegn_core::issue::IssueRef::of(&issue);
+    let linked = linked_worktree_paths(
+        &ctx.model.panel.tracker_link_metadata,
+        &issue.id,
+        issue_ref.as_ref(),
+    );
+    Ok(StartSubject {
+        issue_ref,
+        linked,
+        issue_id: issue.id,
+        provider: issue.provider,
+        number: issue.number,
+        title: issue.title,
+        body: issue.body.unwrap_or_default(),
+        url: issue.url,
+    })
+}
+
+fn start_root(ctx: &TrackerCtx) -> Result<PathBuf, String> {
+    let active_root = active_repo_candidate(ctx.session);
+    if ctx.panel_ui.open == crate::panel::Section::Mine {
+        let rows = crate::panel::sections::my_work::ordered_rows(&ctx.model.panel);
+        let row = rows
+            .get(ctx.panel_ui.cursor)
+            .ok_or_else(|| "s starts an issue row".to_string())?;
+        branch_root(row, crate::panel::scope::mine_all(), active_root.as_deref())
+    } else {
+        active_root.ok_or_else(|| "start-from-issue: not inside a git repository".to_string())
+    }
+}
+
+/// `s` on Mine or Issues: start work on the selected issue. Focuses its
+/// linked worktree when one is open or registered (returned for the loop to
+/// activate through the sidebar door), otherwise creates one off-loop via the
+/// headless worktree preset — branch from `[issues.start]
+/// session_name_template`, deduped by the worker — and links it on `Done`.
+/// With `auto_launch_agent` the configured agent runs as the new tab's
+/// visible pane, seeded with the issue at `Done`; without it, or with no
+/// agent configured, the worktree opens with a plain shell.
+pub(crate) fn start_issue(ctx: &mut TrackerCtx) -> Option<crate::sidebar::RowTarget> {
+    let subject = match start_subject(ctx) {
+        Ok(subject) => subject,
+        Err(error) => {
+            ctx.model.status = error;
+            return None;
+        }
+    };
+    if issue_start_is_pending(
+        ctx.pending_issue_starts,
+        &subject.issue_id,
+        subject.issue_ref.as_ref(),
+    ) {
+        ctx.model.status = "worktree creation or issue linking is already pending".into();
+        return None;
+    }
+    let groups: Vec<(String, usize)> = ctx
+        .session
+        .worktrees
+        .iter()
+        .map(|g| (g.path.clone(), g.active_tab))
+        .collect();
+    let focusable = subject.linked.iter().find_map(|path| {
+        crate::nav::worktree_row_target(path, &groups, &ctx.model.sidebar_db_worktrees)
+            .map(|target| (path.clone(), target))
+    });
+    let start = &ctx.cfg.issues.start;
+    let number = thegn_core::pipeline_report::display_cell(&subject.number);
+    match plan_issue_start(
+        start,
+        ctx.cfg.default_agent_name(),
+        &subject.provider,
+        &subject.number,
+        &subject.title,
+        focusable.as_ref().map(|(path, _)| path.as_str()),
+    ) {
+        StartPlan::Focus { .. } => {
+            ctx.model.status = format!("Focused the linked worktree for {number}");
+            focusable.map(|(_, target)| target)
+        }
+        StartPlan::Refuse(message) => {
+            ctx.model.status = message;
+            None
+        }
+        StartPlan::Create {
+            tail,
+            agent,
+            agent_missing,
+        } => {
+            let root = match start_root(ctx) {
+                Ok(root) => root,
+                Err(error) => {
+                    ctx.model.status = error;
+                    return None;
+                }
+            };
+            if ctx.wizard_ui.is_some() {
+                ctx.model.status = "worktree creation already in progress".into();
+                return None;
+            }
+            let seed = agent.as_ref().map(|_| IssueAgentContext {
+                number: subject.number.clone(),
+                title: subject.title.clone(),
+                body: subject.body.clone(),
+                url: subject.url.clone(),
+            });
+            let agent_name = agent.clone();
+            crate::run::begin_worktree_preset(
+                root,
+                crate::keymap::NameSpec::Fixed(tail),
+                None,
+                agent,
+                None,
+                ctx.cfg,
+                ctx.create_gen,
+                ctx.create_tx,
+                ctx.waker,
+                ctx.inflight,
+                ctx.wizard_ui,
+                ctx.model,
+            );
+            ctx.pending_issue_starts.insert(
+                *ctx.create_gen,
+                PendingIssueStart {
+                    issue_id: subject.issue_id,
+                    issue_ref: subject.issue_ref,
+                    agent: seed,
+                },
+            );
+            ctx.model.status = match (agent_name, agent_missing) {
+                (Some(agent), _) => format!("Starting {number} with {agent}…"),
+                (None, true) => {
+                    format!("Starting {number} without an agent (none configured)…")
+                }
+                (None, false) => format!("Starting {number}…"),
+            };
+            None
+        }
     }
 }
 
@@ -974,24 +1400,12 @@ pub(crate) fn issues_key(key: char, ctx: &mut TrackerCtx) -> bool {
                     let repo_root =
                         thegn_core::repo::main_worktree(&cwd2).unwrap_or_else(|| cwd2.clone());
                     let router = panel_issue_router(&full_cfg, &repo_root, &cwd2);
-                    if !router.is_configured() {
-                        return;
-                    }
                     // Don't swallow a provider failure on this user action: the
                     // optimistic "Assigning…" status was already set on the loop,
                     // so surface the error (matches dispatch_agent's off-thread
                     // reporting) instead of silently claiming success.
-                    match thegn_svc::issue::block_on_tracker(self_assign_issue(&router, &issue)) {
-                        Ok(Ok(_)) => {}
-                        Ok(Err(error)) | Err(error) => {
-                            crate::hydrate_tracker::send_tracker_toast(
-                                &refresh_tx2,
-                                &waker2,
-                                format!("Issue assignment failed: {error}"),
-                                thegn_core::notification::Priority::Alert,
-                            );
-                            return;
-                        }
+                    if !self_assign_worker(&router, &issue, &refresh_tx2, &waker2) {
+                        return;
                     }
                     let wake_on_busy = waker2.clone();
                     let report = crate::hydrate_tracker::RefreshReportTarget {
@@ -1038,6 +1452,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
         let cfg2 = ctx.cfg.clone();
         let tx2 = ctx.create_tx.clone();
         let wk2 = ctx.waker.clone();
+        let refresh_tx = ctx.refresh_tx.clone();
         let src_path = ctx
             .session
             .active_group()
@@ -1057,6 +1472,14 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
         tokio::task::spawn_blocking(move || {
             use thegn_core::{repo, worktree as wt};
 
+            let fail = |message: &str| {
+                thegn_core::msg::warn(message);
+                send_dispatch_failure_alert(&refresh_tx, message.to_string());
+                if let Err(error) = wk2.wake() {
+                    tracing::debug!(%error, "failed to wake after tracker toast");
+                }
+            };
+
             // Find the repo root from the active worktree path.
             let root_opt = (!src_path.is_empty())
                 .then(|| repo::main_worktree(std::path::Path::new(&src_path)))
@@ -1067,6 +1490,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         .and_then(|c| repo::main_worktree(&c))
                 });
             let Some(root) = root_opt else {
+                fail("agent dispatch: no repository root found");
                 return;
             };
 
@@ -1074,21 +1498,29 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let taken = match taken_or_refuse(&root) {
                 Ok(taken) => taken,
                 Err(e) => {
-                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    fail(&format!("agent dispatch: {e}"));
                     return;
                 }
             };
             // Shared derivation with the headless `worktrees.create` door, so
             // the TUI action and the catalog door never diverge.
-            let raw_branch =
-                thegn_core::issue::issue_branch_seed(issue.branch_hint.as_deref(), &issue_number);
+            let raw_branch = match thegn_core::issue::issue_branch_seed(
+                issue.branch_hint.as_deref(),
+                &issue_number,
+            ) {
+                Ok(branch) => branch,
+                Err(e) => {
+                    fail(&format!("agent dispatch: {e}"));
+                    return;
+                }
+            };
             let branch = wt::dedupe(&raw_branch, &taken);
             // THE-516: the checkout path and workspace slug are identities;
             // resolution failures refuse instead of falling back to aliases.
             let path = match wt::allocate_worktree_path(&root, &branch, &cfg2) {
                 Ok(path) => path,
                 Err(e) => {
-                    thegn_core::msg::warn(&format!("agent dispatch: {e}"));
+                    fail(&format!("agent dispatch: {e}"));
                     return;
                 }
             };
@@ -1107,7 +1539,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                 thegn_core::hooks::HookExecutionMode::User,
             );
             if pre.blocked() {
-                thegn_core::msg::warn(&format!("agent dispatch: {}", pre.message()));
+                fail(&format!("agent dispatch: {}", pre.message()));
                 return;
             }
 
@@ -1120,11 +1552,11 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     &branch,
                     &e,
                 );
-                thegn_core::msg::warn(&message);
+                fail(&message);
                 return;
             }
             if let Err(e) = crate::git_worktree::initialize(&cfg2, &root, &path, None) {
-                thegn_core::msg::warn(&e);
+                fail(&e);
             }
 
             let wt_str = path.to_string_lossy().into_owned();
@@ -1159,6 +1591,10 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     stage: None,
                     permissions: &[],
                     widen_permissions: false,
+                    interactive_session_identity: None,
+                    working_directory: None,
+                    env: &[],
+                    handoff_issue: None,
                 },
             ) {
                 Ok(spec) => spec,
@@ -1170,7 +1606,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1199,7 +1635,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1216,7 +1652,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &path,
                         &branch,
                     );
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             };
@@ -1228,7 +1664,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                     &path,
                     &branch,
                 );
-                thegn_core::msg::warn(&message);
+                fail(&message);
                 return;
             }
             let dispatch_id: Option<i64>;
@@ -1259,7 +1695,7 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
                         &branch,
                     );
                     let _ = db.del_worktree(&wt_str);
-                    thegn_core::msg::warn(&message);
+                    fail(&message);
                     return;
                 }
             }
@@ -1274,6 +1710,13 @@ fn dispatch_agent(ctx: &mut TrackerCtx) {
             let payload = crate::wizard::CreatedWorktree {
                 tab: tab.clone(),
                 branch: branch.clone(),
+                git_identity: crate::drawer_state::capture_registered_identity(
+                    &db,
+                    &cfg2,
+                    &tab,
+                    &root,
+                    std::path::Path::new(&wt_str),
+                ),
                 path: wt_str,
                 agent: agent_name.clone(),
                 spec,
@@ -1339,31 +1782,136 @@ fn bounded_issue_env(
     ]
 }
 
-/// Branch-from-issue completion: link the freshly created worktree to the
-/// issue it was branched from, so its tab carries the issue badge. Called
-/// from the wizard `CreateEvent::Done` arm; leaves a non-matching pending
-/// entry in place for its own `Done` event.
+/// Branch/start-from-issue completion: link the freshly created worktree to
+/// the issue it was created for, so its tab carries the issue badge, and seed
+/// a started agent with the issue's context before its pane spawns. Called
+/// from the wizard `CreateEvent::Done` arm (before `attach_agent_pane`);
+/// the generation-keyed entry stays reserved until the DB link result arrives.
 pub(crate) fn on_worktree_created(
-    pending_issue_link: &mut Option<(u64, String)>,
+    pending_issue_starts: &mut std::collections::HashMap<u64, PendingIssueStart>,
     generation: u64,
-    path: &str,
+    payload: &mut crate::wizard::CreatedWorktree,
+    create_tx: tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
     refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
     waker: TerminalWaker,
 ) {
-    if let Some((g, issue_id)) = pending_issue_link.take() {
-        if g == generation {
-            let path = path.to_owned();
-            crate::db_task::persist(move |db| {
-                if let Err(error) = db.link_issue(&path, &issue_id) {
-                    tracing::debug!(target: "thegn::db", %error, "created-worktree issue link failed");
-                }
-                pulse_model_refresh(refresh_tx, waker);
-            });
-        } else {
-            // Not ours — put it back for the matching Done event.
-            *pending_issue_link = Some((g, issue_id));
+    let Some(pending) = pending_issue_start(pending_issue_starts, generation) else {
+        return;
+    };
+    if let Some(seed) = &pending.agent {
+        seed_issue_agent_env(
+            &mut payload.spec.env,
+            &payload.agent,
+            &pending.issue_id,
+            seed,
+            &payload.branch,
+            &payload.path,
+        );
+    }
+    persist_issue_link(
+        pending,
+        generation,
+        &payload.path,
+        create_tx,
+        refresh_tx,
+        waker,
+    );
+}
+
+/// Bind a retained worktree after a recoverable launch failure, when it has no
+/// CreatedWorktree payload to pass through the normal completion path.
+pub(crate) fn on_worktree_retained(
+    pending_issue_starts: &std::collections::HashMap<u64, PendingIssueStart>,
+    generation: u64,
+    path: &str,
+    create_tx: tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
+    refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: TerminalWaker,
+) {
+    let Some(pending) = pending_issue_start(pending_issue_starts, generation) else {
+        return;
+    };
+    persist_issue_link(pending, generation, path, create_tx, refresh_tx, waker);
+}
+
+fn persist_issue_link(
+    pending: PendingIssueStart,
+    generation: u64,
+    path: &str,
+    create_tx: tokio_mpsc::UnboundedSender<crate::wizard::CreateEvent>,
+    refresh_tx: tokio_mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
+    waker: TerminalWaker,
+) {
+    let path = path.to_owned();
+    let report_tx = create_tx;
+    let tx = report_tx.clone();
+    let accepted = crate::db_task::persist_critical_reported(move |db| {
+        let result = match &pending.issue_ref {
+            Some(issue_ref) => db.link_issue_ref(&path, issue_ref),
+            None => db.link_issue(&path, &pending.issue_id),
+        }
+        .map_err(|error| error.to_string());
+        if let Err(error) = &result {
+            tracing::warn!(target: "thegn::db", %error, "created-worktree issue link failed");
+        }
+        let event = crate::wizard::CreateEvent::IssueLinkPersisted {
+            generation,
+            error: result.err(),
+        };
+        if let Err(error) = tx.send(event) {
+            tracing::warn!(target: "thegn::db", %error, "could not report created-worktree issue link result");
+        }
+        pulse_model_refresh(refresh_tx, waker);
+    });
+    if !accepted {
+        let event = crate::wizard::CreateEvent::IssueLinkPersisted {
+            generation,
+            error: Some("database writer could not accept the required issue link".into()),
+        };
+        if let Err(error) = report_tx.send(event) {
+            tracing::warn!(target: "thegn::db", %error, "could not report rejected issue-link write");
         }
     }
+}
+
+fn pending_issue_start(
+    pending_issue_starts: &std::collections::HashMap<u64, PendingIssueStart>,
+    generation: u64,
+) -> Option<PendingIssueStart> {
+    pending_issue_starts.get(&generation).cloned()
+}
+
+/// Seed a started agent's launch env with the issue: the rendered task
+/// prompt (`THEGN_PROMPT`) and the bounded `THEGN_ISSUE_*` values — the same
+/// context the `D` dispatch injects. A shell pane (`agent == "shell"`: no
+/// agent configured or `auto_launch_agent` off) is left untouched. Returns
+/// whether anything was seeded.
+pub(crate) fn seed_issue_agent_env(
+    env: &mut Vec<(String, String)>,
+    agent: &str,
+    issue_id: &str,
+    seed: &IssueAgentContext,
+    branch: &str,
+    worktree: &str,
+) -> bool {
+    if agent.is_empty() || agent == "shell" {
+        return false;
+    }
+    let issue_env = bounded_issue_env(issue_id, &seed.title, &seed.body, &seed.url);
+    let prompt = issue_dispatch_prompt(
+        &seed.number,
+        &seed.title,
+        &seed.body,
+        &seed.url,
+        branch,
+        worktree,
+    );
+    env.retain(|(key, _)| key != "THEGN_PROMPT" && !issue_env.iter().any(|(k, _)| k == key));
+    if !prompt.is_empty() {
+        env.push(("THEGN_PROMPT".into(), prompt));
+    }
+    env.extend(issue_env);
+    true
 }
 
 fn pulse_model_refresh(

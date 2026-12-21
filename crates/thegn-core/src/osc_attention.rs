@@ -78,14 +78,16 @@ pub fn parse_osc(params: &[&[u8]]) -> Option<AttentionSignal> {
     let (num, rest) = params.split_first()?;
     match *num {
         b"9" => {
-            // Only the plain `OSC 9 ; text` form is a notification. More
-            // parameters, or a lone-digit first parameter, is the ConEmu
-            // extension namespace.
-            let [text] = rest else { return None };
-            if is_lone_digit(text) {
+            // ConEmu/Windows Terminal reserve these numeric command IDs
+            // (`9;4;…` progress, `9;9;…` cwd, and `9;10`–`9;12` prompt
+            // commands). Keep treating other one-digit IDs as commands for
+            // compatibility, but numeric notification text such as `42` is a
+            // valid message and may itself be followed by semicolon text.
+            let first = rest.first()?;
+            if is_conemu_command(first) {
                 return None;
             }
-            signal(None, text)
+            signal_owned(None, join(rest))
         }
         b"777" => {
             let (sub, args) = rest.split_first()?;
@@ -110,8 +112,8 @@ pub fn parse_osc(params: &[&[u8]]) -> Option<AttentionSignal> {
     }
 }
 
-fn is_lone_digit(b: &[u8]) -> bool {
-    b.len() == 1 && b[0].is_ascii_digit()
+fn is_conemu_command(b: &[u8]) -> bool {
+    (b.len() == 1 && b[0].is_ascii_digit()) || matches!(b, b"10" | b"11" | b"12")
 }
 
 fn decode(b: &[u8]) -> String {
@@ -185,11 +187,7 @@ impl OscAttentionScanner {
                     }
                 }
                 State::Esc => match b {
-                    b']' => {
-                        self.state = State::Body;
-                        self.payload.clear();
-                        self.overrun = false;
-                    }
+                    b']' => self.start_body(),
                     // `ESC ESC` restarts the introducer rather than dropping it.
                     0x1b => {}
                     _ => self.state = State::Idle,
@@ -204,16 +202,26 @@ impl OscAttentionScanner {
                 State::BodyEsc => match b {
                     b'\\' => self.finish(out),
                     // A bare ESC inside a payload abandons the sequence: the
-                    // stream has moved on to something else.
+                    // stream has moved on to something else. That ESC still
+                    // introduces whatever follows it, so `ESC ]` opens a fresh
+                    // OSC rather than being dropped.
                     _ => {
                         self.reset();
-                        if b == 0x1b {
-                            self.state = State::Esc;
+                        match b {
+                            b']' => self.start_body(),
+                            0x1b => self.state = State::Esc,
+                            _ => {}
                         }
                     }
                 },
             }
         }
+    }
+
+    fn start_body(&mut self) {
+        self.state = State::Body;
+        self.payload.clear();
+        self.overrun = false;
     }
 
     fn push(&mut self, b: u8) {
@@ -318,6 +326,37 @@ mod tests {
         assert_eq!(parse_osc(&[b"9", b"4"]), None, "lone digit");
     }
 
+    /// ConEmu's two-digit sub-commands (`9;10`, `9;12` — the prompt-start mark
+    /// shells emit for Windows Terminal on every prompt) are not notifications.
+    #[test]
+    fn multi_digit_conemu_subcommands_are_not_attention() {
+        assert_eq!(parse_osc(&[b"9", b"12"]), None, "prompt start mark");
+        assert_eq!(parse_osc(&[b"9", b"10"]), None);
+        assert_eq!(parse_osc(&[b"9", b"11", b"msg"]), None);
+        assert_eq!(one(b"$ \x1b]9;12\x1b\\"), None);
+    }
+
+    #[test]
+    fn numeric_osc_9_text_is_preserved_outside_conemu_commands() {
+        let sig = parse_osc(&[b"9", b"42"]).expect("numeric notification text is valid");
+        assert_eq!(sig.body, "42");
+
+        let sig = parse_osc(&[b"9", b"42", b"retry"])
+            .expect("numeric first text segment and semicolon text are valid");
+        assert_eq!(sig.body, "42;retry");
+    }
+
+    /// iTerm2's `OSC 9 ; <message>` takes everything after the number as the
+    /// message, so a `;` inside it must not drop the signal.
+    #[test]
+    fn an_osc_9_body_containing_semicolons_is_rejoined() {
+        let sig = parse_osc(&[b"9", b"Build done", b" 3 warnings"]).expect("should parse");
+        assert_eq!(sig.title, None);
+        assert_eq!(sig.body, "Build done; 3 warnings");
+        let sig = one(b"\x1b]9;need input; see pane 2\x07").expect("should find");
+        assert_eq!(sig.body, "need input; see pane 2");
+    }
+
     #[test]
     fn an_empty_body_is_not_a_signal() {
         assert_eq!(parse_osc(&[b"9", b""]), None);
@@ -389,6 +428,18 @@ mod tests {
     fn a_bare_esc_inside_a_payload_abandons_it() {
         // `ESC` followed by something that is not `\` is a different sequence.
         assert!(scan(&[b"\x1b]9;abc\x1b[0m\x07"]).is_empty());
+    }
+
+    /// The ESC that abandons an unterminated payload also introduces the next
+    /// sequence: `ESC ]` right after it is a fresh OSC, not dropped bytes.
+    #[test]
+    fn an_osc_right_after_an_abandoned_payload_is_found() {
+        let out = scan(&[b"\x1b]0;unterminated title\x1b]9;need input\x07"]);
+        let bodies: Vec<&str> = out.iter().map(|s| s.body.as_str()).collect();
+        assert_eq!(bodies, vec!["need input"]);
+        // Split right between the abandoning ESC and the `]`.
+        let out = scan(&[b"\x1b]0;title\x1b", b"]9;hi\x07"]);
+        assert_eq!(out.first().map(|s| s.body.as_str()), Some("hi"));
     }
 
     #[test]

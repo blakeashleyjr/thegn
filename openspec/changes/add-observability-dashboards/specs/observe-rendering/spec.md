@@ -28,3 +28,13 @@
 
 - **WHEN** a query is slow to return
 - **THEN** the tile stays responsive and repaints when the result arrives
+
+### Requirement: Chart bounds remain finite and non-zero
+
+Observe SHALL fall back to a finite unit Y axis when the padded endpoints or
+their span are not finite.
+
+#### Scenario: Finite samples produce an overflowing padded span
+
+- **WHEN** finite samples produce finite padded endpoints whose difference overflows
+- **THEN** the chart uses the finite unit Y axis fallback

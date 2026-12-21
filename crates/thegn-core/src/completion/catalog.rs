@@ -27,7 +27,8 @@ pub enum SourceKind {
     // --- implemented, config-derived ----------------------------------------
     /// `[env.<name>]` execution environments.
     Env,
-    /// `[profiles.<name>]` keybind profiles.
+    /// Process profiles: roots under `<base>/profiles/` plus `[profiles.<name>]`
+    /// config tables.
     Profile,
     /// Built-in and valid local user themes.
     Theme,
@@ -84,6 +85,9 @@ pub enum Reserved {
     /// Agent-dispatch roster row ids (`agent_dispatches.id`). The roster is
     /// local SQLite, so a real source is implementable; nothing serves it yet.
     DispatchRow,
+    /// Cloud-worker roster ids (`workers.id`, `wk-…`). Local SQLite like the
+    /// dispatch roster, and reserved for the same reason.
+    WorkerRow,
     /// Sidebar folder names (`folders.name`, per workspace). Local SQLite, so a
     /// real source is implementable; nothing serves it yet. Not `Freeform` —
     /// these are enumerable rows, and saying otherwise would be a lie on the
@@ -102,6 +106,7 @@ impl Reserved {
         Reserved::Pr,
         Reserved::Issue,
         Reserved::DispatchRow,
+        Reserved::WorkerRow,
         Reserved::Folder,
         Reserved::Freeform,
     ];
@@ -113,6 +118,7 @@ impl Reserved {
             Reserved::Pr => "pr",
             Reserved::Issue => "issue",
             Reserved::DispatchRow => "dispatch-row",
+            Reserved::WorkerRow => "worker-row",
             Reserved::Folder => "folder",
             Reserved::Freeform => "freeform",
         }
@@ -130,6 +136,11 @@ impl Reserved {
             Reserved::DispatchRow => {
                 "the roster is local SQLite — a real source once the \
                  completion engine can read it without a full config load"
+            }
+            Reserved::WorkerRow => {
+                "the worker roster is local SQLite — a real source once the \
+                 completion engine can read it without a full config load, \
+                 exactly as for the dispatch roster"
             }
             Reserved::Folder => {
                 "folder names are local SQLite, scoped per workspace — a real \
@@ -171,6 +182,7 @@ impl SourceKind {
         SourceKind::Reserved(Reserved::Pr),
         SourceKind::Reserved(Reserved::Issue),
         SourceKind::Reserved(Reserved::DispatchRow),
+        SourceKind::Reserved(Reserved::WorkerRow),
         SourceKind::Reserved(Reserved::Folder),
         SourceKind::Reserved(Reserved::Freeform),
     ];
@@ -334,6 +346,32 @@ pub const CATALOG: &[Slot] = &[
     slot("merge add", "worktrees", SourceKind::Worktree),
     slot(
         "env create",
+        "port",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
+        "jump_host",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
+        "transport",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("host add", "port", SourceKind::Reserved(Reserved::Freeform)),
+    slot(
+        "host add",
+        "jump_host",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "host add",
+        "transport",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "env create",
         "egress",
         SourceKind::Reserved(Reserved::Freeform),
     ),
@@ -359,6 +397,11 @@ pub const CATALOG: &[Slot] = &[
         "name",
         SourceKind::Reserved(Reserved::Freeform),
     ),
+    slot(
+        "env disown",
+        "name",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
     // A sprite name as the Sprites API lists it: listing would be a network
     // call on <TAB>, so it stays free text.
     slot(
@@ -378,7 +421,8 @@ pub const CATALOG: &[Slot] = &[
         "deadline",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`).
+    // The recipe is a clap `ValueEnum` (`cargo-build`, `cargo-test`,
+    // `cargo-clippy`, `cargo-nextest`).
     slot("job run", "recipe", SourceKind::Structural),
     // A shell line to classify: free text, nothing to enumerate.
     slot(
@@ -443,7 +487,7 @@ pub const CATALOG: &[Slot] = &[
         "decision",
         SourceKind::Reserved(Reserved::Freeform),
     ),
-    // Hidden in-sandbox bridge flags: seconds, no enumerable source.
+    // Hidden in-sandbox bridge flags: seconds and counts, no enumerable source.
     slot(
         "bridge-revtunnel",
         "idle_secs",
@@ -452,6 +496,11 @@ pub const CATALOG: &[Slot] = &[
     slot(
         "bridge-revtunnel",
         "lifetime_secs",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "bridge-revtunnel",
+        "max_connections",
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot(
@@ -554,7 +603,28 @@ pub const CATALOG: &[Slot] = &[
     slot("agent run", "timeout", SourceKind::Structural),
     slot("fleet lanes add", "brief_file", SourceKind::Structural),
     slot("fleet lanes add", "issue", SourceKind::Structural),
+    // THE-3117: `issue handoff` takes a free-form issue key.
+    slot("issue handoff", "issue", SourceKind::Structural),
     slot("fleet lanes show", "id", SourceKind::Structural),
+    slot("fleet lanes status", "queue", SourceKind::Structural),
+    slot("issue tracker close", "account", SourceKind::Structural),
+    slot("issue tracker close", "comment", SourceKind::Structural),
+    slot("issue tracker close", "id", SourceKind::Structural),
+    slot("issue tracker create", "account", SourceKind::Structural),
+    slot("issue tracker create", "body_file", SourceKind::Structural),
+    slot(
+        "issue tracker create",
+        "children_file",
+        SourceKind::Structural,
+    ),
+    slot("issue tracker create", "labels", SourceKind::Structural),
+    slot("issue tracker create", "parent", SourceKind::Structural),
+    slot("issue tracker create", "priority", SourceKind::Structural),
+    slot("issue tracker create", "project", SourceKind::Structural),
+    slot("issue tracker create", "title", SourceKind::Structural),
+    slot("scrub", "paths", SourceKind::Structural),
+    slot("stop", "project", SourceKind::Structural),
+    slot("stop", "worktree", SourceKind::Worktree),
     slot(
         "fleet lanes add",
         "priority",
@@ -666,6 +736,8 @@ pub const CATALOG: &[Slot] = &[
     slot("attach", "session", SourceKind::Session),
     slot("dispatch put", "session", SourceKind::Session),
     slot("events tail", "session", SourceKind::Session),
+    // THE-111: `events layout` streams one live session's semantic layout.
+    slot("events layout", "session", SourceKind::Session),
     slot("session attach", "session", SourceKind::Session),
     slot("session attach", "session_pos", SourceKind::Session),
     slot("session fork", "session", SourceKind::Session),
@@ -703,6 +775,8 @@ pub const CATALOG: &[Slot] = &[
     // `env create name` is deliberately absent: it names a NEW env, so
     // completing the existing ones would be actively misleading.
     slot("agent run", "env", SourceKind::Env),
+    slot("builder admit", "env", SourceKind::Env),
+    slot("builder status", "env", SourceKind::Env),
     slot("env adopt", "env", SourceKind::Env),
     slot("env deprovision", "env", SourceKind::Env),
     slot("env rm", "name", SourceKind::Env),
@@ -710,6 +784,7 @@ pub const CATALOG: &[Slot] = &[
     slot("env test", "name", SourceKind::Env),
     slot("fleet list", "env", SourceKind::Env),
     slot("fleet inspect", "env", SourceKind::Env),
+    slot("vps-ssh", "provider_env", SourceKind::Env),
     slot(
         "fleet remotes",
         "filter",
@@ -731,6 +806,8 @@ pub const CATALOG: &[Slot] = &[
     // A `global = true` arg: classified once at the root, and clap propagates
     // the binding into every subcommand with the arg itself.
     slot("", "profile", SourceKind::Profile),
+    // `--connect ORIGIN`: a remote daemon URL, typed or pasted; no local source.
+    slot("", "connect", SourceKind::Reserved(Reserved::Freeform)),
     slot("session move", "to_profile", SourceKind::Profile),
     // --- agent (`[[agents]]`) ----------------------------------------------
     // Both slots also accept an `[[tools]]` name or a bare provider id; the
@@ -980,6 +1057,8 @@ pub const CATALOG: &[Slot] = &[
     slot("config set", "key", SourceKind::ConfigKey),
     // --- capability --------------------------------------------------------
     slot("api call", "cap", SourceKind::Capability),
+    slot("creds show", "name", SourceKind::Reserved(Reserved::Freeform)),
+    slot("creds audit", "since", SourceKind::Reserved(Reserved::Freeform)),
     // --- embedded skill ---------------------------------------------------
     slot("skills show", "name", SourceKind::Skill),
     // Keep aligned with `thegn_svc::voice_models::MODELS`; core cannot depend
@@ -1006,6 +1085,10 @@ pub const CATALOG: &[Slot] = &[
     slot("automations test", "fixture", SourceKind::Structural),
     slot("automations add", "file", SourceKind::Structural),
     slot("events tail", "kinds", SourceKind::Structural),
+    slot("views tail", "topics", SourceKind::Structural),
+    // View topic names are a small closed registry (`usage`, `weather`, ...);
+    // like `views tail --topic` there is no shell-side source for them yet.
+    slot("pair new", "allow_topics", SourceKind::Structural),
     slot("voice setup", "kind", SourceKind::Structural),
     slot("skills seed", "worktree", SourceKind::Structural),
     slot("theme import", "file", SourceKind::Structural),
@@ -1026,6 +1109,11 @@ pub const CATALOG: &[Slot] = &[
     slot("wt diff", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt new", "base", SourceKind::Reserved(Reserved::Branch)),
     slot("wt prune", "target", SourceKind::Reserved(Reserved::Branch)),
+    slot(
+        "wt prune",
+        "merged_into",
+        SourceKind::Reserved(Reserved::Branch),
+    ),
     slot(
         "wt prune",
         "stale_days",
@@ -1142,6 +1230,77 @@ pub const CATALOG: &[Slot] = &[
         SourceKind::Reserved(Reserved::Freeform),
     ),
     slot("release prepare", "lock_from", SourceKind::Structural),
+    // --- cloud workers (THE-2878) ------------------------------------------
+    slot("worker spawn", "env", SourceKind::Env),
+    slot("worker spawn", "worktree", SourceKind::Worktree),
+    slot("worker spawn", "prompt", SourceKind::Structural),
+    slot("worker spawn", "prompt_file", SourceKind::Structural),
+    slot("worker spawn", "billing", SourceKind::Structural),
+    slot("worker spawn", "model", SourceKind::Structural),
+    slot("worker spawn", "effort", SourceKind::Structural),
+    slot(
+        "worker spawn",
+        "budget_usd",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker spawn",
+        "issue",
+        SourceKind::Reserved(Reserved::Issue),
+    ),
+    slot(
+        "worker spawn",
+        "timeout",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("worker list", "env", SourceKind::Env),
+    slot(
+        "worker transcript",
+        "after",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot(
+        "worker transcript",
+        "limit",
+        SourceKind::Reserved(Reserved::Freeform),
+    ),
+    slot("worker send", "message", SourceKind::Structural),
+    slot("worker approve", "request", SourceKind::Structural),
+    slot(
+        "worker status",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker transcript",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker send",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker interrupt",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker collect",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker cancel",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
+    slot(
+        "worker approve",
+        "id",
+        SourceKind::Reserved(Reserved::WorkerRow),
+    ),
 ];
 
 /// The row for `(command_path, arg_id)`, if any.

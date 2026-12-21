@@ -37,7 +37,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use thegn_core::history::HistoryBuffer;
 use thegn_core::search::{
-    MatchMode, MatchOptions, SearchEngine, SearchFilter, SearchMatch, SearchScope, SearchSource,
+    MatchMode, MatchOptions, SearchCommand, SearchEngine, SearchFilter, SearchMatch, SearchScope,
+    SearchSource,
 };
 
 /// Matches handed to the loop per batch: small enough that the first screenful
@@ -58,9 +59,14 @@ pub(crate) struct SourceSnapshot {
 
 impl SourceSnapshot {
     /// True when this snapshot still describes `history` exactly. The rendered
-    /// screen snapshot can rewrite text without changing its line count.
+    /// screen snapshot can rewrite text or recapture a line without changing
+    /// its line count.
     fn matches(&self, id: u32, label: &str, history: &HistoryBuffer) -> bool {
-        self.id == id && self.label == label && self.history.iter().eq(history.iter())
+        self.id == id
+            && self.label == label
+            && self.history.iter().eq(history.iter())
+            && (0..self.history.len())
+                .all(|index| self.history.captured_at(index) == history.captured_at(index))
     }
 }
 
@@ -112,6 +118,7 @@ pub(crate) struct SearchRequest {
     pub(crate) options: MatchOptions,
     pub(crate) filter: SearchFilter,
     pub(crate) agent_panes: Vec<u32>,
+    pub(crate) commands: Vec<SearchCommand>,
     pub(crate) sources: SnapshotSources,
 }
 
@@ -345,6 +352,7 @@ fn apply_request(engine: &mut SearchEngine, request: &SearchRequest) {
     if engine.filter() != request.filter || engine.agent_panes() != request.agent_panes {
         engine.queue_filter(request.filter, &request.agent_panes);
     }
+    engine.queue_commands(&request.commands);
     engine.queue_max_results(request.max_results);
     if engine.query() != request.query {
         engine.queue_query(&request.query);
@@ -430,6 +438,7 @@ mod tests {
             options: MatchOptions::default(),
             filter: SearchFilter::All,
             agent_panes: Vec::new(),
+            commands: Vec::new(),
             sources: sources.clone(),
         }
     }
@@ -599,5 +608,24 @@ mod tests {
         let third = take_snapshot(&[(1, "quiet", &quiet), (2, "busy", &busy)], &second);
         assert!(!Arc::ptr_eq(&second[1], &third[1]));
         assert_eq!(third[1].history.get(1), Some("THREE"));
+    }
+
+    #[test]
+    fn recaptured_identical_line_refreshes_search_result_timestamp() {
+        use std::time::{Duration, SystemTime};
+
+        let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let fresh = old + Duration::from_secs(60);
+        let mut history = HistoryBuffer::new(1);
+        history.push_line_at("needle", old);
+        let first = take_snapshot(&[(1, "pane", &history)], &[]);
+
+        assert!(history.replace_from_end_at(1, "needle", fresh));
+        let second = take_snapshot(&[(1, "pane", &history)], &first);
+        assert!(!Arc::ptr_eq(&first[0], &second[0]));
+
+        let (matches, total) = sync_ranking(&second, "needle", MatchMode::Literal, 10);
+        assert_eq!(total, 1);
+        assert_eq!(matches[0].captured_at, fresh);
     }
 }

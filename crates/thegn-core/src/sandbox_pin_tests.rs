@@ -364,7 +364,7 @@ fn sandbox_pin_explanations_cover_profile_capability_and_network_facts() {
     assert!(sealed_text.contains("SSH agent socket"));
     assert!(sealed_text.contains("API-backed agent CLIs"));
     assert!(sealed_text.contains("git fetch/push"));
-    assert!(sealed_text.contains("package caches are shared with your host and read-write"));
+    assert!(sealed_text.contains("package caches are shared with your host read-only"));
     assert!(sealed_text.contains("no network"));
     assert!(sealed_text.contains("VPN attachment"));
     assert!(sealed_text.contains("256-process limit on podman, docker and systemd only"));

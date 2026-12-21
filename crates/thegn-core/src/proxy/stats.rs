@@ -103,7 +103,11 @@ impl Acc {
         self.output_tokens += r.output_tokens.max(0) as u64;
         self.cache_read_tokens += r.cache_read_tokens.max(0) as u64;
         self.cache_creation_tokens += r.cache_creation_tokens.max(0) as u64;
-        self.cost_usd += r.cost_usd;
+        // A corrupt or legacy row can carry NaN/inf or a negative cost; only
+        // finite, non-negative costs count, mirroring `ai_spend`.
+        if r.cost_usd.is_finite() && r.cost_usd > 0.0 {
+            self.cost_usd += r.cost_usd;
+        }
         if r.duration_ms > 0 {
             self.durations.push(r.duration_ms);
         }
@@ -363,6 +367,35 @@ mod tests {
         // Weighted throughput: 150 tokens over (1000 + 800)ms = ~83.3 tok/s.
         assert!((r.totals.tokens_per_sec - 83.333).abs() < 0.01);
         assert_eq!(r.totals.avg_ttfb_ms, 200);
+    }
+
+    #[test]
+    fn rollup_ignores_non_finite_and_negative_costs() {
+        let mut nan = row("a", "ok", 10, 100, None);
+        nan.cost_usd = f64::NAN;
+        let mut inf = row("b", "ok", 10, 100, None);
+        inf.cost_usd = f64::INFINITY;
+        let mut neg = row("a", "ok", 10, 100, None);
+        neg.cost_usd = -5.0;
+        let rows = vec![row("a", "ok", 10, 100, None), nan, inf, neg];
+        let r = rollup(&rows);
+        assert!(
+            (r.totals.cost_usd - 0.01).abs() < 1e-9,
+            "{}",
+            r.totals.cost_usd
+        );
+        for g in r.by_backend.iter().chain(&r.by_route).chain(&r.by_scope) {
+            assert!(
+                g.agg.cost_usd.is_finite(),
+                "{} cost {}",
+                g.name,
+                g.agg.cost_usd
+            );
+        }
+        let a = r.by_backend.iter().find(|g| g.name == "a").unwrap();
+        assert!((a.agg.cost_usd - 0.01).abs() < 1e-9);
+        let b = r.by_backend.iter().find(|g| g.name == "b").unwrap();
+        assert_eq!(b.agg.cost_usd, 0.0);
     }
 
     #[test]

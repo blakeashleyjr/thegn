@@ -188,7 +188,10 @@ fn early_closed_stdout_keeps_schema_catalog_and_completion_exit_success() {
             Some(closed_reader()),
         );
         success(&output);
-        assert!(output.stdout.is_empty());
+        assert!(
+            output.stdout.is_empty(),
+            "static command {args:?} with closed stdout must produce empty stdout"
+        );
     }
     fixture.close();
 }

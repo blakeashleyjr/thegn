@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use thegn_svc::host::{OciRunner, PipeError};
 
 /// Container-internal mountpoint for a worktree materialized on a remote host.
@@ -178,7 +179,7 @@ struct UntrackedSize {
     bytes: u64,
 }
 
-/// Refuse an untracked set over [`MAX_SYNC_FILES`] or [`MAX_SYNC_BYTES`],
+/// Refuse an untracked set over `MAX_SYNC_FILES` or `MAX_SYNC_BYTES`,
 /// naming the counts and the fix.
 fn untracked_budget(size: UntrackedSize) -> Result<(), String> {
     if size.files <= MAX_SYNC_FILES && size.bytes <= MAX_SYNC_BYTES {
@@ -219,14 +220,72 @@ fn untracked_size(worktree: &str) -> Result<UntrackedSize, String> {
     let root = std::path::Path::new(worktree);
     let mut size = UntrackedSize::default();
     for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-        size.files += 1;
-        if let Ok(name) = std::str::from_utf8(entry)
-            && let Ok(meta) = std::fs::symlink_metadata(root.join(name))
-        {
-            size.bytes = size.bytes.saturating_add(meta.len());
+        let Ok(path) = crate::platform::path_from_git_bytes(entry) else {
+            size.files = size.files.saturating_add(1);
+            continue;
+        };
+        // A nested repository is listed as one `dir/` entry, yet the tar
+        // stream archives everything under it: count that whole tree.
+        add_tree_size(&root.join(path), &mut size);
+        if size.files > MAX_SYNC_FILES {
+            break;
         }
     }
     Ok(size)
+}
+
+/// Add `path` and its descendants without following symlinks. Directories
+/// count as archive entries too, and enumeration stops as soon as the limit is
+/// exceeded so a wide directory cannot allocate an unbounded path list.
+fn add_tree_size(path: &std::path::Path, size: &mut UntrackedSize) {
+    if size.files >= MAX_SYNC_FILES {
+        size.files = MAX_SYNC_FILES.saturating_add(1);
+        return;
+    }
+    size.files = size.files.saturating_add(1);
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if !meta.is_dir() {
+        size.bytes = size.bytes.saturating_add(meta.len());
+        return;
+    }
+    let Ok(root) = std::fs::read_dir(path) else {
+        size.files = MAX_SYNC_FILES.saturating_add(1);
+        return;
+    };
+    let mut pending = vec![root];
+    while !pending.is_empty() {
+        let entry = pending.last_mut().and_then(|entries| entries.next());
+        let Some(entry) = entry else {
+            pending.pop();
+            continue;
+        };
+        let Ok(entry) = entry else {
+            size.files = MAX_SYNC_FILES.saturating_add(1);
+            return;
+        };
+        if size.files >= MAX_SYNC_FILES {
+            size.files = MAX_SYNC_FILES.saturating_add(1);
+            return;
+        }
+        let child = entry.path();
+        size.files = size.files.saturating_add(1);
+        let Ok(meta) = std::fs::symlink_metadata(&child) else {
+            continue;
+        };
+        if meta.is_dir() {
+            match std::fs::read_dir(child) {
+                Ok(children) => pending.push(children),
+                Err(_) => {
+                    size.files = MAX_SYNC_FILES.saturating_add(1);
+                    return;
+                }
+            }
+        } else {
+            size.bytes = size.bytes.saturating_add(meta.len());
+        }
+    }
 }
 
 /// Describe a failed working-state stream; a budget overflow names the cap
@@ -236,8 +295,104 @@ fn pipe_step_error(step: &str, fix: &str, error: PipeError) -> String {
         PipeError::Budget { limit } => format!(
             "{step} exceeded the remote sync budget of {limit} bytes and was aborted; {fix}"
         ),
+        PipeError::Timeout { secs } => {
+            format!("{step}: timed out after {secs}s")
+        }
+        PipeError::SshTimeout { secs } => {
+            let class = thegn_core::transport_error::classify_exec(None, true, "");
+            let retry = if class == thegn_core::transport_error::ErrorClass::Transient {
+                "retryable"
+            } else {
+                "not retryable"
+            };
+            format!("{step}: SSH transfer timed out after {secs}s ({retry})")
+        }
+        PipeError::ExecFailure { kind, class } => {
+            use thegn_core::transport_error::{ErrorClass, ExecFailureKind};
+            let retry = if class == ErrorClass::Transient {
+                "retryable"
+            } else {
+                "not retryable"
+            };
+            match kind {
+                ExecFailureKind::Unreachable => {
+                    format!("environment degraded: {step}: remote host unreachable ({retry})")
+                }
+                ExecFailureKind::Authentication => {
+                    format!("{step}: SSH authentication rejected ({retry})")
+                }
+                ExecFailureKind::Refused => {
+                    format!("{step}: SSH host key refused ({retry})")
+                }
+                ExecFailureKind::Timeout => format!("{step}: SSH timed out ({retry})"),
+                ExecFailureKind::Interrupted => {
+                    format!("{step}: SSH transfer interrupted ({retry})")
+                }
+                ExecFailureKind::Other => format!("{step}: SSH command failed ({retry})"),
+            }
+        }
         other => format!("{step}: {other}"),
     }
+}
+
+fn sync_host_exec(
+    runner: &OciRunner,
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    command: &str,
+    timeout: Duration,
+    retry_class: &mut thegn_svc::sync_journal::SshRetryClass,
+) -> Result<(bool, String, String), String> {
+    runner
+        .host_exec_classified(command, timeout)
+        .map_err(|error| {
+            *retry_class = ssh_retry_class_for_pipe_error(&error);
+            remote_sync_pipe_error(placement, step, "retry the remote sync", error)
+        })
+}
+
+fn ssh_retry_class_for_pipe_error(error: &PipeError) -> thegn_svc::sync_journal::SshRetryClass {
+    use thegn_core::transport_error::ErrorClass;
+    match error {
+        PipeError::Timeout { .. } | PipeError::SshTimeout { .. } => {
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        }
+        PipeError::ExecFailure {
+            class: ErrorClass::Transient,
+            ..
+        } => thegn_svc::sync_journal::SshRetryClass::Retryable,
+        _ => thegn_svc::sync_journal::SshRetryClass::Fatal,
+    }
+}
+
+fn remote_sync_pipe_error_classified(
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    fix: &str,
+    error: PipeError,
+    retry_class: &mut thegn_svc::sync_journal::SshRetryClass,
+) -> String {
+    *retry_class = ssh_retry_class_for_pipe_error(&error);
+    remote_sync_pipe_error(placement, step, fix, error)
+}
+
+fn remote_sync_pipe_error(
+    placement: &thegn_core::placement::Placement,
+    step: &str,
+    fix: &str,
+    error: PipeError,
+) -> String {
+    if matches!(
+        &error,
+        PipeError::ExecFailure {
+            kind: thegn_core::transport_error::ExecFailureKind::Unreachable,
+            ..
+        }
+    ) && let thegn_core::placement::Placement::Ssh(ssh) = placement
+    {
+        crate::ssh_probe::mark_unreachable(ssh);
+    }
+    pipe_step_error(step, fix, error)
 }
 
 fn secs(n: u64) -> Duration {
@@ -248,38 +403,77 @@ fn q(s: &str) -> String {
     thegn_core::util::sh_quote(s)
 }
 
-fn claim_command(slug: &str) -> String {
+fn attempt_identity(
+    canonical_worktree: &str,
+    authority: &str,
+    slug: &str,
+    generation: &str,
+) -> String {
+    let mut hash = Sha256::new();
+    for part in [canonical_worktree, authority, slug, generation] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    thegn_core::util::hex_lower(hash.finalize())
+}
+
+fn claim_command(slug: &str, identity: &str) -> String {
     format!(
-        "set -e; d=\"$HOME/thegn-worktrees\"/{slug}; s=\"$d.thegn-staging\"; marker=\"$d.thegn-incomplete\"; \
+        "set -e; d=\"$HOME/thegn-worktrees\"/{slug}; s=\"$d.thegn-staging\"; stage_owner=\"$s.thegn-owner\"; marker=\"$d.thegn-incomplete\"; bundle=\"$d.bundle\"; owner=\"$bundle.thegn-owner\"; lock=\"$d.thegn-lock\"; identity={identity}; \
+         if [ -L \"$(dirname \"$d\")\" ]; then printf '%s' 'remote worktree root is not a real directory' >&2; exit 1; fi; \
          mkdir -p \"$(dirname \"$d\")\"; \
+         if [ ! -d \"$(dirname \"$d\")\" ]; then printf '%s' 'remote worktree root is not a real directory' >&2; exit 1; fi; \
          set -C; \
-         if [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$s\" ] && [ ! -L \"$s\" ] && : > \"$marker\" 2>/dev/null; then \
-              if mkdir \"$s\"; then printf 'NEW:%s' \"$d\"; \
-              else printf '%s' 'remote destination exists and was retained' >&2; exit 1; fi; \
+         if [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$s\" ] && [ ! -L \"$s\" ] && [ ! -e \"$stage_owner\" ] && [ ! -L \"$stage_owner\" ] && [ ! -e \"$marker\" ] && [ ! -L \"$marker\" ] && [ ! -e \"$bundle\" ] && [ ! -L \"$bundle\" ] && [ ! -e \"$owner\" ] && [ ! -L \"$owner\" ] && mkdir \"$lock\"; then \
+              if mkdir \"$s\"; then \
+                   printf '%s' \"$identity\" > \"$stage_owner\"; printf '%s' \"$identity\" > \"$owner\"; \
+                   if printf '%s' \"$identity\" > \"$marker\" 2>/dev/null; then printf 'NEW:%s' \"$d\"; \
+                   else rm -rf \"$s\"; rm -f \"$stage_owner\" \"$owner\"; rmdir \"$lock\"; exit 1; fi; \
+              else rmdir \"$lock\"; printf '%s' 'remote staging appeared and was retained' >&2; exit 1; fi; \
+         elif [ ! -e \"$d\" ] && [ ! -L \"$d\" ] && [ -f \"$marker\" ] && [ ! -L \"$marker\" ] && \
+              [ \"$(cat \"$marker\")\" = \"$identity\" ] && [ -d \"$s\" ] && [ ! -L \"$s\" ] && \
+              [ -f \"$stage_owner\" ] && [ ! -L \"$stage_owner\" ] && [ \"$(cat \"$stage_owner\")\" = \"$identity\" ] && \
+              [ -f \"$owner\" ] && [ ! -L \"$owner\" ] && [ \"$(cat \"$owner\")\" = \"$identity\" ] && mkdir \"$lock\"; then \
+              rm -rf \"$s\"; rm -f \"$bundle\"; mkdir \"$s\"; printf 'RESUME:%s' \"$d\"; \
          elif [ -d \"$d\" ] && [ ! -L \"$d\" ] && [ ! -e \"$marker\" ] && \
               [ -e \"$d/.git\" ] && top=$(git -C \"$d\" rev-parse --show-cdup 2>/dev/null) && [ -z \"$top\" ] && \
-              : > \"$marker\" 2>/dev/null; then \
-              rm -f \"$d.bundle\"; \
+              mkdir \"$lock\" && printf '%s' \"$identity\" > \"$marker\" 2>/dev/null; then \
               printf 'REUSED:%s' \"$d\"; \
          else printf '%s' 'remote destination exists but is incomplete or not a Git checkout; retained for reconciliation' >&2; exit 1; fi",
         slug = q(slug),
     )
 }
 
-fn should_apply_tracked_diff(worktree: &str) -> Result<bool, String> {
-    // `git diff --quiet HEAD` returns 1 for changes and >1 for an error.
+fn should_apply_tracked_diff(worktree: &str, generation: &str) -> Result<bool, String> {
+    // `git diff --quiet <generation>` returns 1 for changes and >1 for an error.
     #[expect(
         clippy::disallowed_methods,
         reason = "inspect the local worktree diff status"
     )]
     let status = thegn_core::util::git_cmd(std::path::Path::new(worktree))
-        .args(["diff", "--quiet", "HEAD"])
+        .args(["diff", "--no-ext-diff", "--quiet", generation])
         .status()
         .map_err(|e| format!("could not inspect local tracked changes: {e}"))?;
     match status.code() {
         Some(0) => Ok(false),
         Some(1) => Ok(true),
         _ => Err(format!("could not inspect local tracked changes: {status}")),
+    }
+}
+
+fn generation_is_current(worktree: &str, generation: &str) -> bool {
+    local_git(worktree, &["rev-parse", "HEAD"]).as_deref() == Some(generation)
+}
+
+fn ssh_authority(placement: &thegn_core::placement::Placement) -> String {
+    match placement {
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let mut argv = ssh.ssh_base(true);
+            argv.push(ssh.host.clone());
+            argv.push(format!("transport={:?}", ssh.kind));
+            argv.join("\0")
+        }
+        _ => placement.label(),
     }
 }
 
@@ -302,7 +496,13 @@ fn restore_command(dir: &str, bundle: &str, branch: &str, recursive_submodules: 
 
 fn promote_command(staging: &str, dir: &str) -> String {
     format!(
-        "set -e; s={s}; d={d}; \
+        "set -e; s={s}; d={d}; p=$(dirname \"$d\"); \
+         if [ -L \"$p\" ] || [ ! -d \"$p\" ] || \
+            [ -L \"$s\" ] || [ ! -d \"$s\" ] || \
+            [ -L \"$d\" ] || \
+            [ -L \"$s.thegn-owner\" ] || [ -L \"$s/.git\" ]; then \
+              printf '%s' 'remote staging or destination identity changed; staging retained for reconciliation' >&2; exit 1; \
+         fi; \
          if [ -e \"$d\" ] || [ -L \"$d\" ] || [ -L \"$s\" ] || [ ! -d \"$s\" ]; then \
               printf '%s' 'remote destination appeared during sync; staging retained for reconciliation' >&2; exit 1; \
          fi; \
@@ -315,6 +515,33 @@ fn promote_command(staging: &str, dir: &str) -> String {
         s = q(staging),
         d = q(dir),
     )
+}
+
+/// The local `git diff` producing the tracked-change patch that
+/// `apply_diff_command` applies. Pinned against user/repo diff config that
+/// would make the output unappliable: `diff.noprefix` (wrong `-p1` paths),
+/// `color.diff=always` (escape codes), `diff.external` and textconv drivers
+/// (non-patch output).
+fn tracked_diff_argv(worktree: &str, generation: &str) -> Vec<String> {
+    [
+        "git",
+        "-C",
+        worktree,
+        "-c",
+        "core.fsmonitor=false",
+        "diff",
+        "--binary",
+        "--unified=3",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        generation,
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
 }
 
 fn apply_diff_command(dir: &str) -> String {
@@ -343,7 +570,11 @@ fn refresh_command(dir: &str, branch: &str, recursive_submodules: bool) -> Strin
         String::new()
     };
     format!(
-        "set -e; d={d}; record={record}; git -C \"$d\" fetch -q {bundle} HEAD; \\
+        "set -e; d={d}; record={record}; \\
+if [ -e \"$record\" ] || [ -L \"$record\" ]; then \\
+if [ -L \"$record\" ] || [ ! -f \"$record\" ]; then printf '%s\\n' 'remote synced-state identity changed; checkout retained for reconciliation' >&2; exit 3; fi; \\
+fi; \\
+git -C \"$d\" fetch -q {bundle} HEAD; \\
 if [ -e \"$record\" ]; then \\
 expected_head=$(sed -n '2p' \"$record\"); expected_tree=$(sed -n '1p' \"$record\"); \\
 current_head=$(git -C \"$d\" rev-parse HEAD) || {{ printf '%s\\n' 'could not compute remote worktree state; checkout retained for reconciliation' >&2; exit 3; }}; \\
@@ -382,6 +613,26 @@ fn record_command(dir: &str) -> String {
     )
 }
 
+fn cleanup_attempt_command(dir: &str, identity: &str, reused: bool) -> String {
+    format!(
+        "set -e; root=$(dirname {marker}); reused={reused}; \\
+         if [ -L \"$root\" ] || [ ! -d \"$root\" ]; then printf '%s\\n' 'remote worktree root identity changed; cleanup refused' >&2; exit 1; fi; \\
+         if [ -L {marker} ] || [ ! -f {marker} ] || [ \"$(cat {marker} 2>/dev/null)\" != {identity} ]; then printf '%s\\n' 'remote incomplete marker identity changed; cleanup refused' >&2; exit 1; fi; \\
+         for f in {stage_owner} {bundle_owner}; do \\
+           if [ \"$reused\" = false ] && [ ! -e \"$f\" ] && [ ! -L \"$f\" ]; then printf '%s\\n' 'required remote ownership path is missing; cleanup refused' >&2; exit 1; fi; \\
+           if [ -e \"$f\" ] || [ -L \"$f\" ]; then \\
+             if [ -L \"$f\" ] || [ ! -f \"$f\" ] || [ \"$(cat \"$f\" 2>/dev/null)\" != {identity} ]; then printf '%s\\n' 'remote ownership path identity changed; cleanup refused' >&2; exit 1; fi; \\
+           fi; \\
+         done; \\
+         rm -f {stage_owner} {bundle_owner}; rm -f {marker}",
+        marker = q(&format!("{dir}.thegn-incomplete")),
+        stage_owner = q(&format!("{dir}.thegn-staging.thegn-owner")),
+        bundle_owner = q(&format!("{dir}.bundle.thegn-owner")),
+        identity = q(identity),
+        reused = q(if reused { "true" } else { "false" }),
+    )
+}
+
 /// Run a local `git -C <worktree> <args>` and return trimmed stdout on success.
 /// Goes through `util::git_cmd` for the GIT_* env scrub (never a raw git spawn).
 fn local_git(worktree: &str, args: &[&str]) -> Option<String> {
@@ -396,6 +647,23 @@ fn local_git(worktree: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+struct SyncClaimLock<'a> {
+    runner: &'a OciRunner,
+    destination: String,
+}
+
+impl Drop for SyncClaimLock<'_> {
+    fn drop(&mut self) {
+        let command = format!(
+            "rmdir {lock} 2>/dev/null || true",
+            lock = q(&format!("{}.thegn-lock", self.destination))
+        );
+        match self.runner.host_exec(&command, secs(30)) {
+            Ok(_) | Err(_) => {}
+        }
+    }
+}
+
 /// A remote-OCI worktree materialization that admission has not yet approved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteSyncPlan {
@@ -406,7 +674,7 @@ pub(crate) struct RemoteSyncPlan {
 
 /// Degrade an unavailable strong OCI runtime and plan remote-OCI worktree
 /// materialization without contacting the remote host or changing mounts. The
-/// probe only runs for a local Linux placement (see [`probes_apply`]); a remote
+/// probe only runs for a local Linux placement (see `probes_apply`); a remote
 /// or macOS-local engine keeps the requested runtime. Runtime degradation must
 /// happen before sandbox gates because those gates inspect the effective runtime
 /// and capabilities.
@@ -427,7 +695,7 @@ pub(crate) fn plan_spec_before_ensure(
     )
 }
 
-/// [`plan_spec_before_ensure`] with the host OS and the runtime probes injected,
+/// `plan_spec_before_ensure` with the host OS and the runtime probes injected,
 /// so the "probe only the machine that runs the engine" rule is testable from
 /// any machine.
 fn plan_spec_before_ensure_with_host(
@@ -446,7 +714,11 @@ fn plan_spec_before_ensure_with_host(
         warnings.push(w);
     }
     (spec.backend.is_oci() && !spec.placement.is_local()).then(|| RemoteSyncPlan {
-        authority: format!("{}|{}", spec.backend.label(), spec.placement.label()),
+        authority: format!(
+            "{}|{}",
+            spec.backend.label(),
+            ssh_authority(&spec.placement)
+        ),
         slug: spec.name.clone(),
         recursive_submodules,
     })
@@ -490,7 +762,7 @@ pub(crate) fn apply_remote_sync_with(
         }
         Err(e) => {
             let warning = format!(
-                "remote worktree sync failed: {e}; after saving any work in it, manual recovery on the remote host: run `rm -rf \"$HOME/thegn-worktrees/{0}.thegn-staging\" \"$HOME/thegn-worktrees/{0}\" \"$HOME/thegn-worktrees/{0}.thegn-incomplete\" \"$HOME/thegn-worktrees/{0}.thegn-synced\" \"$HOME/thegn-worktrees/{0}.bundle\"`, then retry",
+                "remote worktree sync failed: {e}; after saving any work in it, manual recovery on the remote host: run `rm -rf \"$HOME/thegn-worktrees/{0}.thegn-staging\" \"$HOME/thegn-worktrees/{0}.thegn-staging.thegn-owner\" \"$HOME/thegn-worktrees/{0}\" \"$HOME/thegn-worktrees/{0}.thegn-incomplete\" \"$HOME/thegn-worktrees/{0}.thegn-synced\" \"$HOME/thegn-worktrees/{0}.bundle\" \"$HOME/thegn-worktrees/{0}.bundle.thegn-owner\" \"$HOME/thegn-worktrees/{0}.thegn-lock\"`, then retry",
                 spec.name
             );
             warnings.push(warning.clone());
@@ -509,7 +781,7 @@ pub(crate) fn probes_apply(
     placement_is_local && os == thegn_core::sandbox_backend::HostOs::Linux
 }
 
-/// The keep-or-degrade probe half of [`plan_spec_before_ensure`]: when `spec`
+/// The keep-or-degrade probe half of `plan_spec_before_ensure`: when `spec`
 /// requests a strong OCI runtime (`runsc`/`krun`) that cannot run here — the
 /// runtime binary is absent, or (for libkrun) `/dev/kvm` cannot be opened
 /// read-write — clear it so the container falls back to the daemon default
@@ -565,25 +837,146 @@ pub(crate) fn sync_worktree(
     let head = local_git(worktree, &["rev-parse", "HEAD"])
         .ok_or_else(|| "could not determine local HEAD for remote sync".to_string())?;
     let key = sync_key(canonical, authority, slug, &head);
+    let identity = attempt_identity(canonical, authority, slug, &head);
+    let is_ssh = matches!(runner.placement(), thegn_core::placement::Placement::Ssh(_));
+    let target = ssh_staging_target(runner.placement(), slug);
     sync_once(&SYNCED, &key, || {
-        sync_worktree_uncached(runner, worktree, slug, recursive_submodules, warnings)
+        let journal_dir = thegn_svc::sync_journal::dir();
+        let mut entry = thegn_svc::sync_journal::SshStagingEntry {
+            version: thegn_svc::sync_journal::SSH_STAGING_VERSION,
+            transfer_kind: thegn_svc::sync_journal::SshTransferKind::SshStaging,
+            worktree: canonical.to_owned(),
+            target: target.clone(),
+            staging_identity: identity.clone(),
+            retry_class: thegn_svc::sync_journal::SshRetryClass::Fatal,
+            updated_at_ms: thegn_core::util::now_ms(),
+        };
+        if is_ssh {
+            thegn_svc::sync_journal::claim_ssh_staging_at(&journal_dir, &entry)
+                .map_err(|error| format!("could not persist SSH staging attempt: {error}"))?;
+        }
+
+        let claim_entry = entry.clone();
+        let claim_journal_dir = journal_dir.clone();
+        let result = sync_worktree_uncached(
+            runner,
+            UncachedSync {
+                worktree,
+                slug,
+                identity: &identity,
+                generation: &head,
+                recursive_submodules,
+                warnings,
+                on_claim: Box::new(move || {
+                    if is_ssh {
+                        thegn_svc::sync_journal::record_ssh_staging_after_claim_at(
+                            &claim_journal_dir,
+                            &claim_entry,
+                        )
+                        .map_err(|error| {
+                            format!("could not persist claimed SSH staging attempt: {error}")
+                        })?;
+                    }
+                    Ok(())
+                }),
+                retry_class: &mut entry.retry_class,
+            },
+        );
+        match &result {
+            Ok(_) => {
+                if is_ssh
+                    && let Err(error) = thegn_svc::sync_journal::remove_ssh_staging_owned_at(
+                        &journal_dir,
+                        canonical,
+                        &target,
+                        &identity,
+                    )
+                {
+                    warnings.push(format!(
+                        "could not clear completed SSH staging record: {error}"
+                    ));
+                }
+            }
+            Err(error) => {
+                entry.updated_at_ms = thegn_core::util::now_ms();
+                if is_ssh {
+                    thegn_svc::sync_journal::update_ssh_staging_owned_at(&journal_dir, &entry)
+                        .map_err(|journal_error| {
+                            format!(
+                                "{error}; could not persist SSH staging classification: {journal_error}"
+                            )
+                        })?;
+                }
+            }
+        }
+        result
     })
 }
 
-fn sync_worktree_uncached(
-    runner: &OciRunner,
-    worktree: &str,
-    slug: &str,
+fn ssh_staging_target(placement: &thegn_core::placement::Placement, slug: &str) -> String {
+    match placement {
+        thegn_core::placement::Placement::Ssh(ssh) => {
+            let mut hash = Sha256::new();
+            for value in [
+                ssh.host.as_str(),
+                ssh.ssh_config.as_deref().unwrap_or(""),
+                ssh.jump_host.as_deref().unwrap_or(""),
+                ssh.identity.as_deref().unwrap_or(""),
+            ] {
+                hash.update((value.len() as u64).to_be_bytes());
+                hash.update(value.as_bytes());
+            }
+            hash.update(ssh.port.to_be_bytes());
+            hash.update([u8::from(ssh.forward_agent)]);
+            hash.update(format!("{:?}", ssh.kind).as_bytes());
+            let id = hash
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            format!("ssh:{id}|{slug}")
+        }
+        _ => format!("non-ssh|{slug}"),
+    }
+}
+
+struct UncachedSync<'a> {
+    worktree: &'a str,
+    slug: &'a str,
+    identity: &'a str,
+    generation: &'a str,
     recursive_submodules: bool,
-    warnings: &mut Vec<String>,
-) -> Result<String, String> {
+    warnings: &'a mut Vec<String>,
+    on_claim: Box<dyn FnOnce() -> Result<(), String>>,
+    retry_class: &'a mut thegn_svc::sync_journal::SshRetryClass,
+}
+
+fn sync_worktree_uncached(runner: &OciRunner, attempt: UncachedSync<'_>) -> Result<String, String> {
+    let UncachedSync {
+        worktree,
+        slug,
+        identity,
+        generation,
+        recursive_submodules,
+        warnings,
+        on_claim,
+        retry_class,
+    } = attempt;
     // 0. Refuse an oversized untracked set before touching the remote host.
     untracked_budget(untracked_size(worktree)?)?;
 
-    // 1. Claim the destination atomically. Never follow or remove an existing
-    //    checkout, symlink, or interrupted attempt; those require reconciliation.
-    let prep = claim_command(slug);
-    let (ok, path, err) = runner.host_exec(&prep, secs(60))?;
+    // 1. Claim the destination atomically. A matching marker resumes that
+    //    attempt after its prior transfer has stopped; mismatches are retained.
+    let prep = claim_command(slug, identity);
+    let placement = runner.placement();
+    let (ok, path, err) = sync_host_exec(
+        runner,
+        placement,
+        "destination claim",
+        &prep,
+        secs(60),
+        retry_class,
+    )?;
     let claim = path.trim();
     if !ok || claim.is_empty() {
         return Err(format!(
@@ -593,12 +986,20 @@ fn sync_worktree_uncached(
     }
     let (reused, dir) = if let Some(path) = claim.strip_prefix("REUSED:") {
         (true, path.to_string())
-    } else if let Some(path) = claim.strip_prefix("NEW:") {
+    } else if let Some(path) = claim
+        .strip_prefix("NEW:")
+        .or_else(|| claim.strip_prefix("RESUME:"))
+    {
         (false, path.to_string())
     } else {
         return Err("remote destination claim returned an invalid response".to_string());
     };
     let staging = format!("{dir}.thegn-staging");
+    let _claim_lock = SyncClaimLock {
+        runner,
+        destination: dir.clone(),
+    };
+    on_claim()?;
     let materialized_dir = if reused { &dir } else { &staging };
     if reused {
         warnings.push(format!(
@@ -606,28 +1007,45 @@ fn sync_worktree_uncached(
         ));
     }
 
-    // 2. Stream a bundle of HEAD's history, then clone it on the remote.
-    runner.pipe_local_to_host(
-        &[
-            "git".into(),
-            "-C".into(),
-            worktree.into(),
-            "bundle".into(),
-            "create".into(),
-            "-".into(),
-            "HEAD".into(),
-        ],
-        &format!("set -C; cat > {}.bundle", q(&dir)),
-        secs(600),
-    )?;
+    // 2. Stream a bundle of the captured generation, then clone it remotely.
+    runner
+        .pipe_local_to_host_bounded(
+            &[
+                "git".into(),
+                "-C".into(),
+                worktree.into(),
+                "bundle".into(),
+                "create".into(),
+                "-".into(),
+                // A bundle needs a ref (a bare object ID makes git refuse an
+                // empty bundle); promotion re-checks HEAD against `generation`.
+                "HEAD".into(),
+            ],
+            &format!("set -C; cat > {}.bundle", q(&dir)),
+            secs(600),
+            u64::MAX,
+        )
+        .map_err(|error| {
+            remote_sync_pipe_error_classified(
+                placement,
+                "git bundle",
+                "check the local Git worktree and retry",
+                error,
+                retry_class,
+            )
+        })?;
     if !reused {
-        let (ok, _o, err) = runner.host_exec(
+        let (ok, _o, err) = sync_host_exec(
+            runner,
+            placement,
+            "remote clone",
             &format!(
                 "git clone -q {bundle} {staging}",
                 bundle = q(&format!("{dir}.bundle")),
                 staging = q(&staging),
             ),
             secs(600),
+            retry_class,
         )?;
         if !ok {
             // Retain the bundle as part of this interrupted attempt; the incomplete
@@ -639,7 +1057,10 @@ fn sync_worktree_uncached(
     // existing checkout to the newly fetched local HEAD.
     let branch = local_git(worktree, &["rev-parse", "--abbrev-ref", "HEAD"])
         .ok_or_else(|| "could not determine local worktree branch".to_string())?;
-    let (ok, _out, err) = runner.host_exec(
+    let (ok, _out, err) = sync_host_exec(
+        runner,
+        placement,
+        "remote branch setup",
         &if reused {
             refresh_command(&dir, &branch, recursive_submodules)
         } else {
@@ -651,6 +1072,7 @@ fn sync_worktree_uncached(
             )
         },
         secs(600),
+        retry_class,
     )?;
     if !ok {
         return Err(format!(
@@ -660,26 +1082,21 @@ fn sync_worktree_uncached(
     }
 
     // 3. Apply working state: tracked diff, then untracked files.
-    if should_apply_tracked_diff(worktree)? {
+    if should_apply_tracked_diff(worktree, generation)? {
         runner
             .pipe_local_to_host_bounded(
-                &[
-                    "git".into(),
-                    "-C".into(),
-                    worktree.into(),
-                    "diff".into(),
-                    "--binary".into(),
-                    "HEAD".into(),
-                ],
+                &tracked_diff_argv(worktree, generation),
                 &apply_diff_command(materialized_dir),
                 secs(180),
                 MAX_SYNC_BYTES,
             )
             .map_err(|e| {
-                pipe_step_error(
+                remote_sync_pipe_error_classified(
+                    placement,
                     "tracked diff",
                     "commit or revert large tracked changes, then retry",
                     e,
+                    retry_class,
                 )
             })?;
     }
@@ -700,20 +1117,41 @@ fn sync_worktree_uncached(
             UNTRACKED_STREAM_LIMIT,
         )
         .map_err(|e| {
-            pipe_step_error(
+            remote_sync_pipe_error_classified(
+                placement,
                 "untracked files",
                 "add build outputs and other large untracked paths to .gitignore, then retry",
                 e,
+                retry_class,
             )
         })?;
     if !reused {
-        let (ok, _out, err) = runner.host_exec(&promote_command(&staging, &dir), secs(60))?;
+        if !generation_is_current(worktree, generation) {
+            return Err("local HEAD changed during remote sync; staging retained".to_string());
+        }
+        let (ok, _out, err) = sync_host_exec(
+            runner,
+            placement,
+            "remote worktree promotion",
+            &promote_command(&staging, &dir),
+            secs(60),
+            retry_class,
+        )?;
         if !ok {
             return Err(format!("remote worktree promotion failed: {}", err.trim()));
         }
     }
     runner
-        .host_exec(&record_command(&dir), secs(30))
+        .host_exec_classified(&record_command(&dir), secs(30))
+        .map_err(|error| {
+            remote_sync_pipe_error_classified(
+                placement,
+                "remote state record",
+                "retry the remote sync",
+                error,
+                retry_class,
+            )
+        })
         .and_then(|(ok, _out, err)| {
             if ok {
                 Ok(())
@@ -725,10 +1163,16 @@ fn sync_worktree_uncached(
             }
         })?;
     runner
-        .host_exec(
-            &format!("rm -f {d}.thegn-incomplete", d = q(&dir)),
-            secs(30),
-        )
+        .host_exec_classified(&cleanup_attempt_command(&dir, identity, reused), secs(30))
+        .map_err(|error| {
+            remote_sync_pipe_error_classified(
+                placement,
+                "completion marker cleanup",
+                "retry the remote sync",
+                error,
+                retry_class,
+            )
+        })
         .and_then(|(ok, _out, err)| {
             if ok {
                 Ok(())
@@ -746,17 +1190,58 @@ fn sync_worktree_uncached(
 mod tests {
     use super::{
         MAX_SYNC_BYTES, MAX_SYNC_FILES, SyncCache, UNTRACKED_STREAM_LIMIT, UntrackedSize,
-        apply_diff_command, apply_remote_sync_with, claim_command, degrade_oci_runtime_with,
-        pipe_step_error, plan_spec_before_ensure, plan_spec_before_ensure_with_host, probes_apply,
-        promote_command, record_command, refresh_command, restore_command,
-        should_apply_tracked_diff, ssh_none_guard, sync_key, sync_once, untracked_budget,
-        untracked_size,
+        apply_diff_command, apply_remote_sync_with, attempt_identity, claim_command,
+        degrade_oci_runtime_with, pipe_step_error, plan_spec_before_ensure,
+        plan_spec_before_ensure_with_host, probes_apply, promote_command, q, record_command,
+        refresh_command, restore_command, should_apply_tracked_diff, ssh_none_guard, sync_key,
+        sync_once, untracked_budget, untracked_size,
     };
     use std::process::Command;
     use std::sync::{
         Arc, Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    fn fake_ssh_runner(
+        script: &str,
+    ) -> (
+        thegn_svc::host::OciRunner,
+        tempfile::TempDir,
+        thegn_core::testenv::EnvGuard,
+    ) {
+        let dir = tempfile::tempdir().expect("fake ssh directory");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).expect("create fake bin");
+        let ssh = bin.join("ssh");
+        std::fs::write(&ssh, format!("#!/bin/sh\n{script}\n")).expect("write fake ssh");
+        thegn_core::fsperm::make_executable_for_test(&ssh).expect("make fake ssh executable");
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let thegn_dir = dir.path().join("thegn-home");
+        std::fs::create_dir_all(thegn_dir.join("run")).expect("create isolated SSH control dir");
+        let thegn_dir = thegn_dir.to_str().expect("UTF-8 test home");
+        let state_home = dir.path().join("state");
+        let state_home = state_home.to_str().expect("UTF-8 test state home");
+        let env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("THEGN_DIR", Some(thegn_dir)),
+            ("XDG_STATE_HOME", Some(state_home)),
+        ]);
+        let ssh = thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        (
+            thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(ssh)),
+            dir,
+            env,
+        )
+    }
 
     #[test]
     fn remote_sync_sealed_ssh_none_refuses_a_bare_remote_shell() {
@@ -857,25 +1342,288 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    fn local_sync_source() -> tempfile::TempDir {
+        let source = tempfile::tempdir().expect("local sync source");
+        run_git(source.path(), &["init", "-q"]);
+        run_git(
+            source.path(),
+            &["config", "user.email", "thegn@example.invalid"],
+        );
+        run_git(source.path(), &["config", "user.name", "thegn test"]);
+        std::fs::write(source.path().join("tracked.txt"), "initial\n").expect("source file");
+        run_git(source.path(), &["add", "tracked.txt"]);
+        run_git(
+            source.path(),
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+        source
+    }
+
+    fn sync_error_with_fake_ssh(
+        script: &str,
+    ) -> (
+        String,
+        thegn_svc::host::OciRunner,
+        tempfile::TempDir,
+        tempfile::TempDir,
+        thegn_core::testenv::EnvGuard,
+    ) {
+        let source = local_sync_source();
+        let (runner, fake_dir, env) = fake_ssh_runner(script);
+        let worktree = source.path().to_str().expect("UTF-8 source path");
+        let error = super::sync_worktree(
+            &runner,
+            worktree,
+            "fake-authority",
+            "fake-sandbox",
+            false,
+            &mut Vec::new(),
+        )
+        .expect_err("fake SSH sync should fail");
+        (error, runner, source, fake_dir, env)
+    }
+
     #[test]
-    fn destination_claim_refuses_existing_checkout_without_removing_it() {
+    fn attempt_identity_mismatch_retains_staging_and_marker() {
         let home = temp_home("claim");
-        let command = claim_command("sandbox");
+        let mut first_spec = sandbox_spec(thegn_core::sandbox::Backend::Podman, true);
+        let first_plan =
+            plan_spec_before_ensure(&mut first_spec, "/source", false, &mut Vec::new()).unwrap();
+        let mut second_spec = sandbox_spec(thegn_core::sandbox::Backend::Podman, true);
+        if let thegn_core::placement::Placement::Ssh(ssh) = &mut second_spec.placement {
+            ssh.port = 2222;
+            ssh.jump_host = Some("jump-host-1".into());
+        }
+        assert_eq!(first_spec.placement.label(), second_spec.placement.label());
+        let second_plan =
+            plan_spec_before_ensure(&mut second_spec, "/source", false, &mut Vec::new()).unwrap();
+        assert_ne!(first_plan.authority, second_plan.authority);
+        let identity = attempt_identity("/source", &first_plan.authority, "sandbox", "head-a");
+        assert_ne!(
+            identity,
+            attempt_identity("/source", &first_plan.authority, "other-sandbox", "head-a")
+        );
+        let command = claim_command("sandbox", &identity);
         let first = run_sh(&home, &command);
         assert!(first.status.success());
         let marker = home.join("thegn-worktrees/sandbox.thegn-staging/user-data");
         std::fs::write(&marker, b"keep").unwrap();
+        let identity = home.join("thegn-worktrees/sandbox.thegn-incomplete");
+        let recorded_identity = std::fs::read(&identity).unwrap();
 
-        let second = run_sh(&home, &command);
+        let changed_generation =
+            attempt_identity("/source", &second_plan.authority, "sandbox", "head-a");
+        let second = run_sh(&home, &claim_command("sandbox", &changed_generation));
         assert!(!second.status.success());
         assert_eq!(std::fs::read(&marker).unwrap(), b"keep");
+        assert_eq!(std::fs::read(identity).unwrap(), recorded_identity);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn matching_attempt_lock_rejects_overlapping_claim() {
+        let home = temp_home("claim-overlap");
+        let command = claim_command("sandbox", "attempt-a");
+        let first = run_sh(&home, &command);
+        assert!(first.status.success());
+        let staging = home.join("thegn-worktrees/sandbox.thegn-staging");
+        let marker = home.join("thegn-worktrees/sandbox.thegn-incomplete");
+        let overlapping = run_sh(&home, &command);
+        assert!(!overlapping.status.success());
+        assert!(staging.is_dir());
+        assert_eq!(std::fs::read(marker).unwrap(), b"attempt-a");
+        let released = run_sh(&home, "rmdir \"$HOME/thegn-worktrees/sandbox.thegn-lock\"");
+        assert!(released.status.success());
+        let retry = run_sh(&home, &command);
+        assert!(String::from_utf8_lossy(&retry.stdout).starts_with("RESUME:"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_sync_drop_leaves_journal_resumable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = temp_home("resume-transfer");
+        let bin = home.join("bin");
+        let source = home.join("source");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "agent@example.invalid"]);
+        run_git(&source, &["config", "user.name", "agent"]);
+        std::fs::write(source.join("tracked.txt"), "committed\n").unwrap();
+        std::fs::write(source.join("payload"), "streamed contents\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(&source, &["add", "payload"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+        let ssh = bin.join("ssh");
+        std::fs::write(
+            &ssh,
+            "#!/bin/sh\nremote=\nfor arg do remote=$arg; done\nexec /bin/sh -c \"$remote\"\n",
+        )
+        .unwrap();
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let path_dirs = std::env::split_paths(&old_path).collect::<Vec<_>>();
+        let real_head = path_dirs
+            .iter()
+            .map(|dir| dir.join("head"))
+            .find(|path| path.is_file())
+            .expect("resolve real head before installing fake PATH");
+        let real_cat = path_dirs
+            .iter()
+            .map(|dir| dir.join("cat"))
+            .find(|path| path.is_file())
+            .expect("resolve real cat before installing fake PATH");
+        let cat = bin.join("cat");
+        std::fs::write(
+            &cat,
+            format!(
+                "#!/bin/sh\nif [ $# -eq 0 ] && [ ! -e \"$HOME/.drop-first-bundle\" ]; then\n  : > \"$HOME/.drop-first-bundle\"\n  {} -c 256\n  exit 255\nfi\nexec {} \"$@\"\n",
+                q(&real_head.to_string_lossy()),
+                q(&real_cat.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        for shim in [&ssh, &cat] {
+            std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let path = format!("{}:{old_path}", bin.display());
+        let home_string = home.to_string_lossy().into_owned();
+        let state_home = home.join("state");
+        let state_home_string = state_home.to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[
+            ("HOME", &home_string),
+            ("PATH", &path),
+            ("XDG_STATE_HOME", &state_home_string),
+        ]);
+        let mut ssh_placement = thegn_core::placement::SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            false,
+            thegn_core::placement::TransportKind::Ssh,
+        );
+        ssh_placement
+            .extra_args
+            .push("sentinel-proxy-credential".into());
+        let runner =
+            thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::Ssh(ssh_placement));
+        let canonical = std::fs::canonicalize(&source).unwrap();
+        let head = run_git_output(&source, &["rev-parse", "HEAD"]);
+        let slug = "resume-transfer-test";
+        let target = super::ssh_staging_target(runner.placement(), slug);
+        let identity = attempt_identity(
+            canonical.to_str().unwrap(),
+            "fake-ssh-authority",
+            slug,
+            &head,
+        );
+        let destination = home.join("thegn-worktrees").join(slug);
+        let marker = home
+            .join("thegn-worktrees")
+            .join(format!("{slug}.thegn-incomplete"));
+        let synced = home
+            .join("thegn-worktrees")
+            .join(format!("{slug}.thegn-synced"));
+        let mut warnings = Vec::new();
+
+        let first = super::sync_worktree(
+            &runner,
+            source.to_str().unwrap(),
+            "fake-ssh-authority",
+            slug,
+            false,
+            &mut warnings,
+        );
+        assert!(first.is_err());
+        assert!(home.join(".drop-first-bundle").exists());
+        assert_eq!(std::fs::read(&marker).unwrap(), identity.as_bytes());
+        assert!(!destination.exists());
+        assert!(!synced.exists());
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged.staging_identity, identity);
+        assert_eq!(staged.target, target);
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        );
+
+        let journal_bytes = std::fs::read_dir(thegn_svc::sync_journal::dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|file| std::fs::read(file.path()).ok())
+            .flatten()
+            .collect::<Vec<_>>();
+        assert!(!String::from_utf8_lossy(&journal_bytes).contains("sentinel-proxy-credential"));
+
+        run_git(&source, &["config", "user.name", "agent-b"]);
+        std::fs::write(source.join("tracked.txt"), "generation b\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "generation b",
+            ],
+        );
+        let generation_b = super::sync_worktree(
+            &runner,
+            source.to_str().unwrap(),
+            "fake-ssh-authority",
+            slug,
+            false,
+            &mut warnings,
+        );
+        assert!(generation_b.is_err());
+        let still_owned = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(still_owned.staging_identity, identity);
+        assert_eq!(
+            still_owned.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Retryable
+        );
+        run_git(&source, &["reset", "--hard", &head]);
+
+        let second = super::sync_worktree(
+            &runner,
+            source.to_str().unwrap(),
+            "fake-ssh-authority",
+            slug,
+            false,
+            &mut warnings,
+        );
+        assert_eq!(second.unwrap(), destination.to_string_lossy().into_owned());
+        assert_eq!(
+            std::fs::read_to_string(destination.join("payload")).unwrap(),
+            "streamed contents\n"
+        );
+        assert!(!marker.exists());
+        assert!(synced.exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn new_destination_claim_creates_staging_not_destination() {
         let home = temp_home("claim-staging");
-        let result = run_sh(&home, &claim_command("fresh"));
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
         let destination = home.join("thegn-worktrees/fresh");
         let staging = home.join("thegn-worktrees/fresh.thegn-staging");
         assert!(result.status.success());
@@ -884,6 +1632,11 @@ mod tests {
             format!("NEW:{}", destination.display())
         );
         assert!(staging.is_dir());
+        assert!(!staging.join(".thegn-attempt").exists());
+        assert!(
+            home.join("thegn-worktrees/fresh.thegn-staging.thegn-owner")
+                .exists()
+        );
         assert!(!destination.exists());
         assert!(home.join("thegn-worktrees/fresh.thegn-incomplete").exists());
         std::fs::remove_dir_all(home).unwrap();
@@ -894,10 +1647,39 @@ mod tests {
         let home = temp_home("claim-staging-leftover");
         let staging = home.join("thegn-worktrees/fresh.thegn-staging");
         std::fs::create_dir_all(&staging).unwrap();
-        let result = run_sh(&home, &claim_command("fresh"));
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
         assert!(!result.status.success());
         assert!(staging.is_dir());
         assert!(!home.join("thegn-worktrees/fresh").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn destination_claim_refuses_symlinked_root() {
+        let home = temp_home("claim-symlink-root");
+        let target = home.join("redirected-worktrees");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, home.join("thegn-worktrees")).unwrap();
+
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
+
+        assert!(!result.status.success());
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn new_destination_claim_preserves_preexisting_bundle() {
+        let home = temp_home("claim-bundle-leftover");
+        let bundle = home.join("thegn-worktrees/fresh.bundle");
+        std::fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        std::fs::write(&bundle, b"unrelated bundle").unwrap();
+        let result = run_sh(&home, &claim_command("fresh", "attempt-a"));
+        assert!(!result.status.success());
+        assert_eq!(std::fs::read(&bundle).unwrap(), b"unrelated bundle");
+        assert!(!home.join("thegn-worktrees/fresh.thegn-staging").exists());
+        assert!(!home.join("thegn-worktrees/fresh.thegn-incomplete").exists());
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -955,6 +1737,188 @@ mod tests {
         std::fs::remove_dir_all(home).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn promote_refuses_symlinked_parent_and_preserves_staging() {
+        let home = temp_home("promote-symlink-parent");
+        let actual_root = home.join("remote-worktrees");
+        std::fs::create_dir_all(&actual_root).unwrap();
+        let staging = actual_root.join("fresh.thegn-staging");
+        let destination = home.join("thegn-worktrees/fresh");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("payload"), b"staged").unwrap();
+        std::os::unix::fs::symlink(&actual_root, home.join("thegn-worktrees")).unwrap();
+
+        let result = run_sh(
+            &home,
+            &promote_command(staging.to_str().unwrap(), destination.to_str().unwrap()),
+        );
+
+        assert!(!result.status.success());
+        assert!(staging.is_dir());
+        assert_eq!(std::fs::read(staging.join("payload")).unwrap(), b"staged");
+        assert!(!actual_root.join("fresh").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_attempt_preserves_symlinked_marker() {
+        let home = temp_home("cleanup-symlink-marker");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let external = home.join("external-owner");
+        std::fs::write(&external, b"attempt-a").unwrap();
+        let marker = root.join("fresh.thegn-incomplete");
+        std::os::unix::fs::symlink(&external, &marker).unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(
+                root.join("fresh").to_str().unwrap(),
+                "attempt-a",
+                false,
+            ),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("incomplete marker identity changed")
+        );
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&external).unwrap(), b"attempt-a");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_removes_matching_regular_ownership_markers() {
+        let home = temp_home("cleanup-matching-markers");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        let bundle_owner = root.join("fresh.bundle.thegn-owner");
+        for path in [&marker, &stage_owner, &bundle_owner] {
+            std::fs::write(path, "attempt-a").unwrap();
+        }
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(result.status.success());
+        assert!(!marker.exists());
+        assert!(!stage_owner.exists());
+        assert!(!bundle_owner.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_allows_absent_owners_for_reused_destination() {
+        let home = temp_home("cleanup-reused-no-owners");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        std::fs::write(&marker, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", true),
+        );
+
+        assert!(result.status.success());
+        assert!(!marker.exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_requires_all_owners_for_new_destination() {
+        let home = temp_home("cleanup-missing-owner");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        std::fs::write(&marker, "attempt-a").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("required remote ownership path is missing")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
+        assert!(!root.join("fresh.bundle.thegn-owner").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_preserves_marker_when_later_owner_is_invalid() {
+        let home = temp_home("cleanup-invalid-later-owner");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        let bundle_owner = root.join("fresh.bundle.thegn-owner");
+        std::fs::write(&marker, "attempt-a").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+        std::fs::write(&bundle_owner, "attempt-b").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("ownership path identity changed")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
+        assert_eq!(std::fs::read(&bundle_owner).unwrap(), b"attempt-b");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn cleanup_attempt_preserves_marker_for_changed_attempt_identity() {
+        let home = temp_home("cleanup-changed-attempt");
+        let root = home.join("thegn-worktrees");
+        std::fs::create_dir_all(&root).unwrap();
+        let destination = root.join("fresh");
+        let marker = root.join("fresh.thegn-incomplete");
+        let stage_owner = root.join("fresh.thegn-staging.thegn-owner");
+        std::fs::write(&marker, "attempt-b").unwrap();
+        std::fs::write(&stage_owner, "attempt-a").unwrap();
+
+        let result = run_sh(
+            &home,
+            &super::cleanup_attempt_command(destination.to_str().unwrap(), "attempt-a", false),
+        );
+
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("incomplete marker identity changed")
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"attempt-b");
+        assert_eq!(std::fs::read(&stage_owner).unwrap(), b"attempt-a");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn promote_detects_destination_created_before_move() {
         let home = temp_home("promote-race");
@@ -1005,6 +1969,97 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "run the local diff fixture")]
+    fn tracked_diff_applies_despite_noprefix_and_forced_color_config() {
+        let home = temp_home("diff-config");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(source.join("dir")).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(
+            source.join("dir/tracked.txt"),
+            "first\nmiddle original\nlast\n",
+        )
+        .unwrap();
+        run_git(&source, &["add", "dir/tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
+        );
+        run_git(
+            &source,
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        // Ordinary user diff preferences that make porcelain output unappliable.
+        run_git(&source, &["config", "diff.noprefix", "true"]);
+        run_git(&source, &["config", "color.diff", "always"]);
+        run_git(&source, &["config", "diff.context", "0"]);
+        let fsmonitor_marker = home.join("fsmonitor-ran");
+        let fsmonitor = home.join("hostile-fsmonitor");
+        std::fs::write(
+            &fsmonitor,
+            format!(
+                "#!/bin/sh\ntouch '{}'\nprintf 'token'\n",
+                fsmonitor_marker.display()
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&fsmonitor).is_err() {
+            return;
+        }
+        run_git(
+            &source,
+            &["config", "core.fsmonitor", fsmonitor.to_str().unwrap()],
+        );
+        std::fs::write(
+            source.join("dir/tracked.txt"),
+            "first\nmiddle changed\nlast\n",
+        )
+        .unwrap();
+
+        let argv = super::tracked_diff_argv(source.to_str().unwrap(), "HEAD");
+        let patch = Command::new(&argv[0])
+            .args(&argv[1..])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(patch.status.success());
+        assert!(
+            !fsmonitor_marker.exists(),
+            "the host diff ran configured fsmonitor"
+        );
+        let patch_path = home.join("tracked.patch");
+        std::fs::write(&patch_path, patch.stdout).unwrap();
+
+        let result = run_sh(
+            &home,
+            &format!(
+                "({}) < {}",
+                apply_diff_command(checkout.to_str().unwrap()),
+                patch_path.display()
+            ),
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("dir/tracked.txt")).unwrap(),
+            "first\nmiddle changed\nlast\n"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn restore_failures_stop_before_bundle_cleanup() {
         let home = temp_home("restore");
         let checkout_dir = home.join("checkout");
@@ -1040,7 +2095,7 @@ mod tests {
     #[test]
     fn destination_claim_reuses_completed_checkout_and_refuses_incomplete_one() {
         let home = temp_home("reconcile");
-        let command = claim_command("complete");
+        let command = claim_command("complete", "attempt-a");
         let first = run_sh(&home, &command);
         assert!(first.status.success());
         let complete = home.join("thegn-worktrees/complete");
@@ -1051,19 +2106,24 @@ mod tests {
         .unwrap();
         run_git(&complete, &["init", "-q"]);
         std::fs::remove_file(home.join("thegn-worktrees/complete.thegn-incomplete")).unwrap();
+        let released = run_sh(&home, "rmdir \"$HOME/thegn-worktrees/complete.thegn-lock\"");
+        assert!(released.status.success());
         std::fs::write(home.join("thegn-worktrees/complete.bundle"), b"stale").unwrap();
         let reuse = run_sh(&home, &command);
         assert!(reuse.status.success());
-        assert!(!home.join("thegn-worktrees/complete.bundle").exists());
+        assert_eq!(
+            std::fs::read(home.join("thegn-worktrees/complete.bundle")).unwrap(),
+            b"stale"
+        );
         assert_eq!(
             String::from_utf8_lossy(&reuse.stdout),
             format!("REUSED:{}", complete.display())
         );
 
-        let incomplete_command = claim_command("incomplete");
+        let incomplete_command = claim_command("incomplete", "attempt-a");
         let incomplete_first = run_sh(&home, &incomplete_command);
         assert!(incomplete_first.status.success());
-        let refuse = run_sh(&home, &incomplete_command);
+        let refuse = run_sh(&home, &claim_command("incomplete", "attempt-b"));
         assert!(!refuse.status.success());
         assert!(
             home.join("thegn-worktrees/incomplete.thegn-incomplete")
@@ -1079,7 +2139,7 @@ mod tests {
         let destination = home.join("thegn-worktrees/sandbox");
         std::fs::create_dir_all(&destination).unwrap();
 
-        let result = run_sh(&home, &claim_command("sandbox"));
+        let result = run_sh(&home, &claim_command("sandbox", "attempt-a"));
         assert!(!result.status.success());
         assert!(!destination.join(".git").exists());
         assert!(
@@ -1214,9 +2274,38 @@ mod tests {
             &home,
             &["-c", "commit.gpgsign=false", "commit", "-qm", "initial"],
         );
-        assert!(!should_apply_tracked_diff(home.to_str().unwrap()).unwrap());
+        let head = run_git_output(&home, &["rev-parse", "HEAD"]);
+        assert!(!should_apply_tracked_diff(home.to_str().unwrap(), &head).unwrap());
         std::fs::write(&tracked, "changed\n").unwrap();
-        assert!(should_apply_tracked_diff(home.to_str().unwrap()).unwrap());
+        assert!(should_apply_tracked_diff(home.to_str().unwrap(), &head).unwrap());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn source_generation_change_is_detected_before_promotion() {
+        let home = temp_home("generation-pin");
+        run_git(&home, &["init", "-q"]);
+        run_git(&home, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&home, &["config", "user.name", "thegn test"]);
+        let tracked = home.join("tracked.txt");
+        std::fs::write(&tracked, "first\n").unwrap();
+        run_git(&home, &["add", "tracked.txt"]);
+        run_git(
+            &home,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "first"],
+        );
+        let generation = run_git_output(&home, &["rev-parse", "HEAD"]);
+        std::fs::write(&tracked, "second\n").unwrap();
+        run_git(&home, &["add", "tracked.txt"]);
+        run_git(
+            &home,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "second"],
+        );
+
+        assert!(!super::generation_is_current(
+            home.to_str().unwrap(),
+            &generation
+        ));
         std::fs::remove_dir_all(home).unwrap();
     }
 
@@ -1277,6 +2366,63 @@ mod tests {
     }
 
     #[test]
+    fn untracked_size_counts_the_contents_of_a_nested_repository() {
+        let home = temp_home("untracked-nested");
+        run_git(&home, &["init", "-q"]);
+        let inner = home.join("inner");
+        std::fs::create_dir_all(inner.join("deep")).unwrap();
+        run_git(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("deep/big.bin"), vec![0u8; 100_000]).unwrap();
+
+        // `git ls-files --others` names the nested repo as one `inner/` entry,
+        // but the untracked tar stream archives all of it.
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert!(size.bytes >= 100_000, "{size:?}");
+        assert!(size.files > 1, "{size:?}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn untracked_size_counts_non_utf8_nested_repository_paths() {
+        let home = temp_home("untracked-nonutf8");
+        run_git(&home, &["init", "-q"]);
+        let Ok(relative) = crate::platform::path_from_git_bytes(b"inner-\xff") else {
+            return;
+        };
+        let inner = home.join(relative);
+        std::fs::create_dir_all(inner.join("nested")).unwrap();
+        run_git(&inner, &["init", "-q"]);
+        std::fs::write(inner.join("nested/file"), b"x").unwrap();
+
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert!(size.files > 1, "{size:?}");
+        assert!(size.bytes > 1, "{size:?}");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn untracked_size_stops_at_the_archive_entry_limit() {
+        let home = temp_home("untracked-entry-limit");
+        run_git(&home, &["init", "-q"]);
+        let nested = home.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        run_git(&nested, &["init", "-q"]);
+        let wide = nested.join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        for i in 0..=MAX_SYNC_FILES {
+            std::fs::write(wide.join(format!("entry-{i}")), b"").unwrap();
+        }
+
+        let size = untracked_size(home.to_str().unwrap()).unwrap();
+
+        assert_eq!(size.files, MAX_SYNC_FILES + 1, "{size:?}");
+        assert!(untracked_budget(size).is_err());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn pipe_budget_errors_name_the_cap_and_the_fix() {
         let budget = pipe_step_error(
             "tracked diff",
@@ -1286,12 +2432,253 @@ mod tests {
         assert!(budget.contains("tracked diff"), "{budget}");
         assert!(budget.contains("42 bytes"), "{budget}");
         assert!(budget.contains("commit or revert"), "{budget}");
-        let timeout = pipe_step_error(
-            "untracked files",
-            "unused",
-            thegn_svc::host::PipeError::Timeout { secs: 7 },
+    }
+
+    #[test]
+    fn ssh_timeout_classified() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (runner, _dir, _env) = fake_ssh_runner("sleep 2");
+        let producer = vec!["sh".to_string(), "-c".to_string(), "printf x".to_string()];
+        let pipe_error = runner
+            .pipe_local_to_host_bounded(
+                &producer,
+                "cat >/dev/null",
+                std::time::Duration::from_secs(1),
+                u64::MAX,
+            )
+            .expect_err("fake SSH exceeds the transfer deadline");
+        let timeout = pipe_step_error("untracked files", "unused", pipe_error);
+        assert_eq!(
+            timeout,
+            "untracked files: SSH transfer timed out after 1s (retryable)"
         );
-        assert_eq!(timeout, "untracked files: pipe: timed out after 7s");
+        assert_eq!(
+            pipe_step_error(
+                "Kubernetes sync",
+                "unused",
+                thegn_svc::host::PipeError::Timeout { secs: 7 },
+            ),
+            "Kubernetes sync: timed out after 7s"
+        );
+    }
+
+    #[test]
+    fn ssh_unreachable_marks_env_degraded() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, runner, _source, _dir, _env) = sync_error_with_fake_ssh(
+            "printf 'Connection timed out: sentinel-ssh-host' >&2; exit 255",
+        );
+        assert!(error.contains("environment degraded"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-ssh-host"), "{error}");
+        let ssh = match runner.placement() {
+            thegn_core::placement::Placement::Ssh(ssh) => ssh,
+            _ => unreachable!(),
+        };
+        let status = crate::ssh_probe::probe(ssh, Some("/remote/worktree"));
+        assert!(!status.reachable, "{status:?}");
+        assert_eq!(
+            status.probe_result,
+            crate::ssh_probe::SshProbeResult::Unreachable
+        );
+    }
+
+    #[test]
+    fn ssh_auth_failure_at_destination_claim_is_redacted_and_permanent() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, _runner, source, _dir, _env) =
+            sync_error_with_fake_ssh("printf 'Permission denied: sentinel-auth-ssh' >&2; exit 255");
+        assert!(error.contains("authentication rejected"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("sentinel-auth-ssh"), "{error}");
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &super::ssh_staging_target(_runner.placement(), "fake-sandbox"),
+        )
+        .unwrap()
+        .unwrap();
+        let head =
+            super::local_git(source.path().to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        let expected_identity = super::attempt_identity(
+            canonical.to_str().unwrap(),
+            "fake-authority",
+            "fake-sandbox",
+            &head,
+        );
+        assert_eq!(staged.staging_identity, expected_identity);
+        assert_eq!(
+            staged.target,
+            super::ssh_staging_target(_runner.placement(), "fake-sandbox")
+        );
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Fatal
+        );
+    }
+
+    #[test]
+    fn remote_destination_claim_failure_stays_distinct_from_ssh_transport() {
+        if !cfg!(unix) {
+            return;
+        }
+        let (error, _runner, _source, _dir, _env) = sync_error_with_fake_ssh(
+            "printf 'destination-already-claimed (retryable)' >&2; exit 1",
+        );
+        assert!(error.contains("already exists"), "{error}");
+        assert!(error.contains("destination-already-claimed"), "{error}");
+        assert!(!error.contains("environment degraded"), "{error}");
+        let canonical = std::fs::canonicalize(_source.path()).unwrap();
+        let target = super::ssh_staging_target(_runner.placement(), "fake-sandbox");
+        let staged = thegn_svc::sync_journal::load_ssh_staging_at(
+            &thegn_svc::sync_journal::dir(),
+            canonical.to_str().unwrap(),
+            &target,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            staged.retry_class,
+            thegn_svc::sync_journal::SshRetryClass::Fatal
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_non_ssh_materialization_leaves_no_ssh_journal_row() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let state_home = state.path().to_string_lossy().into_owned();
+        let _env = crate::testenv::EnvVarGuard::set(&[("XDG_STATE_HOME", &state_home)]);
+        let source = local_sync_source();
+        let kubectl = state.path().join("kubectl");
+        std::fs::write(
+            &kubectl,
+            "#!/bin/sh\nprintf 'failed k8s exec' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = thegn_svc::host::OciRunner::new(thegn_core::placement::Placement::K8s(
+            thegn_core::placement::K8sPlacement {
+                kubectl: kubectl.to_string_lossy().into_owned(),
+                context: None,
+                namespace: None,
+                pod: "build-pod".into(),
+                container: None,
+                pod_template: None,
+                image: None,
+            },
+        ));
+        let worktree = source.path().to_str().unwrap();
+        assert!(
+            super::sync_worktree(
+                &runner,
+                worktree,
+                "k8s-authority",
+                "k8s-sandbox",
+                false,
+                &mut Vec::new(),
+            )
+            .is_err()
+        );
+        let canonical = std::fs::canonicalize(source.path()).unwrap();
+        assert_eq!(
+            thegn_svc::sync_journal::load_ssh_staging_at(
+                &thegn_svc::sync_journal::dir(),
+                canonical.to_str().unwrap(),
+                &super::ssh_staging_target(runner.placement(), "k8s-sandbox"),
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn ssh_mid_stream_failure_is_classified_after_destination_claim() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("fake SSH state directory");
+        let state = dir.path().join("claimed");
+        let script = format!(
+            "if [ ! -e '{}' ]; then : > '{}'; printf 'NEW:/tmp/thegn-fake-destination\\n'; exit 0; fi; head -c 1 >/dev/null; printf 'Connection reset: sentinel-midstream-ssh' >&2; exit 255",
+            state.display(),
+            state.display(),
+        );
+        let (error, _runner, _source, _fake, _env) = sync_error_with_fake_ssh(&script);
+        assert!(error.contains("transfer interrupted"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-midstream-ssh"), "{error}");
+    }
+
+    #[test]
+    fn ssh_failure_during_remote_clone_is_redacted() {
+        if !cfg!(unix) {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("fake SSH state directory");
+        let state = dir.path().join("calls");
+        let script = format!(
+            "n=$(cat '{}' 2>/dev/null || printf 0); n=$((n + 1)); printf '%s' \"$n\" > '{}'; case \"$n\" in 1) printf 'NEW:/tmp/thegn-fake-destination\\n' ;; 2) cat >/dev/null ;; 3) printf 'Connection refused: sentinel-clone-ssh' >&2; exit 255 ;; esac",
+            state.display(),
+            state.display(),
+        );
+        let (error, _runner, _source, _fake, _env) = sync_error_with_fake_ssh(&script);
+        assert!(error.contains("environment degraded"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
+        assert!(!error.contains("sentinel-clone-ssh"), "{error}");
+    }
+
+    #[test]
+    fn ssh_auth_failure_is_redacted_and_not_retryable() {
+        let error = pipe_step_error(
+            "git bundle",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Authentication,
+                class: thegn_core::transport_error::ErrorClass::Permanent,
+            },
+        );
+        assert!(error.contains("authentication rejected"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("Permission denied"), "{error}");
+    }
+
+    #[test]
+    fn ssh_trust_refusal_is_redacted_and_not_retryable() {
+        let error = pipe_step_error(
+            "destination claim",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Refused,
+                class: thegn_core::transport_error::ErrorClass::Permanent,
+            },
+        );
+        assert!(error.contains("host key refused"), "{error}");
+        assert!(error.contains("not retryable"), "{error}");
+        assert!(!error.contains("Host key verification failed"), "{error}");
+    }
+
+    #[test]
+    fn ssh_mid_stream_exit_is_reported_as_interrupted() {
+        let error = pipe_step_error(
+            "tracked diff",
+            "unused",
+            thegn_svc::host::PipeError::ExecFailure {
+                kind: thegn_core::transport_error::ExecFailureKind::Interrupted,
+                class: thegn_core::transport_error::ErrorClass::Transient,
+            },
+        );
+        assert!(error.contains("transfer interrupted"), "{error}");
+        assert!(error.contains("retryable"), "{error}");
     }
 
     #[test]
@@ -1385,6 +2772,161 @@ mod tests {
         assert_eq!(
             run_git_output(&checkout, &["rev-parse", "HEAD"]),
             remote_head
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_refuses_symlinked_synced_record_before_reset() {
+        let home = temp_home("refresh-symlink-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let outside_record = home.join("outside-record");
+        let head = run_git_output(&checkout, &["rev-parse", "HEAD"]);
+        let tree = run_git_output(&checkout, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(&outside_record, format!("{tree}\n{head}\n")).unwrap();
+        let record = home.join("checkout.thegn-synced");
+        std::os::unix::fs::symlink(&outside_record, &record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
+        );
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        assert_eq!(
+            std::fs::read_to_string(&outside_record).unwrap(),
+            format!("{tree}\n{head}\n")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_refuses_dangling_synced_record_before_fetch() {
+        let home = temp_home("refresh-dangling-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let record = home.join("checkout.thegn-synced");
+        let missing_record = home.join("missing-record");
+        std::os::unix::fs::symlink(&missing_record, &record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let fetch_head = checkout.join(".git/FETCH_HEAD");
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
+        assert!(!fetch_head.exists());
+        assert!(
+            std::fs::symlink_metadata(&record)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!missing_record.exists());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn refresh_refuses_nonregular_synced_record_before_fetch() {
+        let home = temp_home("refresh-directory-record");
+        let source = home.join("source");
+        let checkout = home.join("checkout");
+        std::fs::create_dir_all(&source).unwrap();
+        run_git(&source, &["init", "-q"]);
+        run_git(&source, &["config", "user.email", "thegn@example.invalid"]);
+        run_git(&source, &["config", "user.name", "thegn test"]);
+        std::fs::write(source.join("tracked.txt"), "tracked state\n").unwrap();
+        run_git(&source, &["add", "tracked.txt"]);
+        run_git(
+            &source,
+            &["-c", "commit.gpgsign=false", "commit", "-qm", "base"],
+        );
+        run_git(
+            &source,
+            &[
+                "clone",
+                "-q",
+                source.to_str().unwrap(),
+                checkout.to_str().unwrap(),
+            ],
+        );
+        let record = home.join("checkout.thegn-synced");
+        std::fs::create_dir(&record).unwrap();
+        let bundle = format!("{}.bundle", checkout.display());
+        run_git(&source, &["bundle", "create", &bundle, "HEAD"]);
+        let branch = run_git_output(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+
+        let result = run_sh(
+            &home,
+            &refresh_command(checkout.to_str().unwrap(), &branch, false),
+        );
+
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("synced-state identity changed"));
+        assert!(!checkout.join(".git/FETCH_HEAD").exists());
+        assert!(record.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+            "tracked state\n"
         );
         std::fs::remove_dir_all(home).unwrap();
     }

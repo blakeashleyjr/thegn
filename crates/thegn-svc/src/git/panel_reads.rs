@@ -1,4 +1,4 @@
-//! Bounded, cancellable local Git reads used to enrich the changes panel.
+//! Bounded, cancellable Git reads used to enrich the changes panel.
 
 use std::sync::atomic::AtomicBool;
 
@@ -7,11 +7,11 @@ use thegn_core::{
     remote::GitLoc,
     submodule::{
         AncestorFacts, SubmoduleDiff, SubmoduleDirection, SubmoduleState, SubmoduleSummary,
-        direction_from_ancestors, parse_submodule_status,
+        direction_from_ancestors,
     },
 };
 
-use super::{Hunk, parse_unified_hunks, submodule};
+use super::{Hunk, parse_unified_hunks, read_argv, submodule};
 
 /// A panel read result that keeps resource and cancellation outcomes explicit.
 #[derive(Debug)]
@@ -23,22 +23,36 @@ pub enum PanelGitRead<T> {
     Cancelled,
     InvalidOutput(String),
     Io(String),
+    /// The provider transport failed before cleanup could be confirmed.
+    SupervisionFailure(String),
     Failed(GitOutcome),
 }
 
 /// One cancellable refresh of panel submodule pointers and checkout state.
 #[derive(Debug)]
 pub struct PanelSubmoduleScan {
-    pub diffs: Vec<SubmoduleDiff>,
-    pub states: Vec<SubmoduleState>,
+    pub diffs: Result<Vec<SubmoduleDiff>, PanelGitRead<()>>,
+    pub states: Result<Vec<SubmoduleState>, PanelGitRead<()>>,
 }
 
-fn is_supported_local(loc: &GitLoc) -> bool {
-    cfg!(unix) && matches!(loc, GitLoc::Local(_))
+fn is_supported_authority(loc: &GitLoc) -> bool {
+    match loc {
+        GitLoc::Local(_) => cfg!(unix),
+        GitLoc::Provider { .. } => crate::bridge::for_loc(loc)
+            .is_some_and(|bridge| bridge.supports_verified_panel_process_tree_cleanup()),
+        GitLoc::Remote { .. } => false,
+    }
 }
 
 fn cancelled(cancel: &AtomicBool) -> bool {
     cancel.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn completed_after_cancel(
+    cancel: &AtomicBool,
+    outcome: &crate::bridge::CancellableExecOutcome,
+) -> bool {
+    cancelled(cancel) && matches!(outcome, crate::bridge::CancellableExecOutcome::Completed(_))
 }
 
 fn valid_revision(revision: &str) -> bool {
@@ -51,13 +65,20 @@ fn command_text(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> Result<String, PanelGitRead<()>> {
-    if !is_supported_local(loc) {
+    if !is_supported_authority(loc) {
         return Err(PanelGitRead::Unavailable);
     }
     if cancelled(cancel) {
         return Err(PanelGitRead::Cancelled);
     }
-    let outcome = loc.git_run_env_confirmed(&[("GIT_NO_LAZY_FETCH", "1")], args, policy, cancel);
+    let outcome = match loc {
+        GitLoc::Local(_) => {
+            let guarded_args = read_argv(loc, args);
+            loc.git_run_env_confirmed(&[("GIT_NO_LAZY_FETCH", "1")], &guarded_args, policy, cancel)
+        }
+        GitLoc::Provider { .. } => return bridge_command_text(loc, args, policy, cancel),
+        GitLoc::Remote { .. } => return Err(PanelGitRead::Unavailable),
+    };
     if cancelled(cancel) && outcome.is_success() {
         return Err(PanelGitRead::Cancelled);
     }
@@ -68,7 +89,62 @@ fn command_text(
         GitOutcome::OutputLimit(_) => Err(PanelGitRead::Truncated),
         GitOutcome::Timeout => Err(PanelGitRead::TimedOut),
         GitOutcome::Cancelled => Err(PanelGitRead::Cancelled),
+        GitOutcome::Supervise(message) => Err(PanelGitRead::SupervisionFailure(message)),
         other => Err(PanelGitRead::Failed(other)),
+    }
+}
+
+fn bridge_command_text(
+    loc: &GitLoc,
+    args: &[&str],
+    policy: &GitPolicy,
+    cancel: &AtomicBool,
+) -> Result<String, PanelGitRead<()>> {
+    use crate::bridge::{BridgeCancelHandle, CancellableExecOutcome};
+    let Some(bridge) = crate::bridge::for_loc(loc) else {
+        return Err(PanelGitRead::Unavailable);
+    };
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push("git");
+    argv.extend(["-c", "core.fsmonitor=false"]);
+    argv.extend_from_slice(args);
+    let workdir = loc.path();
+    let env = vec![("GIT_NO_LAZY_FETCH".to_owned(), "1".to_owned())];
+    let bridge_cancel = BridgeCancelHandle::default();
+    let result = bridge
+        .exec_read_cancellable_while_with_limits(
+            &argv,
+            Some(&workdir),
+            &env,
+            &bridge_cancel,
+            policy.deadline,
+            policy.stdout_cap,
+            || cancelled(cancel),
+        )
+        .map_err(|error| PanelGitRead::SupervisionFailure(error.to_string()))?;
+    if completed_after_cancel(cancel, &result) {
+        return Err(PanelGitRead::Cancelled);
+    }
+    match result {
+        CancellableExecOutcome::Unavailable => Err(PanelGitRead::Unavailable),
+        CancellableExecOutcome::TimedOut => Err(PanelGitRead::TimedOut),
+        CancellableExecOutcome::Truncated => Err(PanelGitRead::Truncated),
+        CancellableExecOutcome::Canceled => Err(PanelGitRead::Cancelled),
+        CancellableExecOutcome::Completed(result) if result.stdout_truncated => {
+            Err(PanelGitRead::Truncated)
+        }
+        CancellableExecOutcome::Completed(result) if result.exit != 0 => {
+            Err(PanelGitRead::Failed(GitOutcome::Exit {
+                code: Some(result.exit),
+                stderr_tail: result.stderr,
+            }))
+        }
+        CancellableExecOutcome::Completed(result) => String::from_utf8(
+            result
+                .stdout_bytes()
+                .map_err(|error| PanelGitRead::Io(error.to_string()))?,
+        )
+        .map_err(|_| PanelGitRead::InvalidOutput("Git output is not valid UTF-8".into())),
     }
 }
 
@@ -80,6 +156,7 @@ fn promote<T>(error: PanelGitRead<()>) -> PanelGitRead<T> {
         PanelGitRead::Cancelled => PanelGitRead::Cancelled,
         PanelGitRead::InvalidOutput(message) => PanelGitRead::InvalidOutput(message),
         PanelGitRead::Io(message) => PanelGitRead::Io(message),
+        PanelGitRead::SupervisionFailure(message) => PanelGitRead::SupervisionFailure(message),
         PanelGitRead::Failed(outcome) => PanelGitRead::Failed(outcome),
         PanelGitRead::Ready(()) => unreachable!("only errors are promoted"),
     }
@@ -94,7 +171,7 @@ pub fn panel_hunks(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> PanelGitRead<Vec<Hunk>> {
-    if !is_supported_local(loc) {
+    if !is_supported_authority(loc) {
         return PanelGitRead::Unavailable;
     }
     if !valid_revision(base) {
@@ -111,7 +188,51 @@ pub fn panel_hunks(
         "--",
         path,
     ];
-    match command_text(loc, &args, policy, cancel) {
+    let diff = command_text(loc, &args, policy, cancel);
+    let diff = match diff {
+        Err(PanelGitRead::Failed(original)) if base == "HEAD" => {
+            match command_text(
+                loc,
+                &["rev-parse", "--verify", "--quiet", "HEAD"],
+                policy,
+                cancel,
+            ) {
+                Ok(_) => Err(PanelGitRead::Failed(original)),
+                Err(PanelGitRead::Failed(GitOutcome::Exit { code: Some(1), .. })) => {
+                    let format = match command_text(
+                        loc,
+                        &["rev-parse", "--show-object-format"],
+                        policy,
+                        cancel,
+                    ) {
+                        Ok(format) => format,
+                        Err(error) => return promote(error),
+                    };
+                    let empty_tree = super::empty_tree_oid(format.trim());
+                    command_text(
+                        loc,
+                        &[
+                            "--literal-pathspecs",
+                            "diff",
+                            "--no-ext-diff",
+                            "--no-textconv",
+                            "--no-color",
+                            "-U3",
+                            empty_tree,
+                            "--",
+                            path,
+                        ],
+                        policy,
+                        cancel,
+                    )
+                }
+                Err(error) => return promote(error),
+            }
+        }
+        result => result,
+    };
+    match diff {
+        Ok(_) if cancelled(cancel) => PanelGitRead::Cancelled,
         Ok(diff) => PanelGitRead::Ready(parse_unified_hunks(&diff, max_lines)),
         Err(error) => promote(error),
     }
@@ -126,7 +247,7 @@ pub fn panel_submodule_preview(
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> PanelGitRead<SubmoduleSummary> {
-    if !is_supported_local(loc) {
+    if !is_supported_authority(loc) {
         return PanelGitRead::Unavailable;
     }
     if !valid_revision(old) || !valid_revision(new) {
@@ -139,12 +260,16 @@ pub fn panel_submodule_preview(
         if cancelled(cancel) {
             return PanelGitRead::Cancelled;
         }
-        return PanelGitRead::Ready(SubmoduleSummary::bounded(
-            SubmoduleDirection::Unknown,
-            Vec::new(),
-            limit,
-            false,
-        ));
+        return if cancelled(cancel) {
+            PanelGitRead::Cancelled
+        } else {
+            PanelGitRead::Ready(SubmoduleSummary::bounded(
+                SubmoduleDirection::Unknown,
+                Vec::new(),
+                limit,
+                false,
+            ))
+        };
     }
     for pointer in [old, new] {
         match command_text(
@@ -225,6 +350,7 @@ pub fn panel_submodule_preview(
         policy,
         cancel,
     ) {
+        Ok(_) if cancelled(cancel) => PanelGitRead::Cancelled,
         Ok(output) => PanelGitRead::Ready(SubmoduleSummary::bounded(
             direction,
             output
@@ -240,20 +366,20 @@ pub fn panel_submodule_preview(
     }
 }
 
-/// Scan local submodule diffs and status, checking the same cancel handle between commands.
+/// Scan local superproject gitlink metadata, checking the same cancel handle between commands.
 pub fn panel_submodule_scan(
     loc: &GitLoc,
     base: &str,
     policy: &GitPolicy,
     cancel: &AtomicBool,
 ) -> PanelGitRead<PanelSubmoduleScan> {
-    if !is_supported_local(loc) {
+    if !is_supported_authority(loc) {
         return PanelGitRead::Unavailable;
     }
     if !valid_revision(base) {
         return PanelGitRead::InvalidOutput("invalid revision operand".into());
     }
-    panel_submodule_scan_with(loc, base, cancel, |args| {
+    panel_submodule_scan_with(loc, base, policy, cancel, |args| {
         command_text(loc, args, policy, cancel)
     })
 }
@@ -261,25 +387,21 @@ pub fn panel_submodule_scan(
 fn panel_submodule_scan_with(
     loc: &GitLoc,
     base: &str,
+    _policy: &GitPolicy,
     cancel: &AtomicBool,
     mut read: impl FnMut(&[&str]) -> Result<String, PanelGitRead<()>>,
 ) -> PanelGitRead<PanelSubmoduleScan> {
-    if !is_supported_local(loc) {
+    if !is_supported_authority(loc) {
         return PanelGitRead::Unavailable;
     }
     if !valid_revision(base) {
         return PanelGitRead::InvalidOutput("invalid revision operand".into());
     }
-    let diff_args = [
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "--raw",
-        "-z",
-        "--no-renames",
-        "--abbrev=64",
-        base,
-    ];
+    let mut diff_args = vec!["-c", "core.quotePath=false", "diff"];
+    if base == "HEAD" {
+        diff_args.push("--cached");
+    }
+    diff_args.extend(["--raw", "-z", "--no-renames", "--abbrev=64", base]);
     if cancelled(cancel) {
         return PanelGitRead::Cancelled;
     }
@@ -287,82 +409,83 @@ fn panel_submodule_scan_with(
         Ok(output) => output,
         Err(error) => return promote(error),
     };
-    let diffs = match submodule::parse_raw_diffs(&diff_output) {
-        Ok(diffs) => diffs,
-        Err(error) => return PanelGitRead::InvalidOutput(error.to_string()),
+    let diffs = submodule::parse_raw_diffs(&diff_output)
+        .map_err(|error| PanelGitRead::InvalidOutput(error.to_string()));
+    if cancelled(cancel) {
+        return PanelGitRead::Cancelled;
+    }
+    let gitmodules: Result<Option<String>, PanelGitRead<()>> =
+        match read(&["ls-files", "--error-unmatch", "--", ".gitmodules"]) {
+            Ok(_) => match loc {
+                GitLoc::Local(root) => std::fs::read_to_string(root.join(".gitmodules"))
+                    .map(Some)
+                    .map_err(|error| PanelGitRead::Io(error.to_string())),
+                GitLoc::Provider { .. } => read(&["show", ":.gitmodules"]).map(Some),
+                GitLoc::Remote { .. } => Err(PanelGitRead::Unavailable),
+            },
+            Err(PanelGitRead::Failed(GitOutcome::Exit { code: Some(1), .. })) => Ok(None),
+            Err(error) => Err(error),
+        };
+    let gitmodules = match gitmodules {
+        Ok(gitmodules) => gitmodules,
+        Err(error) => {
+            return PanelGitRead::Ready(PanelSubmoduleScan {
+                diffs,
+                states: Err(error),
+            });
+        }
     };
-    let GitLoc::Local(root) = loc else {
-        return PanelGitRead::Unavailable;
-    };
-    let gitmodules = match std::fs::metadata(root.join(".gitmodules")) {
-        Ok(metadata) if metadata.is_file() => true,
-        Ok(_) => return PanelGitRead::Io(".gitmodules is not a regular file".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-        Err(error) => return PanelGitRead::Io(error.to_string()),
-    };
-    if !gitmodules {
+    let Some(gitmodules) = gitmodules else {
         if cancelled(cancel) {
             return PanelGitRead::Cancelled;
         }
         return PanelGitRead::Ready(PanelSubmoduleScan {
             diffs,
-            states: Vec::new(),
+            states: Ok(Vec::new()),
         });
-    }
-    if cancelled(cancel) {
-        return PanelGitRead::Cancelled;
-    }
-    let status_output = match read(&["submodule", "status", "--recursive"]) {
-        Ok(output) => output,
-        Err(error) => return promote(error),
-    };
-    if cancelled(cancel) {
-        return PanelGitRead::Cancelled;
-    }
-    let ordinary_output = match read(&["status", "--porcelain=v1", "-z", "--no-renames"]) {
-        Ok(output) => output,
-        Err(error) => return promote(error),
-    };
-    let ordinary_status = match super::parse_status_porcelain(&ordinary_output) {
-        Ok(status) => status,
-        Err(error) => return PanelGitRead::InvalidOutput(error.to_string()),
     };
     if cancelled(cancel) {
         return PanelGitRead::Cancelled;
     }
     let recorded_output = match read(&["ls-files", "--stage", "-z", "--"]) {
         Ok(output) => output,
-        Err(error) => return promote(error),
+        Err(error) => {
+            return PanelGitRead::Ready(PanelSubmoduleScan {
+                diffs,
+                states: Err(error),
+            });
+        }
     };
     let recorded = match submodule::parse_stage_gitlinks(&recorded_output) {
         Ok(recorded) => recorded,
-        Err(error) => return PanelGitRead::InvalidOutput(error.to_string()),
+        Err(error) => {
+            return PanelGitRead::Ready(PanelSubmoduleScan {
+                diffs,
+                states: Err(PanelGitRead::InvalidOutput(error.to_string())),
+            });
+        }
     };
-    let mut states = match parse_submodule_status(&status_output) {
+    let states = match submodule::metadata_states(
+        loc,
+        &gitmodules,
+        &recorded,
+        diffs.as_deref().unwrap_or(&[]),
+    ) {
         Ok(states) => states,
-        Err(error) => return PanelGitRead::InvalidOutput(error),
+        Err(error) => {
+            return PanelGitRead::Ready(PanelSubmoduleScan {
+                diffs,
+                states: Err(PanelGitRead::InvalidOutput(error.to_string())),
+            });
+        }
     };
-    for state in &mut states {
-        if let Some(sha) = recorded.get(&state.path) {
-            state.recorded_sha.clone_from(sha);
-        }
-        let (dirty, untracked) = submodule::status_marks_submodule(&ordinary_status, &state.path);
-        state.dirty = dirty;
-        state.untracked = untracked;
-        if state.initialized && !state.checked_out_sha.is_empty() {
-            state.pointer = thegn_core::submodule::classify_pointer(
-                &state.recorded_sha,
-                &state.checked_out_sha,
-                true,
-                state.pointer == thegn_core::submodule::SubmodulePointer::Conflict,
-                AncestorFacts::default(),
-            );
-        }
-    }
     if cancelled(cancel) {
         PanelGitRead::Cancelled
     } else {
-        PanelGitRead::Ready(PanelSubmoduleScan { diffs, states })
+        PanelGitRead::Ready(PanelSubmoduleScan {
+            diffs,
+            states: Ok(states),
+        })
     }
 }
 
@@ -377,14 +500,7 @@ mod tests {
     }
 
     fn init_repo(path: &std::path::Path) {
-        fs::create_dir_all(path).unwrap();
-        assert!(
-            thegn_core::util::git_cmd(path)
-                .args(["-c", "commit.gpgsign=false", "init", "-q"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        crate::git::testutil::git_in(path, &["init", "-q", "-b", "main"]);
     }
 
     #[test]
@@ -581,6 +697,41 @@ mod tests {
     }
 
     #[test]
+    fn panel_hunks_fall_back_to_object_format_empty_tree_on_unborn_head() {
+        let repo = crate::git::testutil::TestRepo::new("panel-hunks-unborn");
+        fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        crate::git::testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let result = panel_hunks(
+            &GitLoc::Local(repo.dir.clone()),
+            "HEAD",
+            "new.txt",
+            16,
+            &policy(),
+            &AtomicBool::new(false),
+        );
+        assert!(
+            matches!(result, PanelGitRead::Ready(hunks) if hunks.len() == 1 && hunks[0].lines == vec![('+', "one".into()), ('+', "two".into())])
+        );
+    }
+
+    #[test]
+    fn acknowledged_completed_provider_response_is_discarded_after_owner_cancel() {
+        let completed =
+            crate::bridge::CancellableExecOutcome::Completed(crate::bridge::ExecResult {
+                stdout: String::new(),
+                stdout_b64: Some(String::new()),
+                stderr: String::new(),
+                exit: 0,
+                stdout_truncated: false,
+                stderr_truncated: false,
+            });
+        let cancel = AtomicBool::new(false);
+        assert!(!completed_after_cancel(&cancel, &completed));
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(completed_after_cancel(&cancel, &completed));
+    }
+
+    #[test]
     fn panel_submodule_scan_stops_when_cancelled_between_commands() {
         let dir = tempfile::tempdir().unwrap();
         init_repo(dir.path());
@@ -588,7 +739,7 @@ mod tests {
         let loc = GitLoc::Local(dir.path().to_path_buf());
         let cancel = AtomicBool::new(false);
         let mut calls = 0;
-        let result = panel_submodule_scan_with(&loc, "HEAD", &cancel, |_| {
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |_| {
             calls += 1;
             if calls == 1 {
                 cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -599,5 +750,218 @@ mod tests {
         });
         assert!(matches!(result, PanelGitRead::Cancelled));
         assert_eq!(calls, 1, "the scan must not dispatch its next command");
+    }
+
+    #[test]
+    fn panel_submodule_scan_cancellation_before_dispatch_runs_no_command() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cancel = AtomicBool::new(true);
+        let calls = std::cell::Cell::new(0);
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |_| {
+            calls.set(calls.get() + 1);
+            Ok(String::new())
+        });
+        assert!(matches!(result, PanelGitRead::Cancelled));
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn panel_submodule_scan_cancellation_during_last_command_discards_result() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        fs::write(dir.path().join(".gitmodules"), "").unwrap();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cancel = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |_| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call == 3 {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(String::new())
+        });
+        assert!(matches!(result, PanelGitRead::Cancelled));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn panel_submodule_scan_keeps_pointer_diff_when_state_read_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        fs::write(dir.path().join(".gitmodules"), "").unwrap();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cancel = AtomicBool::new(false);
+        let calls = std::cell::Cell::new(0);
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |_| {
+            let call = calls.get() + 1;
+            calls.set(call);
+            if call <= 2 {
+                Ok(String::new())
+            } else {
+                Err(PanelGitRead::Failed(GitOutcome::Exit {
+                    code: Some(2),
+                    stderr_tail: "index read failed".into(),
+                }))
+            }
+        });
+        assert!(matches!(
+            result,
+            PanelGitRead::Ready(PanelSubmoduleScan {
+                diffs: Ok(diffs),
+                states: Err(PanelGitRead::Failed(GitOutcome::Exit { code: Some(2), .. }))
+            }) if diffs.is_empty()
+        ));
+    }
+
+    #[test]
+    fn panel_submodule_scan_joins_metadata_on_complete_spaced_submodule_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"my lib\"]\n\tpath = vendor/my lib\n\turl = ./vendor/my-lib\n",
+        )
+        .unwrap();
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let old_sha = "a".repeat(40);
+        let new_sha = "b".repeat(40);
+        let recorded_sha = "c".repeat(40);
+        let diff_output = format!(":160000 160000 {old_sha} {new_sha} M\0vendor/my lib\0");
+        let stage_output = format!("160000 {recorded_sha} 0\tvendor/my lib\0");
+        let cancel = AtomicBool::new(false);
+        let result = panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |args| {
+            if args.contains(&"diff") {
+                Ok(diff_output.clone())
+            } else if args.contains(&"--stage") {
+                Ok(stage_output.clone())
+            } else {
+                Ok(String::new())
+            }
+        });
+        let PanelGitRead::Ready(scan) = result else {
+            panic!("expected a ready submodule scan, got {result:?}");
+        };
+        assert_eq!(
+            scan.diffs.unwrap(),
+            vec![thegn_core::submodule::SubmoduleDiff {
+                path: "vendor/my lib".into(),
+                old_sha,
+                new_sha,
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            }]
+        );
+        assert_eq!(
+            scan.states.unwrap(),
+            vec![SubmoduleState {
+                path: "vendor/my lib".into(),
+                recorded_sha,
+                checked_out_sha: String::new(),
+                initialized: false,
+                dirty: true,
+                untracked: false,
+                pointer: thegn_core::submodule::SubmodulePointer::Moved,
+            }]
+        );
+    }
+
+    #[test]
+    fn panel_submodule_scan_distinguishes_absent_and_unreadable_gitmodules() {
+        let absent = tempfile::tempdir().unwrap();
+        init_repo(absent.path());
+        let loc = GitLoc::Local(absent.path().to_path_buf());
+        let calls = std::cell::Cell::new(0);
+        let result =
+            panel_submodule_scan_with(&loc, "HEAD", &policy(), &AtomicBool::new(false), |_| {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if call == 2 {
+                    Err(PanelGitRead::Failed(GitOutcome::Exit {
+                        code: Some(1),
+                        stderr_tail: String::new(),
+                    }))
+                } else {
+                    Ok(String::new())
+                }
+            });
+        assert!(
+            matches!(result, PanelGitRead::Ready(PanelSubmoduleScan { states: Ok(states), .. }) if states.is_empty())
+        );
+
+        let unreadable = tempfile::tempdir().unwrap();
+        init_repo(unreadable.path());
+        fs::create_dir(unreadable.path().join(".gitmodules")).unwrap();
+        let loc = GitLoc::Local(unreadable.path().to_path_buf());
+        let result =
+            panel_submodule_scan_with(&loc, "HEAD", &policy(), &AtomicBool::new(false), |_| {
+                Ok(String::new())
+            });
+        assert!(matches!(
+            result,
+            PanelGitRead::Ready(PanelSubmoduleScan {
+                states: Err(PanelGitRead::Io(_)),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn panel_submodule_scan_does_not_run_nested_clean_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path());
+        let sub = dir.path().join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        crate::git::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        crate::git::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        crate::git::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        crate::git::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        crate::git::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        crate::git::testutil::git_in(
+            &sub,
+            &[
+                "config",
+                "filter.canary.clean",
+                &format!("sh '{}'", filter.display()),
+            ],
+        );
+        fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        crate::git::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        crate::git::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let cancel = AtomicBool::new(false);
+        let mut commands = Vec::new();
+        assert!(matches!(
+            panel_submodule_scan_with(&loc, "HEAD", &policy(), &cancel, |args| {
+                commands.push(args.iter().map(ToString::to_string).collect::<Vec<_>>());
+                command_text(&loc, args, &policy(), &cancel)
+            }),
+            PanelGitRead::Ready(_)
+        ));
+        assert!(
+            commands
+                .iter()
+                .all(|args| args.as_slice() != ["submodule", "status"]),
+            "panel scan must not invoke nested submodule status"
+        );
+        assert!(
+            !marker.exists(),
+            "panel scan must not run a nested clean filter"
+        );
     }
 }

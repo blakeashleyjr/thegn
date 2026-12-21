@@ -30,6 +30,12 @@ logic, unit-tested without child processes.
 - **THEN** the proxy answers a JSON-RPC error and sends nothing to any
   upstream
 
+#### Scenario: Invalid and batched JSON-RPC input receives an error
+
+- **WHEN** the proxy receives a non-object JSON value or a batch array
+- **THEN** it replies with `-32600` Invalid Request and a null id instead of
+  silently dropping the input
+
 ### Requirement: Tool exposure is default-deny per upstream
 
 An upstream SHALL contribute nothing to the proxy until its
@@ -89,6 +95,15 @@ MUST fail fast with an error naming the upstream, other upstreams MUST be
 unaffected, and the advertised tool table MUST NOT churn. Breaker transitions
 MUST be a pure, clock-injected state machine in `thegn-core`.
 
+An upstream JSON-RPC error's valid 32-bit code, message, and optional `data`
+MUST be forwarded without alteration. A code outside the signed 32-bit range
+MUST use the proxy's generic upstream error code. When a `tools/call` request
+times out, the proxy MUST make a bounded best-effort send attempt for
+`notifications/cancelled` with that request id before reporting the transport
+failure. The cancellation attempt MUST NOT block the shim beyond the receive
+deadline. The proxy MUST NOT cancel `initialize`. If upstream startup succeeds
+but reader setup fails, the proxy MUST kill and reap the child before returning.
+
 #### Scenario: One dead upstream leaves the rest serving
 
 - **WHEN** an upstream process wedges past its failure threshold
@@ -115,6 +130,26 @@ reconcile that changes the advertised tool set, the proxy MUST emit
 - **THEN** the upstream starts, the tool table grows, and connected agents
   receive `notifications/tools/list_changed`
 
+#### Scenario: A changed Lead profile refuses the old profile
+
+- **WHEN** `[lead] mcp_profile` changes on disk while the daemon keeps running
+- **THEN** the next `mcp_proxy.profile_env` request refuses the former profile
+  for the Lead and authorizes the newly configured profile against the newly
+  admitted config
+
+#### Scenario: Membership and server env changes apply to the same profile
+
+- **WHEN** `[mcp_proxy.profiles]` membership or a member's `[mcp_servers]`
+  env changes while `[lead] mcp_profile` stays the same
+- **THEN** the same profile remains authorized and `mcp_proxy.profile_env`
+  returns its updated membership and resolved env
+
+#### Scenario: Failed config admission refuses profile env
+
+- **WHEN** the config reload for `mcp_proxy.profile_env` fails
+- **THEN** the request is refused and does not answer from the daemon's boot
+  snapshot or a retained display-only generation
+
 ### Requirement: The proxy holds upstream credentials; agents never see them
 
 Upstream `env` values SHALL support `env:`, `file:`, and `keyring:` secret
@@ -128,6 +163,11 @@ managed by `thegn mcp secret set|rm|list` under a namespaced service id —
 `list` naming entries, never values. On a platform whose keyring probe fails,
 a `keyring:` reference MUST fail that upstream's spawn with a clear message
 rather than hang or fall back to plaintext.
+An environment value configured as a literal SHALL be withheld if placeholder
+expansion turns it into a recognized `env:`, `file:`, or `keyring:` reference.
+The diagnostic SHALL identify the upstream and environment key without
+disclosing the expanded value or reference operand. Explicitly configured
+secret references may still template their operands.
 
 #### Scenario: Wired agent entry is secret-free
 
@@ -154,6 +194,13 @@ modify or remove entries it did not mark. `--remove` MUST restore the settings
 to their pre-wire state with respect to thegn's entries. The `[[agents]]` list
 is the source of truth for which agents are wired by default.
 
+Settings and preset writes MUST stage complete content beside the destination
+and atomically replace it, preserving the existing file's permissions and
+leaving the original intact if staging or replacement fails. A symlinked
+settings path MUST continue to refer to its resolved regular-file target;
+dangling symlinks, non-regular destinations, and read-only files MUST be
+refused without replacing the destination.
+
 #### Scenario: Wire twice, one entry
 
 - **WHEN** `thegn mcp wire` runs twice for the same agent
@@ -165,15 +212,65 @@ is the source of truth for which agents are wired by default.
   `thegn mcp wire --remove` runs
 - **THEN** only thegn-marked entries are removed
 
+#### Scenario: Failed staged write preserves the original settings
+
+- **WHEN** a wire or preset write cannot read or safely replace its existing
+  settings file
+- **THEN** the command fails and the original file and symlink remain intact
+
+### Requirement: Wired MCP entries resolve an installed thegn binary
+
+`thegn mcp wire` SHALL write an installed `thegn` executable found on
+`PATH`, or the bare command `thegn` for launch-time `PATH` resolution. It MUST
+NEVER persist an executable path inside a build tree such as `target/`.
+`thegn doctor` SHALL report MCP commands declared in thegn config and in each
+pipeline stage's effective Codex settings that are missing, point inside a
+build tree (including through a symlink), or name a `thegn` binary older than
+the running version. It SHALL resolve bare commands against executable entries
+in the launch `PATH` and SHALL NOT execute an arbitrary configured MCP command
+to inspect it. A bounded version probe MAY run only for a `thegn` executable in
+the same verified install prefix as the running thegn.
+
+#### Scenario: A development invocation wires the installed binary
+
+- **WHEN** `thegn mcp wire` runs from a worktree while an installed `thegn`
+  executable is available on `PATH`
+- **THEN** its settings contain the installed executable path and no path
+  inside the worktree's `target/` directory
+
+#### Scenario: No installed executable is available
+
+- **WHEN** `thegn mcp wire` runs and `PATH` has no thegn executable outside a
+  build tree
+- **THEN** its settings contain the bare command `thegn` for launch-time
+  resolution, never a build-tree path
+
+#### Scenario: Doctor identifies stale MCP executables in pipeline Codex settings
+
+- **WHEN** `thegn doctor` inspects configured MCP commands or a pipeline stage's
+  effective Codex settings, including a relocated `CODEX_HOME`
+- **THEN** it reports missing commands, build-tree paths, and older `thegn`
+  versions with a diagnostic for each affected entry
+
 ### Requirement: Upstreams partition by workspace or worktree
 
 `[mcp_servers.<name>.proxy] scope = "global"|"workspace"|"worktree"` (default
 `global`) SHALL give an upstream one instance per scope key, with
-`{workspace}`, `{worktree}`, `{repo_root}`, and `{branch}` placeholders
-expanded in that instance's env/args from the connecting shim's worktree
-context (resolved from its cwd). A connection whose context cannot satisfy an
-upstream's scope MUST have that upstream withheld with an inspectable reason
-rather than being served a shared or misattributed instance.
+`{workspace}`, `{worktree}`, `{repo_root}`, `{worktree_root}`, and `{branch}`
+placeholders expanded in that instance's env/args from the connecting shim's
+worktree context (resolved from its cwd). `{worktree_root}` SHALL be the
+absolute path of the connecting worktree's toplevel, independently of the
+shim's current subdirectory. The scope key MUST derive
+from an absolute identity — the repository's git common dir for `workspace`,
+the worktree's absolute toplevel for `worktree` — never from a directory
+basename, so same-named repos or worktrees in different locations never share
+an instance. A connection whose context cannot satisfy an upstream's scope
+MUST have that upstream withheld with an inspectable reason rather than being
+served a shared or misattributed instance. Placeholder withholding
+diagnostics SHALL identify the upstream, field and error category without
+including template or placeholder contents.
+When the repository has no commits and symbolic HEAD names an unborn branch,
+`{branch}` SHALL resolve to that symbolic branch name.
 
 #### Scenario: Two workspaces, two memory namespaces
 
@@ -182,12 +279,27 @@ rather than being served a shared or misattributed instance.
 - **THEN** two upstream instances run, each with its own expanded env, and
   each agent only reaches its workspace's instance
 
+#### Scenario: Same-named repos stay partitioned
+
+- **WHEN** agents connect from two repositories whose directories share a
+  basename (for example `/a/acme` and `/b/acme`), or from worktrees named
+  `main` in two repositories
+- **THEN** their workspace and worktree scope keys differ, so they never
+  share an upstream instance
+
 #### Scenario: Context-less connection withholds scoped upstreams
 
 - **WHEN** a shim starts outside any registered worktree
 - **THEN** workspace/worktree-scoped upstreams are absent from its tool table
   and `mcp_proxy.status` names the reason, while global upstreams serve
   normally
+
+#### Scenario: Filesystem preset stays at the worktree root
+
+- **WHEN** the filesystem preset is used and its shim starts in a nested
+  worktree directory
+- **THEN** the upstream receives the worktree's absolute Git toplevel as its
+  filesystem root
 
 ### Requirement: Proxy state is inspectable via status and doctor
 

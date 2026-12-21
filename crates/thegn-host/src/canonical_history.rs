@@ -41,8 +41,6 @@ fn probe(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .args([
             "-c",
-            "core.fsmonitor=false",
-            "-c",
             "core.hooksPath=/dev/null",
             "-c",
             "gc.auto=0",

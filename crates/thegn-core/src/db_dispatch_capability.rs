@@ -185,9 +185,11 @@ impl Db {
         if !(1..=MAX_CAPABILITY_TTL_MS).contains(&mint.ttl_ms) {
             return Ok(Err(CapabilityRefusal::InvalidTtl));
         }
-        let conn = self.conn();
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<std::result::Result<CapabilityGrant, CapabilityRefusal>> {
+        // `transaction_immediate` joins an enclosing transaction instead of
+        // failing a nested `BEGIN`; for a transaction it starts, it rolls back
+        // on errors, including a failed `COMMIT`.
+        self.transaction_immediate(|db| {
+            let conn = db.conn();
             let row = conn
                 .query_row(
                     "SELECT status, session_id, run_gen FROM agent_dispatches WHERE id=?1",
@@ -234,17 +236,7 @@ impl Db {
                 ],
             )?;
             Ok(Ok(grant))
-        })();
-        match result {
-            Ok(grant) => {
-                conn.execute_batch("COMMIT")?;
-                Ok(grant)
-            }
-            Err(error) => {
-                conn.execute_batch("ROLLBACK")?;
-                Err(error)
-            }
-        }
+        })
     }
 
     /// Verify one capability and its dispatch-row binding in a single read.

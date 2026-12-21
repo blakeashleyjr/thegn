@@ -31,8 +31,15 @@ impl std::error::Error for MergeClaimActive {}
 pub enum MergeRetryOutcome {
     Rearmed,
     NotQueued,
-    NotRetryable { status: String },
+    NotRetryable {
+        status: String,
+    },
     Claimed,
+    /// The panel's saved row no longer matches the current database row.
+    Stale,
+    /// The held row is saved, but its target branch is missing and cannot be
+    /// repaired by waiting for another hydration pass.
+    MissingTarget,
 }
 
 /// Rows kept per worktree in `merge_queue_events`; older rows are pruned in the writing transaction.
@@ -256,11 +263,23 @@ pub struct MergeCandidate {
     pub candidate_oid: String,
 }
 
-/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230). Canonical absolute paths.
+/// Repository and linked-worktree identity captured by a deliberate local enqueue (THE-230).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeEnqueueIdentity {
     pub common_dir: String,
+    pub common_dir_identity: String,
     pub admin_dir: String,
+    pub admin_dir_identity: String,
+    pub worktree_root_identity: String,
+}
+
+/// Registry facts captured with a local enqueue snapshot and rechecked under
+/// the queue write lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeEnqueueRegistry {
+    pub branch: Option<String>,
+    pub repo_path: Option<String>,
+    pub location: Option<String>,
 }
 
 /// Registry facts relevant to outcome routing. NULL is retained, not fabricated
@@ -323,6 +342,18 @@ pub trait WorktreeAuxStore {
     /// Delete every persisted register (yank retention is opt-in).
     fn clear_registers(&self) -> Result<()>;
 
+    /// Insert a pending share only when `(worktree, local_port)` has no row.
+    /// Returns `false` when another start already owns that key.
+    fn insert_share_if_absent(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+        public_url: Option<&str>,
+        state: &str,
+    ) -> Result<bool>;
+
     /// Insert or update the share record for `(worktree, local_port)`.
     fn upsert_share(
         &self,
@@ -334,10 +365,30 @@ pub trait WorktreeAuxStore {
         state: &str,
     ) -> Result<()>;
 
+    /// Mark this share generation as stopping without replacing a row owned by another
+    /// generation. Preserve an existing endpoint; create a row only when no row exists.
+    fn mark_share_stopping_if_owned(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+        provider: &str,
+    ) -> Result<bool>;
+
+    /// Mark a share failed only while the specified generation still owns the key.
+    /// The stored provider, URL, and owner fields are preserved. Returns `false`
+    /// when the row was removed or replaced before recovery could be recorded.
+    fn mark_share_failed_if_generation(
+        &self,
+        worktree: &str,
+        local_port: u16,
+        generation: u64,
+    ) -> Result<bool>;
+
     /// All persisted shares, newest first (restore + panel listing).
     fn list_shares(&self) -> Result<Vec<ShareRow>>;
 
-    /// Remove a share only when this run owns it (or it is a legacy generation-0 row).
+    /// Remove a share only when this exact generation owns it.
     fn delete_share_generation(
         &self,
         worktree: &str,
@@ -411,6 +462,16 @@ pub trait WorktreeAuxStore {
         identity: &MergeEnqueueIdentity,
     ) -> Result<()>;
 
+    fn enqueue_merge_candidate_with_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+    ) -> Result<()>;
+
     /// Enqueue a local candidate while validating its issue's Lead proof in
     /// the same database transaction as the queue write.
     #[allow(clippy::too_many_arguments)] // mirrors enqueue_merge_candidate_with_identity plus the Lead proof pair; a struct would only wrap one call site
@@ -425,7 +486,20 @@ pub trait WorktreeAuxStore {
         proof: crate::db::LeadProof<'_>,
     ) -> Result<()>;
 
-    /// Read the recorded identity. `None` means either identity column is NULL.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_merge_candidate_with_identity_and_lead_registry(
+        &self,
+        worktree: &str,
+        branch: &str,
+        target_branch: &str,
+        candidate: &MergeCandidate,
+        identity: &MergeEnqueueIdentity,
+        registry: &MergeEnqueueRegistry,
+        issue_id: &str,
+        proof: crate::db::LeadProof<'_>,
+    ) -> Result<()>;
+
+    /// Read the recorded identity. `None` means any of the five proof columns is NULL.
     fn merge_enqueue_identity(&self, worktree: &str) -> Result<Option<MergeEnqueueIdentity>>;
 
     /// Adopt a verified fast-forward repair for an already held merge candidate.
@@ -433,6 +507,15 @@ pub trait WorktreeAuxStore {
     fn adopt_merge_candidate(
         &self,
         worktree: &str,
+        expected: &MergeCandidate,
+        candidate_oid: &str,
+    ) -> Result<bool>;
+
+    /// Record a verified fixer result only while the same claim generation and
+    /// candidate pair still own the row.
+    fn record_merge_candidate_claimed(
+        &self,
+        claim: &MergeClaim,
         expected: &MergeCandidate,
         candidate_oid: &str,
     ) -> Result<bool>;
@@ -503,6 +586,13 @@ pub trait WorktreeAuxStore {
     /// returned as typed refusals.
     fn retry_held_merge_entry(&self, worktree: &str) -> Result<MergeRetryOutcome>;
 
+    /// Retry a held queue row only if it still matches the panel's saved
+    /// snapshot. This never inserts a row or changes its branch/target.
+    fn retry_held_merge_entry_if_matches(
+        &self,
+        expected: &MergeQueueRow,
+    ) -> Result<MergeRetryOutcome>;
+
     /// Drop a worktree's merge-queue row (e.g. after a clean land is recorded
     /// elsewhere, or the worktree is removed). Joins a caller's transaction when
     /// one is already open, so the deletion and event commit or roll back together.
@@ -538,6 +628,12 @@ pub trait WorktreeAuxStore {
 
     /// The whole queue, oldest-queued first (the fold order + UI feed).
     fn list_merge_queue(&self) -> Result<Vec<MergeQueueRow>>;
+
+    /// Queue rows and their enqueue repository identities from one database
+    /// snapshot. A same-path re-enqueue must not pair an old row with new identity.
+    fn list_merge_queue_with_enqueue_identity(
+        &self,
+    ) -> Result<Vec<(MergeQueueRow, Option<MergeEnqueueIdentity>)>>;
 
     /// Atomically acquire one eligible queue row and its fencing generation.
     fn admit_merge_claim(&self, request: &MergeClaimRequest) -> Result<Option<MergeClaim>>;
@@ -639,6 +735,18 @@ pub trait WorktreeAuxStore {
         last_head_oid: Option<&str>,
     ) -> Result<()>;
 
+    /// Update a queued PR status only while its current status remains
+    /// actionable. Settled rows are never reopened implicitly by a queue pass.
+    /// Returns false when the row is missing, settled, or held by a live agent.
+    fn update_pr_status_if_unsettled(
+        &self,
+        key: &str,
+        status: &str,
+        blocker: Option<&str>,
+        detail: Option<&str>,
+        last_head_oid: Option<&str>,
+    ) -> Result<bool>;
+
     /// Record a refresh note on a queued PR without touching its status, blocker
     /// or head. A failed forge fetch is a fact about the network, never a verdict
     /// about the PR, so it must not rewrite a hold another writer set. Fenced by a
@@ -678,6 +786,12 @@ pub trait WorktreeAuxStore {
         &self,
         lease: &crate::pr_queue::PrAgentLease,
         lease_until_ms: i64,
+    ) -> Result<crate::pr_queue::PrAgentLease>;
+    fn renew_pr_agent_with_timeout(
+        &self,
+        lease: &crate::pr_queue::PrAgentLease,
+        lease_until_ms: i64,
+        busy_timeout: std::time::Duration,
     ) -> Result<crate::pr_queue::PrAgentLease>;
     fn release_pr_agent(
         &self,

@@ -1,5 +1,4 @@
-//! The branches section: local branches with upstream divergence and the
-//! per-branch PR badge (joined from `pr_branch_cache`).
+//! The branches section: local, remote-tracking, and tag refs.
 
 use thegn_core::pipeline_report::display_cell;
 use thegn_core::theme::Hue;
@@ -37,8 +36,18 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         rows.push(PanelRow::plain(Line::segs(vec![seg(g(), message)])));
         return rows;
     }
+    if let DocLoad::Failed(error) = &data.branches_load {
+        rows.push(PanelRow::plain(Line::segs(vec![seg(
+            hue(Hue::Amber),
+            format!("branch refs partially unavailable: {}", display_cell(error)),
+        )])));
+    }
     let indices = super::filtered_indices(ui, GitView::Branches, data.branches.len(), |i| {
-        data.branches[i].name.clone()
+        format!(
+            "{} {}",
+            data.branches[i].kind.label(),
+            data.branches[i].name
+        )
     });
     for (display, &i) in indices.iter().enumerate() {
         let b = &data.branches[i];
@@ -48,6 +57,8 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         } else {
             sp(1)
         });
+        l.push(sp(1));
+        l.push(seg(hue(Hue::Teal), b.kind.label()));
         l.push(sp(1));
         l.push(if b.is_head {
             seg(t(), display_cell(&b.name)).bold()
@@ -77,7 +88,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
             ));
             r.push(sp(1));
         }
-        r.push(seg(g2(), age(b.date)));
+        if b.date > 0 {
+            r.push(seg(g2(), age(b.date)));
+        }
         rows.push(
             PanelRow::plain(Line::split(l, r)).with_hit(PanelHit::Row(Section::Branches, display)),
         );
@@ -98,6 +111,81 @@ mod tests {
     use crate::panel::sections::{Section, SectionCtx};
 
     #[test]
+    fn branches_render_local_remote_and_tag_type_labels() {
+        let row = |kind, full_ref: &str, name: &str| crate::panel::BranchRow {
+            kind,
+            full_ref: full_ref.into(),
+            name: name.into(),
+            is_head: false,
+            held_by: Vec::new(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            upstream_gone: false,
+            sha: "a".repeat(40),
+            date: 0,
+            subject: String::new(),
+            pr: None,
+        };
+        let model = FrameModel {
+            panel: crate::panel::PanelData {
+                branches: vec![
+                    row(
+                        thegn_svc::git::BranchRefKind::Local,
+                        "refs/heads/release",
+                        "release",
+                    ),
+                    row(
+                        thegn_svc::git::BranchRefKind::RemoteTracking,
+                        "refs/remotes/origin/release",
+                        "origin/release",
+                    ),
+                    row(
+                        thegn_svc::git::BranchRefKind::Tag,
+                        "refs/tags/release",
+                        "release",
+                    ),
+                ],
+                branches_load: DocLoad::Ready,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Branches,
+            width: PanelWidth::Normal,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 60,
+            rows: 10,
+        };
+        let rendered: Vec<String> = content(&ctx)
+            .iter()
+            .filter_map(|row| match &row.line {
+                crate::seg::Line::Split { l, .. } => Some(
+                    l.iter()
+                        .map(|segment| segment.text.as_str())
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rendered.len(), 3);
+        for (row, (label, name)) in rendered.iter().zip([
+            ("local", "release"),
+            ("remote", "origin/release"),
+            ("tag", "release"),
+        ]) {
+            assert!(row.contains(label), "{row}");
+            assert!(row.contains(name), "{row}");
+        }
+    }
+
+    #[test]
     fn branches_pending_ready_failed_render_distinctly() {
         let render = |load| {
             let model = FrameModel {
@@ -113,6 +201,7 @@ mod tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 39,

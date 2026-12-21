@@ -61,15 +61,84 @@ pub fn emit_with_facts(
     worktree: &str,
     facts: EventFacts,
 ) -> anyhow::Result<i64> {
-    if let Some(state) = crate::notify::global() {
-        let (_, id) = crate::notify::record_with_facts(
-            db, &state, kind, source_ref, message, worktree, facts,
+    emit_with_facts_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        crate::automation_runtime::submit,
+    )
+}
+
+pub(crate) fn emit_with_facts_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<i64> {
+    let state = crate::notify::global();
+    emit_with_route_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state.as_deref(),
+        submit,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn emit_with_route(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+) -> anyhow::Result<i64> {
+    emit_with_route_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state,
+        crate::automation_runtime::submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the routed emitter keeps the notification fields explicit for tests and production"
+)]
+pub(crate) fn emit_with_route_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+    submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<i64> {
+    if let Some(state) = state {
+        let (_, id) = crate::notify::try_record_with_facts_using(
+            db, state, kind, source_ref, message, worktree, facts, submit,
         );
-        return id.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
+        return id?.ok_or_else(|| anyhow::anyhow!("notification dropped by routing"));
     }
     let decision = fallback_decision(kind, source_ref, message, worktree);
-    insert_routed(
-        db, kind, source_ref, message, worktree, facts, &decision, false,
+    insert_routed_using(
+        db, kind, source_ref, message, worktree, facts, &decision, false, submit,
     )?
     .ok_or_else(|| anyhow::anyhow!("notification dropped by routing"))
 }
@@ -82,11 +151,32 @@ pub fn emit_once(
     worktree: &str,
 ) -> anyhow::Result<bool> {
     let facts = EventFacts::default();
-    if let Some(state) = crate::notify::global() {
-        let (_, inserted) = crate::notify::record_once_with_facts(
-            db, &state, kind, source_ref, message, worktree, facts,
+    let state = crate::notify::global();
+    emit_once_with_route(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        state.as_deref(),
+    )
+}
+
+pub(crate) fn emit_once_with_route(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    state: Option<&crate::notify::NotifyState>,
+) -> anyhow::Result<bool> {
+    if let Some(state) = state {
+        let (_, inserted) = crate::notify::try_record_once_with_facts(
+            db, state, kind, source_ref, message, worktree, facts,
         );
-        return Ok(inserted);
+        return inserted;
     }
     Ok(insert_routed(
         db,
@@ -117,6 +207,34 @@ pub(crate) fn insert_routed(
     decision: &RouteDecision,
     once: bool,
 ) -> anyhow::Result<Option<i64>> {
+    insert_routed_using(
+        db,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        facts,
+        decision,
+        once,
+        crate::automation_runtime::submit,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the canonical notification record preserves the routed/store field vocabulary"
+)]
+pub(crate) fn insert_routed_using(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    decision: &RouteDecision,
+    once: bool,
+    mut submit: impl FnMut(AutomationEvent),
+) -> anyhow::Result<Option<i64>> {
     if !decision.record {
         return Ok(None);
     }
@@ -125,6 +243,36 @@ pub(crate) fn insert_routed(
     } else {
         Some(db.put_notification(kind, source_ref, message, worktree)?)
     };
+    if let Some(id) = id {
+        submit_notification_using(
+            id,
+            kind,
+            source_ref,
+            message,
+            worktree,
+            decision.effective_priority,
+            facts,
+            &mut submit,
+        );
+    }
+    Ok(id)
+}
+
+/// Persist a routed notice only if its exact unread message is absent, then
+/// submit automation with the inserted inbox row's stable identity.
+pub(crate) fn insert_routed_if_unread_absent(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    facts: EventFacts,
+    decision: &RouteDecision,
+) -> anyhow::Result<Option<i64>> {
+    if !decision.record {
+        return Ok(None);
+    }
+    let id = db.put_notification_if_unread_absent(kind, source_ref, message, worktree)?;
     if let Some(id) = id {
         submit_notification(
             id,
@@ -181,9 +329,27 @@ pub fn submit_fact(
     message: Option<String>,
     facts: EventFacts,
 ) {
+    submit_fact_using(
+        kind,
+        key,
+        worktree,
+        message,
+        facts,
+        crate::automation_runtime::submit,
+    );
+}
+
+pub(crate) fn submit_fact_using(
+    kind: AutomationEventKind,
+    key: impl Into<String>,
+    worktree: Option<String>,
+    message: Option<String>,
+    facts: EventFacts,
+    mut submit: impl FnMut(AutomationEvent),
+) {
     let occurred_at = thegn_core::util::now();
     let key = key.into();
-    crate::automation_runtime::submit(AutomationEvent {
+    submit(AutomationEvent {
         id: event_id(kind, &key, occurred_at),
         occurred_at,
         key: EventKey(key),
@@ -232,13 +398,39 @@ fn submit_notification(
     priority: Priority,
     facts: EventFacts,
 ) {
+    submit_notification_using(
+        row_id,
+        kind,
+        source_ref,
+        message,
+        worktree,
+        priority,
+        facts,
+        &mut crate::automation_runtime::submit,
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the notification event preserves the canonical routed fields"
+)]
+fn submit_notification_using(
+    row_id: i64,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+    priority: Priority,
+    facts: EventFacts,
+    submit: &mut impl FnMut(AutomationEvent),
+) {
     // Inbox item text is third-party content: rules see it only through the
     // producer's `inbox_item` fact (review-capped, baseline-aware), never as a
     // generic `notification` event.
     if kind == NotificationKind::InboxItem.as_str() {
         return;
     }
-    crate::automation_runtime::submit(notification_event(
+    submit(notification_event(
         row_id, kind, source_ref, message, worktree, priority, facts,
     ));
 }
@@ -318,12 +510,21 @@ fn fallback_decision(kind: &str, source_ref: &str, message: &str, worktree: &str
     }
 }
 
+/// A fact event's id. `occurred_at` has one-second resolution, so a
+/// process-wide sequence number is hashed in as well: two facts with the same
+/// kind and key in the same second still get distinct ids (audit rows and
+/// `root_event_id` lineage tell them apart).
 fn event_id(kind: AutomationEventKind, key: &str, occurred_at: i64) -> String {
     use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     kind.hash(&mut hash);
     key.hash(&mut hash);
     occurred_at.hash(&mut hash);
+    seq.hash(&mut hash);
+    std::process::id().hash(&mut hash);
     format!("ae-{occurred_at}-{:016x}", hash.finish())
 }
 
@@ -331,6 +532,15 @@ fn event_id(kind: AutomationEventKind, key: &str, occurred_at: i64) -> String {
 mod tests {
     use super::*;
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn fact_event_ids_differ_within_one_second() {
+        let kind = AutomationEventKind::ALL[0];
+        let first = event_id(kind, "worktree:/wt", 1_700_000_000);
+        let second = event_id(kind, "worktree:/wt", 1_700_000_000);
+        assert_ne!(first, second);
+        assert!(first.starts_with("ae-1700000000-"));
+    }
 
     #[test]
     fn once_preserves_store_idempotence() {

@@ -1,12 +1,13 @@
 //! Shared worktree create/destroy/session lifecycle orchestration.
 //!
 //! This module resolves the typed core policy and delegates process execution
-//! to [`crate::hook_run`]. Physical git/provider operations remain at their
+//! to `crate::hook_run`. Physical git/provider operations remain at their
 //! existing call sites; this seam owns hook ordering and failure semantics.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use thegn_core::config::Config;
 use thegn_core::config_resolve::Approvals;
@@ -78,6 +79,7 @@ pub fn take_completions() -> Vec<LifecycleCompletion> {
 pub struct AppliedCompletions {
     pub changed: bool,
     pub land_on: Option<String>,
+    pub orphaned_daemon_sessions: Vec<String>,
 }
 
 /// Apply worker outcomes on the compositor loop. No hook, git, or filesystem
@@ -86,10 +88,20 @@ pub struct AppliedCompletions {
 pub fn apply_completions(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> AppliedCompletions {
-    apply_completion_batch(take_completions(), session, panes, model, sb)
+    apply_completion_batch(
+        take_completions(),
+        session,
+        panes,
+        workspace_pool,
+        model,
+        sb,
+        Some(group_indexed_state),
+    )
 }
 
 /// Apply a supplied batch of worker outcomes on the compositor loop. Keeping
@@ -99,11 +111,14 @@ fn apply_completion_batch(
     completions: Vec<LifecycleCompletion>,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
+    workspace_pool: &mut crate::workspace_pool::WorkspacePool,
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
+    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) -> AppliedCompletions {
     let mut changed = false;
     let mut emptied_active: Option<String> = None;
+    let mut orphaned_daemon_sessions = Vec::new();
     let mut workspace_failures: std::collections::HashMap<(String, String), Vec<String>> =
         std::collections::HashMap::new();
     // One landing for the whole batch, planned while the rows still show every
@@ -162,7 +177,12 @@ fn apply_completion_batch(
                         let group_path = session.worktrees[gi].path.clone();
                         gone_path = Some(group_path.clone());
                         sb.deleting.remove(&group_path);
-                        if crate::handlers::worktree_delete::remove_group(session, panes, gi) {
+                        if crate::handlers::worktree_delete::remove_group(
+                            session,
+                            panes,
+                            gi,
+                            group_indexed_state.as_deref_mut(),
+                        ) {
                             landing.land(session);
                         }
                         if !group_path.is_empty() {
@@ -197,15 +217,31 @@ fn apply_completion_batch(
             } => {
                 let key = (repo_path.clone(), slug.clone());
                 if success {
+                    orphaned_daemon_sessions.extend(workspace_pool.retain_removed_workspace_paths(
+                        &slug,
+                        std::slice::from_ref(&path),
+                        panes,
+                    ));
                     if let Some(gi) = session.worktrees.iter().position(|g| g.path == path) {
                         let gone = session.worktrees[gi].path.clone();
                         // Focus lands when the workspace finishes
                         // (`land_after_workspace_removed`), not per worktree.
-                        crate::handlers::worktree_delete::remove_group(session, panes, gi);
+                        crate::handlers::worktree_delete::remove_group(
+                            session,
+                            panes,
+                            gi,
+                            group_indexed_state.as_deref_mut(),
+                        );
                         if !gone.is_empty() {
                             crate::drawer_state::request_worktree_eviction(Path::new(&gone));
                         }
                     }
+                    // The worker already forgot this path's registry row. When
+                    // a sibling fails the workspace (and its in-model rows) is
+                    // kept, so drop this row here or the sidebar's registry
+                    // union shows a ghost for a removed checkout.
+                    model.sidebar_db_worktrees.retain(|w| w.path != path);
+                    sb.note_deleted(&path);
                 } else {
                     workspace_failures
                         .entry(key)
@@ -221,10 +257,16 @@ fn apply_completion_batch(
             } => {
                 if failed_paths.is_empty() {
                     crate::handlers::workspace_remove::remove_workspace_in_memory(
-                        session, panes, &slug,
+                        session,
+                        panes,
+                        &slug,
+                        group_indexed_state.as_deref_mut(),
                     );
                     if session.id == repo_path {
                         crate::handlers::workspace_remove::land_after_workspace_removed(session);
+                        if let Some(state) = group_indexed_state.as_deref_mut() {
+                            state.clear();
+                        }
                         emptied_active = Some(repo_path.clone());
                     }
                     crate::handlers::workspace_remove::forget_workspace_in_model(
@@ -260,7 +302,11 @@ fn apply_completion_batch(
         crate::run::refresh_tab_model(model, session, sb);
         landing.place_cursor(model, sb);
     }
-    AppliedCompletions { changed, land_on }
+    AppliedCompletions {
+        changed,
+        land_on,
+        orphaned_daemon_sessions,
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +317,17 @@ fn apply_completions_from(
     model: &mut crate::chrome::FrameModel,
     sb: &mut crate::run::SidebarState,
 ) -> bool {
-    apply_completion_batch(completions, session, panes, model, sb).changed
+    let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+    apply_completion_batch(
+        completions,
+        session,
+        panes,
+        &mut workspace_pool,
+        model,
+        sb,
+        None,
+    )
+    .changed
 }
 
 fn complete(completion: LifecycleCompletion, waker: Option<termwiz::terminal::TerminalWaker>) {
@@ -609,6 +665,9 @@ fn spawn_event_with_completion(
         // Holding this guard for the entire worker makes destructive
         // teardown wait for all hook/report/waker work. It also releases
         // the in-flight claim if the worker unwinds.
+        if let Some(guard) = completion.as_ref() {
+            guard.started.store(true, Ordering::Release);
+        }
         let _completion = completion;
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let resolved_root = if matches!(event, HookEvent::SessionStart | HookEvent::SessionEnd) {
@@ -699,36 +758,53 @@ pub fn spawn_worktree_destroy(
         crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
         let cfg = crate::config_startup::cleanup_config();
         let db = Db::open().ok();
-        let (success, message) = thegn_core::repo::main_worktree(&worktree)
-            .map(|repo_root| {
-                let branch = match head_branch(&worktree) {
-                    Ok(branch) => branch,
-                    Err(e) => {
-                        return (
+        let (success, message) = match missing_local_worktree(db.as_ref(), &worktree) {
+            Ok(true) => finish_missing_worktree_delete(db.as_ref(), &worktree, &session_id, None),
+            Err(error) => (false, error),
+            Ok(false) => match thegn_core::repo::main_worktree(&worktree) {
+                Some(repo_root) => match head_branch(&worktree) {
+                    Ok(branch) => {
+                        let workspace = thegn_core::repo::repo_slug(&repo_root);
+                        destroy_one(
+                            &cfg,
+                            &repo_root,
+                            &worktree,
+                            &branch,
+                            &workspace,
+                            keep_files,
                             false,
-                            format!("could not read the worktree branch: {e}; nothing was removed"),
-                        );
+                            mode,
+                            db.as_ref(),
+                        )
                     }
-                };
-                let workspace = thegn_core::repo::repo_slug(&repo_root);
-                destroy_one(
-                    &cfg,
-                    &repo_root,
-                    &worktree,
-                    &branch,
-                    &workspace,
-                    keep_files,
-                    false,
-                    mode,
-                    db.as_ref(),
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    format!("could not resolve repository for {}", worktree.display()),
-                )
-            });
+                    Err(error) => match missing_local_worktree(db.as_ref(), &worktree) {
+                        Ok(true) => finish_missing_worktree_delete(
+                            db.as_ref(),
+                            &worktree,
+                            &session_id,
+                            Some(&repo_root),
+                        ),
+                        Ok(false) => (
+                            false,
+                            format!(
+                                "could not read the worktree branch: {error}; nothing was removed"
+                            ),
+                        ),
+                        Err(error) => (false, error),
+                    },
+                },
+                None => match missing_local_worktree(db.as_ref(), &worktree) {
+                    Ok(true) => {
+                        finish_missing_worktree_delete(db.as_ref(), &worktree, &session_id, None)
+                    }
+                    Ok(false) => (
+                        false,
+                        format!("could not resolve repository for {}", worktree.display()),
+                    ),
+                    Err(error) => (false, error),
+                },
+            },
+        };
         if success && let Some(db) = db.as_ref() {
             crate::handlers::workspace_remove::forget_worktree_path_in_db(
                 db,
@@ -778,10 +854,74 @@ pub fn spawn_workspace_destroy(
         let (paths, claim_failures) = claim_destroy_candidates(candidates);
         failed_paths.extend(claim_failures);
         for path in paths {
+            match missing_local_worktree(db.as_ref(), Path::new(&path)) {
+                Err(error) => {
+                    failed_paths.push(format!("{path}: {error}"));
+                    complete(
+                        LifecycleCompletion::WorkspaceDelete {
+                            repo_path: repo_root.to_string_lossy().into_owned(),
+                            slug: slug.clone(),
+                            path,
+                            success: false,
+                            message: error,
+                        },
+                        waker.clone(),
+                    );
+                    continue;
+                }
+                Ok(true) => {
+                    let (success, message) = finish_missing_worktree_delete(
+                        db.as_ref(),
+                        Path::new(&path),
+                        &session_id,
+                        Some(&repo_root),
+                    );
+                    if !success {
+                        failed_paths.push(format!("{path}: {message}"));
+                    }
+                    complete(
+                        LifecycleCompletion::WorkspaceDelete {
+                            repo_path: repo_root.to_string_lossy().into_owned(),
+                            slug: slug.clone(),
+                            path,
+                            success,
+                            message,
+                        },
+                        waker.clone(),
+                    );
+                    continue;
+                }
+                Ok(false) => {}
+            }
             let branch = match head_branch(Path::new(&path)) {
                 Ok(branch) => branch,
                 Err(e) => {
-                    let message = format!("could not read the worktree branch: {e}");
+                    let message = match missing_local_worktree(db.as_ref(), Path::new(&path)) {
+                        Ok(true) => {
+                            let (success, message) = finish_missing_worktree_delete(
+                                db.as_ref(),
+                                Path::new(&path),
+                                &session_id,
+                                Some(&repo_root),
+                            );
+                            if !success {
+                                failed_paths.push(format!("{path}: {message}"));
+                            }
+                            complete(
+                                LifecycleCompletion::WorkspaceDelete {
+                                    repo_path: repo_root.to_string_lossy().into_owned(),
+                                    slug: slug.clone(),
+                                    path,
+                                    success,
+                                    message,
+                                },
+                                waker.clone(),
+                            );
+                            continue;
+                        }
+                        Ok(false) => format!("could not read the worktree branch: {e}"),
+                        Err(error) => error,
+                    };
                     failed_paths.push(format!("{path}: {message}"));
                     // The completion releases the claim taken for this path.
                     complete(
@@ -862,6 +1002,166 @@ fn head_branch(worktree: &Path) -> Result<String, GitOutcome> {
         worktree,
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
     ))
+}
+
+fn missing_local_worktree(db: Option<&Db>, worktree: &Path) -> Result<bool, String> {
+    missing_local_worktree_with(db, worktree, || worktree.try_exists())
+}
+
+fn missing_local_worktree_with(
+    db: Option<&Db>,
+    worktree: &Path,
+    try_exists: impl FnOnce() -> std::io::Result<bool>,
+) -> Result<bool, String> {
+    let missing =
+        !try_exists().map_err(|error| format!("could not check worktree directory: {error}"))?;
+    if !missing {
+        return Ok(false);
+    }
+    let location = destroy_location(db, worktree)?;
+    if location.is_remote() {
+        return Err(format!(
+            "worktree {} is not a local checkout; nothing was removed",
+            worktree.display()
+        ));
+    }
+    Ok(true)
+}
+
+fn prune_missing_worktree_registration(
+    db: Option<&Db>,
+    worktree: &Path,
+    known_repo_root: Option<&Path>,
+) -> Result<(), String> {
+    let db = db
+        .ok_or_else(|| "worktree registry unavailable; cannot prune missing worktree".to_owned())?;
+    let worktree_path = worktree.to_string_lossy();
+    let location = destroy_location(Some(db), worktree)?;
+    if location.is_remote() {
+        return Err(format!(
+            "worktree {} is not a local checkout; nothing was removed",
+            worktree.display()
+        ));
+    }
+    let row = db
+        .worktree_record(&worktree_path)
+        .map_err(|error| format!("could not resolve missing worktree repository: {error}"))?;
+    if let Some(row) = row {
+        let recorded = row.location.trim();
+        if !recorded.is_empty() && recorded != "local" && !location.is_remote() {
+            return Err(format!(
+                "unrecognised worktree location recorded for {}; nothing was removed",
+                worktree.display()
+            ));
+        }
+        let repo_root = known_repo_root
+            .map(Path::to_path_buf)
+            .or_else(|| (!row.repo_root.is_empty()).then(|| PathBuf::from(row.repo_root)))
+            .ok_or_else(|| {
+                format!(
+                    "could not resolve repository for missing worktree {}; Git registration was not pruned",
+                    worktree.display()
+                )
+            })?;
+        thegn_core::worktree::prune_registrations(&repo_root)?;
+    } else if let Some(repo_root) = known_repo_root {
+        thegn_core::worktree::prune_registrations(repo_root)?;
+    }
+    Ok(())
+}
+
+fn finish_missing_worktree_delete(
+    db: Option<&Db>,
+    worktree: &Path,
+    session_id: &str,
+    known_repo_root: Option<&Path>,
+) -> (bool, String) {
+    let stops = take_pane_stops(worktree);
+    let (repo_root, owned_db) = if let Some(repo_root) = known_repo_root {
+        (Some(repo_root.to_path_buf()), None)
+    } else {
+        let owned_db = if db.is_none() { Db::open().ok() } else { None };
+        let active_db = db.or(owned_db.as_ref());
+        let record = match active_db {
+            Some(db) => match db.worktree_record(&worktree.to_string_lossy()) {
+                Ok(record) => record,
+                Err(error) => {
+                    return (
+                        false,
+                        format!("could not resolve missing worktree repository: {error}"),
+                    );
+                }
+            },
+            None => None,
+        };
+        (
+            record
+                .and_then(|row| (!row.repo_root.is_empty()).then(|| PathBuf::from(row.repo_root))),
+            owned_db,
+        )
+    };
+    let active_db = db.or(owned_db.as_ref());
+    match missing_local_worktree(active_db, worktree) {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                false,
+                "worktree directory reappeared during deletion".into(),
+            );
+        }
+        Err(error) => return (false, error),
+    }
+    let workspace = repo_root
+        .as_deref()
+        .map(thegn_core::repo::repo_slug)
+        .unwrap_or_default();
+    if let Some(repo_root) = repo_root.as_deref() {
+        end_session_before_destroy(
+            &crate::config_startup::cleanup_config(),
+            repo_root,
+            worktree,
+            "",
+            &workspace,
+            active_db,
+        );
+    } else {
+        clear_missing_session_state(worktree);
+    }
+    let _ = stop_worktree_processes(worktree, stops);
+    if let Err(error) = prune_missing_worktree_registration(active_db, worktree, known_repo_root) {
+        return (
+            false,
+            format!("could not prune missing worktree registration: {error}"),
+        );
+    }
+    note_worktree_removed(worktree);
+    if let Some(db) = active_db {
+        crate::handlers::workspace_remove::forget_worktree_path_in_db(
+            db,
+            session_id,
+            &worktree.to_string_lossy(),
+        );
+    }
+    (true, "worktree directory is already absent".into())
+}
+
+fn clear_missing_session_state(worktree: &Path) {
+    let key = session_key(worktree);
+    let ending = session_runtime()
+        .lock()
+        .expect("session runtime mutex poisoned")
+        .ending
+        .get(&key)
+        .cloned()
+        .unwrap_or_default();
+    for event in ending {
+        event.wait();
+    }
+    let mut runtime = session_runtime()
+        .lock()
+        .expect("session runtime mutex poisoned");
+    runtime.latches.remove(&key);
+    runtime.pending_ends.remove(&key);
 }
 
 fn classify_head_branch(read: Result<String, GitOutcome>) -> Result<String, GitOutcome> {
@@ -954,6 +1254,64 @@ pub(crate) fn destroy_one_with_loss(
     discard_sandbox: bool,
     db: Option<&Db>,
 ) -> (bool, String) {
+    destroy_one_with_loss_policy(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
+        false,
+        db,
+    )
+}
+
+/// `wt rm` alone opts into discarding a failed provider file-sync pull.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn destroy_one_with_file_sync_discard(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
+    destroy_one_with_loss_policy(
+        cfg,
+        repo_root,
+        worktree,
+        branch,
+        workspace,
+        keep_files,
+        delete_branch,
+        mode,
+        discard_sandbox,
+        discard_sandbox,
+        db,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn destroy_one_with_loss_policy(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    workspace: &str,
+    keep_files: bool,
+    delete_branch: bool,
+    mode: HookExecutionMode,
+    discard_sandbox: bool,
+    discard_file_sync: bool,
+    db: Option<&Db>,
+) -> (bool, String) {
     destroy_one_checked_with_loss(
         cfg,
         repo_root,
@@ -964,6 +1322,7 @@ pub(crate) fn destroy_one_with_loss(
         delete_branch,
         mode,
         discard_sandbox,
+        discard_file_sync,
         db,
         &|| Ok(()),
         None,
@@ -998,6 +1357,7 @@ pub(crate) fn destroy_one_checked(
         delete_branch,
         mode,
         accept_loss(mode),
+        false,
         db,
         guard,
         remove,
@@ -1016,6 +1376,7 @@ fn destroy_one_checked_with_loss(
     delete_branch: bool,
     mode: HookExecutionMode,
     discard_sandbox: bool,
+    discard_file_sync: bool,
     db: Option<&Db>,
     guard: &dyn Fn() -> Result<(), String>,
     remove: Option<&dyn Fn() -> Result<(), String>>,
@@ -1092,7 +1453,15 @@ fn destroy_one_checked_with_loss(
 
     let notes = match automatic_teardown {
         Some(teardown) => teardown().map(|()| Vec::new()),
-        None => teardown_runtime(cfg, repo_root, worktree, &location, db, discard_sandbox),
+        None => teardown_runtime(
+            cfg,
+            repo_root,
+            worktree,
+            &location,
+            db,
+            discard_sandbox,
+            discard_file_sync,
+        ),
     };
     let mut notes = match notes {
         Ok(notes) => notes,
@@ -1124,29 +1493,29 @@ fn destroy_one_checked_with_loss(
         }
     } else if keep_files {
         let marker = worktree.join(".git");
-        let marker_removed = match std::fs::remove_file(&marker) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
-                thegn_core::msg::warn(&format!("could not detach kept worktree: {error}"));
-                false
+                let reason = format!("could not detach kept worktree: {error}");
+                // Keep this warning even when the status widget is hidden or
+                // clips the path. The cause also leads the status message.
+                thegn_core::msg::warn(&format!(
+                    "{reason} at {} ({})",
+                    worktree.display(),
+                    marker.display()
+                ));
+                return (false, format!("{reason} at {}", worktree.display()));
             }
-        };
-        if marker_removed {
-            match thegn_core::worktree::prune_registrations(repo_root) {
-                Ok(()) => true,
-                Err(why) => {
-                    return (
-                        false,
-                        format!(
-                            "could not detach kept worktree at {}: git worktree prune failed: {why}",
-                            worktree.display()
-                        ),
-                    );
-                }
+        }
+        match thegn_core::worktree::prune_registrations(repo_root) {
+            Ok(()) => true,
+            Err(why) => {
+                let reason =
+                    format!("could not detach kept worktree: git worktree prune failed: {why}");
+                thegn_core::msg::warn(&format!("{reason} at {}", worktree.display()));
+                return (false, format!("{reason} at {}", worktree.display()));
             }
-        } else {
-            false
         }
     } else {
         match thegn_core::worktree::remove_detailed(
@@ -1154,6 +1523,7 @@ fn destroy_one_checked_with_loss(
             worktree,
             if delete_branch { branch } else { "" },
             delete_branch,
+            mode == HookExecutionMode::Force,
         ) {
             Ok(()) => {
                 if let Err(error) = thegn_core::worktree::purge_worktree_files(&location) {
@@ -1222,6 +1592,36 @@ fn close_checkpoint_wanted(placement_is_local: bool, sync_succeeded: bool) -> bo
     placement_is_local || !sync_succeeded
 }
 
+fn clear_gone_vercel_marker(provider: &str, proven_absent_name: Option<&str>) {
+    if provider.trim() == "vercel"
+        && let Some(name) = proven_absent_name
+    {
+        crate::vercel_pull_marker::clear(name);
+    }
+}
+
+#[derive(Debug)]
+enum ProviderSyncResult {
+    Succeeded,
+    Failed(String),
+    InProgress(String),
+}
+
+impl ProviderSyncResult {
+    fn from_result(result: Result<(), String>) -> Self {
+        match result {
+            Ok(()) => Self::Succeeded,
+            Err(error)
+                if error.contains("already in progress")
+                    || error.contains("already running in another thegn process") =>
+            {
+                Self::InProgress(error)
+            }
+            Err(error) => Self::Failed(error),
+        }
+    }
+}
+
 fn accept_loss(mode: HookExecutionMode) -> bool {
     mode == HookExecutionMode::Force
 }
@@ -1232,28 +1632,52 @@ fn sandbox_pull_guard(
     cfg: &Config,
     worktree: &str,
     accept_loss: bool,
-) -> Result<(Vec<String>, bool), String> {
-    let sandbox = match crate::provider_git::bound_offline(cfg, worktree) {
-        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), false)),
-        Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => sandbox,
-        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => "of this worktree".into(),
-        Err(error) if !accept_loss => {
+    fail_closed_uncertain: bool,
+) -> Result<(Vec<String>, Option<String>), String> {
+    sandbox_pull_guard_with(
+        crate::provider_git::bound_offline(cfg, worktree).map_err(|error| format!("{error:#}")),
+        accept_loss,
+        fail_closed_uncertain,
+        || {
+            crate::provider_git::pull_before_destroy(cfg, worktree)
+                .map_err(|error| format!("{error:#}"))
+        },
+    )
+}
+
+fn sandbox_pull_guard_with(
+    binding: Result<crate::provider_git::OfflineBinding, String>,
+    accept_loss: bool,
+    fail_closed_uncertain: bool,
+    pull: impl FnOnce() -> Result<crate::provider_git::BeforeDestroy, String>,
+) -> Result<(Vec<String>, Option<String>), String> {
+    let (sandbox, identified) = match binding {
+        Ok(crate::provider_git::OfflineBinding::Unbound) => return Ok((Vec::new(), None)),
+        Ok(crate::provider_git::OfflineBinding::Bound { sandbox }) => (sandbox, true),
+        Ok(crate::provider_git::OfflineBinding::BoundUnknown) => ("of this worktree".into(), false),
+        Err(error) if !accept_loss || fail_closed_uncertain => {
             return Err(format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
+                "cannot tell whether the worktree has a provider sandbox ({error}); nothing was removed — retry, or use this command's explicit sandbox-loss override"
             ));
         }
         Err(error) => {
             let note = format!(
-                "cannot tell whether {worktree} has a provider sandbox ({error:#}); removing it \
-                 anyway under the explicit sandbox-loss override"
+                "cannot tell whether the worktree has a provider sandbox ({error}); removing it anyway under the explicit sandbox-loss override"
             );
             thegn_core::msg::warn(&note);
-            return Ok((vec![note], false));
+            return Ok((vec![note], None));
         }
     };
-    let pre = crate::provider_git::pull_before_destroy(cfg, worktree);
-    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone));
-    let notes = crate::provider_git::destroy_guard(pre, &sandbox, accept_loss)?;
+    let pre = pull();
+    let gone = matches!(&pre, Ok(crate::provider_git::BeforeDestroy::Gone)) && identified;
+    if fail_closed_uncertain && let Ok(crate::provider_git::BeforeDestroy::Uncertain(reason)) = &pre
+    {
+        return Err(format!(
+            "{reason}; nothing was destroyed because sandbox identity or presence is uncertain"
+        ));
+    }
+    let notes =
+        crate::provider_git::destroy_guard(pre.map_err(anyhow::Error::msg), &sandbox, accept_loss)?;
     let notes = notes
         .into_iter()
         .map(|note| {
@@ -1265,7 +1689,25 @@ fn sandbox_pull_guard(
             note.text
         })
         .collect();
-    Ok((notes, gone))
+    Ok((notes, gone.then_some(sandbox)))
+}
+
+/// Split the pull guard's proven-absent sandbox name from the boolean the
+/// teardown policy consumes, so the caller can clear provider markers.
+/// The pull guard result the teardown policy consumes: notes, and whether the
+/// sandbox is already consumed.
+type PullGuardResult = Result<(Vec<String>, bool), String>;
+
+fn split_gone_sandbox(
+    guard: Result<(Vec<String>, Option<String>), String>,
+) -> (PullGuardResult, Option<String>) {
+    match guard {
+        Ok((notes, gone)) => {
+            let consumed = gone.is_some();
+            (Ok((notes, consumed)), gone)
+        }
+        Err(error) => (Err(error), None),
+    }
 }
 
 fn local_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
@@ -1296,6 +1738,7 @@ fn teardown_runtime(
     loc: &thegn_core::remote::GitLoc,
     db: Option<&Db>,
     discard_sandbox: bool,
+    discard_file_sync: bool,
 ) -> Result<Vec<String>, String> {
     #[cfg(test)]
     teardown_fixture::refuse_observed_path(worktree)?;
@@ -1318,7 +1761,6 @@ fn teardown_runtime(
     );
     let path = worktree.to_string_lossy().into_owned();
     let mut guard_notes: Vec<String> = Vec::new();
-    let mut refused: Option<String> = None;
     let mut failures = Vec::new();
 
     if let thegn_core::placement::Placement::Ssh(ssh) = &env.placement {
@@ -1345,50 +1787,73 @@ fn teardown_runtime(
             guard_notes.push(note);
         }
     }
-    let mut sync_failure = None;
-    let sync_succeeded = match crate::agent::deprovision_sync(&path) {
-        Ok(()) => true,
-        Err(error) => {
-            sync_failure = Some(format!("provider sync {}: {error}", env.name));
-            false
-        }
-    };
+    #[cfg(test)]
+    let provider_override = teardown_fixture::provider_teardown_override(&path);
+    #[cfg(test)]
+    let sync = provider_override
+        .as_ref()
+        .map(|(sync, _, _, _)| sync.clone())
+        .unwrap_or_else(|| crate::agent::deprovision_sync(&path));
+    #[cfg(not(test))]
+    let sync = crate::agent::deprovision_sync(&path);
+    let sync_result = ProviderSyncResult::from_result(sync);
     let is_provider = env.placement.is_provider();
-    let mut sandbox_gone = false;
-    if is_provider {
-        match sandbox_pull_guard(cfg, &path, discard_sandbox) {
-            Ok((notes, gone)) => {
-                guard_notes.extend(notes);
-                sandbox_gone = gone;
-            }
-            Err(reason) => {
-                refused = Some(reason.clone());
-                failures.push(reason);
-            }
+    let (pull_guard, gone_sandbox) = if is_provider {
+        #[cfg(test)]
+        if let Some((_, pull_guard, _, _)) = provider_override.as_ref() {
+            (pull_guard.clone(), None)
+        } else {
+            split_gone_sandbox(sandbox_pull_guard(
+                cfg,
+                &path,
+                discard_sandbox,
+                discard_file_sync,
+            ))
         }
-    }
-    if sandbox_gone {
-        sync_failure = None;
-    }
-    if let Some(error) = sync_failure {
-        failures.push(error);
-    }
-    failures.extend(provider_destroy_step(
-        matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
-        &env.placement,
-        &env.name,
-        &path,
-        sync_succeeded && !sandbox_gone && refused.is_none(),
-        &mut || crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name),
-    ));
-    if refused.is_some() {
-        return Err(failures.join("; "));
+        #[cfg(not(test))]
+        split_gone_sandbox(sandbox_pull_guard(
+            cfg,
+            &path,
+            discard_sandbox,
+            discard_file_sync,
+        ))
+    } else {
+        (Ok((Vec::new(), false)), None)
+    };
+    let teardown = provider_teardown_after_pulls(
+        sync_result,
+        pull_guard,
+        ProviderTeardownContext {
+            loc_is_provider: matches!(loc, thegn_core::remote::GitLoc::Provider { .. }),
+            placement: &env.placement,
+            env_name: &env.name,
+            worktree: &path,
+            discard_file_sync,
+        },
+        &mut || {
+            #[cfg(test)]
+            if let Some((_, _, destroy, calls)) = provider_override.as_ref() {
+                calls.set(calls.get() + 1);
+                return destroy.clone();
+            }
+            crate::agent_teardown::destroy_provider_sandbox_with(cfg, &path, &env.name)
+        },
+    )?;
+    guard_notes.extend(teardown.notes);
+    if let Some(sandbox) = &gone_sandbox {
+        let provider = cfg
+            .env
+            .get(&env.name)
+            .map_or("", |selected_env| selected_env.provider.provider.as_str());
+        clear_gone_vercel_marker(provider, Some(sandbox));
     }
     crate::agent::deregister_vpn(&path);
     crate::agent::deproject(&path);
     // THE-2055: after a successful provider destroy/recycle the sandbox is gone
     // or reset to its pool base, so a close checkpoint would only 404.
-    if close_checkpoint_wanted(env.placement.is_local(), sync_succeeded) {
+    if close_checkpoint_wanted(env.placement.is_local(), teardown.sync_succeeded)
+        && !teardown.sandbox_consumed
+    {
         crate::agent::checkpoint_on_close(&path);
     }
     crate::bridge_sup::disconnect_path(&path);
@@ -1466,6 +1931,25 @@ mod remote_session_reaper_tests {
     use std::os::unix::fs::PermissionsExt;
     use thegn_core::remote::SshTarget;
 
+    fn decoded_scripts(arguments: &str) -> Vec<String> {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        arguments
+            .lines()
+            .filter_map(|line| {
+                let payload = line
+                    .strip_prefix(PREFIX)?
+                    .split_once(" | base64 -d 2>/dev/null)")?
+                    .0;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .expect("decode wrapped SSH command");
+                Some(String::from_utf8(bytes).expect("SSH script is UTF-8"))
+            })
+            .collect()
+    }
+
     #[test]
     fn reap_on_wt_rm_kills_dtach_and_removes_socket() {
         let scratch = tempfile::tempdir().unwrap();
@@ -1499,14 +1983,15 @@ mod remote_session_reaper_tests {
 
         let arguments = std::fs::read_to_string(log).unwrap();
         assert!(arguments.contains("test-host.invalid\n"), "{arguments}");
-        assert!(arguments.contains("/srv/work/feature"), "{arguments}");
-        assert!(arguments.contains("(dtach|mosh-server)"), "{arguments}");
-        assert!(arguments.contains("kill -TERM \"$pid\""), "{arguments}");
-        assert!(
-            arguments.contains(".cache/thegn/dtach/*) rel="),
-            "{arguments}"
-        );
-        assert!(arguments.contains("*/*|.|.."), "{arguments}");
+        let scripts = decoded_scripts(&arguments);
+        assert_eq!(scripts.len(), 1, "{arguments}");
+        let script = &scripts[0];
+        assert!(script.contains("/srv/work/feature"), "{script}");
+        assert_eq!(script.matches(" awk ").count(), 1, "{script}");
+        assert!(script.contains("THEGN_REAP_WORKTREE=/srv/work/feature awk "));
+        assert!(script.contains("kill -TERM \"$pid\""), "{script}");
+        assert!(script.contains(".cache/thegn/dtach/*) rel="), "{script}");
+        assert!(script.contains("*/*|.|.."), "{script}");
     }
 
     #[test]
@@ -1537,15 +2022,13 @@ mod remote_session_reaper_tests {
         }
 
         let arguments = std::fs::read_to_string(log).unwrap();
-        for path in ["/srv/work/alpha", "/srv/work/beta"] {
-            assert!(arguments.contains(path), "{arguments}");
+        let scripts = decoded_scripts(&arguments);
+        assert_eq!(scripts.len(), 2, "{arguments}");
+        for (script, path) in scripts.iter().zip(["/srv/work/alpha", "/srv/work/beta"]) {
+            assert!(script.contains(path), "{script}");
+            assert!(script.contains(&format!("THEGN_REAP_WORKTREE={path} awk ")));
+            assert_eq!(script.matches("rm -f --").count(), 2, "{script}");
         }
-        assert_eq!(
-            arguments.matches("(dtach|mosh-server)").count(),
-            2,
-            "{arguments}"
-        );
-        assert_eq!(arguments.matches("rm -f --").count(), 4, "{arguments}");
     }
 
     #[test]
@@ -1555,16 +2038,27 @@ mod remote_session_reaper_tests {
             "/srv/work/feature",
             "ssh",
         );
+        assert_eq!(command.get_program(), "ssh");
         let args = command
             .get_args()
             .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(args.contains("worktree_command"), "{args}");
-        assert!(args.contains("length(worktree)"), "{args}");
-        assert!(args.contains("suffix == \"/\""), "{args}");
-        assert!(args.contains(".cache/thegn/dtach/*"), "{args}");
-        assert!(args.contains("*/*|.|.."), "{args}");
+            .map(|arg| arg.into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.starts_with(&["-o".into(), "BatchMode=yes".into()]));
+        assert_eq!(args[args.len() - 2], "test-host.invalid");
+        assert!(
+            args.last()
+                .unwrap()
+                .starts_with("/bin/sh -c 'if decoded=$(printf %s ")
+        );
+        let scripts = decoded_scripts(&args.join("\n"));
+        assert_eq!(scripts.len(), 1, "{args:?}");
+        let script = &scripts[0];
+        assert!(script.contains("worktree_command"), "{script}");
+        assert!(script.contains("length(worktree)"), "{script}");
+        assert!(script.contains("suffix == \"/\""), "{script}");
+        assert!(script.contains(".cache/thegn/dtach/*"), "{script}");
+        assert!(script.contains("*/*|.|.."), "{script}");
     }
 }
 
@@ -1586,10 +2080,11 @@ fn orphan_refusal(
     })
 }
 
-/// The provider-sandbox step of [`teardown_runtime`]. An orphaning teardown is
+/// The provider-sandbox step of `teardown_runtime`. An orphaning teardown is
 /// refused without calling `destroy`; otherwise a remote env whose sync
 /// succeeded destroys (or recycles) its sandbox, and only an `Err` is a
 /// failure. Returns the failure to record, if any.
+#[cfg(test)]
 fn provider_destroy_step(
     loc_is_provider: bool,
     placement: &thegn_core::placement::Placement,
@@ -1609,6 +2104,109 @@ fn provider_destroy_step(
     match destroy() {
         Ok(_) => None,
         Err(error) => Some(format!("provider sandbox {env_name}: {error}")),
+    }
+}
+
+struct ProviderTeardownContext<'a> {
+    loc_is_provider: bool,
+    placement: &'a thegn_core::placement::Placement,
+    env_name: &'a str,
+    worktree: &'a str,
+    discard_file_sync: bool,
+}
+
+#[derive(Debug)]
+struct ProviderTeardownOutcome {
+    notes: Vec<String>,
+    sync_succeeded: bool,
+    sandbox_consumed: bool,
+}
+
+/// Apply the provider pull-back and destruction policy after both pull paths
+/// have been attempted. Explicit discard may accept a failed provider file
+/// sync, but only after the sandbox identity/Git pull guard has completed; a
+/// confirmed-absent sandbox is never sent to the destroy operation.
+fn provider_teardown_after_pulls(
+    sync: ProviderSyncResult,
+    pull_guard: Result<(Vec<String>, bool), String>,
+    context: ProviderTeardownContext<'_>,
+    destroy: &mut dyn FnMut() -> Result<crate::agent_teardown::Teardown, String>,
+) -> Result<ProviderTeardownOutcome, String> {
+    let (mut notes, sandbox_gone) = pull_guard?;
+
+    // Check ownership before reporting or authorizing any pull loss. The
+    // location/env mismatch is still an orphaning refusal, even for a missing
+    // sandbox, and must keep the worktree row available for recovery.
+    if let Some(refusal) = orphan_refusal(
+        context.loc_is_provider,
+        context.placement.is_provider(),
+        context.worktree,
+        context.env_name,
+    ) {
+        return Err(refusal);
+    }
+    if sandbox_gone {
+        return Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded: false,
+            sandbox_consumed: true,
+        });
+    }
+
+    let sync_succeeded = match sync {
+        ProviderSyncResult::Succeeded => true,
+        ProviderSyncResult::Failed(error)
+            if context.discard_file_sync && context.placement.is_provider() =>
+        {
+            let note = format!(
+                "provider sync {}: {error}; unpulled sandbox files may be lost",
+                context.env_name
+            );
+            thegn_core::msg::warn(&note);
+            notes.push(note);
+            true
+        }
+        ProviderSyncResult::Failed(error) => {
+            return Err(format!("provider sync {}: {error}", context.env_name));
+        }
+        ProviderSyncResult::InProgress(error) => {
+            return Err(format!(
+                "provider sync {} is still in progress: {error}; removal is blocked",
+                context.env_name
+            ));
+        }
+    };
+
+    if let Some(refusal) = orphan_refusal(
+        context.loc_is_provider,
+        context.placement.is_provider(),
+        context.worktree,
+        context.env_name,
+    ) {
+        return Err(refusal);
+    }
+    if !sync_succeeded || context.placement.is_local() {
+        return Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: false,
+        });
+    }
+    match destroy() {
+        Ok(
+            crate::agent_teardown::Teardown::Destroyed { .. }
+            | crate::agent_teardown::Teardown::Recycled { .. },
+        ) => Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: true,
+        }),
+        Ok(crate::agent_teardown::Teardown::NoSandbox) => Ok(ProviderTeardownOutcome {
+            notes,
+            sync_succeeded,
+            sandbox_consumed: false,
+        }),
+        Err(error) => Err(format!("provider sandbox {}: {error}", context.env_name)),
     }
 }
 
@@ -1854,6 +2452,7 @@ type SessionKey = (String, String);
 #[derive(Default)]
 struct SessionRuntime {
     latches: HashSet<SessionKey>,
+    pending_ends: HashSet<SessionKey>,
     ending: HashMap<SessionKey, Vec<Arc<SessionEndInFlight>>>,
 }
 
@@ -1883,23 +2482,27 @@ impl SessionEndInFlight {
 struct SessionEndGuard {
     key: SessionKey,
     in_flight: Arc<SessionEndInFlight>,
+    started: Arc<AtomicBool>,
 }
 
 impl Drop for SessionEndGuard {
     fn drop(&mut self) {
-        // Publish completion before removing the discoverable token. A destroy
-        // that observed the token can always wait safely; a later destroy knows
-        // all work in this event is already finished.
-        self.in_flight.finish();
         let mut runtime = session_runtime()
             .lock()
             .expect("session runtime mutex poisoned");
+        if !self.started.load(Ordering::Acquire) {
+            runtime.pending_ends.insert(self.key.clone());
+        }
         if let Some(events) = runtime.ending.get_mut(&self.key) {
             events.retain(|event| !Arc::ptr_eq(event, &self.in_flight));
             if events.is_empty() {
                 runtime.ending.remove(&self.key);
             }
         }
+        // Publish deferred work before waking a destroy waiter. The waiter can
+        // now observe the pending end as soon as it reacquires session_runtime.
+        drop(runtime);
+        self.in_flight.finish();
     }
 }
 
@@ -1967,7 +2570,15 @@ fn resolve_removed_worktree_attention(worktree: &Path, db: Option<&Db>) {
 /// Bound on remembered removals; the oldest entry is dropped first.
 const REMOVED_WORKTREES_CAP: usize = 1024;
 
-static REMOVED_WORKTREES: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+#[derive(Clone)]
+struct RemovedWorktree {
+    path: String,
+    generation: u64,
+}
+
+static REMOVED_WORKTREES: OnceLock<Mutex<std::collections::VecDeque<RemovedWorktree>>> =
+    OnceLock::new();
+static REMOVED_WORKTREE_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Remember a LOCAL worktree path that this process physically removed, so a
 /// layout snapshot captured before the removal cannot recreate its tab rows
@@ -1978,17 +2589,22 @@ fn note_worktree_removed(worktree: &Path) {
     // Resolve the canonical alias BEFORE taking the mutex (filesystem work).
     let raw = worktree.to_string_lossy().into_owned();
     let canonical = destroy_key(worktree).to_string_lossy().into_owned();
+    let generation = REMOVED_WORKTREE_GENERATION.fetch_add(1, Ordering::Relaxed);
     let mut set = REMOVED_WORKTREES
         .get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
         .lock()
         .expect("removed worktree mutex poisoned");
-    for key in [raw, canonical] {
-        if !set.contains(&key) {
-            if set.len() >= REMOVED_WORKTREES_CAP {
-                set.pop_front();
-            }
-            set.push_back(key);
+    let paths = if raw == canonical {
+        vec![raw]
+    } else {
+        vec![raw, canonical]
+    };
+    set.retain(|entry| !paths.contains(&entry.path));
+    for path in paths {
+        if set.len() >= REMOVED_WORKTREES_CAP {
+            set.pop_front();
         }
+        set.push_back(RemovedWorktree { path, generation });
     }
 }
 
@@ -2003,14 +2619,14 @@ pub(crate) fn forget_removed_worktree(worktree: &Path) {
         return;
     }
     let raw = worktree.to_string_lossy();
-    set.retain(|k| k.as_str() != raw);
+    set.retain(|entry| entry.path != raw);
     drop(set);
     // Canonical alias: only resolved when something is actually remembered.
     let canonical = destroy_key(worktree).to_string_lossy().into_owned();
     if let Some(set) = REMOVED_WORKTREES.get() {
         set.lock()
             .expect("removed worktree mutex poisoned")
-            .retain(|k| *k != canonical);
+            .retain(|entry| entry.path != canonical);
     }
 }
 
@@ -2018,45 +2634,91 @@ pub(crate) fn forget_removed_worktree(worktree: &Path) {
 /// whose directory is still absent. A re-created directory is not filtered (and
 /// its entry is pruned), and a path never removed here (a transiently missing
 /// registry row, a remote worktree) is never touched.
-pub(crate) fn drop_removed_worktrees(
-    groups: &[thegn_core::models::TabGroupRow],
-    tabs: &[thegn_core::models::GroupTabRow],
-) -> (
-    Vec<thegn_core::models::TabGroupRow>,
-    Vec<thegn_core::models::GroupTabRow>,
-) {
-    let Some(set) = REMOVED_WORKTREES.get() else {
-        return (groups.to_vec(), tabs.to_vec());
-    };
-    let mut dead: HashSet<&str> = HashSet::new();
-    {
-        let mut set = set.lock().expect("removed worktree mutex poisoned");
-        if set.is_empty() {
-            return (groups.to_vec(), tabs.to_vec());
-        }
-        for g in groups {
-            if g.worktree.is_empty() || !set.iter().any(|k| *k == g.worktree) {
-                continue;
-            }
-            if Path::new(&g.worktree).exists() {
-                // Re-created: prune the stale tombstone.
-                set.retain(|k| *k != g.worktree);
-            } else {
-                dead.insert(g.name.as_str());
-            }
+pub(crate) struct RemovedWorktreeFilter {
+    candidates: HashMap<String, u64>,
+    recreated: HashSet<String>,
+}
+
+impl RemovedWorktreeFilter {
+    pub(crate) fn prepare(
+        groups: &[thegn_core::models::TabGroupRow],
+        path_exists: impl Fn(&str) -> bool,
+    ) -> Self {
+        let Some(set) = REMOVED_WORKTREES.get() else {
+            return Self {
+                candidates: HashMap::new(),
+                recreated: HashSet::new(),
+            };
+        };
+        let candidates: HashMap<String, u64> = {
+            let set = set.lock().expect("removed worktree mutex poisoned");
+            groups
+                .iter()
+                .filter(|group| !group.worktree.is_empty())
+                .filter_map(|group| {
+                    set.iter()
+                        .find(|entry| entry.path == group.worktree)
+                        .map(|entry| (group.worktree.clone(), entry.generation))
+                })
+                .collect()
+        };
+        let recreated = candidates
+            .keys()
+            .filter(|path| path_exists(path))
+            .cloned()
+            .collect();
+        Self {
+            candidates,
+            recreated,
         }
     }
-    (
-        groups
+
+    pub(crate) fn apply(
+        self,
+        groups: &[thegn_core::models::TabGroupRow],
+        tabs: &[thegn_core::models::GroupTabRow],
+    ) -> (
+        Vec<thegn_core::models::TabGroupRow>,
+        Vec<thegn_core::models::GroupTabRow>,
+    ) {
+        let Some(set) = REMOVED_WORKTREES.get() else {
+            return (groups.to_vec(), tabs.to_vec());
+        };
+        let mut set = set.lock().expect("removed worktree mutex poisoned");
+        // Clear only the exact tombstone observed by the probe. A newer removal
+        // for the same lexical path must continue to suppress stale layouts.
+        set.retain(|entry| {
+            !(self.recreated.contains(&entry.path)
+                && self.candidates.get(&entry.path) == Some(&entry.generation))
+        });
+        let dead: HashSet<String> = groups
             .iter()
-            .filter(|g| !dead.contains(g.name.as_str()))
-            .cloned()
-            .collect(),
-        tabs.iter()
-            .filter(|t| !dead.contains(t.group_name.as_str()))
-            .cloned()
-            .collect(),
-    )
+            .filter(|group| {
+                set.iter().any(|entry| entry.path == group.worktree)
+                    && (!self.recreated.contains(&group.worktree)
+                        || self
+                            .candidates
+                            .get(&group.worktree)
+                            .is_some_and(|generation| {
+                                set.iter().any(|entry| {
+                                    entry.path == group.worktree && entry.generation != *generation
+                                })
+                            }))
+            })
+            .map(|group| group.name.clone())
+            .collect();
+        (
+            groups
+                .iter()
+                .filter(|group| !dead.contains(&group.name))
+                .cloned()
+                .collect(),
+            tabs.iter()
+                .filter(|tab| !dead.contains(&tab.group_name))
+                .cloned()
+                .collect(),
+        )
+    }
 }
 
 /// Process-local ownership for a synchronous destroy transaction. Async UI
@@ -2214,17 +2876,26 @@ pub fn session_end_once(
     worktree: &Path,
     waker: Option<termwiz::terminal::TerminalWaker>,
 ) -> std::io::Result<bool> {
+    session_end_once_with(worktree, |guard| {
+        spawn_session_event(
+            cfg.clone(),
+            worktree.to_path_buf(),
+            HookEvent::SessionEnd,
+            waker,
+            Some(guard),
+        )
+    })
+}
+
+fn session_end_once_with(
+    worktree: &Path,
+    schedule: impl FnOnce(SessionEndGuard) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     let key = session_key(worktree);
     let Some(guard) = claim_session_end(&key) else {
         return Ok(false);
     };
-    spawn_session_event(
-        cfg.clone(),
-        worktree.to_path_buf(),
-        HookEvent::SessionEnd,
-        waker,
-        Some(guard),
-    )?;
+    schedule(guard)?;
     Ok(true)
 }
 
@@ -2251,7 +2922,14 @@ fn claim_session_end(key: &SessionKey) -> Option<SessionEndGuard> {
     Some(SessionEndGuard {
         key: key.clone(),
         in_flight,
+        started: Arc::new(AtomicBool::new(false)),
     })
+}
+
+fn claim_session_end_for_destroy(runtime: &mut SessionRuntime, key: &SessionKey) -> bool {
+    let was_latched = runtime.latches.remove(key);
+    let was_pending = runtime.pending_ends.remove(key);
+    was_latched || was_pending
 }
 
 /// Automatic collection must not take over an active/in-flight session hook.
@@ -2298,11 +2976,11 @@ fn end_session_before_destroy(
     db: Option<&Db>,
 ) {
     let key = session_key(worktree);
-    let (claimed, in_flight) = {
+    let (mut claimed, in_flight) = {
         let mut runtime = session_runtime()
             .lock()
             .expect("session runtime mutex poisoned");
-        let claimed = runtime.latches.remove(&key);
+        let claimed = claim_session_end_for_destroy(&mut runtime, &key);
         let in_flight = runtime.ending.get(&key).cloned().unwrap_or_default();
         (claimed, in_flight)
     };
@@ -2311,6 +2989,11 @@ fn end_session_before_destroy(
     for event in in_flight {
         event.wait();
     }
+    let mut runtime = session_runtime()
+        .lock()
+        .expect("session runtime mutex poisoned");
+    claimed |= claim_session_end_for_destroy(&mut runtime, &key);
+    drop(runtime);
     if !claimed {
         return;
     }
@@ -2587,6 +3270,362 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_offline_binding_refuses_before_a_later_destroy_lookup() {
+        use crate::agent_teardown::Teardown;
+
+        let binding_error = sandbox_pull_guard_with(
+            Err("offline binding database read failed".into()),
+            true,
+            true,
+            || panic!("pull lookup must not run after the binding read fails"),
+        );
+        let destroy_calls = std::cell::Cell::new(0);
+        let result = provider_teardown_after_pulls(
+            ProviderSyncResult::Succeeded,
+            split_gone_sandbox(binding_error).0,
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider_placement(),
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                destroy_calls.set(destroy_calls.get() + 1);
+                // This models the later provider destroy lookup succeeding.
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+
+        assert!(
+            result
+                .expect_err("an unreadable offline binding refuses even with discard")
+                .contains("offline binding database read failed")
+        );
+        assert_eq!(destroy_calls.get(), 0);
+    }
+
+    #[test]
+    fn uncertain_provider_presence_stays_fenced_for_rm_discard_but_force_keeps_legacy_file_sync_policy()
+     {
+        let provider = provider_placement();
+        let uncertain = sandbox_pull_guard_with(
+            Ok(crate::provider_git::OfflineBinding::Bound {
+                sandbox: "tg-a".into(),
+            }),
+            true,
+            true,
+            || {
+                Ok(crate::provider_git::BeforeDestroy::Uncertain(
+                    "inventory incomplete".into(),
+                ))
+            },
+        );
+        assert!(
+            uncertain
+                .expect_err("rm discard cannot authorize uncertain presence")
+                .contains("presence is uncertain")
+        );
+
+        let mut destroy_calls = 0;
+        let tui_force = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("completed file sync failed".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
+            &mut || {
+                destroy_calls += 1;
+                Ok(crate::agent_teardown::Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+        assert!(
+            tui_force
+                .expect_err("TUI force keeps its original file-sync refusal")
+                .contains("provider sync box")
+        );
+        assert_eq!(destroy_calls, 0);
+    }
+
+    #[test]
+    fn provider_sync_failure_requires_discard_and_discard_warns_before_destroy() {
+        use crate::agent_teardown::Teardown;
+
+        let provider = provider_placement();
+        let mut yes_destroy_calls = 0;
+        let yes_only = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
+            &mut || {
+                yes_destroy_calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+        assert!(
+            yes_only
+                .expect_err("--yes must retain the sandbox after a failed provider sync")
+                .contains("provider sync box: file pull failed")
+        );
+        assert_eq!(yes_destroy_calls, 0);
+
+        let mut discard_destroy_calls = 0;
+        let discarded = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                discard_destroy_calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect("explicit discard authorizes the provider sync failure");
+        assert_eq!(discard_destroy_calls, 1);
+        assert!(
+            discarded
+                .notes
+                .iter()
+                .any(|note| note.contains("file pull failed"))
+        );
+    }
+
+    #[test]
+    fn yes_provider_sync_failure_keeps_the_worktree_and_registered_row_through_runtime() {
+        use crate::agent_teardown::Teardown;
+        use thegn_core::store::WorkspaceStore;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("repo");
+        let worktree = base.path().join("feature");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.name", "test"]);
+        git(&root, &["config", "user.email", "test@example.com"]);
+        git(&root, &["config", "commit.gpgsign", "false"]);
+        git(&root, &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let worktree_s = worktree.to_string_lossy().into_owned();
+        git(
+            &root,
+            &["worktree", "add", "-q", "-b", "feature", &worktree_s],
+        );
+
+        let db = Db::open_memory().unwrap();
+        let repo_s = root.to_string_lossy().into_owned();
+        db.put_worktree("repo/feature", &repo_s, &worktree_s, "feature", None, None)
+            .unwrap();
+        let teardown = teardown_fixture::ProviderTeardownOverride::install(
+            &worktree,
+            Err("file pull failed".into()),
+            Ok((Vec::new(), false)),
+            Ok(Teardown::Destroyed {
+                name: "tg-a".into(),
+            }),
+        );
+        let (removed, message) = destroy_one_checked_with_loss(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            false,
+            false,
+            HookExecutionMode::User,
+            false,
+            false,
+            Some(&db),
+            &|| Ok(()),
+            None,
+            None,
+        );
+
+        assert!(!removed);
+        assert!(
+            message.contains("provider sync") && message.contains("file pull failed"),
+            "{message}"
+        );
+        assert_eq!(teardown.destroy_calls(), 0);
+        assert!(worktree.exists());
+        assert!(
+            db.worktrees()
+                .unwrap()
+                .iter()
+                .any(|row| row.worktree == worktree_s)
+        );
+    }
+
+    #[test]
+    fn provider_sync_discard_still_requires_git_guard_ownership_and_destroy_success() {
+        use crate::agent_teardown::Teardown;
+
+        let provider = provider_placement();
+        let mut calls = 0;
+        let git_refusal = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
+            Err("provider identity is ambiguous".into()),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        );
+        assert!(
+            git_refusal
+                .expect_err("a failed identity/Git pull guard still refuses teardown")
+                .contains("provider identity is ambiguous")
+        );
+        assert_eq!(calls, 0);
+
+        let absent = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
+            Ok((vec!["sandbox tg-a is already gone".into()], true)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: false,
+            },
+            &mut || {
+                calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect("provider-confirmed absence permits row cleanup");
+        assert!(
+            absent
+                .notes
+                .iter()
+                .any(|note| note.contains("already gone"))
+        );
+        assert_eq!(calls, 0);
+
+        let destroy_failure = provider_teardown_after_pulls(
+            ProviderSyncResult::Succeeded,
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || Err("provider refused destroy".into()),
+        );
+        assert!(
+            destroy_failure
+                .expect_err("a failed provider destroy keeps the row")
+                .contains("provider refused destroy")
+        );
+
+        let ownership_failure = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("file pull failed".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &thegn_core::placement::Placement::Local,
+                env_name: "local",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                calls += 1;
+                Ok(Teardown::NoSandbox)
+            },
+        );
+        assert!(
+            ownership_failure
+                .expect_err("provider location under a local env remains fenced")
+                .contains("orphan the sandbox")
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn provider_sync_in_progress_blocks_explicit_discard_and_recycle_skips_checkpoint() {
+        use crate::agent_teardown::Teardown;
+
+        let provider = provider_placement();
+        let mut calls = 0;
+        let in_progress = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err("provider sync is already in progress".into())),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                calls += 1;
+                Ok(Teardown::Destroyed {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect_err("an active pull must block discard");
+        assert!(in_progress.contains("still in progress"));
+        assert_eq!(calls, 0);
+
+        let recycled = provider_teardown_after_pulls(
+            ProviderSyncResult::from_result(Err(
+                "provider sync journal baseline is unreadable".into()
+            )),
+            Ok((Vec::new(), false)),
+            ProviderTeardownContext {
+                loc_is_provider: true,
+                placement: &provider,
+                env_name: "box",
+                worktree: "/wt/a",
+                discard_file_sync: true,
+            },
+            &mut || {
+                Ok(Teardown::Recycled {
+                    name: "tg-a".into(),
+                })
+            },
+        )
+        .expect("explicit discard allows a completed pull failure");
+        assert!(recycled.sandbox_consumed);
+        assert!(!close_checkpoint_wanted(false, recycled.sync_succeeded));
+    }
+
+    #[test]
     fn teardown_destroy_step_keeps_ok_outcomes_and_fails_on_err() {
         use crate::agent_teardown::Teardown;
         let provider = provider_placement();
@@ -2626,6 +3665,21 @@ mod tests {
         assert!(close_checkpoint_wanted(true, false));
         assert!(close_checkpoint_wanted(false, false));
         assert!(!close_checkpoint_wanted(false, true));
+    }
+
+    #[test]
+    fn removal_guard_proof_clears_only_the_named_vercel_marker() {
+        let _state = crate::testenv::IsolatedState::new();
+        crate::vercel_pull_marker::mark("tg-gone");
+        assert!(crate::vercel_pull_marker::is_marked("tg-gone"));
+
+        clear_gone_vercel_marker("vercel", Some("tg-gone"));
+
+        assert!(!crate::vercel_pull_marker::is_marked("tg-gone"));
+        crate::vercel_pull_marker::mark("tg-other");
+        clear_gone_vercel_marker("vercel", None);
+        clear_gone_vercel_marker("sprites", Some("tg-other"));
+        assert!(crate::vercel_pull_marker::is_marked("tg-other"));
     }
 
     #[test]
@@ -2778,6 +3832,128 @@ mod tests {
         git(dir.path(), &["checkout", "-q", "--detach"]);
         assert_eq!(head_branch(dir.path()).unwrap(), "");
         assert!(head_branch(&dir.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn externally_removed_linked_worktree_deletes_clean_git_and_sqlite_for_both_entrypoints() {
+        use thegn_core::store::WorkspaceStore;
+
+        fn wait_for(path: &str, workspace: bool) -> LifecycleCompletion {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                {
+                    let mut pending = completions().lock().unwrap();
+                    if let Some(index) = pending.iter().position(|completion| match completion {
+                        LifecycleCompletion::WorktreeDelete {
+                            path: completed, ..
+                        }
+                        | LifecycleCompletion::WorkspaceDelete {
+                            path: completed, ..
+                        } => {
+                            completed == path
+                                && matches!(completion, LifecycleCompletion::WorkspaceDelete { .. })
+                                    == workspace
+                        }
+                        _ => false,
+                    }) {
+                        return pending.remove(index);
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "delete worker timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        for workspace_delete in [false, true] {
+            let _state = crate::testenv::IsolatedState::new();
+            let base = tempfile::tempdir().unwrap();
+            let repo = base.path().join("repo");
+            let worktree = base.path().join("feature");
+            std::fs::create_dir_all(&repo).unwrap();
+            git(&repo, &["init", "-q", "-b", "main"]);
+            git(&repo, &["config", "user.name", "test"]);
+            git(&repo, &["config", "user.email", "test@example.invalid"]);
+            git(&repo, &["config", "commit.gpgsign", "false"]);
+            git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    "feature",
+                    worktree.to_str().unwrap(),
+                ],
+            );
+            let db = Db::open().unwrap();
+            let repo_s = repo.to_string_lossy().into_owned();
+            let worktree_s = worktree.to_string_lossy().into_owned();
+            db.put_workspace(&repo_s, "repo", "repo").unwrap();
+            let slug = db.slug_for_repo(&repo_s, "repo").unwrap();
+            db.put_worktree("feature", &repo_s, &worktree_s, "feature", None, None)
+                .unwrap();
+            let (group, tab) = layout_rows(&worktree_s, "repo/feature");
+            let snap = crate::session::LayoutSnapshot {
+                session: "missing-dir-delete".into(),
+                groups: vec![group],
+                tabs: vec![tab],
+                active: None,
+                now: 1,
+            };
+            crate::session::Session::write_layout(&db, &snap).unwrap();
+            std::fs::remove_dir_all(&worktree).unwrap();
+
+            if workspace_delete {
+                spawn_workspace_destroy(
+                    Config::default(),
+                    repo.clone(),
+                    slug,
+                    "missing-dir-delete".into(),
+                    Vec::new(),
+                    None,
+                )
+                .unwrap();
+            } else {
+                spawn_worktree_destroy(
+                    worktree.clone(),
+                    "repo/feature".into(),
+                    "missing-dir-delete".into(),
+                    false,
+                    HookExecutionMode::Force,
+                    None,
+                )
+                .unwrap();
+            }
+            let completion = wait_for(&worktree_s, workspace_delete);
+            assert!(match completion {
+                LifecycleCompletion::WorktreeDelete { success, .. }
+                | LifecycleCompletion::WorkspaceDelete { success, .. } => success,
+                _ => false,
+            });
+            #[expect(clippy::disallowed_methods)]
+            let listed = thegn_core::util::git_cmd(&repo)
+                .args(["worktree", "list", "--porcelain"])
+                .output()
+                .unwrap();
+            assert!(listed.status.success());
+            assert!(!String::from_utf8_lossy(&listed.stdout).contains(worktree_s.as_str()));
+            assert!(db.worktree_record(&worktree_s).unwrap().is_none());
+            crate::session::Session::write_layout(&db, &snap).unwrap();
+            assert!(
+                db.groups_for_session("missing-dir-delete")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                db.group_tabs_for_session("missing-dir-delete")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -2972,7 +4148,7 @@ mod tests {
             session: "s689".into(),
             groups: vec![g1, g2],
             tabs: vec![t1, t2],
-            active: None,
+            active: Some("app/gone".into()),
             now: 1,
         };
         // Sweep removes one worktree, then the queued snapshot is written.
@@ -2988,10 +4164,90 @@ mod tests {
         );
         let tabs = db.group_tabs_for_session("s689").unwrap();
         assert!(tabs.iter().all(|t| t.group_name == "app/kept"));
+        assert_eq!(
+            db.active_tab("s689").unwrap().as_deref(),
+            Some("app/kept"),
+            "active group must fall back to the first surviving group"
+        );
         // A re-created directory is a live worktree again: no filtering.
         std::fs::create_dir_all(&gone).unwrap();
         crate::session::Session::write_layout(&db, &snap).unwrap();
         assert_eq!(db.groups_for_session("s689").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removed_sole_group_clears_active_pointer_and_preserves_pins() {
+        use thegn_core::store::WorkspaceStore;
+        let (_td, path) = unique_tmp("empty-layout");
+        std::fs::create_dir_all(&path).unwrap();
+        let path_str = path.to_string_lossy().into_owned();
+        let (group, tab) = layout_rows(&path_str, "app/gone");
+        let snap = crate::session::LayoutSnapshot {
+            session: "s-empty-layout".into(),
+            groups: vec![group],
+            tabs: vec![tab],
+            active: Some("app/gone".into()),
+            now: 2,
+        };
+        let db = Db::open_memory().unwrap();
+        db.set_active_tab("s-empty-layout", "app/gone", 1).unwrap();
+        db.set_pin_state("s-empty-layout", "[\"pin\"]", 1).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+        note_worktree_removed(&path);
+
+        crate::session::Session::write_layout(&db, &snap).unwrap();
+
+        assert!(db.groups_for_session("s-empty-layout").unwrap().is_empty());
+        assert_eq!(db.active_tab("s-empty-layout").unwrap(), None);
+        assert_eq!(
+            db.pin_state("s-empty-layout").unwrap().as_deref(),
+            Some("[\"pin\"]")
+        );
+        forget_removed_worktree(&path);
+    }
+
+    #[test]
+    fn layout_write_probes_before_transaction_and_keeps_newer_tombstones() {
+        use thegn_core::store::WorkspaceStore;
+        let (td, path) = unique_tmp("tombstone-stat");
+        let raw = path.to_string_lossy().into_owned();
+        note_worktree_removed(&path);
+        let (group, tab) = layout_rows(&raw, "app/tombstone-stat");
+        let snap = crate::session::LayoutSnapshot {
+            session: "s689-probe".into(),
+            groups: vec![group],
+            tabs: vec![tab],
+            active: None,
+            now: 1,
+        };
+        let db_path = td.path().join("layout.db");
+        let db = Db::open_at(&db_path).unwrap();
+        let probe_db = Db::open_at(&db_path).unwrap();
+        crate::session::Session::write_layout_with_probe(&db, &snap, |checked| {
+            assert_eq!(checked, raw);
+            assert!(
+                REMOVED_WORKTREES
+                    .get()
+                    .expect("tombstone registry initialized")
+                    .try_lock()
+                    .is_ok(),
+                "filesystem probe must not hold tombstone mutex"
+            );
+            assert!(
+                probe_db.transaction_immediate_nowait(|_| Ok(())).is_ok(),
+                "filesystem probe must run before SQLite's write transaction"
+            );
+            std::fs::create_dir_all(&path).unwrap();
+            note_worktree_removed(&path);
+            true
+        })
+        .unwrap();
+        assert!(db.groups_for_session("s689-probe").unwrap().is_empty());
+        assert!(db.group_tabs_for_session("s689-probe").unwrap().is_empty());
+        let tombstones = REMOVED_WORKTREES.get().unwrap().lock().unwrap();
+        assert!(tombstones.iter().any(|entry| entry.path == raw));
+        drop(tombstones);
+        std::fs::remove_dir(&path).unwrap();
     }
 
     #[test]
@@ -3057,6 +4313,41 @@ mod tests {
         assert!(session_start_once(&Config::default(), &worktree, None).unwrap());
         release_session_start(&worktree);
         assert!(session_start_once(&Config::default(), &worktree, None).unwrap());
+        release_session_start(&worktree);
+    }
+
+    #[test]
+    fn failed_session_end_worker_spawn_preserves_end_for_destroy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (_td, worktree) = unique_tmp("session-end-spawn-failure");
+        let repo = worktree.parent().unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        let started = repo.join("deferred-session-end-ran");
+        let mut cfg = Config::default();
+        cfg.hooks.session_end = vec![thegn_core::hooks::HookEntry::Spec(
+            thegn_core::hooks::HookEntrySpec {
+                command: format!("printf ended > {}", started.display()),
+                wait: Some(true),
+                timeout_secs: Some(5),
+                on_failure: Some(thegn_core::hooks::HookFailure::Warn),
+            },
+        )];
+        let key = session_key(&worktree);
+        session_runtime()
+            .lock()
+            .expect("session runtime mutex poisoned")
+            .latches
+            .insert(key);
+        let error = session_end_once_with(&worktree, |guard| {
+            drop(guard);
+            Err(std::io::Error::other("injected thread failure"))
+        })
+        .expect_err("injected session-end worker failure must propagate");
+        assert!(error.to_string().contains("injected thread failure"));
+
+        end_session_before_destroy(&cfg, repo, &worktree, "feature", "repo", None);
+        assert!(started.exists(), "destroy did not consume the deferred end");
+        assert!(session_start_once(&cfg, &worktree, None).unwrap());
         release_session_start(&worktree);
     }
 
@@ -3191,6 +4482,44 @@ mod tests {
         assert!(!worktree.exists(), "the worktree folder must be gone");
         assert!(thegn_core::worktree::branch_exists(&root, "feature"));
         assert!(take_pane_stops(&worktree).is_empty());
+    }
+
+    #[test]
+    fn keep_files_delete_reports_why_the_worktree_could_not_be_detached() {
+        if !cfg!(unix) {
+            return;
+        }
+        let _state = crate::testenv::IsolatedState::new();
+        let base = tempfile::tempdir().unwrap();
+        let (root, worktree, mut sleep) = feature_worktree_with_sleep(base.path());
+        let _ = sleep.kill(); // best-effort: the program is not part of this test
+        #[expect(clippy::disallowed_methods)]
+        let _ = sleep.wait(); // best-effort: reap the killed sleep
+        // A `.git` marker the detach cannot unlink (a non-empty directory).
+        let marker = worktree.join(".git");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        std::fs::write(marker.join("keep"), "x").unwrap();
+
+        let (success, message) = destroy_one(
+            &Config::default(),
+            &root,
+            &worktree,
+            "feature",
+            "repo",
+            true,
+            false,
+            HookExecutionMode::Force,
+            None,
+        );
+
+        assert!(!success, "a failed detach must not report success");
+        assert!(
+            message.contains("could not detach kept worktree")
+                && message.contains("Is a directory"),
+            "the status must name the detach failure and its cause: {message}"
+        );
+        assert!(worktree.exists() && marker.join("keep").exists());
     }
 
     #[test]
@@ -3544,6 +4873,77 @@ mod tests {
     }
 
     #[test]
+    fn workspace_completion_prunes_only_successful_parked_paths() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        panes.insert_test_pane(40);
+        panes.insert_test_pane(41);
+        let mut removed = crate::session::WorktreeGroup::new(
+            "lib/removed",
+            crate::session::GroupKind::Home,
+            "/repo/removed",
+        );
+        removed.tabs[0].center = crate::center::CenterTree::Leaf(40);
+        let mut refused = crate::session::WorktreeGroup::new(
+            "lib/refused",
+            crate::session::GroupKind::Branch,
+            "/repo/refused",
+        );
+        refused.tabs[0].center = crate::center::CenterTree::Leaf(41);
+        let mut workspace_pool = crate::workspace_pool::WorkspacePool::default();
+        workspace_pool.stash(
+            "repo".into(),
+            crate::workspace_pool::ResidentWorkspace {
+                worktrees: vec![removed, refused],
+                active: 0,
+            },
+            &mut panes,
+        );
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel::default();
+        let mut sb = crate::run::SidebarState::default();
+
+        apply_completion_batch(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/removed".into(),
+                    success: true,
+                    message: String::new(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    path: "/repo/refused".into(),
+                    success: false,
+                    message: "locked".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/repo".into(),
+                    slug: "lib".into(),
+                    failed_paths: vec!["/repo/refused".into()],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut workspace_pool,
+            &mut model,
+            &mut sb,
+            None,
+        );
+
+        let parked: Vec<_> = workspace_pool
+            .resident_groups()
+            .map(|group| group.name.as_str())
+            .collect();
+        assert_eq!(parked, ["lib/refused"]);
+        assert!(!panes.table.contains_key(&40));
+        assert!(panes.table.contains_key(&41));
+        assert!(model.status.contains("kept"));
+    }
+
+    #[test]
     fn delete_completion_drops_the_registry_ghost_even_when_the_group_was_already_reaped() {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
         let mut panes = crate::panes::Panes::new(tx);
@@ -3578,13 +4978,110 @@ mod tests {
                 }],
                 &mut session,
                 &mut panes,
+                &mut crate::workspace_pool::WorkspacePool::default(),
                 &mut model,
                 &mut sb,
+                None,
             )
             .changed
         );
         assert!(model.sidebar_db_worktrees.is_empty());
         assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+    }
+
+    #[test]
+    fn partial_workspace_delete_drops_the_removed_worktrees_registry_ghost() {
+        let row = |path: &str, branch: &str| crate::sidebar::DbWorktree {
+            slug: "repo".into(),
+            branch: branch.into(),
+            repo_path: "/tmp/repo".into(),
+            tab_name: format!("repo/{branch}"),
+            path: path.into(),
+            folder_id: None,
+            sandbox_backend: None,
+            env_name: None,
+            sandbox_profile: None,
+            env_degraded: false,
+            external: false,
+            folder_gone: false,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let mut session = completion_test_session();
+        let mut model = crate::chrome::FrameModel {
+            sidebar_db_worktrees: vec![
+                row("/tmp/repo-feature", "feature"),
+                row("/tmp/repo-stuck", "stuck"),
+            ],
+            ..Default::default()
+        };
+        let mut sb = crate::run::SidebarState::default();
+
+        assert!(apply_completions_from(
+            vec![
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-feature".into(),
+                    success: true,
+                    message: "removed".into(),
+                },
+                LifecycleCompletion::WorkspaceDelete {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    path: "/tmp/repo-stuck".into(),
+                    success: false,
+                    message: "worktree is locked; run `git worktree unlock` first".into(),
+                },
+                LifecycleCompletion::WorkspaceDeleteFinished {
+                    repo_path: "/tmp/repo".into(),
+                    slug: "repo".into(),
+                    failed_paths: vec![
+                        "/tmp/repo-stuck: worktree is locked; run `git worktree unlock` first"
+                            .into(),
+                    ],
+                },
+            ],
+            &mut session,
+            &mut panes,
+            &mut model,
+            &mut sb,
+        ));
+
+        assert!(session.worktrees.is_empty());
+        let kept: Vec<&str> = model
+            .sidebar_db_worktrees
+            .iter()
+            .map(|w| w.path.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            ["/tmp/repo-stuck"],
+            "only the worktree that failed to delete keeps its row"
+        );
+        assert_eq!(sb.recently_deleted.get("/tmp/repo-feature"), Some(&None));
+        assert!(!sb.recently_deleted.contains_key("/tmp/repo-stuck"));
+        assert!(
+            model.status.contains("Workspace 'repo' kept"),
+            "{}",
+            model.status
+        );
+
+        // A delayed adoption worker can still return the registry snapshot it
+        // read before the successful removal. The completion tombstone must
+        // keep that row out while preserving the failed sibling.
+        let mut stale_registry_snapshot = vec![
+            row("/tmp/repo-feature", "feature"),
+            row("/tmp/repo-stuck", "stuck"),
+        ];
+        sb.filter_recently_deleted(&mut stale_registry_snapshot);
+        assert_eq!(
+            stale_registry_snapshot
+                .iter()
+                .map(|worktree| worktree.path.as_str())
+                .collect::<Vec<_>>(),
+            ["/tmp/repo-stuck"]
+        );
     }
 
     #[test]
@@ -3609,8 +5106,10 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -3640,8 +5139,10 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -3668,8 +5169,10 @@ mod tests {
             }],
             &mut session,
             &mut panes,
+            &mut crate::workspace_pool::WorkspacePool::default(),
             &mut model,
             &mut sb,
+            None,
         );
 
         assert!(applied.changed);
@@ -3839,6 +5342,38 @@ mod tests {
         let location = destroy_location(Some(&db), Path::new("/wt/provider")).unwrap();
         assert!(location.is_remote());
         assert_eq!(location.path(), "/workspace");
+    }
+
+    #[test]
+    fn missing_worktree_shortcut_propagates_stat_errors_and_refuses_remote_locations() {
+        use thegn_core::store::WorkspaceStore;
+        let base = tempfile::tempdir().unwrap();
+        let worktree = base.path().join("missing");
+        let stat_error = missing_local_worktree_with(None, &worktree, || {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "injected stat failure",
+            ))
+        })
+        .expect_err("a stat failure must not authorize registry cleanup");
+        assert!(stat_error.contains("injected stat failure"));
+
+        let db = Db::open_at(&base.path().join("t.db")).unwrap();
+        let control_prefix = vec!["sprite".to_string(), "exec".to_string()];
+        let location =
+            thegn_core::remote::GitLoc::provider_db_string(&control_prefix, "/workspace");
+        db.put_worktree(
+            "provider",
+            "/repo",
+            &worktree.to_string_lossy(),
+            "feat",
+            Some(&location),
+            None,
+        )
+        .unwrap();
+        let error = missing_local_worktree(Some(&db), &worktree)
+            .expect_err("an absent remote checkout cannot use local prune shortcut");
+        assert!(error.contains("not a local checkout"));
     }
 
     #[test]
@@ -4246,6 +5781,7 @@ mod landing_tests {
             &mut session,
             &mut panes,
             gi,
+            None,
         ));
         assert!(apply_completions_from(
             vec![LifecycleCompletion::WorktreeDelete {

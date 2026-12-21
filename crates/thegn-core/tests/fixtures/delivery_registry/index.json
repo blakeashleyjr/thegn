@@ -1964,7 +1964,7 @@
           "project": "Client API & Remote Access"
         }
       ],
-      "summary": "THE-2486 owns direct Iroh control pairing; all proposal tasks remain unchecked, so delivery and protocol acceptance stay active."
+      "summary": "THE-2486 direct Iroh control pairing and protocol coverage are implemented; same-LAN Apple-silicon macOS-to-Linux acceptance evidence remains open."
     },
     {
       "change": "pane-memory-watch",

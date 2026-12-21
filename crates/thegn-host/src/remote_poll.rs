@@ -29,13 +29,13 @@
 //!    connectivity holder says offline.
 //!
 //! Everything runs on the `sched` background lane, never the event loop. The
-//! fetch is non-interactive by construction (`GIT_TERMINAL_PROMPT=0`, ssh
-//! `BatchMode`/`ConnectTimeout`, http low-speed abort), so a repo needing
-//! credentials fails fast instead of wedging a pool thread on a prompt.
+//! fetch bounds its lifetime and disables Git's terminal prompts. Batch ssh
+//! options apply unless the local user's `GIT_SSH` selection takes precedence;
+//! http low-speed abort also stops stalled transfers.
 //!
 //! **The badge is the only default surface.** A fetch that moves refs refreshes
-//! the affected rows ([`refresh_badges`]) and repaints — nothing pops, nothing
-//! chimes. The inbox notice in [`notify_behind`] is strictly opt-in behind
+//! the affected rows (`refresh_badges`) and repaints — nothing pops, nothing
+//! chimes. The inbox notice in `notify_behind` is strictly opt-in behind
 //! `[git] auto_fetch_notify`, on the view that an interrupting notification for
 //! a routine upstream commit is noise; the number next to the down arrow is
 //! what the user asked to be kept current.
@@ -270,6 +270,10 @@ fn release(repo: &str, now: i64, ok: bool, interval_secs: u64) {
     }
 }
 
+fn release_fetch_result(repo: &str, now: i64, interval_secs: u64, result: &Result<(), String>) {
+    release(repo, now, result.is_ok(), interval_secs);
+}
+
 /// The repo key for a worktree, cached forever after the first resolve.
 /// `None` when the path isn't a git worktree.
 ///
@@ -346,38 +350,201 @@ fn remote_for(loc: &GitLoc) -> Result<Option<String>, thegn_core::git_run::GitTe
 /// low-speed abort — so an unreachable or credential-hungry remote fails in
 /// seconds instead of parking a background-lane thread indefinitely. Returns
 /// `Ok(())` or the first stderr line.
-fn run_fetch(loc: &GitLoc, remote: &str) -> Result<(), String> {
-    let mut cmd = loc.git_command_env(
-        &[
-            // Never stop for a username/password prompt on a background fetch.
-            ("GIT_TERMINAL_PROMPT", "0"),
-            // …and abort an http transfer that has stalled rather than hanging.
-            ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
-            ("GIT_HTTP_LOW_SPEED_TIME", "20"),
-        ],
-        &[
-            "-c",
-            "core.sshCommand=ssh -o BatchMode=yes -o ConnectTimeout=10",
-            "fetch",
-            "--quiet",
-            "--prune",
-            remote,
-        ],
-    );
+/// The `-c core.sshCommand=…` value for the background fetch: the repo's own
+/// configured ssh command (a per-identity `ssh -i ~/.ssh/work`, say) with the
+/// non-interactive options appended, or plain `ssh` with them when none is
+/// configured. Replacing a configured command outright would fetch with the
+/// wrong identity and fail every round.
+fn batch_ssh_config(configured: Option<&str>) -> String {
+    let configured = configured
+        .map(str::trim)
+        .filter(|command| !command.is_empty());
+    let (program, args) = configured
+        .and_then(split_ssh_command)
+        .or_else(|| configured.map(|program| (program, "")))
+        .unwrap_or(("ssh", ""));
+    if args.is_empty() {
+        format!("{program} -o BatchMode=yes -o ConnectTimeout=10")
+    } else {
+        // OpenSSH uses the first value for most options, so put enforced values
+        // before user-supplied arguments.
+        format!("{program} -o BatchMode=yes -o ConnectTimeout=10 {args}")
+    }
+}
+
+fn split_ssh_command(command: &str) -> Option<(&str, &str)> {
+    let first = command.chars().next()?;
+    if first == '\'' || first == '"' {
+        let end = command
+            .char_indices()
+            .skip(1)
+            .find_map(|(index, value)| (value == first).then_some(index + first.len_utf8()))?;
+        return Some((&command[..end], command[end..].trim()));
+    }
+    command
+        .split_once(char::is_whitespace)
+        .map(|(program, args)| (program, args.trim()))
+}
+
+/// Read only user-owned global SSH configuration. Worktree config is writable
+/// from a sandbox and therefore cannot supply a host-side executable.
+fn fetch_ssh_config(loc: &GitLoc) -> Result<String, String> {
+    let configured = loc
+        .git_text(&["config", "--global", "--get", "core.sshCommand"])
+        .ok();
+    let variant = loc
+        .git_text(&["config", "--global", "--get", "ssh.variant"])
+        .ok();
+    let explicit_unsupported_variant = variant
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty() && value.trim() != "ssh");
+    let command_names_other_client = configured
+        .as_deref()
+        .and_then(split_ssh_command)
+        .is_some_and(|(program, _)| {
+            let program = program.trim_matches(|ch| ch == '\'' || ch == '"');
+            std::path::Path::new(program)
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "plink"
+                            | "plink.exe"
+                            | "putty"
+                            | "putty.exe"
+                            | "tortoiseplink"
+                            | "tortoiseplink.exe"
+                    )
+                })
+        });
+    if explicit_unsupported_variant || command_names_other_client {
+        return Err("automatic fetch supports only the OpenSSH Git SSH variant".into());
+    }
+    Ok(batch_ssh_config(configured.as_deref()))
+}
+
+/// `ssh_config` is the batch-mode ssh command from [`fetch_ssh_config`], or
+/// `None` when [`batch_ssh_override`] leaves the host's `GIT_SSH` in charge.
+fn run_fetch(loc: &GitLoc, remote: &str, ssh_config: Option<&str>) -> Result<(), String> {
+    run_fetch_with_timeout(loc, remote, ssh_config, FETCH_DEADLINE)
+}
+
+const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the poller's background thread; reaps a child already killed after its deadline"
+)]
+fn run_fetch_with_timeout(
+    loc: &GitLoc,
+    remote: &str,
+    ssh_config: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let args = ["fetch", "--quiet", "--prune", remote];
+    let mut env = vec![
+        // Never stop for a username/password prompt on a background fetch.
+        ("GIT_TERMINAL_PROMPT", "0"),
+        // …and abort an http transfer that has stalled rather than hanging.
+        ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+        ("GIT_HTTP_LOW_SPEED_TIME", "20"),
+    ];
+    if let Some(ssh_config) = ssh_config {
+        // This environment override takes precedence over every repository
+        // config scope, including the writable worktree config.
+        env.push(("GIT_SSH_COMMAND", ssh_config));
+        env.push(("GIT_SSH_VARIANT", "ssh"));
+    }
+    let mut cmd = loc.git_command_env(&env, &args);
     // off-loop: every caller is inside `sched::spawn_bg` (a spawn_blocking task).
-    thegn_core::util::note_core_git_spawn_at_site();
-    #[expect(clippy::disallowed_methods)]
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
+    if loc.is_remote() {
+        thegn_core::util::note_core_git_spawn();
+        thegn_core::git_spawn_stats::record(&args);
+    }
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let (mut child, group) = crate::platform::spawn_grouped(&mut cmd).map_err(|e| e.to_string())?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "git fetch stderr pipe was unavailable".to_string())?;
+    let stderr_reader = thegn_core::thread_name::spawn_named("thegn-rpoll-err", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        stderr
+            .take(1024 * 1024)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Ok(None) => {
+                group.terminate();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                group.kill();
+                child.wait().map_err(|e| e.to_string())?;
+                stderr_reader
+                    .join()
+                    .map_err(|_| "git fetch stderr reader panicked".to_string())?
+                    .map_err(|e| e.to_string())?;
+                return Err(format!("git fetch timed out after {}s", timeout.as_secs()));
+            }
+            Err(error) => {
+                group.kill();
+                child
+                    .wait()
+                    .map_err(|wait_error| format!("{error}; child reap failed: {wait_error}"))?;
+                stderr_reader
+                    .join()
+                    .map_err(|_| "git fetch stderr reader panicked".to_string())?
+                    .map_err(|read_error| format!("{error}; stderr read failed: {read_error}"))?;
+                return Err(error.to_string());
+            }
+        }
+    };
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| "git fetch stderr reader panicked".to_string())?
+        .map_err(|e| e.to_string())?;
+    if status.success() {
         return Ok(());
     }
-    let err = String::from_utf8_lossy(&out.stderr);
+    let err = String::from_utf8_lossy(&stderr);
     Err(err
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("git fetch failed")
         .to_string())
+}
+
+/// The non-interactive ssh the background fetch selects through
+/// `core.sshCommand`.
+/// Whether the fetch selects its batch-mode ssh through `GIT_SSH_COMMAND`.
+///
+/// Git prefers `GIT_SSH_COMMAND` over `GIT_SSH`, so the override would silently
+/// replace an ssh program the user picked with `GIT_SSH`. A local fetch keeps
+/// that program when `GIT_SSH` is set and neither `GIT_SSH_COMMAND` (which beats
+/// the override anyway) nor a configured `core.sshCommand` is. The
+/// `core.sshCommand` read is one extra git spawn, paid only when `GIT_SSH` is
+/// set. Off-host fetches run in their own environment and keep the override.
+fn batch_ssh_override(loc: &GitLoc) -> bool {
+    if !matches!(loc, GitLoc::Local(_)) {
+        return true;
+    }
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if !set("GIT_SSH") || set("GIT_SSH_COMMAND") {
+        return true;
+    }
+    loc.git_text(&["config", "--get", "core.sshCommand"])
+        .is_ok_and(|command| !command.is_empty())
 }
 
 /// Whether a fetch error looks like a lost network link (offline evidence for
@@ -418,8 +585,13 @@ fn parse_remote_worktree_branches(porcelain: &str) -> Option<Vec<(String, Option
     thegn_core::util::parse_worktree_branches(porcelain)
 }
 
+/// `host_worktree` is the session worktree `loc` was resolved from. An off-host
+/// listing reports in-sandbox or remote paths (`/workspace` for a provider),
+/// which never equal a host path, so the entry at `loc.path()` is mapped back to
+/// `host_worktree`.
 fn session_checkouts(
     loc: &GitLoc,
+    host_worktree: &str,
     session_worktrees: &[String],
 ) -> Option<Vec<(String, Option<String>)>> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
@@ -448,17 +620,62 @@ fn session_checkouts(
             return None;
         }
     };
+    let off_host = (!matches!(loc, GitLoc::Local(_))).then(|| loc.path());
+    Some(match_session_checkouts(
+        worktrees,
+        off_host.as_deref(),
+        host_worktree,
+        session_worktrees,
+    ))
+}
+
+/// Pair listed checkouts with session worktrees. A listed path that names a
+/// session worktree maps to it; for an off-host loc (`loc_path` is `Some`), the
+/// listed entry at the loc's own path maps to `host_worktree`, the host path
+/// the loc was resolved from. Each session worktree appears at most once.
+fn match_session_checkouts(
+    listed: Vec<(String, Option<String>)>,
+    loc_path: Option<&str>,
+    host_worktree: &str,
+    session_worktrees: &[String],
+) -> Vec<(String, Option<String>)> {
     let session: HashMap<std::path::PathBuf, &String> =
         session_worktrees.iter().map(|w| (canon(w), w)).collect();
-    Some(
-        worktrees
-            .into_iter()
-            .filter_map(|(path, branch)| {
-                let wt = session.get(&canon(&path))?;
-                Some(((*wt).clone(), branch))
-            })
-            .collect(),
-    )
+    let loc_path = loc_path.map(|p| std::path::PathBuf::from(p.trim_end_matches('/')));
+    let mut seen = std::collections::HashSet::new();
+    let mut origin_found = false;
+    let mut matches: Vec<_> = listed
+        .into_iter()
+        .filter_map(|(path, branch)| {
+            // Resolve the off-host checkout identity first. Its reported path
+            // may also be a real host path belonging to an unrelated row.
+            if loc_path
+                .as_deref()
+                .is_some_and(|loc| std::path::Path::new(path.trim_end_matches('/')) == loc)
+            {
+                origin_found = true;
+                return seen
+                    .insert(host_worktree.to_string())
+                    .then(|| (host_worktree.to_string(), branch));
+            }
+            // Other off-host rows cannot safely be mapped to host worktrees:
+            // their paths belong to the provider/remote environment.
+            if loc_path.is_some() {
+                return None;
+            }
+            let wt = match session.get(&canon(&path)) {
+                Some(wt) => (*wt).clone(),
+                None => return None,
+            };
+            seen.insert(wt.clone()).then_some((wt, branch))
+        })
+        .collect();
+    if loc_path.is_some() && !origin_found {
+        // A missing exact match can mean Git resolved a configured symlink to
+        // its physical path. Evict the origin row so hydration refreshes it.
+        matches.push((host_worktree.to_string(), None));
+    }
+    matches
 }
 
 /// The default, always-on half of a successful fetch: make the **badge** honest.
@@ -554,15 +771,30 @@ fn notify_behind(
             }
             continue;
         }
-        lock().notified.insert(key, behind);
         if db.is_none() {
-            db = thegn_core::db::Db::open().ok(); // best-effort: cache: the None path below reports and degrades
+            match thegn_core::db::Db::open() {
+                Ok(opened) => db = Some(opened),
+                Err(error) => {
+                    // Nothing is marked notified, so the next round retries.
+                    tracing::debug!(target: "thegn::notify", %error, "could not open the state DB for the behind-upstream notice");
+                    return;
+                }
+            }
         }
         let Some(db) = db.as_ref() else {
-            return; // no DB, no inbox — nothing left to do this round
+            return;
         };
         let msg = behind_message(branch, upstream, behind);
-        let _ = crate::notify::record(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
+        let (decision, id) =
+            crate::notify::record_inbox_required(db, notify, KIND_UPSTREAM, upstream, &msg, wt);
+        if decision.record && id.is_none() {
+            // The inbox write failed: leave the count unrecorded so the next
+            // round announces it again.
+            tracing::debug!(target: "thegn::notify", worktree = %wt, %branch, "behind-upstream notice was not recorded; will retry");
+            continue;
+        }
+        // Recorded, or dropped by a `[notifications]` rule: either way consumed.
+        lock().notified.insert(key, behind);
     }
 }
 
@@ -666,7 +898,13 @@ fn poll_one(
     let result = match remote_for(&loc) {
         Ok(Some(remote)) => {
             let before = remote_ref_fingerprint(&loc, &common_dir);
-            let result = run_fetch(&loc, &remote);
+            let ssh_config = if batch_ssh_override(&loc) {
+                fetch_ssh_config(&loc).map(Some)
+            } else {
+                Ok(None)
+            };
+            let result =
+                ssh_config.and_then(|ssh_config| run_fetch(&loc, &remote, ssh_config.as_deref()));
             let ok = result.is_ok();
             let after = remote_ref_fingerprint(&loc, &common_dir);
             (result, fetch_outcome(ok, before, after))
@@ -677,12 +915,11 @@ fn poll_one(
         Err(error) => (Err(error.to_string()), FetchOutcome::NotRun),
     };
     let (result, outcome) = result;
-    let ok = result.is_ok();
-    release(
+    release_fetch_result(
         &repo,
         thegn_core::util::now(),
-        ok,
         cfg.auto_fetch_interval_secs,
+        &result,
     );
     match result {
         Ok(()) => {
@@ -691,7 +928,7 @@ fn poll_one(
             // Scoped to THIS repo's own checkouts: a fetch says nothing about an
             // unrelated repo's branches, so neither the badge refresh nor the
             // (opt-in) notice can ever touch an unrelated worktree.
-            let checkouts = session_checkouts(&loc, all_worktrees);
+            let checkouts = session_checkouts(&loc, worktree, all_worktrees);
             let branches = if checkouts.as_ref().is_some_and(|c| !c.is_empty())
                 && (outcome == FetchOutcome::Changed || cfg.auto_fetch_notify)
             {
@@ -893,10 +1130,12 @@ mod tests {
 
     #[test]
     fn remote_worktree_parser_preserves_newlines_in_paths() {
-        let framed =
-            "worktree /remote/path\nwith-newline\0HEAD aaaa\0branch refs/heads/feature\0\0";
+        let framed = format!(
+            "worktree /remote/path\nwith-newline\0HEAD {}\0branch refs/heads/feature\0\0",
+            "a".repeat(40)
+        );
         assert_eq!(
-            parse_remote_worktree_branches(framed),
+            parse_remote_worktree_branches(&framed),
             Some(vec![(
                 "/remote/path\nwith-newline".to_string(),
                 Some("feature".to_string()),
@@ -1139,7 +1378,7 @@ mod tests {
     // non-interactive fetch argv, the ahead/behind read) does move it — with a
     // local clone standing in for the network.
     #[expect(clippy::disallowed_methods)] // test-only git plumbing, never on the loop
-    fn git(dir: &std::path::Path, args: &[&str]) {
+    pub(super) fn git(dir: &std::path::Path, args: &[&str]) {
         let ok = thegn_core::util::git_cmd(dir)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(args)
@@ -1200,7 +1439,7 @@ mod tests {
         let wt = clone.to_string_lossy().into_owned();
         let session = vec![wt.clone(), "/somewhere/else".to_string()];
         assert_eq!(
-            session_checkouts(&loc, &session).unwrap(),
+            session_checkouts(&loc, &wt, &session).unwrap(),
             vec![(wt.clone(), Some("main".to_string()))],
             "only THIS repo's session checkouts, paired with their branch"
         );
@@ -1218,7 +1457,7 @@ mod tests {
 
         // One background fetch and the count behind the badge is honest.
         let git_spawns_before_fetch = thegn_core::util::core_git_spawn_count();
-        run_fetch(&loc, "origin").unwrap();
+        run_fetch(&loc, "origin", Some(&batch_ssh_config(None))).unwrap();
         assert_eq!(
             thegn_core::util::core_git_spawn_count() - git_spawns_before_fetch,
             1,
@@ -1254,7 +1493,7 @@ mod tests {
         let read_at = std::time::Instant::now();
         let branches = crate::git_handle::get().branches_full(&loc).unwrap();
         refresh_badges(
-            &session_checkouts(&loc, &session).unwrap(),
+            &session_checkouts(&loc, &wt, &session).unwrap(),
             &branches,
             read_at,
         );
@@ -1288,6 +1527,302 @@ mod tests {
         assert_eq!(remote_for(&GitLoc::Local(bare.clone())).unwrap(), None);
     }
 
+    /// A provider loc whose control prefix runs the in-env shell on this host,
+    /// standing in for `sprite exec …` with the env's worktree at `inner`.
+    fn local_provider(inner: &std::path::Path) -> GitLoc {
+        GitLoc::Provider {
+            control_prefix: vec!["env".into()],
+            path: inner.to_string_lossy().into_owned(),
+        }
+    }
+
+    #[test]
+    fn provider_checkout_maps_back_to_the_host_worktree() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let inner = fixture.path().join("workspace");
+        std::fs::create_dir_all(&inner).unwrap();
+        git(&inner, &["init", "-q", "-b", "main"]);
+        identity(&inner);
+        git(&inner, &["commit", "-q", "--allow-empty", "-m", "c0"]);
+        let loc = local_provider(&inner);
+        // The host worktree path differs from the in-env path the listing reports.
+        let host = "/host/worktrees/feature".to_string();
+        let session = vec![host.clone(), "/host/worktrees/other".to_string()];
+        assert_eq!(
+            session_checkouts(&loc, &host, &session).unwrap(),
+            vec![(host, Some("main".to_string()))],
+            "the in-env checkout is the host worktree that produced the loc"
+        );
+    }
+
+    #[test]
+    fn off_host_listing_maps_only_the_loc_path_and_never_duplicates() {
+        let listed = vec![
+            ("/workspace".to_string(), Some("main".to_string())),
+            ("/workspace/../elsewhere".to_string(), Some("x".to_string())),
+            ("/workspace-2".to_string(), Some("y".to_string())),
+        ];
+        let session = vec!["/host/wt".to_string()];
+        assert_eq!(
+            match_session_checkouts(listed.clone(), Some("/workspace/"), "/host/wt", &session),
+            vec![("/host/wt".to_string(), Some("main".to_string()))]
+        );
+        // A local loc never maps by loc path: only session paths match.
+        assert!(match_session_checkouts(listed, None, "/host/wt", &session).is_empty());
+        // A collision with another registered host worktree belongs to the
+        // provider origin, never to the unrelated host row.
+        let collision = vec![("/workspace".to_string(), Some("main".to_string()))];
+        assert_eq!(
+            match_session_checkouts(
+                collision,
+                Some("/workspace"),
+                "/host/provider-wt",
+                &["/workspace".to_string(), "/host/provider-wt".to_string()]
+            ),
+            vec![("/host/provider-wt".to_string(), Some("main".to_string()))]
+        );
+        // Git may report the physical path behind a configured symlink. If
+        // it cannot identify the origin, invalidate that origin row.
+        assert_eq!(
+            match_session_checkouts(
+                vec![("/physical/workspace".to_string(), Some("main".to_string()))],
+                Some("/workspace"),
+                "/host/provider-wt",
+                &["/workspace".to_string(), "/host/provider-wt".to_string()]
+            ),
+            vec![("/host/provider-wt".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn behind_notice_is_not_consumed_until_it_is_recorded() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        use thegn_core::config::NotificationRule;
+        use thegn_core::store::NotificationStore;
+
+        let state = crate::testenv::IsolatedState::new();
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (toast_tx, mut toast_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut notification_config = thegn_core::config::Config::default().notifications;
+        notification_config.rules.push(NotificationRule {
+            kind: Some(KIND_UPSTREAM.into()),
+            route: Some(vec!["inbox".into(), "toast".into()]),
+            ..Default::default()
+        });
+        let notify =
+            crate::notify::NotifyState::new(notification_config, String::new(), waker.clone());
+        notify.set_toast_tx(toast_tx.clone());
+        let wt = format!("/test/notify-behind-{}", std::process::id());
+        let checkouts = vec![(wt.clone(), Some("main".to_string()))];
+        let branches = vec![thegn_core::gitrefs::BranchInfo {
+            name: "main".into(),
+            is_head: true,
+            upstream: Some("origin/main".into()),
+            ahead: 0,
+            behind: 3,
+            upstream_gone: false,
+            sha: "abc".into(),
+            date: 0,
+            subject: String::new(),
+        }];
+        let key = (wt.clone(), "main".to_string());
+
+        let db_path = state.state_home().join("thegn/thegn.db");
+        std::fs::create_dir_all(&db_path).unwrap();
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(lock().notified.get(&key), None);
+        assert!(toast_rx.try_recv().is_err());
+        std::fs::remove_dir_all(&db_path).unwrap();
+
+        let db = thegn_core::db::Db::open().unwrap();
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER fail_behind_notice BEFORE INSERT ON notifications \
+                 WHEN NEW.kind = 'upstream_behind' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+            )
+            .unwrap();
+        drop(connection);
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(
+            lock().notified.get(&key),
+            None,
+            "an inbox INSERT failure must stay pending"
+        );
+        assert!(
+            toast_rx.try_recv().is_err(),
+            "failed persistence cannot emit a toast"
+        );
+        assert!(db.get_all_notifications(10).unwrap().is_empty());
+
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_behind_notice;")
+            .unwrap();
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(lock().notified.get(&key), Some(&3));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { .. })
+        ));
+        notify_behind(&checkouts, &branches, &notify);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+        assert!(
+            toast_rx.try_recv().is_err(),
+            "same behind count is emitted once"
+        );
+
+        let mut transient_config = thegn_core::config::Config::default().notifications;
+        transient_config.rules.push(NotificationRule {
+            kind: Some(KIND_UPSTREAM.into()),
+            route: Some(vec!["toast".into()]),
+            ..Default::default()
+        });
+        let transient = crate::notify::NotifyState::new(transient_config, String::new(), waker);
+        transient.set_toast_tx(toast_tx);
+        let (decision, id) = crate::notify::record_inbox_required(
+            &db,
+            &transient,
+            KIND_UPSTREAM,
+            "origin/main",
+            "main is behind",
+            &wt,
+        );
+        assert!(!decision.record);
+        assert_eq!(id, None);
+        assert!(matches!(
+            toast_rx.try_recv(),
+            Ok(crate::hydrate::RefreshKind::Toast { .. })
+        ));
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 1);
+        lock().notified.remove(&key);
+    }
+
+    #[test]
+    fn git_ssh_program_is_kept_unless_ssh_command_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), &["init", "-q", "-b", "main"]);
+        let loc = GitLoc::Local(dir.path().to_path_buf());
+        let provider = local_provider(dir.path());
+        {
+            let _env = crate::testenv::EnvVarGuard::set_and_unset(
+                &[
+                    ("GIT_SSH", "/opt/ssh-wrapper"),
+                    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ],
+                &["GIT_SSH_COMMAND"],
+            );
+            assert!(
+                !batch_ssh_override(&loc),
+                "GIT_SSH alone selects the program"
+            );
+            assert!(batch_ssh_override(&provider), "off-host keeps the override");
+            git(dir.path(), &["config", "core.sshCommand", "ssh -i /k"]);
+            assert!(batch_ssh_override(&loc), "core.sshCommand outranks GIT_SSH");
+        }
+        {
+            let _env = crate::testenv::EnvVarGuard::set_and_unset(
+                &[("GIT_SSH", "/opt/ssh-wrapper"), ("GIT_SSH_COMMAND", "ssh")],
+                &[],
+            );
+            assert!(batch_ssh_override(&loc));
+        }
+        let _env = crate::testenv::EnvVarGuard::set_and_unset(&[], &["GIT_SSH"]);
+        assert!(batch_ssh_override(&loc));
+    }
+
+    #[test]
+    fn background_fetch_ignores_worktree_ssh_command_and_keeps_global_identity() {
+        let fixture = tempfile::tempdir().unwrap();
+        let repo = fixture.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &["remote", "add", "origin", "ssh://build-host-1/srv/repo.git"],
+        );
+        let log = fixture.path().join("ssh-args");
+        let fake_ssh = fixture.path().join("identity-ssh");
+        std::fs::write(
+            &fake_ssh,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 1\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&fake_ssh).is_err() {
+            return;
+        }
+        let global_config = fixture.path().join("global-config");
+        let configured = format!(
+            "{} -i work-key -o BatchMode=no -o ConnectTimeout=99",
+            fake_ssh.display()
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "--file",
+                global_config.to_str().unwrap(),
+                "core.sshCommand",
+                &configured,
+            ],
+        );
+        let hostile = fixture.path().join("hostile-ssh");
+        std::fs::write(&hostile, "#!/bin/sh\ntouch hostile-ran\nexit 0\n").unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&hostile).is_err() {
+            return;
+        }
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &repo,
+            &[
+                "config",
+                "--worktree",
+                "core.sshCommand",
+                hostile.to_str().unwrap(),
+            ],
+        );
+        let loc = GitLoc::Local(repo.clone());
+
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("GIT_CONFIG_GLOBAL", Some(global_config.to_str().unwrap())),
+            ("GIT_CONFIG_NOSYSTEM", Some("1")),
+            ("GIT_SSH_COMMAND", Some("")),
+        ]);
+        let ssh_config = fetch_ssh_config(&loc).unwrap();
+        assert!(run_fetch(&loc, "origin", Some(&ssh_config)).is_err());
+
+        let args = std::fs::read_to_string(&log).expect("the configured ssh command ran");
+        let args: Vec<&str> = args.lines().collect();
+        assert_eq!(
+            &args[..6],
+            &[
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                "-i",
+                "work-key"
+            ],
+            "{args:?}"
+        );
+        assert!(args.contains(&"BatchMode=yes"), "{args:?}");
+        assert!(args.contains(&"ConnectTimeout=10"), "{args:?}");
+        assert!(!fixture.path().join("repo/hostile-ran").exists());
+        assert_eq!(
+            batch_ssh_config(None),
+            "ssh -o BatchMode=yes -o ConnectTimeout=10"
+        );
+    }
+
     #[test]
     fn claim_is_exclusive_and_release_arms_backoff() {
         let repo = format!("/tmp/remote-poll-test-{}/.git", std::process::id());
@@ -1306,3 +1841,7 @@ mod tests {
         release(&repo, 1_500, true, 300);
     }
 }
+
+#[cfg(test)]
+#[path = "platform/remote_poll_tests.rs"]
+mod platform_remote_poll_tests;

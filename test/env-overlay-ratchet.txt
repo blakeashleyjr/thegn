@@ -13,6 +13,10 @@
 # lead.* — Lead is configured per machine; no CI job flips it.
 # inbox.* — global-only config (THE-2214): the switch that lets the daemon poll
 # third-party accounts is a reviewed file setting, never an ambient launcher knob.
+# inbox.slack_socket.* — the token is a SecretRef and the workspace allowlist is
+# reviewed file-only admission policy, never an ambient launcher override.
+# secrets.key_source — trusted credential-custody policy must come from reviewed
+# config, never an ambient process override that could change sealing authority.
 # autopilot.* — issue pickup is a trusted file/workspace policy, not a
 # launcher/environment switch; enabling it can run commands and make forge
 # writes, so every key stays file-only.
@@ -20,6 +24,7 @@
 # explicit reviewed file choice, never an ambient launcher switch.
 # jobs.admission_timeout_secs — owner policy for how long a routed build waits on its
 # runner; a reviewed file choice, never an ambient launcher switch.
+# sidebar.emphasize — a per-user visual preference, not an ambient launcher override.
 # mcp.serve.allowed_envs — owner policy limiting where MCP-launched work may
 # run; a reviewed file choice, never an ambient launcher switch.
 # mcp.terminal_search — terminal output can contain private text; enabling
@@ -44,7 +49,7 @@
 # knob; ordinary `[merge_queue]`/`[pr_queue]` policy is config-only, so these
 # follow their neighbours. Gate command deadlines have explicit environment
 # overrides because operators may bound a single launch independently.
-# model_proxy.* — the proxy is FILE-ONLY config, like [usage] and [observe]:
+# model_proxy.* — the proxy is FILE-ONLY config, like [usage]:
 # a listen socket, a routing strategy and streaming budgets are deployment
 # facts of a checked-in config, not per-launch knobs, and the section is the
 # credential-adjacent one (providers carry SecretRefs) — an env override of
@@ -64,6 +69,9 @@
 # process environment that a repository shell/direnv could inherit and widen.
 # browser_bundle_dir is an explicit packaging override: it only selects the
 # public static files mounted by `thegn serve`, so it has its own env knob.
+# serve.device_token_* is credential-lifetime policy reviewed in file config,
+# not an ambient launcher knob.
+# serve.iroh.* — serve authority is global user config only.
 # tools.drawer_* — structured per-entry drawer metadata; list entries have no
 # stable index-addressable THEGN_* environment override.
 # Voice is an explicit, structured consent surface. In particular, argv
@@ -71,13 +79,15 @@
 # audio or transcription through an environment alias.
 # client.* is reviewed host identity, consent, and placement policy; ambient
 # overrides must not silently change which machine receives client operations.
+# workflow.default and workflow.paused are reviewed workflow policy, not
+# ambient launcher switches.
 
 accounts.dir
 accounts.name
+privacy.guard
+privacy.hooks
 accounts.provider
 actions.action
-actions.close_on_exit
-actions.floating
 actions.hint
 actions.key
 actions.menu
@@ -236,6 +246,10 @@ hooks.session_start
 host_discovery.kind
 inbox.enabled
 inbox.poll_interval_secs
+inbox.slack_socket.enabled
+inbox.slack_socket.app_token
+inbox.slack_socket.bot_user_id
+inbox.slack_socket.allowed_workspaces
 issues.filter_assignee_me
 issues.max_issues
 issues.move_on_merge
@@ -247,6 +261,7 @@ jobs.runner
 keymap_preset
 lead.account
 lead.agent
+lead.macos_keychain
 lead.mcp_profile
 lead.network
 lead.notes_dir
@@ -355,9 +370,6 @@ notifications.desktop_min_urgency
 notifications.github_mentions
 notifications.process_exit
 notifications.surface_self_log_errors
-observe.dashboard_path
-observe.enabled
-observe.refresh_interval_secs
 palette.content_max_results
 palette.content_search_hidden
 palette.file_max_results
@@ -490,6 +502,7 @@ search.include_hidden
 search.max_results
 search.respect_gitignore
 search.structural
+secrets.key_source
 semantic.index_max_files
 semantic.map_budget_lines
 semantic.worktree_index
@@ -497,6 +510,10 @@ serve.advertise_host
 serve.advertise_port
 serve.bind
 serve.cors_origins
+serve.device_token_idle_days
+serve.device_token_max_days
+serve.iroh.relay
+serve.iroh.relay_urls
 serve.local_admin
 serve.require_approval
 serve.topology
@@ -580,7 +597,11 @@ ui.sidebar_detail_fields
 ui.sidebar_detail_pr
 ui.sidebar_detail_when
 ui.sidebar_dividers
+sidebar.emphasize
 ui.sidebar_external_worktrees
+# Structured pattern list is config-only; no scalar env overlay.
+sidebar.harness_worktrees
+ui.sidebar_harness_worktree_patterns
 ui.sidebar_finished_pipeline_days
 ui.sidebar_focus_detail
 ui.sidebar_freeze_sort
@@ -629,8 +650,11 @@ voice.model
 voice.model_path
 voice.timeout_seconds
 voice.vocabulary
+workflow.default
+workflow.paused
 # workers.* — routing, spend limits, and model defaults are reviewed operator
 # policy; they must not vary through ambient launcher environment.
+workers.agents_may_raise_budget
 workers.allow_metered
 workers.default_budget_usd
 workers.default_effort

@@ -98,8 +98,43 @@ struct Observer {
     pending: Mutex<HashSet<String>>,
     permits: tokio::sync::Semaphore,
     overflowed: AtomicBool,
-    /// Set while a reconcile runs, so concurrent triggers coalesce.
-    reconciling: AtomicBool,
+    /// Coalesces concurrent reconcile triggers without dropping any.
+    reconcile: ReconcileGate,
+}
+
+/// Single-runner gate for the durable exit reconcile. A trigger that arrives
+/// while a pass runs cannot simply return: the running pass may already have
+/// read its candidate list, so exits lost in the new lag/overflow would wait
+/// for some later trigger. Instead every trigger sets `rerun`, and the runner
+/// keeps passing until no trigger arrived during its last pass.
+#[derive(Default)]
+struct ReconcileGate {
+    running: AtomicBool,
+    rerun: AtomicBool,
+}
+
+impl ReconcileGate {
+    async fn run<F, Fut>(&self, mut pass: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.rerun.store(true, Ordering::SeqCst);
+        loop {
+            if self.running.swap(true, Ordering::SeqCst) {
+                return; // the runner will see `rerun` and pass again
+            }
+            while self.rerun.swap(false, Ordering::SeqCst) {
+                pass().await;
+            }
+            self.running.store(false, Ordering::SeqCst);
+            // A trigger may have set `rerun` after the last swap but before
+            // `running` cleared, and returned seeing a runner: take it over.
+            if !self.rerun.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
 }
 
 type BoxFut = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -118,7 +153,7 @@ pub(crate) fn spawn(
         pending: Mutex::new(HashSet::new()),
         permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
         overflowed: AtomicBool::new(false),
-        reconciling: AtomicBool::new(false),
+        reconcile: ReconcileGate::default(),
     });
     tokio::spawn(async move {
         loop {
@@ -228,11 +263,7 @@ fn observe_exit(obs: &Arc<Observer>, session: String, code: Option<i32>) {
 /// was in fact already handled a harmless no-op.
 fn reconcile_missed_exits(obs: Arc<Observer>) -> BoxFut {
     Box::pin(async move {
-        if obs.reconciling.swap(true, Ordering::SeqCst) {
-            return; // one already running: it reads the same durable state
-        }
-        reconcile_pass(&obs).await;
-        obs.reconciling.store(false, Ordering::SeqCst);
+        obs.reconcile.run(|| reconcile_pass(&obs)).await;
     })
 }
 
@@ -256,8 +287,14 @@ async fn reconcile_pass(obs: &Arc<Observer>) {
                 "exit reconcile truncated; only the oldest running rows were checked"
             );
         }
-        for (id, session) in candidates {
+        for (id, session, stamped) in candidates {
             if let Some(tomb) = obs.svc.tombstone(&session).await {
+                // An attached exit that is already stamped was handled by the
+                // pane path. Do not feed it back through retry classification.
+                // Unstamped attached exits still need the normal stamp path.
+                if stamped && tomb.attached > 0 {
+                    continue;
+                }
                 tracing::debug!(target: "thegn::daemon", dispatch_id = id, "reconciling missed exit");
                 observe_exit(obs, session, tomb.exit_code);
             }
@@ -265,19 +302,27 @@ async fn reconcile_pass(obs: &Arc<Observer>) {
     }
 }
 
+/// `(session rows as (id, session, unstamped), truncated)`.
+type ReconcileCandidates = (Vec<(i64, String, bool)>, bool);
+
 fn reconcile_candidates(
     db: &thegn_core::db::Db,
     limit: usize,
-) -> anyhow::Result<(Vec<(i64, String)>, bool)> {
+) -> anyhow::Result<ReconcileCandidates> {
     let (rows, truncated) =
         db.list_roster_dispatches_with_status(&[AgentDispatchStatus::Running], limit)?;
+    // Unstamped rows lost their exit entirely. A row still `running` with a
+    // NONZERO (or signal) stamp lost only its classification: the overflow
+    // path stamps before deferring here, and a handled nonzero exit never
+    // leaves its row `running` (it is parked or relaunched). A clean stamp is
+    // the artifact gate's to judge and is left alone.
     let candidates = rows
         .into_iter()
-        .filter(|row| row.exited_at_ms.is_none())
+        .filter(|row| row.exited_at_ms.is_none() || row.exit_code != Some(0))
         .filter_map(|row| {
             row.session_id
                 .filter(|session| !session.is_empty())
-                .map(|session| (row.id, session))
+                .map(|session| (row.id, session, row.exited_at_ms.is_some()))
         })
         .collect();
     Ok((candidates, truncated))
@@ -401,6 +446,19 @@ pub(crate) async fn stamp_dispatch_exit(
 /// Handle one failed or unreapable headless exit. Split from [`spawn`] so a stub test can
 /// drive a synthetic exit through the same path with no PTY and no harness.
 pub(crate) async fn handle_exit(
+    svc: &DaemonService,
+    session: &str,
+    code: Option<i32>,
+    permits: Option<&tokio::sync::Semaphore>,
+) -> anyhow::Result<()> {
+    let outcome = handle_exit_rows(svc, session, code, permits).await;
+    // Stamping, parking, settling and relaunching all rewrite roster rows on
+    // every path out of the handler; one poke covers them.
+    svc.views.poke(&thegn_core::view::TopicId::Pipeline);
+    outcome
+}
+
+async fn handle_exit_rows(
     svc: &DaemonService,
     session: &str,
     code: Option<i32>,
@@ -690,6 +748,8 @@ git log) and the artifact path before redoing any work, and continue from what i
 fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) -> OpenSpec {
     OpenSpec {
         automation_origin: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         // The row exists before a retry is opened. Carry its identity so the
@@ -718,6 +778,8 @@ fn retry_open_spec(row: &AgentDispatch, prompt: String, resume: Option<String>) 
         }),
         adopt: false,
         already_capped: false,
+        pane_request_id: None,
+        secret_env_file_path: None,
     }
 }
 
@@ -928,16 +990,21 @@ mod tests {
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             shared_layouts: Arc::new(Mutex::new(HashMap::new())),
             layout_owners: Arc::new(Mutex::new(HashMap::new())),
+            layout_admissions: Arc::new(Mutex::new(HashMap::new())),
             actor_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             shutdown_serial: tokio::sync::Mutex::new(()),
+            launch_admission: tokio::sync::Mutex::new(()),
+            launch_preparations: crate::daemon::service::LaunchPreparationLocks::new(),
             accepting: AtomicBool::new(true),
+            session_opens: std::sync::atomic::AtomicU64::new(0),
             tombs: Arc::new(tokio::sync::Mutex::new(Graveyard::new(
                 MAX_TOMBSTONES,
                 TOMBSTONE_TTL_MS,
             ))),
             native_ids: Mutex::new(HashMap::new()),
-            spawning_relaunches: Arc::new(Mutex::new(HashSet::new())),
+            spawning_relaunches: Arc::new(Mutex::new(HashMap::new())),
             launches: Mutex::new(crate::daemon::stage_launch::LaunchRegistry::default()),
+            views: crate::daemon::views::ViewHub::new(events.clone()),
             events,
             db: Arc::new(Mutex::new(Db::open_memory().expect("db"))),
             grace_ms: 0,
@@ -946,7 +1013,8 @@ mod tests {
             seatbelt_log: crate::daemon::seatbelt_log::SeatbeltLogSupervisor::inactive(),
             config: Arc::new(config),
             profile_root: profile.path().to_path_buf(),
-            endpoint: "/tmp/test.sock".into(),
+            endpoint: std::sync::RwLock::new("/tmp/test.sock".into()),
+            workers: Default::default(),
         });
         (svc, profile)
     }
@@ -957,10 +1025,12 @@ mod tests {
                 id: session.into(),
                 worktree: None,
                 program: "aider".into(),
+                agent_launch: false,
                 cwd: None,
                 created_at_ms: 0,
                 pid: None,
                 forked_from: None,
+                parent_session: None,
             },
             exit_code: code,
             exited_at_ms: 1,
@@ -1029,13 +1099,122 @@ mod tests {
         db.update_dispatch_status(newer, St::Running).unwrap();
 
         let (candidates, truncated) = reconcile_candidates(&db, 1).unwrap();
-        assert_eq!(candidates, vec![(oldest, "old-session".to_string())]);
+        assert_eq!(candidates, vec![(oldest, "old-session".to_string(), false)]);
         assert!(truncated, "the second running row must set truncation");
+    }
+
+    /// The overflow path stamps the exit before deferring classification to
+    /// the reconcile. A stamped-but-unclassified nonzero exit must still be a
+    /// candidate, or the deferred exit is never parked.
+    #[test]
+    fn reconcile_candidates_include_stamped_nonzero_exits_left_running() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let db = svc.db.lock().unwrap();
+        let stamped = |issue: &str, session: &'static str, code: Option<i64>| {
+            let id = db
+                .put_agent_dispatch(NewDispatch {
+                    session_id: Some(session),
+                    ..NewDispatch::new(issue, "/wt/overflow", "aider")
+                })
+                .unwrap();
+            db.update_dispatch_status(id, St::Running).unwrap();
+            let run = db.dispatch_run_ref(id).unwrap().unwrap();
+            db.stamp_dispatch_exit(&run, code).unwrap();
+            id
+        };
+        let failed = stamped("linear:THE-1-failed", "failed-session", Some(1));
+        let signalled = stamped("linear:THE-1-signal", "signal-session", None);
+        let _clean = stamped("linear:THE-1-clean", "clean-session", Some(0));
+        let (candidates, _) = reconcile_candidates(&db, 64).unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                (failed, "failed-session".to_string(), true),
+                (signalled, "signal-session".to_string(), true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_parks_stamped_headless_exit_and_skips_stamped_attached_exit() {
+        let (svc, _profile) = test_service(thegn_core::config::Config::default());
+        let headless = running_row(&svc, "linear:THE-1-headless", "aider");
+        let attached = running_row(&svc, "linear:THE-1-attached", "aider");
+        let unstamped_attached = running_row(&svc, "linear:THE-1-unstamped-attached", "aider");
+        {
+            let db = svc.db.lock().unwrap();
+            for (id, session) in [
+                (headless, "headless-session"),
+                (attached, "attached-session"),
+                (unstamped_attached, "unstamped-attached-session"),
+            ] {
+                db.bind_dispatch_session(id, session).unwrap();
+            }
+            for id in [headless, attached] {
+                let run = db.dispatch_run_ref(id).unwrap().unwrap();
+                db.stamp_dispatch_exit(&run, Some(1)).unwrap();
+            }
+        }
+        bury(&svc, "headless-session", b"", Some(1)).await;
+        bury(&svc, "attached-session", b"", Some(1)).await;
+        bury(&svc, "unstamped-attached-session", b"", Some(1)).await;
+        for session in ["attached-session", "unstamped-attached-session"] {
+            let mut tomb = svc.tombs.lock().await.get(session, 0).unwrap().clone();
+            tomb.attached = 1;
+            svc.tombs.lock().await.insert(
+                session.into(),
+                tomb,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64,
+            );
+        }
+
+        let obs = Arc::new(Observer {
+            svc: svc.clone(),
+            pending: Mutex::new(HashSet::new()),
+            permits: tokio::sync::Semaphore::new(MAX_CONCURRENT_RETRIES),
+            overflowed: AtomicBool::new(false),
+            reconcile: ReconcileGate::default(),
+        });
+        reconcile_pass(&obs).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if obs.pending.lock().unwrap().is_empty() {
+                    let db = svc.db.lock().unwrap();
+                    let headless_row = db.get_dispatch(headless).unwrap().unwrap();
+                    let unstamped_attached_row =
+                        db.get_dispatch(unstamped_attached).unwrap().unwrap();
+                    if headless_row.status == AgentDispatchStatus::WaitingHuman
+                        && unstamped_attached_row.exit_code == Some(1)
+                    {
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reconciled headless exit should park");
+        assert!(obs.pending.lock().unwrap().is_empty());
+        let db = svc.db.lock().unwrap();
+        assert_eq!(
+            db.get_dispatch(attached).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "the pane path retains ownership of an already-stamped attached exit"
+        );
+        assert_eq!(
+            db.get_dispatch(unstamped_attached).unwrap().unwrap().status,
+            AgentDispatchStatus::Running,
+            "an unstamped attached exit is stamped but not classified"
+        );
     }
 
     async fn publish_late(svc: &Arc<DaemonService>, row_id: i64, session: &'static str) {
         let task_svc = svc.clone();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).expect("get row").expect("row");
@@ -1275,12 +1454,13 @@ mod tests {
         let (svc, _profile) = test_service(thegn_core::config::Config::default());
         let row_id = running_row(&svc, "linear:THE-239-no-code", "claude");
         let session = "s-unreapable-exit";
-        assert!(svc
-            .db
-            .lock()
-            .unwrap()
-            .bind_dispatch_session(row_id, session)
-            .unwrap());
+        assert!(
+            svc.db
+                .lock()
+                .unwrap()
+                .bind_dispatch_session(row_id, session)
+                .unwrap()
+        );
         bury(&svc, session, b"connection error", None).await;
 
         handle_exit(&svc, session, None, None).await.unwrap();
@@ -1290,11 +1470,12 @@ mod tests {
         assert_eq!(row.exit_code, None);
         assert!(row.exited_at_ms.is_some());
         assert_eq!(row.status, St::WaitingHuman);
-        assert!(row
-            .note
-            .as_deref()
-            .unwrap_or_default()
-            .contains("unknown worker exit category"));
+        assert!(
+            row.note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown worker exit category")
+        );
         assert_eq!(db.dispatch_retry_attempt(row_id).unwrap(), Some(0));
     }
 
@@ -1585,7 +1766,8 @@ mod tests {
             .insert(session.into(), "native-id".into());
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session, Some(1), None).await });
         {
             let db = svc.db.lock().unwrap();
             let row = db.get_dispatch(row_id).unwrap().unwrap();
@@ -1632,7 +1814,8 @@ mod tests {
         let tomb_guard = svc.tombs.lock().await;
         let task_svc = svc.clone();
         let started = tokio::time::Instant::now();
-        let task = tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
+        let task =
+            tokio::spawn(async move { handle_exit(&task_svc, session_a, Some(1), None).await });
         {
             let row = svc
                 .db
@@ -1749,11 +1932,48 @@ mod tests {
         let (svc, _profile) = test_service(Default::default());
         let started = std::time::Instant::now();
 
-        handle_exit(&svc, "plain-pane", Some(1), None).await.unwrap();
+        handle_exit(&svc, "plain-pane", Some(1), None)
+            .await
+            .unwrap();
 
         assert!(
             started.elapsed() < Duration::from_millis(250),
             "an exit with no dispatch candidates should not retry"
         );
+    }
+
+    #[tokio::test]
+    async fn reconcile_trigger_during_a_running_pass_reruns_it() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = ReconcileGate::default();
+        let passes = AtomicUsize::new(0);
+        gate.run(|| {
+            let n = passes.fetch_add(1, Ordering::SeqCst);
+            let gate = &gate;
+            async move {
+                if n == 0 {
+                    // A second lag/overflow lands after this pass read its
+                    // candidates: the trigger finds a runner and returns.
+                    gate.run(|| async {}).await;
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            passes.load(Ordering::SeqCst),
+            2,
+            "the coalesced trigger must cause one more pass"
+        );
+        assert!(!gate.running.load(Ordering::SeqCst));
+        assert!(!gate.rerun.load(Ordering::SeqCst));
+
+        // An idle trigger runs exactly one pass.
+        let passes = AtomicUsize::new(0);
+        gate.run(|| {
+            passes.fetch_add(1, Ordering::SeqCst);
+            async {}
+        })
+        .await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
     }
 }

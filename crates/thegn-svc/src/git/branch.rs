@@ -34,9 +34,22 @@ pub trait BranchOps: GitBackend {
             .map(|_| after_ref_mutation(loc))
     }
 
+    /// Create branch `name` at revision `base`.
     fn create_branch(&self, loc: &GitLoc, name: &str, base: &str) -> Result<()> {
         let (name, base) = (op::branch_name(name)?, op::revision(base)?);
         run_w(loc, &[], &["branch", name, base]).map(|_| after_ref_mutation(loc))
+    }
+
+    /// Create branch `name` at the local branch `base`.
+    fn create_branch_from_local_branch(
+        &self,
+        loc: &GitLoc,
+        name: &str,
+        base: &str,
+    ) -> Result<()> {
+        let (name, base) = (op::branch_name(name)?, op::branch_name(base)?);
+        let base = format!("refs/heads/{base}");
+        run_w(loc, &[], &["branch", name, &base]).map(|_| after_ref_mutation(loc))
     }
 
     fn delete_branch(&self, loc: &GitLoc, name: &str, force: bool) -> Result<()> {
@@ -47,14 +60,24 @@ pub trait BranchOps: GitBackend {
 
     fn delete_remote_branch(&self, loc: &GitLoc, remote: &str, name: &str) -> Result<()> {
         let (remote, name) = (op::remote_name(remote)?, op::branch_name(name)?);
-        run_w_network(loc, &[], &["push", remote, "--delete", name]).map(|_| ())
+        // A qualified destination can still match a prefixed alias such as
+        // refs/tags/refs/heads/<name>. Refuse that collision before pushing.
+        let refspec = format!("refs/heads/{name}");
+        ensure_no_remote_ref_alias(loc, remote, &refspec)?;
+        run_w_network(loc, &[], &["push", remote, "--delete", &refspec]).map(|_| ())
     }
 
-    /// Merge `branch` into the current branch (`--no-edit`); a conflict
-    /// surfaces as MERGE_HEAD via `merge_state`.
-    fn merge(&self, loc: &GitLoc, branch: &str) -> Result<()> {
-        let branch = op::revision(branch)?;
-        run_w(loc, &[("GIT_EDITOR", ":")], &["merge", "--no-edit", branch]).map(|_| ())
+    /// Merge revision `revision` into the current branch (`--no-edit`);
+    /// a conflict surfaces as MERGE_HEAD via `merge_state`. The operand is
+    /// preserved so remote-tracking refs and commit ids remain valid.
+    fn merge(&self, loc: &GitLoc, revision: &str) -> Result<()> {
+        let revision = op::revision(revision)?;
+        run_w(
+            loc,
+            &[("GIT_EDITOR", ":")],
+            &["merge", "--no-edit", revision],
+        )
+        .map(|_| ())
     }
 
     fn merge_continue(&self, loc: &GitLoc) -> Result<()> {
@@ -67,19 +90,37 @@ pub trait BranchOps: GitBackend {
 
     /// Fast-forward a branch to its upstream. The CURRENT branch
     /// fast-forwards via `merge --ff-only @{u}`; any other branch via the
-    /// fetch-refspec trick (`git fetch <remote> <b>:<b>`) — no checkout
+    /// fetch-refspec trick (`git fetch <remote> <rb>:<b>`) — no checkout
     /// needed, and git refuses non-ff updates by default. Local repositories
     /// fetch to a private ref first, then update the branch under the lock.
-    fn fast_forward(&self, loc: &GitLoc, branch: &str, current: bool, remote: &str) -> Result<()> {
+    ///
+    /// `remote_branch` is the upstream's branch name on `remote` (the
+    /// `branch.<name>.merge` short name), which need not equal `branch`: a
+    /// local `feat` tracking `upstream/feature-x` fetches `feature-x`.
+    fn fast_forward(
+        &self,
+        loc: &GitLoc,
+        branch: &str,
+        current: bool,
+        remote: &str,
+        remote_branch: &str,
+    ) -> Result<()> {
         let branch = op::branch_name(branch)?;
         if current {
             run_w(loc, &[], &["merge", "--ff-only", "@{u}"]).map(|_| ())
         } else {
             let remote = op::remote_name(remote)?;
+            let remote_branch = op::branch_name(remote_branch)?;
             if !loc.is_remote() && crate::bridge::for_loc(loc).is_none() {
-                fast_forward_local(loc, remote, branch, super::MUTATION_LOCK_WAIT)
+                fast_forward_local(
+                    loc,
+                    remote,
+                    remote_branch,
+                    branch,
+                    super::MUTATION_LOCK_WAIT,
+                )
             } else {
-                let spec = format!("{branch}:{branch}");
+                let spec = format!("refs/heads/{remote_branch}:refs/heads/{branch}");
                 run_w(loc, &[], &["fetch", remote, &spec]).map(|_| after_ref_mutation(loc))
             }
         }
@@ -118,7 +159,13 @@ pub trait BranchOps: GitBackend {
 
     fn push_set_upstream(&self, loc: &GitLoc, remote: &str, branch: &str) -> Result<()> {
         let (remote, branch) = (op::remote_name(remote)?, op::branch_name(branch)?);
-        run_w_network(loc, &[], &["push", "-u", remote, branch]).map(|_| ())
+        let source = format!("refs/heads/{branch}");
+        ensure_exact_local_ref(loc, &source)?;
+        // Keep the destination implicit so remote.<name>.push remains in
+        // charge of mapping the branch (including configured tag destinations).
+        // A fully qualified source avoids the ordinary same-name tag collision.
+        let refspec = source;
+        run_w_network(loc, &[], &["push", "-u", remote, &refspec]).map(|_| ())
     }
 
     fn pull(&self, loc: &GitLoc) -> Result<()> {
@@ -148,6 +195,42 @@ pub trait BranchOps: GitBackend {
     fn nuke_working_tree(&self, loc: &GitLoc) -> Result<()> {
         nuke_working_tree_within(loc, super::MUTATION_LOCK_WAIT)
     }
+}
+
+pub(super) fn ensure_exact_local_ref(loc: &GitLoc, refname: &str) -> Result<()> {
+    let refs = loc.git_text(&["for-each-ref", "--format=%(refname)"])?;
+    ensure_ref_is_unambiguous(&refs, refname, "local")?;
+    if !refs.lines().any(|candidate| candidate == refname) {
+        return Err(anyhow!("expected local ref {refname} does not exist"));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_no_remote_ref_alias(loc: &GitLoc, remote: &str, refname: &str) -> Result<()> {
+    let refs = loc.git_text(&["ls-remote", "--refs", remote])?;
+    let names = refs
+        .lines()
+        .filter_map(|line| line.split_once('\t').map(|(_, name)| name))
+        .collect::<Vec<_>>();
+    for candidate in names {
+        if candidate != refname && candidate.ends_with(refname) {
+            return Err(anyhow!(
+                "remote ref {candidate} could match intended ref {refname}; refusing mutation"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_ref_is_unambiguous(refs: &str, refname: &str, scope: &str) -> Result<()> {
+    if let Some(candidate) = refs.lines().find(|candidate| {
+        *candidate != refname && candidate.ends_with(refname)
+    }) {
+        return Err(anyhow!(
+            "{scope} ref {candidate} could match intended ref {refname}; refusing mutation"
+        ));
+    }
+    Ok(())
 }
 
 impl<T: GitBackend + ?Sized> BranchOps for T {}
@@ -199,6 +282,7 @@ fn after_ref_mutation(loc: &GitLoc) {
 fn fast_forward_local(
     loc: &GitLoc,
     remote: &str,
+    remote_branch: &str,
     branch: &str,
     lock_wait: std::time::Duration,
 ) -> Result<()> {
@@ -210,7 +294,7 @@ fn fast_forward_local(
         std::process::id(),
         FAST_FORWARD_SCRATCH_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let fetch_spec = format!("+refs/heads/{branch}:{scratch}");
+    let fetch_spec = format!("+refs/heads/{remote_branch}:{scratch}");
     let update_spec = format!("{scratch}:refs/heads/{branch}");
     let lock_args = [
         "fetch",
@@ -491,7 +575,7 @@ mod tests {
         let loc = GitLoc::Local(clone);
         let cache = GlyphBaseSentinel::seed(&loc);
         CliGit
-            .fast_forward(&loc, "feature", false, "origin")
+            .fast_forward(&loc, "feature", false, "origin", "feature")
             .unwrap();
         assert!(!cache.is_present(), "fast_forward invalidates the cache");
     }
@@ -544,6 +628,90 @@ mod tests {
             "main2\n",
             "abort restored the worktree"
         );
+    }
+
+    /// THE-3430: branch-menu operands must be fully qualified so a same-named
+    /// tag cannot win Git's ref resolution.
+    #[test]
+    fn merge_resolves_a_name_shared_with_a_tag_to_the_branch() {
+        let repo = TestRepo::new("br-merge-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "v1"]);
+        repo.commit_file("tagged.txt", "old\n", "tagged");
+        git_in(&repo.dir, &["tag", "v1"]);
+        repo.commit_file("branch.txt", "new\n", "branch tip");
+        let branch_tip = repo.head();
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("main.txt", "main\n", "main add");
+        let loc = repo.loc();
+
+        CliGit.merge(&loc, "refs/heads/v1").unwrap();
+        assert!(
+            repo.dir.join("branch.txt").exists(),
+            "the branch tip, not the stale tag, was merged"
+        );
+        let parents = out_in(&repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), branch_tip);
+        assert!(
+            CliGit.merge(&loc, "-v1").is_err(),
+            "option-shaped names are refused"
+        );
+    }
+
+    /// THE-3430: local-branch bases are qualified even when Git is configured
+    /// to stop at the first ambiguous ref match.
+    #[test]
+    fn create_branch_from_local_branch_ignores_a_same_named_tag() {
+        let repo = TestRepo::new("br-create-tag-shadow");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        git_in(&repo.dir, &["tag", "main"]);
+        repo.commit_file("g.txt", "next\n", "c1");
+        let tip = repo.head();
+        git_in(&repo.dir, &["config", "core.warnAmbiguousRefs", "false"]);
+        let loc = repo.loc();
+
+        CliGit
+            .create_branch_from_local_branch(&loc, "from-branch", "main")
+            .unwrap();
+        let at = out_in(&repo.dir, &["rev-parse", "refs/heads/from-branch"]);
+        assert_eq!(at.trim(), tip);
+
+        // Revision bases remain available for SHA and other non-branch refs.
+        CliGit.create_branch(&loc, "from-sha", &tip).unwrap();
+        let at = out_in(&repo.dir, &["rev-parse", "refs/heads/from-sha"]);
+        assert_eq!(at.trim(), tip);
+    }
+
+    #[test]
+    fn merge_preserves_remote_tracking_and_sha_revision_operands() {
+        let repo = TestRepo::new("br-merge-revisions");
+        ident(&repo.dir);
+        repo.commit_file("base.txt", "base\n", "base");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "topic"]);
+        repo.commit_file("topic.txt", "topic\n", "topic");
+        let topic_tip = repo.head();
+        git_in(&repo.dir, &["update-ref", "refs/remotes/origin/topic", &topic_tip]);
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("main.txt", "main\n", "main");
+        let loc = repo.loc();
+
+        CliGit.merge(&loc, "origin/topic").unwrap();
+        let parents = out_in(&repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), topic_tip);
+
+        let sha_repo = TestRepo::new("br-merge-sha");
+        ident(&sha_repo.dir);
+        sha_repo.commit_file("base.txt", "base\n", "base");
+        git_in(&sha_repo.dir, &["checkout", "-q", "-b", "topic"]);
+        sha_repo.commit_file("topic.txt", "topic\n", "topic");
+        let topic_sha = sha_repo.head();
+        git_in(&sha_repo.dir, &["checkout", "-q", "main"]);
+        sha_repo.commit_file("main.txt", "main\n", "main");
+        CliGit.merge(&sha_repo.loc(), &topic_sha).unwrap();
+        let parents = out_in(&sha_repo.dir, &["rev-parse", "HEAD^2"]);
+        assert_eq!(parents.trim(), topic_sha);
     }
 
     /// THE-718: `merge_state` answers from `stat`s of the per-worktree git dir
@@ -607,7 +775,9 @@ mod tests {
         commit_empty(&repo.dir, "r1");
         git_in(&repo.dir, &["push", "-q", "origin", "main"]);
 
-        CliGit.fast_forward(&loc, "main", false, "origin").unwrap();
+        CliGit
+            .fast_forward(&loc, "main", false, "origin", "main")
+            .unwrap();
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), repo.head());
         assert_eq!(
             CliGit.current_branch(&loc).unwrap(),
@@ -619,7 +789,42 @@ mod tests {
         // git refuses it.
         commit_empty(&clone, "local divergence");
         git_in(&clone, &["branch", "-f", "main", "HEAD"]);
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
+    }
+
+    /// THE-3462: a non-HEAD branch whose upstream has a different name
+    /// (`feat` tracking `origin/feature-x`) used to fetch `refs/heads/feat`
+    /// from the remote — which here does not exist, so the fast-forward
+    /// failed (or, had a same-named remote branch existed, moved `feat` to
+    /// the wrong tip). It must fetch the upstream's own name.
+    #[test]
+    fn fast_forward_non_current_branch_follows_a_differently_named_upstream() {
+        let repo = TestRepo::new("br-ff-renamed");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let loc = GitLoc::for_worktree(&clone);
+        git_in(&repo.dir, &["push", "-q", "origin", "main:feature-x"]);
+        git_in(&clone, &["fetch", "-q", "origin"]);
+        git_in(
+            &clone,
+            &["branch", "-q", "--track", "feat", "origin/feature-x"],
+        );
+        let before = out_in(&clone, &["rev-parse", "feat"]);
+
+        // The remote's feature-x advances; there is no remote `feat`.
+        commit_empty(&repo.dir, "r1");
+        git_in(&repo.dir, &["push", "-q", "origin", "main:feature-x"]);
+        assert_ne!(repo.head(), before);
+
+        CliGit
+            .fast_forward(&loc, "feat", false, "origin", "feature-x")
+            .unwrap();
+        assert_eq!(out_in(&clone, &["rev-parse", "feat"]), repo.head());
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
     }
 
     #[test]
@@ -704,6 +909,168 @@ mod tests {
                 .is_empty(),
             "explicit branch push must not set an upstream"
         );
+    }
+
+    /// A tag and a branch sharing one name made the bare-name refspecs
+    /// ambiguous: git refused with "refspec ... matches more than one".
+    #[test]
+    fn push_ops_are_unambiguous_when_a_tag_and_branch_share_a_name() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-push-ambiguous");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+        let refs = || {
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/heads/v1",
+                    "refs/tags/v1",
+                ],
+            )
+        };
+
+        git_in(&clone, &["branch", "v1", "main"]);
+        git_in(&clone, &["tag", "v1", "main"]);
+
+        CliGit.push_set_upstream(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/heads/v1");
+        assert_eq!(
+            out_in(&clone, &["rev-parse", "--abbrev-ref", "v1@{upstream}"]),
+            "origin/v1",
+            "upstream still recorded"
+        );
+
+        CliGit.push_tag(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/heads/v1\nrefs/tags/v1");
+
+        CliGit.delete_remote_branch(&loc, "origin", "v1").unwrap();
+        assert_eq!(refs(), "refs/tags/v1", "only the branch was deleted");
+    }
+
+    #[test]
+    fn stale_remote_branch_delete_refuses_a_prefixed_tag_alias() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-delete-prefixed-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["tag", "refs/heads/v1", "main"]);
+        CliGit.push_tag(&loc, "origin", "refs/heads/v1").unwrap();
+
+        assert!(CliGit.delete_remote_branch(&loc, "origin", "v1").is_err());
+        assert_eq!(
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/tags/refs/heads/v1",
+                ]
+            ),
+            "refs/tags/refs/heads/v1",
+            "the stale branch delete must not remove the prefixed tag"
+        );
+    }
+
+    #[test]
+    fn ref_pushes_refuse_prefixed_source_and_destination_aliases() {
+        use super::super::CommitOps as _;
+        let repo = TestRepo::new("br-push-prefixed-alias");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["branch", "v1", "main"]);
+        git_in(&clone, &["tag", "refs/heads/v1", "main"]);
+        assert!(CliGit.push_set_upstream(&loc, "origin", "v1").is_err());
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/v1"]
+        )
+        .is_empty());
+
+        git_in(&clone, &["tag", "release", "main"]);
+        git_in(&remote, &["tag", "refs/tags/release", "main"]);
+        assert!(CliGit.push_tag(&loc, "origin", "release").is_err());
+        assert_eq!(
+            out_in(
+                &remote,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "refs/tags/refs/tags/release",
+                ]
+            ),
+            "refs/tags/refs/tags/release"
+        );
+    }
+
+    #[test]
+    fn push_set_upstream_respects_configured_branch_destination() {
+        let repo = TestRepo::new("br-push-configured-destination");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["checkout", "-q", "-b", "topic"]);
+        git_in(
+            &clone,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/topic:refs/heads/review/topic",
+            ],
+        );
+
+        CliGit.push_set_upstream(&loc, "origin", "topic").unwrap();
+
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/heads/review/topic"]),
+            out_in(&clone, &["rev-parse", "refs/heads/topic"])
+        );
+        assert_eq!(
+            out_in(&clone, &["rev-parse", "--abbrev-ref", "topic@{upstream}"]),
+            "origin/review/topic"
+        );
+    }
+
+    #[test]
+    fn push_set_upstream_respects_configured_tag_destination() {
+        let repo = TestRepo::new("br-push-configured-tag-destination");
+        repo.commit_file("f.txt", "one\n", "c0");
+        let clone = with_remote(&repo);
+        let remote = repo.dir.join("remote.git");
+        let loc = GitLoc::for_worktree(&clone);
+
+        git_in(&clone, &["checkout", "-q", "-b", "topic"]);
+        git_in(
+            &clone,
+            &[
+                "config",
+                "remote.origin.push",
+                "refs/heads/topic:refs/tags/published-topic",
+            ],
+        );
+
+        CliGit.push_set_upstream(&loc, "origin", "topic").unwrap();
+
+        assert_eq!(
+            out_in(&remote, &["rev-parse", "refs/tags/published-topic"]),
+            out_in(&clone, &["rev-parse", "refs/heads/topic"])
+        );
+        assert!(out_in(
+            &remote,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/topic"]
+        )
+        .is_empty());
     }
 
     #[test]
@@ -935,6 +1302,7 @@ mod tests {
             &loc,
             "origin",
             "main",
+            "main",
             std::time::Duration::from_millis(100),
         )
         .unwrap_err();
@@ -953,8 +1321,14 @@ mod tests {
         );
 
         drop(held);
-        super::fast_forward_local(&loc, "origin", "main", super::super::MUTATION_LOCK_WAIT)
-            .unwrap();
+        super::fast_forward_local(
+            &loc,
+            "origin",
+            "main",
+            "main",
+            super::super::MUTATION_LOCK_WAIT,
+        )
+        .unwrap();
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), remote_tip);
         assert!(
             out_in(
@@ -997,7 +1371,11 @@ mod tests {
         git_in(&repo.dir, &["push", "-q", "origin", "main"]);
         let original_main = out_in(&clone, &["rev-parse", "main"]);
 
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), original_main);
         assert!(
             out_in(
@@ -1048,7 +1426,11 @@ mod tests {
         git_in(&clone, &["branch", "-f", "main", "HEAD"]);
         let old_main = out_in(&clone, &["rev-parse", "main"]);
 
-        assert!(CliGit.fast_forward(&loc, "main", false, "origin").is_err());
+        assert!(
+            CliGit
+                .fast_forward(&loc, "main", false, "origin", "main")
+                .is_err()
+        );
         assert_eq!(out_in(&clone, &["rev-parse", "main"]), old_main);
         assert!(
             out_in(

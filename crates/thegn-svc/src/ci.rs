@@ -124,11 +124,21 @@ pub trait CiProvider: thegn_core::seam::Probe + Send + Sync {
         inputs: &[(String, String)],
     ) -> Result<(), CiError>;
 
-    /// Re-run a run (all jobs or only the failed ones). Phase B.
-    fn rerun(&self, loc: &GitLoc, run_id: &str, scope: RerunScope) -> Result<(), CiError>;
+    /// Re-run a run. The default is the seam's unsupported optional operation;
+    /// providers set the matching `CiCaps` flags only when they override it.
+    fn rerun(&self, _loc: &GitLoc, _run_id: &str, _scope: RerunScope) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support rerun".to_owned(),
+        ))
+    }
 
-    /// Cancel an in-flight run. Phase B.
-    fn cancel(&self, loc: &GitLoc, run_id: &str) -> Result<(), CiError>;
+    /// Cancel an in-flight run. Providers without the matching cap inherit an
+    /// explicit unsupported response.
+    fn cancel(&self, _loc: &GitLoc, _run_id: &str) -> Result<(), CiError> {
+        Err(CiError::Unsupported(
+            "CI provider does not support cancel".to_owned(),
+        ))
+    }
 
     fn caps(&self) -> CiCaps;
 }
@@ -147,17 +157,28 @@ pub struct CiRunDetail {
     pub run: CiRun,
     pub discarded_jobs: usize,
     /// None when the provider returned every job; Some when a budget stopped
-    /// the listing early, so `run.jobs` is a prefix and must not be treated as
-    /// the whole run.
+    /// the listing early or GitLab pages shifted, so `run.jobs` may have gaps
+    /// and must not be treated as the whole run.
     pub incomplete: Option<CiDetailIncomplete>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CiDetailIncomplete {
-    PageBudget { pages: usize },
-    RowBudget { rows: usize },
-    ByteBudget { bytes: usize },
-    Deadline { secs: u64 },
+    PageBudget {
+        pages: usize,
+    },
+    RowBudget {
+        rows: usize,
+    },
+    ByteBudget {
+        bytes: usize,
+    },
+    Deadline {
+        budget: Duration,
+    },
+    /// A later page repeated jobs from an earlier one because the job list
+    /// changed while it was paged (GitLab pages by offset).
+    ShiftedPages,
 }
 
 impl CiDetailIncomplete {
@@ -172,9 +193,17 @@ impl CiDetailIncomplete {
             Self::ByteBudget { bytes } => {
                 format!("job list stopped after {bytes} bytes (byte budget)")
             }
-            Self::Deadline { secs } => {
-                format!("job list stopped after {secs} seconds (time budget)")
+            Self::Deadline { budget } => {
+                let fraction = format!("{:09}", budget.subsec_nanos());
+                let fraction = fraction.trim_end_matches('0');
+                let seconds = if fraction.is_empty() {
+                    budget.as_secs().to_string()
+                } else {
+                    format!("{}.{fraction}", budget.as_secs())
+                };
+                format!("job list stopped after {seconds} seconds (time budget)")
             }
+            Self::ShiftedPages => "job list changed while it was paged (pages shifted)".to_owned(),
         }
     }
 }
@@ -462,7 +491,9 @@ fn is_gitlab_host(hostname: &str) -> bool {
 /// `github.com.evil.test` carries `github.com` as its leading labels and belongs
 /// to `evil.test`. An unrelated name is fine; a name wearing github.com's is not.
 fn impersonates_github(hostname: &str) -> bool {
-    hostname.starts_with("github.com.")
+    // `github.com` as any non-final label run (`www.github.com.evil.test`)
+    // wears the name just as much as the leading form does.
+    hostname.starts_with("github.com.") || hostname.contains(".github.com.")
 }
 
 fn parse_github_remote(raw: &str) -> Option<GithubRemote> {
@@ -484,11 +515,38 @@ fn parse_github_remote(raw: &str) -> Option<GithubRemote> {
 
 fn github_targeted_argv(remote: &GithubRemote, args: &[&str]) -> Vec<String> {
     let mut targeted: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+    let host = github_cli_host(&remote.host);
+    // `gh api` has no `--repo` flag. Keep auth selection pinned with
+    // `--hostname`, while the absolute URL preserves an HTTPS port and the
+    // request authority while repository commands use gh's normalized host.
+    if args.first() == Some(&"api") {
+        if let Some(endpoint) = args.get(1) {
+            targeted[1] = github_api_url(remote, endpoint);
+        }
+        targeted.splice(1..1, ["--hostname".to_string(), host.to_string()]);
+        return targeted;
+    }
     let delimiter = targeted.iter().position(|arg| arg == "--");
     let at = delimiter.unwrap_or(targeted.len());
-    let target = format!("{}/{}", remote.host, remote.repository);
+    let target = format!("{host}/{}", remote.repository);
     targeted.splice(at..at, ["--repo".to_string(), target]);
     targeted
+}
+
+fn github_cli_host(host: &str) -> &str {
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    host.split_once(':').map_or(host, |(hostname, _)| hostname)
+}
+
+fn github_api_url(remote: &GithubRemote, endpoint: &str) -> String {
+    let host = remote.host.strip_prefix("www.").unwrap_or(&remote.host);
+    let has_port = host.contains(':');
+    let hostname = host.split_once(':').map_or(host, |(hostname, _)| hostname);
+    if hostname.eq_ignore_ascii_case("github.com") && !has_port {
+        format!("https://api.github.com/{endpoint}")
+    } else {
+        format!("https://{host}/api/v3/{endpoint}")
+    }
 }
 
 /// Map a git remote URL's host to a CI system (pure, tested).
@@ -628,6 +686,16 @@ const CI_TOKEN_ENV_VARS: &[&str] = &[
     "GITHUB_ENTERPRISE_TOKEN",
 ];
 
+/// Every environment variable `glab` takes an API token from (its `token`
+/// setting's env equivalents, checked in this order).
+const GLAB_TOKEN_ENV_VARS: &[&str] = &["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"];
+const GLAB_CI_AUTOLOGIN_ENV_VARS: &[&str] = &[
+    "GLAB_ENABLE_CI_AUTOLOGIN",
+    "GITLAB_CI",
+    "CI_SERVER_FQDN",
+    "CI_JOB_TOKEN",
+];
+
 /// Shorter values are not replaced verbatim: a short string would mangle
 /// ordinary diagnostic text, and a real provider token is never that short.
 const MIN_LITERAL_SECRET_LEN: usize = 8;
@@ -761,6 +829,7 @@ struct LogCollector {
     discard_line: bool,
     discard_line_last_marker: Option<bool>,
     in_pem: bool,
+    quoted_secret: Option<char>,
     seen_begin: bool,
     unmatched_end_redacted: bool,
     marker_tail: Vec<u8>,
@@ -776,6 +845,7 @@ impl LogCollector {
             discard_line: false,
             discard_line_last_marker: None,
             in_pem: false,
+            quoted_secret: None,
             seen_begin: false,
             unmatched_end_redacted: false,
             marker_tail: Vec::with_capacity(b"-----BEGIN ".len()),
@@ -849,6 +919,7 @@ impl LogCollector {
                     &self.line,
                     &mut self.truncated,
                     &mut self.in_pem,
+                    &mut self.quoted_secret,
                     &mut self.seen_begin,
                     &mut self.unmatched_end_redacted,
                 );
@@ -870,6 +941,7 @@ impl LogCollector {
                 &self.line,
                 &mut self.truncated,
                 &mut self.in_pem,
+                &mut self.quoted_secret,
                 &mut self.seen_begin,
                 &mut self.unmatched_end_redacted,
             );
@@ -894,12 +966,14 @@ fn collect_log<R: Read>(mut reader: R) -> Result<(String, bool), CiError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_log_line(
     lines: &mut VecDeque<String>,
     kept_bytes: &mut usize,
     line: &[u8],
     truncated: &mut bool,
     in_pem: &mut bool,
+    quoted_secret: &mut Option<char>,
     seen_begin: &mut bool,
     unmatched_end_redacted: &mut bool,
 ) {
@@ -908,6 +982,11 @@ fn push_log_line(
         return;
     };
     let (line, marker) = thegn_core::ci_log::redact_stream_line_tracked(line.as_bytes(), in_pem);
+    let line = thegn_core::ci_log::redact_stream_line_with_quote_state(
+        line.as_bytes(),
+        in_pem,
+        quoted_secret,
+    );
     if marker == Some(true) {
         *seen_begin = true;
     } else if marker == Some(false) && !*seen_begin && !*unmatched_end_redacted {
@@ -1517,11 +1596,14 @@ impl GithubCi {
         let argv = github_targeted_argv(&remote, args);
         let argv: Vec<_> = argv.iter().map(String::as_str).collect();
         let mut command = loc.gh_command(&argv);
-        // `--repo HOST/OWNER/REPO` is an explicit target on every CI
-        // subcommand. Pin the environment equivalents too so inherited
-        // GH_REPO/GH_HOST cannot retarget a command on any gh version.
-        command.env("GH_REPO", format!("{}/{}", remote.host, remote.repository));
-        command.env("GH_HOST", &remote.host);
+        // Repository commands use `--repo HOST/OWNER/REPO`; API calls use
+        // `--hostname` plus an absolute URL. Pin the environment equivalents
+        // too so inherited GH_REPO/GH_HOST cannot retarget local commands.
+        command.env(
+            "GH_REPO",
+            format!("{}/{}", github_cli_host(&remote.host), remote.repository),
+        );
+        command.env("GH_HOST", github_cli_host(&remote.host));
         Ok(command)
     }
 }
@@ -1553,19 +1635,113 @@ fn ci_backoff_gate(
     }
 }
 
+/// How long a resolved GitHub account is reused before `gh api user` runs again.
+const GITHUB_ACCOUNT_TTL: Duration = Duration::from_secs(600);
+/// How long a failed lookup is reused, so a failing or rate-limited `gh` is
+/// not retried by every cache reader.
+const GITHUB_ACCOUNT_MISS_TTL: Duration = Duration::from_secs(60);
+
+/// A fingerprint of what decides `gh`'s login: its config dir, the
+/// `hosts.yml` that `gh auth login`/`switch` rewrite, and the token variables
+/// that override it. A change re-runs the account lookup at once, so cache
+/// rows from one account are never shown under another.
+fn gh_credential_fingerprint() -> String {
+    let dir = std::env::var_os("GH_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| thegn_core::util::xdg_config_home().join("gh"));
+    let mut hash = Sha256::new();
+    hash.update(dir.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(std::fs::read(dir.join("hosts.yml")).unwrap_or_default());
+    for var in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+    ] {
+        hash.update([0]);
+        if let Some(value) = std::env::var_os(var) {
+            hash.update(value.as_encoded_bytes());
+        }
+    }
+    hash.finalize()[..8]
+        .iter()
+        .fold(String::new(), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+type AccountCache = std::collections::HashMap<String, (Instant, Option<String>)>;
+
+static GITHUB_ACCOUNTS: std::sync::LazyLock<std::sync::Mutex<AccountCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The authenticated GitHub account for `host`, memoised per process. Cache
+/// readers resolve it for every worktree on every refresh; without the memo
+/// each one spawned `gh api user`, which used up the account's whole API
+/// quota with many worktrees open. While the forge backoff is active the last
+/// known value is served without probing. A lookup cut short by cancellation
+/// is not remembered.
+fn cached_github_account(
+    host: &str,
+    now: Instant,
+    backed_off: impl FnOnce() -> bool,
+    cancelled: impl FnOnce() -> bool,
+    probe: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    let previous = GITHUB_ACCOUNTS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(host)
+        .cloned();
+    if let Some((at, account)) = &previous {
+        let ttl = if account.is_some() {
+            GITHUB_ACCOUNT_TTL
+        } else {
+            GITHUB_ACCOUNT_MISS_TTL
+        };
+        if now.saturating_duration_since(*at) < ttl {
+            return account.clone();
+        }
+    }
+    if backed_off() {
+        return previous.and_then(|(_, account)| account);
+    }
+    let account = probe();
+    if account.is_some() || !cancelled() {
+        GITHUB_ACCOUNTS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert(host.to_owned(), (now, account.clone()));
+    }
+    account
+}
+
 impl CiProvider for GithubCi {
     fn system(&self) -> CiSystem {
         CiSystem::GithubActions
     }
     fn authenticated_account(&self, loc: &GitLoc) -> Option<String> {
-        let output = run_account_probe(
-            self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
-            &self.cancel,
-            self.deadline,
-        )?;
-        let account = output.trim();
-        (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| account.to_owned())
+        let probe = || {
+            let output = run_account_probe(
+                self.command(loc, &["api", "user", "--jq", ".id"]).ok()?,
+                &self.cancel,
+                self.deadline,
+            )?;
+            let account = output.trim();
+            (!account.is_empty() && account.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| account.to_owned())
+        };
+        // A remote worktree runs `gh` on its own host, under its own login.
+        if loc.is_remote() {
+            return probe();
+        }
+        let host = self.remote(loc).ok()?.host.to_ascii_lowercase();
+        let key = format!("{host}#{}", gh_credential_fingerprint());
+        let backed_off = || crate::forge::native::poll_backoff_error().is_some();
+        let cancelled = || self.cancel.load(std::sync::atomic::Ordering::Relaxed);
+        cached_github_account(&key, Instant::now(), backed_off, cancelled, probe)
     }
 
     fn runs(&self, loc: &GitLoc, branch: Option<&str>, limit: usize) -> Result<CiRunList, CiError> {
@@ -1602,12 +1778,11 @@ impl CiProvider for GithubCi {
         let argv: Vec<_> = args.iter().map(String::as_str).collect();
         let json = run_cli(self.command(loc, &argv)?, &self.cancel, self.deadline)?;
         let value: serde_json::Value = decode_provider_json(&json, "provider run")?;
-        let observed = value
-            .get("databaseId")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        let run = gh_run_from_value(&value)
-            .ok_or_else(|| CiError::Other(format!("invalid provider run identifier {observed}")))?;
+        let run = gh_run_from_value(&value).ok_or_else(|| {
+            CiError::Malformed(
+                "malformed GitHub run response: missing or invalid run identifier".into(),
+            )
+        })?;
         let jobs = value
             .get("jobs")
             .and_then(serde_json::Value::as_array)
@@ -2037,8 +2212,16 @@ impl GitlabCi {
             loc.cli_command("glab", args)
         };
         // CLI-managed auth means glab's own login. An inherited token must not
-        // silently select an unrelated account.
-        cmd.env_remove("GITLAB_TOKEN");
+        // silently select an unrelated account. glab reads a token from any
+        // of these, in this order, so clearing only the first is not enough.
+        for name in GLAB_TOKEN_ENV_VARS {
+            cmd.env_remove(name);
+        }
+        if !loc.is_remote() {
+            for name in GLAB_CI_AUTOLOGIN_ENV_VARS {
+                cmd.env_remove(name);
+            }
+        }
         if let GitlabCredential::Configured { token, explicit } = &self.credential
             && (!loc.is_remote() || *explicit)
         {
@@ -2132,11 +2315,13 @@ impl CiProvider for GitlabCi {
             self.deadline,
         )?;
         let value: serde_json::Value = decode_provider_json(&pipe_json, "provider pipeline")?;
-        let observed = value.get("id").cloned().unwrap_or(serde_json::Value::Null);
         let mut run = gitlab_pipeline_from_value(&value)
             .filter(|_| nonempty(&value, "status").is_some())
             .ok_or_else(|| {
-                CiError::Other(format!("invalid provider pipeline identifier {observed}"))
+                CiError::Malformed(
+                    "malformed GitLab pipeline response: missing or invalid pipeline identifier"
+                        .into(),
+                )
             })?;
         validate_ci_id(&run.id)?;
         if run.id != run_id {
@@ -2145,8 +2330,11 @@ impl CiProvider for GitlabCi {
                 run.id
             )));
         }
+        // The time budget the job pages actually get: the detail deadline, or
+        // the shorter operation deadline, reported if a page is cut by it.
+        let page_budget = deadline.saturating_duration_since(Instant::now());
         let (jobs, discarded_jobs, incomplete) =
-            collect_gitlab_jobs(GITLAB_JOBS_MAX_BYTES, |page, remaining| {
+            collect_gitlab_jobs(GITLAB_JOBS_MAX_BYTES, page_budget, |page, remaining| {
                 let Some((timeout, clipped)) =
                     gitlab_page_timeout(deadline.saturating_duration_since(Instant::now()))
                 else {
@@ -2155,17 +2343,17 @@ impl CiProvider for GitlabCi {
                 let endpoint =
                     format!("{jobs_endpoint}?per_page={GITLAB_JOBS_PAGE_SIZE}&page={page}");
                 let cmd = self.command(loc, &remote, &["api", &endpoint])?;
-                let secrets = command_secrets(&cmd);
-                let result = crate::issue::gh_run::run_blocking(
+                fetch_gitlab_jobs_page(
+                    crate::plugin::proc::bounded_group_termination_supported(),
                     cmd,
                     crate::issue::gh_run::Limits {
                         timeout,
                         max_stdout: remaining,
                         max_stderr: CI_CLI_MAX_STDERR,
                     },
+                    clipped,
                     &self.cancel,
-                );
-                gitlab_page_result(result, clipped, &secrets)
+                )
             })?;
         if discarded_jobs > 0 {
             tracing::warn!(target: "thegn::ci", discarded_rows = discarded_jobs, "discarded malformed GitLab job rows");
@@ -2306,6 +2494,21 @@ fn gitlab_page_timeout(left: Duration) -> Option<(Duration, bool)> {
     }
 }
 
+/// Run one GitLab job-page command. Like every CI subprocess it requires
+/// process-tree supervision, checked before anything is spawned.
+fn fetch_gitlab_jobs_page(
+    tree_supervision_supported: bool,
+    cmd: Command,
+    limits: crate::issue::gh_run::Limits,
+    clipped: bool,
+    cancel: &AtomicBool,
+) -> Result<GitlabJobPage, CiError> {
+    require_ci_process_tree_supervision_for(tree_supervision_supported)?;
+    let secrets = command_secrets(&cmd);
+    let result = crate::issue::gh_run::run_blocking(cmd, limits, cancel);
+    gitlab_page_result(result, clipped, &secrets)
+}
+
 fn gitlab_page_result(
     result: Result<String, crate::issue::gh_run::RunError>,
     clipped: bool,
@@ -2320,16 +2523,25 @@ fn gitlab_page_result(
     }
 }
 
+/// Page through a GitLab pipeline's jobs. `deadline_budget` is the time the
+/// pages were given; it is what a deadline cut reports. GitLab pages by
+/// offset, so a job added or retried mid-listing shifts later pages: an id
+/// already seen on an earlier page is skipped and the detail marked
+/// incomplete (a job may also have shifted out of view). A duplicate within
+/// one page is a malformed response and fails the detail.
 fn collect_gitlab_jobs(
     max_bytes: usize,
+    deadline_budget: Duration,
     mut fetch: impl FnMut(usize, usize) -> Result<GitlabJobPage, CiError>,
 ) -> Result<(Vec<CiJob>, usize, Option<CiDetailIncomplete>), CiError> {
     let mut jobs = Vec::new();
     let mut ids = std::collections::HashSet::new();
     let mut discarded_jobs = 0usize;
+    let mut provider_rows = 0usize;
     let mut bytes = 0usize;
     let mut complete = false;
     let mut incomplete = None;
+    let mut shifted = false;
     for page in 1..=GITLAB_JOBS_MAX_PAGES {
         let remaining = max_bytes.saturating_sub(bytes);
         if page > 1 && remaining == 0 {
@@ -2352,7 +2564,7 @@ fn collect_gitlab_jobs(
             }
             GitlabJobPage::OverDeadline => {
                 incomplete = Some(CiDetailIncomplete::Deadline {
-                    secs: GITLAB_DETAIL_DEADLINE.as_secs(),
+                    budget: deadline_budget,
                 });
                 break;
             }
@@ -2360,18 +2572,24 @@ fn collect_gitlab_jobs(
         bytes = bytes.saturating_add(jobs_json.len());
         let page_rows = decode_provider_json::<Vec<serde_json::Value>>(&jobs_json, "GitLab jobs")?;
         let page_length = page_rows.len();
+        provider_rows = provider_rows.saturating_add(page_length);
         let (parsed, discarded) = parse_provider_row(&page_rows, gitlab_job_from_value);
-        for job in &parsed {
-            if !ids.insert(job.id.clone()) {
+        let mut page_ids = std::collections::HashSet::new();
+        for job in parsed {
+            if !page_ids.insert(job.id.clone()) {
                 return Err(CiError::Other(format!(
                     "duplicate GitLab job id {:?}",
                     job.id
                 )));
             }
+            if ids.insert(job.id.clone()) {
+                jobs.push(job);
+            } else {
+                shifted = true;
+            }
         }
-        jobs.extend(parsed);
         discarded_jobs = discarded_jobs.saturating_add(discarded);
-        if jobs.len().saturating_add(discarded_jobs) > GITLAB_JOBS_MAX_ROWS {
+        if provider_rows > GITLAB_JOBS_MAX_ROWS {
             jobs.truncate(GITLAB_JOBS_MAX_ROWS.saturating_sub(discarded_jobs));
             incomplete = Some(CiDetailIncomplete::RowBudget {
                 rows: GITLAB_JOBS_MAX_ROWS,
@@ -2387,6 +2605,9 @@ fn collect_gitlab_jobs(
         incomplete = Some(CiDetailIncomplete::PageBudget {
             pages: GITLAB_JOBS_MAX_PAGES,
         });
+    }
+    if shifted && incomplete.is_none() {
+        incomplete = Some(CiDetailIncomplete::ShiftedPages);
     }
     Ok((jobs, discarded_jobs, incomplete))
 }
@@ -2658,6 +2879,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn github_account_lookup_is_memoised_and_backs_off() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let t0 = Instant::now();
+        let host = "memo-test.example";
+        let get = |now, backed_off: bool, value: Option<&'static str>| {
+            cached_github_account(
+                host,
+                now,
+                || backed_off,
+                || false,
+                || {
+                    calls.set(calls.get() + 1);
+                    value.map(str::to_owned)
+                },
+            )
+        };
+        // A hit is reused for the TTL, then probed again.
+        assert_eq!(get(t0, false, Some("7")).as_deref(), Some("7"));
+        assert_eq!(
+            get(t0 + Duration::from_secs(599), false, Some("8")).as_deref(),
+            Some("7")
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(get(t0 + GITHUB_ACCOUNT_TTL, false, None), None);
+        assert_eq!(calls.get(), 2);
+        // A miss is reused for the shorter miss TTL.
+        let t1 = t0 + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t1 + Duration::from_secs(59), false, Some("9")), None);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            get(t1 + GITHUB_ACCOUNT_MISS_TTL, false, Some("9")).as_deref(),
+            Some("9")
+        );
+        assert_eq!(calls.get(), 3);
+        // While backed off, an expired value is served without probing.
+        let t2 = t1 + GITHUB_ACCOUNT_MISS_TTL + GITHUB_ACCOUNT_TTL;
+        assert_eq!(get(t2, true, Some("10")).as_deref(), Some("9"));
+        assert_eq!(calls.get(), 3);
+        // A cancelled miss is not remembered.
+        let host = "memo-cancel.example";
+        assert_eq!(
+            cached_github_account(host, t0, || false, || true, || None),
+            None
+        );
+        assert_eq!(
+            cached_github_account(host, t0, || false, || false, || Some("1".into())).as_deref(),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn only_typed_spawn_failure_maps_to_not_installed() {
+        use crate::issue::gh_run::RunError;
+
+        assert_eq!(
+            ci_run_error(RunError::NotInstalled, &[]),
+            CiError::NotInstalled
+        );
+        assert_eq!(
+            ci_run_error(
+                RunError::Exit {
+                    code: Some(1),
+                    stderr: "glab: command not found".into(),
+                },
+                &[],
+            ),
+            CiError::Other("glab: command not found".into())
+        );
+    }
+
+    #[test]
     fn cache_context_names_system_host_and_project() {
         let github_https = cache_context_for(CiSystem::GithubActions, "https://github.com/o/r.git");
         assert_eq!(github_https.as_deref(), Some("github:github.com/o/r"));
@@ -2754,7 +3047,8 @@ mod tests {
         std::fs::write(
             &gh,
             format!(
-                "#!/bin/sh\ncase \" $* \" in *\" api user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
+                // Like real gh, `api` rejects `--repo` as an unknown flag.
+                "#!/bin/sh\ncase \" $* \" in *\" api \"*\" --repo \"*) echo 'unknown flag: --repo' >&2; exit 1 ;; *\" api \"*\"/user \"*) cat '{}' ;; *) printf '[]\\n' ;; esac\n",
                 account_file.display()
             ),
         )
@@ -2767,7 +3061,15 @@ mod tests {
             bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
-        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let gh_config = temp.path().join("gh-config");
+        std::fs::create_dir(&gh_config).unwrap();
+        let gh_config_s = gh_config.display().to_string();
+        let _path = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("PATH", Some(&path)),
+            ("GH_CONFIG_DIR", Some(&gh_config_s)),
+            ("GH_TOKEN", None),
+            ("GITHUB_TOKEN", None),
+        ]);
         let repo = temp.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
         assert!(
@@ -2786,9 +3088,12 @@ mod tests {
         );
         let loc = GitLoc::Local(repo);
         let cfg = CiConfig::default();
+        // `gh auth switch` rewrites hosts.yml; the memoised account follows it.
         std::fs::write(&account_file, "101\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: a\n").unwrap();
         let (_, context_a) = provider_and_context_for(&loc, &cfg).unwrap();
         std::fs::write(&account_file, "202\n").unwrap();
+        std::fs::write(gh_config.join("hosts.yml"), "github.com:\n  user: b\n").unwrap();
         let (_, context_b) = provider_and_context_for(&loc, &cfg).unwrap();
 
         assert_eq!(
@@ -3782,9 +4087,10 @@ mod tests {
     }
 
     #[test]
-    fn unknown_gitlab_status_is_kept_and_mapped_to_unknown() {
+    fn unknown_gitlab_status_is_retained_with_pending_fallback() {
         let (runs, discarded) =
-            parse_gitlab_pipelines_with_discarded(r#"[{"id":9,"status":"canceling"}]"#).unwrap();
+            parse_gitlab_pipelines_with_discarded(r#"[{"id":9,"status":"future_status"}]"#)
+                .unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].state, CiState::Pending);
         assert_eq!(discarded, 0);
@@ -3844,7 +4150,7 @@ mod tests {
     }
 
     #[test]
-    fn gitlab_detail_paginates_and_rejects_incomplete_or_duplicate_pages() {
+    fn gitlab_detail_paginates_and_marks_incomplete_or_shifted_pages() {
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("bin");
         std::fs::create_dir(&bin).unwrap();
@@ -3918,13 +4224,11 @@ esac
         assert_eq!(detail.run.jobs.len(), 101);
         assert_eq!(detail.run.jobs[100].state, CiState::Fail);
         assert!(detail.is_complete());
-        assert!(
-            client
-                .run_detail(&loc, "124")
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate GitLab job id")
-        );
+        // Page two repeats job 1 (the list shifted while paging): the jobs
+        // still show, marked incomplete, instead of failing the detail.
+        let shifted = client.run_detail(&loc, "124").unwrap();
+        assert_eq!(shifted.run.jobs.len(), 100);
+        assert_eq!(shifted.incomplete, Some(CiDetailIncomplete::ShiftedPages));
         let partial = client.run_detail(&loc, "125").unwrap();
         assert_eq!(partial.run.jobs.len(), 5_000);
         assert_eq!(
@@ -3967,10 +4271,12 @@ esac
                 .reason()
                 .contains("(byte budget)")
         );
-        assert!(
-            CiDetailIncomplete::Deadline { secs: 60 }
-                .reason()
-                .contains("60 seconds (time budget)")
+        assert_eq!(
+            CiDetailIncomplete::Deadline {
+                budget: Duration::from_secs(60)
+            }
+            .reason(),
+            "job list stopped after 60 seconds (time budget)"
         );
     }
 
@@ -3983,15 +4289,21 @@ esac
 
     #[test]
     fn gitlab_detail_deadline_cut_after_page_one_returns_typed_partial() {
-        let (jobs, _, incomplete) = collect_gitlab_jobs(usize::MAX, |page, _| match page {
-            1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
-            2 => Ok(GitlabJobPage::OverDeadline),
-            _ => panic!("unexpected page {page}"),
-        })
-        .unwrap();
+        let (jobs, _, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _| match page {
+                1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
+                2 => Ok(GitlabJobPage::OverDeadline),
+                _ => panic!("unexpected page {page}"),
+            })
+            .unwrap();
 
         assert_eq!(jobs.len(), 100);
-        assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { secs: 60 }));
+        assert_eq!(
+            incomplete,
+            Some(CiDetailIncomplete::Deadline {
+                budget: GITLAB_DETAIL_DEADLINE
+            })
+        );
         assert!(
             !CiRunDetail {
                 run: CiRun::default(),
@@ -4004,7 +4316,9 @@ esac
 
     #[test]
     fn gitlab_detail_deadline_on_first_page_is_an_error() {
-        let result = collect_gitlab_jobs(usize::MAX, |_page, _| Ok(GitlabJobPage::OverDeadline));
+        let result = collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _| {
+            Ok(GitlabJobPage::OverDeadline)
+        });
 
         assert!(matches!(
             result,
@@ -4118,11 +4432,15 @@ esac
     fn gitlab_detail_byte_budget_returns_typed_partial_prefix() {
         let max_bytes = 4 * 1024 * 1024;
         let page_one = gitlab_jobs_json(1..=100);
-        let (jobs, _, incomplete) = collect_gitlab_jobs(max_bytes, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Ok(GitlabJobPage::OverBudget),
-            _ => panic!("unexpected page {page}"),
-        })
+        let (jobs, _, incomplete) = collect_gitlab_jobs(
+            max_bytes,
+            GITLAB_DETAIL_DEADLINE,
+            |page, _remaining| match page {
+                1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                2 => Ok(GitlabJobPage::OverBudget),
+                _ => panic!("unexpected page {page}"),
+            },
+        )
         .unwrap();
 
         assert_eq!(jobs.len(), 100);
@@ -4145,13 +4463,14 @@ esac
         let page_one = gitlab_jobs_json(1..=100);
         let max_bytes = page_one.len();
         let mut calls = 0usize;
-        let (jobs, _, incomplete) = collect_gitlab_jobs(max_bytes, |page, remaining| {
-            calls += 1;
-            assert_eq!(page, 1);
-            assert_eq!(remaining, max_bytes);
-            Ok(GitlabJobPage::Body(page_one.clone()))
-        })
-        .unwrap();
+        let (jobs, _, incomplete) =
+            collect_gitlab_jobs(max_bytes, GITLAB_DETAIL_DEADLINE, |page, remaining| {
+                calls += 1;
+                assert_eq!(page, 1);
+                assert_eq!(remaining, max_bytes);
+                Ok(GitlabJobPage::Body(page_one.clone()))
+            })
+            .unwrap();
 
         assert_eq!(calls, 1);
         assert_eq!(jobs.len(), 100);
@@ -4163,7 +4482,9 @@ esac
 
     #[test]
     fn gitlab_detail_first_page_over_byte_budget_is_an_error() {
-        let result = collect_gitlab_jobs(1, |_page, _remaining| Ok(GitlabJobPage::OverBudget));
+        let result = collect_gitlab_jobs(1, GITLAB_DETAIL_DEADLINE, |_page, _remaining| {
+            Ok(GitlabJobPage::OverBudget)
+        });
         assert!(matches!(
             result,
             Err(CiError::TooLarge(message)) if message == "provider output byte budget exhausted"
@@ -4175,11 +4496,16 @@ esac
     #[test]
     fn gitlab_detail_page_two_fetch_error_fails_the_whole_detail() {
         let page_one = gitlab_jobs_json(1..=100);
-        let result = collect_gitlab_jobs(usize::MAX, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Err(CiError::Other("boom".into())),
-            _ => panic!("unexpected page {page}"),
-        });
+        let result =
+            collect_gitlab_jobs(
+                usize::MAX,
+                GITLAB_DETAIL_DEADLINE,
+                |page, _remaining| match page {
+                    1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                    2 => Err(CiError::Other("boom".into())),
+                    _ => panic!("unexpected page {page}"),
+                },
+            );
 
         assert!(matches!(result, Err(CiError::Other(message)) if message == "boom"));
     }
@@ -4189,24 +4515,30 @@ esac
     #[test]
     fn gitlab_detail_page_two_decode_error_fails_the_whole_detail() {
         let page_one = gitlab_jobs_json(1..=100);
-        let result = collect_gitlab_jobs(usize::MAX, |page, _remaining| match page {
-            1 => Ok(GitlabJobPage::Body(page_one.clone())),
-            2 => Ok(GitlabJobPage::Body("{not json".into())),
-            _ => panic!("unexpected page {page}"),
-        });
+        let result =
+            collect_gitlab_jobs(
+                usize::MAX,
+                GITLAB_DETAIL_DEADLINE,
+                |page, _remaining| match page {
+                    1 => Ok(GitlabJobPage::Body(page_one.clone())),
+                    2 => Ok(GitlabJobPage::Body("{not json".into())),
+                    _ => panic!("unexpected page {page}"),
+                },
+            );
 
         assert!(matches!(result, Err(CiError::Malformed(_))));
     }
 
     #[test]
     fn gitlab_detail_collector_keeps_page_and_row_rules() {
-        let (jobs, _, page_incomplete) = collect_gitlab_jobs(usize::MAX, |page, _remaining| {
-            let first_id = ((page - 1) * GITLAB_JOBS_PAGE_SIZE + 1) as u64;
-            Ok(GitlabJobPage::Body(gitlab_jobs_json(
-                first_id..=first_id + (GITLAB_JOBS_PAGE_SIZE as u64 - 1),
-            )))
-        })
-        .unwrap();
+        let (jobs, _, page_incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _remaining| {
+                let first_id = ((page - 1) * GITLAB_JOBS_PAGE_SIZE + 1) as u64;
+                Ok(GitlabJobPage::Body(gitlab_jobs_json(
+                    first_id..=first_id + (GITLAB_JOBS_PAGE_SIZE as u64 - 1),
+                )))
+            })
+            .unwrap();
         assert_eq!(jobs.len(), GITLAB_JOBS_MAX_ROWS);
         assert_eq!(
             page_incomplete,
@@ -4216,7 +4548,7 @@ esac
         );
 
         let (row_jobs, discarded, row_incomplete) =
-            collect_gitlab_jobs(usize::MAX, |_page, _remaining| {
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _remaining| {
                 Ok(GitlabJobPage::Body(gitlab_jobs_json(
                     1..=(GITLAB_JOBS_MAX_ROWS as u64 + 1),
                 )))
@@ -4229,19 +4561,124 @@ esac
                 rows: GITLAB_JOBS_MAX_ROWS
             })
         );
+    }
 
-        let duplicate = collect_gitlab_jobs(usize::MAX, |page, _remaining| {
-            let body = if page == 1 {
-                gitlab_jobs_json(1..=100)
-            } else {
-                gitlab_jobs_json(1..=1)
-            };
-            Ok(GitlabJobPage::Body(body))
+    // THE-3332: an offset-paged list that shifts mid-listing repeats an id on
+    // a later page; skip it and mark the detail incomplete instead of failing.
+    #[test]
+    fn gitlab_detail_later_page_duplicate_is_skipped_and_marked_shifted() {
+        let (jobs, discarded, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _remaining| {
+                let body = match page {
+                    1 => gitlab_jobs_json(1..=100),
+                    2 => gitlab_jobs_json(100..=102),
+                    _ => panic!("unexpected page {page}"),
+                };
+                Ok(GitlabJobPage::Body(body))
+            })
+            .unwrap();
+        let ids: Vec<_> = jobs.iter().map(|job| job.id.as_str()).collect();
+        assert_eq!(jobs.len(), 102);
+        assert_eq!(ids.iter().filter(|id| **id == "100").count(), 1);
+        assert_eq!(ids[100..], ["101", "102"]);
+        assert_eq!(discarded, 0);
+        assert_eq!(incomplete, Some(CiDetailIncomplete::ShiftedPages));
+        assert!(
+            CiDetailIncomplete::ShiftedPages
+                .reason()
+                .contains("pages shifted")
+        );
+    }
+
+    #[test]
+    fn gitlab_detail_duplicate_within_one_page_is_malformed() {
+        let result = collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |_page, _| {
+            Ok(GitlabJobPage::Body(
+                r#"[{"id":1,"name":"a","status":"success"},{"id":1,"name":"b","status":"success"}]"#
+                    .into(),
+            ))
         });
         assert!(matches!(
-            duplicate,
+            result,
             Err(CiError::Other(message)) if message.contains("duplicate GitLab job id")
         ));
+    }
+
+    // THE-3332: a shorter operation deadline clips the job pages; the reason
+    // must name that budget, not the 60-second detail deadline.
+    #[test]
+    fn gitlab_detail_deadline_reports_the_effective_budget_and_reason() {
+        for (budget, display) in [
+            (Duration::from_secs(7), "7 seconds"),
+            (Duration::from_millis(2_500), "2.5 seconds"),
+            (Duration::from_millis(1), "0.001 seconds"),
+            (Duration::from_millis(59_500), "59.5 seconds"),
+        ] {
+            let (_, _, incomplete) =
+                collect_gitlab_jobs(usize::MAX, budget, |page, _| match page {
+                    1 => Ok(GitlabJobPage::Body(gitlab_jobs_json(1..=100))),
+                    _ => Ok(GitlabJobPage::OverDeadline),
+                })
+                .unwrap();
+            assert_eq!(incomplete, Some(CiDetailIncomplete::Deadline { budget }));
+            assert_eq!(
+                incomplete.unwrap().reason(),
+                format!("job list stopped after {display} (time budget)")
+            );
+        }
+    }
+
+    // Repeated ids still consume rows sent by the provider; they are neither
+    // displayed twice nor counted as malformed rows, and must stop pagination.
+    #[test]
+    fn gitlab_detail_shifted_duplicate_rows_count_toward_row_budget() {
+        let mut requested_pages = Vec::new();
+        let (jobs, discarded, incomplete) =
+            collect_gitlab_jobs(usize::MAX, GITLAB_DETAIL_DEADLINE, |page, _| {
+                requested_pages.push(page);
+                let body = match page {
+                    1 => gitlab_jobs_json(1..=100),
+                    2 => gitlab_jobs_json(100..=5_000),
+                    _ => panic!("unexpected page {page}"),
+                };
+                Ok(GitlabJobPage::Body(body))
+            })
+            .unwrap();
+
+        assert_eq!(requested_pages, [1, 2]);
+        assert_eq!(jobs.len(), GITLAB_JOBS_MAX_ROWS);
+        assert_eq!(discarded, 0);
+        assert_eq!(
+            incomplete,
+            Some(CiDetailIncomplete::RowBudget {
+                rows: GITLAB_JOBS_MAX_ROWS
+            })
+        );
+    }
+
+    // THE-3332: job pages are CI subprocesses too; without process-tree
+    // supervision the page must be refused before anything is spawned.
+    #[test]
+    fn gitlab_job_page_requires_process_tree_supervision() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("spawned");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("touch spawned; printf '[]'")
+            .current_dir(temp.path());
+        let result = fetch_gitlab_jobs_page(
+            false,
+            cmd,
+            crate::issue::gh_run::Limits {
+                timeout: Duration::from_secs(5),
+                max_stdout: 1024,
+                max_stderr: 1024,
+            },
+            false,
+            &AtomicBool::new(false),
+        );
+        assert!(matches!(result, Err(CiError::Unsupported(_))));
+        assert!(!marker.exists());
     }
 
     #[test]
@@ -4304,6 +4741,96 @@ esac
         );
     }
 
+    /// Regression: `gh api` rejects `--repo` ("unknown flag"), so the account
+    /// probe always failed and every GitHub cache context resolved to None.
+    #[test]
+    fn github_api_argv_targets_hostname_not_repo() {
+        let remote = parse_github_remote("ssh://git@ghe.example.test:2222/owner/repo.git").unwrap();
+        assert_eq!(
+            github_targeted_argv(&remote, &["api", "user", "--jq", ".id"]),
+            [
+                "api",
+                "--hostname",
+                "ghe.example.test",
+                "https://ghe.example.test/api/v3/user",
+                "--jq",
+                ".id"
+            ]
+        );
+    }
+
+    #[test]
+    fn github_api_probe_preserves_https_port_and_matches_repository_authority() {
+        for loc in [
+            GitLoc::for_worktree(std::path::Path::new(".")),
+            GitLoc::Remote {
+                ssh: thegn_core::remote::SshTarget::plain("build-host-1".into(), 22, false),
+                path: "/workspace".into(),
+            },
+        ] {
+            let remote = parse_github_remote("https://ghe.example.test:8443/owner/repo").unwrap();
+            let client = GithubCi {
+                remote: Some(remote.clone()),
+                cancel: Arc::new(AtomicBool::new(false)),
+                deadline: None,
+            };
+            let command = client
+                .command(&loc, &["api", "user", "--jq", ".id"])
+                .unwrap();
+            let probe = command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let expected = [
+                "api",
+                "--hostname",
+                "ghe.example.test",
+                "https://ghe.example.test:8443/api/v3/user",
+                "--jq",
+                ".id",
+            ];
+            if matches!(loc, GitLoc::Local(_)) {
+                assert_eq!(probe, expected);
+            } else {
+                // The SSH wrapper base64-encodes the remote script.
+                use base64::Engine as _;
+                let wrapped = probe.join(" ");
+                let payload = wrapped
+                    .split_once("decoded=$(printf %s ")
+                    .and_then(|(_, rest)| rest.split_once(' '))
+                    .map(|(payload, _)| payload)
+                    .unwrap_or_else(|| panic!("fixed SSH wrapper: {wrapped}"));
+                let command = String::from_utf8(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(payload)
+                        .expect("decode SSH command"),
+                )
+                .expect("SSH command is UTF-8");
+                assert!(command.contains("ghe.example.test:8443"), "{command}");
+                assert!(command.contains("--hostname ghe.example.test"), "{command}");
+            }
+            let data = github_targeted_argv(&remote, &["run", "list"]);
+            assert!(
+                data.windows(2)
+                    .any(|pair| pair == ["--repo", "ghe.example.test/owner/repo"])
+            );
+        }
+
+        for raw in [
+            "https://www.github.com/owner/repo",
+            "https://www.ghe.example.test/owner/repo",
+        ] {
+            let remote = parse_github_remote(raw).unwrap();
+            let probe = github_targeted_argv(&remote, &["api", "user"]);
+            let data = github_targeted_argv(&remote, &["run", "list"]);
+            let repo_host = data.windows(2).find(|pair| pair[0] == "--repo").unwrap()[1]
+                .split('/')
+                .next()
+                .unwrap();
+            assert!(probe.contains(&repo_host.to_string()), "{raw}: {probe:?}");
+        }
+    }
+
     #[test]
     fn github_origin_parsing_and_target_argv_preserve_authority() {
         for (raw, host) in [
@@ -4340,6 +4867,21 @@ esac
         ] {
             assert!(parse_github_remote(raw).is_none(), "{raw:?}");
         }
+    }
+
+    /// Regression: only a leading `github.com.` was refused, so a lookalike
+    /// with a subdomain in front still became an authenticated `--repo` target.
+    #[test]
+    fn github_remote_refuses_inner_github_label_lookalikes() {
+        for raw in [
+            "https://www.github.com.evil.test/owner/repo",
+            "git@api.github.com.evil.test:owner/repo.git",
+        ] {
+            assert!(parse_github_remote(raw).is_none(), "{raw:?}");
+        }
+        // Enterprise hosts and real GitHub subdomains are still accepted.
+        assert!(parse_github_remote("https://ghe.example.test/owner/repo").is_some());
+        assert!(parse_github_remote("https://www.github.com/owner/repo").is_some());
     }
 
     #[test]
@@ -5079,6 +5621,93 @@ esac
     }
 
     #[test]
+    fn github_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let gh = bin.join("gh");
+        std::fs::write(
+            &gh,
+            r#"#!/bin/sh
+printf '%s\n' '{"databaseId":"ghp_fakefixturetoken1234567890"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&gh).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GithubCi {
+            remote: Some(GithubRemote {
+                host: "github.com".into(),
+                repository: "owner/repo".into(),
+            }),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitHub run response"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ghp_fakefixturetoken1234567890"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn gitlab_run_detail_malformed_identifier_is_value_free() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let glab = bin.join("glab");
+        std::fs::write(
+            &glab,
+            r#"#!/bin/sh
+printf '%s\n' '{"id":"fixture-secret-token"}'
+"#,
+        )
+        .unwrap();
+        if thegn_core::fsperm::make_executable_for_test(&glab).is_err() {
+            return;
+        }
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[("PATH", Some(&path))]);
+        let loc = GitLoc::Local(temp.path().to_path_buf());
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            binding: GitlabBinding::Bound(GitlabRemote {
+                host: "gitlab.example.test".into(),
+                project: "group/repo".into(),
+            }),
+            deadline: None,
+        };
+        let error = client.run_detail(&loc, "123").unwrap_err();
+        assert!(matches!(&error, CiError::Malformed(_)), "{error:?}");
+        let rendered = error.to_string();
+        assert!(
+            rendered.contains("malformed GitLab pipeline response"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("fixture-secret-token"), "{rendered}");
+    }
+
+    #[test]
     fn gitlab_config_token_is_in_child_environment_never_argv() {
         let mut cfg = CiConfig::default();
         cfg.gitlab.token = "fixture-secret-token".into();
@@ -5116,6 +5745,37 @@ esac
         );
     }
 
+    fn decoded_ssh_payloads(command: &Command) -> Vec<String> {
+        use base64::Engine as _;
+
+        const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+        let decoded = command
+            .get_args()
+            .filter_map(|arg| {
+                let wrapper = arg.to_string_lossy();
+                let payload = wrapper
+                    .strip_prefix(PREFIX)?
+                    .split_once(" | base64 -d 2>/dev/null)")?
+                    .0;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .expect("decode SSH script");
+                Some(String::from_utf8(bytes).expect("SSH script is UTF-8"))
+            })
+            .collect::<Vec<_>>();
+        if decoded.is_empty() {
+            vec![
+                command
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ]
+        } else {
+            decoded
+        }
+    }
+
     #[test]
     fn gitlab_authority_is_pinned_in_argv_for_ssh_remote_worktrees() {
         let client = GitlabCi {
@@ -5139,9 +5799,14 @@ esac
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        assert!(args.contains("--hostname=gitlab.example.test"), "{args}");
+        let decoded = decoded_ssh_payloads(&command).join("\n");
+        assert!(
+            decoded.contains("--hostname=gitlab.example.test"),
+            "{decoded}"
+        );
         assert!(!args.contains("GITLAB_TOKEN"), "{args}");
         assert!(!args.contains("fixture-secret-token"), "{args}");
+        assert!(!decoded.contains("fixture-secret-token"), "{decoded}");
     }
 
     #[test]
@@ -5313,6 +5978,46 @@ esac
                 .command(&provider_loc, &remote, &["api", "projects/g%2Fr/pipelines"])
                 .is_ok()
         );
+    }
+
+    /// Regression: inherited GitLab CI auto-login can select `CI_JOB_TOKEN`
+    /// and `CI_SERVER_FQDN` even after the ordinary access-token aliases clear.
+    #[test]
+    fn cli_managed_gitlab_clears_tokens_and_ci_auto_login_environment() {
+        let _ambient = thegn_core::testenv::EnvGuard::mutate_pairs(&[
+            ("GITLAB_TOKEN", Some("fixture-token")),
+            ("GITLAB_ACCESS_TOKEN", Some("fixture-access-token")),
+            ("OAUTH_TOKEN", Some("fixture-oauth-token")),
+            ("GLAB_ENABLE_CI_AUTOLOGIN", Some("true")),
+            ("GITLAB_CI", Some("true")),
+            ("CI_SERVER_FQDN", Some("ci.example.test")),
+            ("CI_JOB_TOKEN", Some("fixture-job-token")),
+        ]);
+        let client = GitlabCi {
+            credential: GitlabCredential::CliManaged,
+            host: None,
+            ..GitlabCi::default()
+        };
+        let loc = GitLoc::Local(std::env::temp_dir());
+        let remote = GitlabRemote {
+            host: "gitlab.example.test".into(),
+            project: "g/r".into(),
+        };
+        let command = client
+            .command(&loc, &remote, &["api", "projects/g%2Fr/pipelines"])
+            .unwrap();
+        for name in GLAB_TOKEN_ENV_VARS
+            .iter()
+            .chain(GLAB_CI_AUTOLOGIN_ENV_VARS.iter())
+        {
+            let entry = command
+                .get_envs()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name));
+            assert!(
+                matches!(entry, Some((_, None))),
+                "{name} must be removed from the glab environment"
+            );
+        }
     }
 
     #[test]
@@ -6356,6 +7061,7 @@ esac
                             .map(|arg| arg.to_string_lossy().into_owned())
                             .collect::<Vec<_>>()
                             .join(" ");
+                        let decoded = decoded_ssh_payloads(&command).join("\n");
                         let debug = format!("{command:?}");
                         let env = command
                             .get_envs()
@@ -6391,8 +7097,8 @@ esac
                         assert_eq!(host, Some(gitlab_remote.host.as_str()));
                         if loc.is_remote() {
                             assert!(
-                                text.contains(&format!("--hostname={}", gitlab_remote.host)),
-                                "{location_name}/{mode_name}: {text}"
+                                decoded.contains(&format!("--hostname={}", gitlab_remote.host)),
+                                "{location_name}/{mode_name}: {decoded}"
                             );
                             assert!(
                                 !text.contains(SECRET),
@@ -6403,6 +7109,10 @@ esac
                                 "{location_name}/{mode_name}: {text}"
                             );
                             assert!(!has_token_key);
+                            assert!(
+                                !decoded.contains(SECRET) && !decoded.contains(AMBIENT),
+                                "{location_name}/{mode_name}: {decoded}"
+                            );
                         } else if token_in_local {
                             assert_eq!(token, Some(SECRET));
                         } else {

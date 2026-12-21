@@ -87,7 +87,7 @@ pub enum SessionAction {
     /// composition (same sandbox/credentials/cap as a TUI launch). Prints the
     /// new session id (THE-57).
     Open {
-        /// An `[[agents]]`/`[[tools]]` name, or a provider id (`claude`,
+        /// An `[[agents]]` name, or a provider id (`claude`,
         /// `codex`) when no entry is named that. Required without `--stage`
         /// or `--resume-work`; with `--stage` it defaults to the stage's
         /// configured `agent` — an explicit `--agent` still wins, so a Lead
@@ -239,7 +239,7 @@ pub enum SessionAction {
         /// Configured agent name for the child launch context.
         #[arg(long)]
         agent: Option<String>,
-        /// Child working-directory override.
+        /// Child working-directory override (an absolute path).
         #[arg(long)]
         cwd: Option<String>,
         /// Child worktree override.
@@ -249,7 +249,7 @@ pub enum SessionAction {
         #[arg(long)]
         scrollback: bool,
         /// Create a new worktree first, then fork into it.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "worktree")]
         fork_worktree: bool,
         /// Adopt the child in a new tab.
         #[arg(long)]
@@ -389,7 +389,7 @@ pub enum SessionAction {
 /// has carried this data all along (`SessionInfo::exited_at_ms`); printing it is
 /// what makes the listing truthful about a worker that already finished.
 ///
-/// Exit code 75 ([`crate::sprite_bridge::EXIT_REMOTE_LOST`]) additionally gains a
+/// Exit code 75 (`crate::sprite_bridge::EXIT_REMOTE_LOST`) additionally gains a
 /// trailing `cause:remote-exec-lost` field (same grammar as `last:<state>`): the
 /// remote exec stream was lost and could not be reattached, so the remote
 /// process did not survive (e.g. the sprite suspended). It is keyed on the code
@@ -475,7 +475,7 @@ pub(crate) fn session_line_at(s: &thegn_svc::control::SessionInfo, now: i64) -> 
 }
 
 /// The `cause:` of an exited session, if its exit code carries one: code 75
-/// ([`crate::sprite_bridge::EXIT_REMOTE_LOST`]) ⇒ `remote-exec-lost`, regardless
+/// (`crate::sprite_bridge::EXIT_REMOTE_LOST`) ⇒ `remote-exec-lost`, regardless
 /// of placement. `None` while live or for any other code.
 pub(crate) fn exit_cause(s: &thegn_svc::control::SessionInfo) -> Option<&'static str> {
     (s.exited_at_ms.is_some() && s.exit_code == Some(crate::sprite_bridge::EXIT_REMOTE_LOST))
@@ -541,6 +541,12 @@ fn now_ms() -> i64 {
 /// and verify it answers. `Err` carries the user-facing no-daemon message.
 /// Shared with `thegn attach` (`cmd::attach`), the local interactive client.
 pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
+    connect_with_identity(cfg).await.map(|(client, _)| client)
+}
+
+pub(crate) async fn connect_with_identity(
+    cfg: &Config,
+) -> Result<(ControlClient, Option<serde_json::Value>)> {
     // An env-provided address (the Lead's `thegn mcp serve`, THE-2188) is used
     // as-is: no discovery, and never a fallback to the implicit-admin unix
     // socket — the scoped bearer token is the whole grant.
@@ -551,7 +557,7 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
                 "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
             );
         }
-        return Ok(client);
+        return Ok((client, None));
     }
     let scopes = crate::daemon::scope_aliases();
     let addr = Db::open()
@@ -562,7 +568,62 @@ pub(crate) async fn connect(cfg: &Config) -> Result<ControlClient> {
                 .find_map(|scope| thegn_svc::control::client::discover(&db, scope, now_ms()))
         })
         .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
-    crate::daemon::client::verify_local_daemon(ControlClient::new(addr), &scopes).await
+    crate::daemon::client::verify_local_daemon_with_identity(ControlClient::new(addr), &scopes)
+        .await
+}
+
+/// MCP uses the same daemon discovery contract without opening the state DB
+/// for writing. In a read-only sandbox, failed read-only discovery still falls
+/// back to the configured daemon socket.
+pub(crate) async fn connect_read_only(cfg: &Config) -> Result<ControlClient> {
+    let scopes = crate::daemon::scope_aliases();
+    let (addr, explicit_control_addr) = match env_control_addr(&|k| std::env::var(k).ok()) {
+        Some(addr) => (addr, true),
+        None => {
+            let addr = Db::open_read_only_current()
+                .ok()
+                .flatten()
+                .and_then(|db| {
+                    scopes.iter().find_map(|scope| {
+                        thegn_svc::control::client::discover(&db, scope, now_ms())
+                    })
+                })
+                .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+            (addr, false)
+        }
+    };
+    connect_routed(addr, scopes, explicit_control_addr).await
+}
+
+/// Resolve daemon routing on the caller's thread before dispatching async work.
+/// This keeps the SQLite handle out of `Send` worker closures.
+pub(crate) fn route_in(cfg: &Config, db: &Db) -> (ControlAddr, Vec<String>, bool) {
+    if let Some(addr) = env_control_addr(&|k| std::env::var(k).ok()) {
+        return (addr, Vec::new(), true);
+    }
+    let scopes = crate::daemon::scope_aliases();
+    let addr = scopes
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(db, scope, now_ms()))
+        .unwrap_or_else(|| ControlAddr::Unix(crate::daemon::socket_path(&cfg.daemon)));
+    (addr, scopes, false)
+}
+
+pub(crate) async fn connect_routed(
+    addr: ControlAddr,
+    scopes: Vec<String>,
+    explicit_control_addr: bool,
+) -> Result<ControlClient> {
+    let client = ControlClient::new(addr);
+    if explicit_control_addr {
+        if client.health().await.is_err() {
+            anyhow::bail!(
+                "THEGN_CONTROL_ADDR is set but the daemon's Lead listener is unreachable (restart the daemon, then reopen the Lead)"
+            );
+        }
+        return Ok(client);
+    }
+    crate::daemon::client::verify_local_daemon(client, &scopes).await
 }
 
 /// `THEGN_CONTROL_ADDR` + `THEGN_CONTROL_TOKEN`, both set and non-empty, name a
@@ -602,6 +663,49 @@ fn closed_session_age(closed_at_ms: u64, now_ms: u64) -> String {
     }
 }
 
+/// One `session search` hit as a human line. Every field is daemon-supplied
+/// and the matched line is captured terminal output, so each passes through
+/// [`display_cell`]: a searched line must not replay its escape sequences
+/// into the caller's terminal (THE-507).
+fn search_hit_line(hit: &thegn_svc::control::SessionSearchHit, now_ms: u64) -> String {
+    let where_from = display_cell(hit.worktree.as_deref().unwrap_or("workspace"));
+    let when = match hit.closed_at_ms {
+        Some(closed_at) => format!("closed {}", closed_session_age(closed_at, now_ms)),
+        None => hit
+            .captured_at_ms
+            .map_or_else(|| "unknown".to_string(), |millis| millis.to_string()),
+    };
+    format!(
+        "{} · session {} · pane {} · {} · {}",
+        where_from,
+        display_cell(&hit.session_id),
+        display_cell(&hit.pane),
+        when,
+        display_cell(&hit.line)
+    )
+}
+
+/// The worktree `session search --scope worktree` filters on: the worktree
+/// the caller is in, resolved like every other worktree-scoped verb
+/// (`resolve_worktree`) — so a search from a subdirectory still names the
+/// worktree root the daemon records sessions under, not the subdirectory.
+fn search_scope_worktree(
+    env_wt: Option<String>,
+    cwd: std::io::Result<std::path::PathBuf>,
+) -> Result<String> {
+    let resolved = match cwd {
+        Ok(cwd) => super::resolve_worktree_from(None, env_wt, &cwd),
+        Err(err) => match env_wt
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.exists())
+        {
+            Some(worktree) => worktree,
+            None => return Err(err.into()),
+        },
+    };
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -627,11 +731,14 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             brief_file,
             vars,
             ..
-        } => Some(crate::cmd::session_brief::resolve_brief(
-            prompt,
-            brief_file.as_deref(),
-            vars,
-        )?),
+        } => {
+            let rendered =
+                crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
+            let worktree = crate::cmd::resolve_worktree(None);
+            Some(crate::cmd::scrub::scrub_outgoing(
+                cfg, &worktree, "brief", &rendered,
+            )?)
+        }
         _ => None,
     };
     match &action {
@@ -649,6 +756,9 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
         } => {
             let db = Db::open()?;
             resume_preflight(cfg, &db, *row_id)?;
+        }
+        SessionAction::Fork { cwd: Some(cwd), .. } => {
+            crate::cmd::session_fork::refuse_relative_cwd(cwd)?;
         }
         _ => {}
     }
@@ -688,7 +798,9 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             json,
         } => {
             let worktree = if scope == "worktree" {
-                Some(std::env::current_dir()?.to_string_lossy().into_owned())
+                // best-effort: optional input: the variable may legitimately be unset
+                let env_wt = std::env::var("THEGN_WORKTREE").ok();
+                Some(search_scope_worktree(env_wt, std::env::current_dir())?)
             } else {
                 None
             };
@@ -698,35 +810,13 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
             if json {
                 super::emit_json(&reply)?;
             } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(u128::from(u64::MAX)) as u64;
                 for hit in &reply.hits {
-                    let where_from = hit.worktree.as_deref().unwrap_or("workspace");
-                    let captured_at = hit
-                        .captured_at_ms
-                        .map_or_else(|| "unknown".to_string(), |millis| millis.to_string());
-                    if let Some(closed_at) = hit.closed_at_ms {
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                            .min(u128::from(u64::MAX)) as u64;
-                        outln!(
-                            "{} · session {} · pane {} · closed {} · {}",
-                            where_from,
-                            hit.session_id,
-                            hit.pane,
-                            closed_session_age(closed_at, now_ms),
-                            hit.line
-                        );
-                    } else {
-                        outln!(
-                            "{} · session {} · pane {} · {} · {}",
-                            where_from,
-                            hit.session_id,
-                            hit.pane,
-                            captured_at,
-                            hit.line
-                        );
-                    }
+                    outln!("{}", search_hit_line(hit, now_ms));
                 }
                 if reply.truncated {
                     outln!("results truncated (output limit reached)");
@@ -1206,7 +1296,7 @@ struct StageDispatch<'a> {
 }
 
 /// The tracker facts a stage prompt may reference live in
-/// [`crate::stage_prompt`] — moved verbatim (THE-86 chunk 2) so the daemon's
+/// `crate::stage_prompt` — moved verbatim (THE-86 chunk 2) so the daemon's
 /// transport-retry relaunch renders identically to this dispatch path.
 use crate::stage_prompt::{IssueFacts, stage_task_vars};
 
@@ -1280,12 +1370,11 @@ pub(crate) struct PlainOpen<'a> {
 /// `--stage` without `--issue` applies that stage's `model`/`env`/
 /// `permissions` (THE-83) and defaults the agent to the stage's configured
 /// one. A promptless open stays an interactive launch. Returns the opened
-/// session and, with `track`, the dispatch row written for it. With `track`
-/// the duplicate-issue refusal runs before the session is opened
-/// (THE-2681); the post-open insert re-runs the same gate, so a row admitted
-/// in the gap still tears the opened session down. Shared by `session open`
-/// and `agent run` (THE-2005); prints nothing itself beyond the private-/tmp
-/// warning, so each caller owns its output shape.
+/// session and, with `track`, the dispatch row written for it. With `track`,
+/// an atomic dispatch reservation is written before opening the session and
+/// the daemon session id is published before the roster is checked. Shared
+/// by `session open` and `agent run` (THE-2005); prints nothing beyond the
+/// private-/tmp warning, so each caller owns its output shape.
 pub(crate) async fn open_plain(
     cfg: &Config,
     client: &ControlClient,
@@ -1317,6 +1406,9 @@ pub(crate) async fn open_plain(
     crate::cmd::session_tmp_warn::warn_if_private_tmp(cfg, &wt, &launch_prompt);
     let spec = OpenSpec {
         automation_origin: None,
+        secret_env_file_path: None,
+        program: None,
+        parent_session: None,
         argv: Vec::new(),
         cwd: None,
         env: Vec::new(),
@@ -1349,25 +1441,51 @@ pub(crate) async fn open_plain(
         // is the opt-in the pipeline skill always passes.
         adopt,
         already_capped: false,
+        pane_request_id: None,
     };
-    // A duplicate issue is knowable before the session exists (THE-2681):
-    // refuse it here rather than opening a worker only to kill it when the
-    // post-open insert runs the same active-row gate. `track_opened` still
-    // re-runs that gate after the open, so a row admitted in the gap is
-    // caught and the opened session torn down.
-    if let Some(track_issue) = track {
-        let db = Db::open()?;
-        crate::cmd::session_track::refuse_duplicate_track(&db, track_issue, &wt)?;
-    }
-    let info = client.open(&spec).await?;
-    confirm_opened(client, &info.id).await?;
+    // Claim the issue before spawning. The database transaction makes a
+    // concurrent same-issue launch observe this reservation and refuse.
     let tracked_row = match track {
-        Some(track_issue) => Some(
-            crate::cmd::session_track::track_opened(client, track_issue, &wt, &agent, &info.id)
-                .await?,
-        ),
+        Some(track_issue) => {
+            let db = Db::open()?;
+            Some(crate::cmd::session_track::reserve_track(
+                &db,
+                track_issue,
+                &wt,
+                &agent,
+            )?)
+        }
         None => None,
     };
+    let info = match client.open(&spec).await {
+        Ok(info) => info,
+        Err(error) => {
+            if let Some(row_id) = tracked_row {
+                let db = Db::open()?;
+                match crate::cmd::session_track::fail_reservation(
+                    &db,
+                    row_id,
+                    "daemon refused to open the reserved tracked session",
+                ) {
+                    Ok(()) => return Err(error),
+                    Err(cleanup) => {
+                        return Err(error.context(format!(
+                            "tracked session reservation {row_id} could not be failed after open error: {cleanup:#}"
+                        )));
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(row_id) = tracked_row {
+        let db = Db::open()?;
+        crate::cmd::session_track::publish_reserved(&db, row_id, &info.id)?;
+    }
+    // Preserve the daemon's returned identity before consulting its roster.
+    // Native opens can briefly be absent from that snapshot; for tracked runs
+    // the durable dispatch row prevents a retry from opening duplicate work.
+    confirm_opened(client, &info.id).await?;
     Ok((info, tracked_row))
 }
 
@@ -1428,6 +1546,36 @@ pub(crate) fn open_preflight(
     Ok(())
 }
 
+/// `--parent`, `--parent-artifact` and `--chunk` are dispatch-only
+/// (`--stage --issue`): without `--issue` the open is a plain launch that
+/// writes no parented row and never runs the chunk scope gate, so the flag
+/// would be silently dropped. Refused before connecting to the daemon.
+fn dispatch_only_flags_preflight(
+    issue: bool,
+    parent: bool,
+    parent_artifact: bool,
+    chunk: bool,
+) -> Result<()> {
+    if issue {
+        return Ok(());
+    }
+    let named: Vec<&str> = [
+        (parent, "--parent"),
+        (parent_artifact, "--parent-artifact"),
+        (chunk, "--chunk"),
+    ]
+    .into_iter()
+    .filter_map(|(set, flag)| set.then_some(flag))
+    .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(crate::public_refusal(format!(
+        "{} applies only to a stage dispatch (--stage --issue)",
+        named.join(", ")
+    )))
+}
+
 fn open_action_preflight(
     cfg: &Config,
     action: &SessionAction,
@@ -1440,12 +1588,21 @@ fn open_action_preflight(
         headless,
         track,
         worktree,
+        parent,
+        parent_artifact,
+        chunk,
         resume_work: None,
         ..
     } = action
     else {
         return Ok(());
     };
+    dispatch_only_flags_preflight(
+        issue.is_some(),
+        parent.is_some(),
+        parent_artifact.is_some(),
+        chunk.is_some(),
+    )?;
     open_preflight(
         cfg,
         stage.as_deref(),
@@ -1458,7 +1615,7 @@ fn open_action_preflight(
 }
 
 // `stage_task_vars` (the nine `agent_task::STAGE_VARS` for one stage
-// dispatch) lives in [`crate::stage_prompt`] (moved verbatim, THE-86 chunk
+// dispatch) lives in `crate::stage_prompt` (moved verbatim, THE-86 chunk
 // 2) — re-imported above so every use site here is unchanged.
 
 /// The tracker facts a stage prompt may reference — the factored
@@ -1472,6 +1629,12 @@ async fn gather_issue_facts(
     repo: Option<&str>,
     want_snapshot: bool,
 ) -> Result<(IssueFacts, Option<String>)> {
+    // The roster, artifact and snapshot all key on the canonical spelling
+    // (`LINEAR:THE-1 ` is `linear:THE-1`); the tracker lookup and the
+    // `issue.json` reference must name the same issue the row does.
+    let canonical =
+        thegn_core::pipeline_identity::canonical_issue_id(issue_id).map_err(anyhow::Error::new)?;
+    let issue_id = canonical.as_str();
     let referenced = template_vars(&stage.prompt)
         .map_err(|e| anyhow::anyhow!("stage '{}' prompt template is invalid: {e}", stage.name))?;
     let needs_tracker = ["issue_title", "issue_body", "issue_url"]
@@ -1623,26 +1786,101 @@ fn resolve_branch(wt: &str) -> String {
     crate::worktree_snapshot::current_branch(Path::new(wt)).unwrap_or_default()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn persist_stage_launch_intent(
+    db: &Db,
+    cfg: &Config,
+    row_id: i64,
+    worktree: &str,
+    agent_name: &str,
+    stage_name: &str,
+    issuer: &str,
+    reserved_launch_id: Option<&str>,
+) -> Result<thegn_core::db::StageLaunchIntent> {
+    let config_digest =
+        thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
+            .map_err(anyhow::Error::msg)?;
+    let launch_id = match reserved_launch_id {
+        Some(launch_id) => launch_id.to_string(),
+        None => crate::daemon::stage_launch::mint_launch_id()
+            .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?,
+    };
+    let run = db
+        .dispatch_run_ref(row_id)?
+        .ok_or_else(|| anyhow::anyhow!("dispatch {row_id} disappeared before launch"))?;
+    db.claim_stage_launch_intent(
+        &thegn_core::db::StageLaunchIntent {
+            dispatch_id: row_id,
+            launch_id,
+            run_gen: run.run_gen,
+            worktree_path: worktree.to_string(),
+            stage: stage_name.to_string(),
+            config_digest,
+            issuer: issuer.to_string(),
+        },
+        agent_name,
+    )
+}
+
+fn stage_launch_issuer(
+    automation_origin: Option<&thegn_svc::control::AutomationOrigin>,
+    proof: LeadProof<'_>,
+) -> Result<String> {
+    let authority = if let Some(origin) = automation_origin {
+        serde_json::to_string(&(
+            "automation",
+            &origin.root_event_id,
+            &origin.rule_id,
+            &origin.run_id,
+        ))?
+    } else {
+        match proof {
+            LeadProof::Fenced {
+                name,
+                owner,
+                generation,
+            } => serde_json::to_string(&("lead-fenced", name, owner, generation))?,
+            LeadProof::Lease { name, owner } => {
+                serde_json::to_string(&("lead-lease", name, owner))?
+            }
+            LeadProof::Admin { why } => serde_json::to_string(&("admin", why))?,
+            LeadProof::Unbound => "interactive".to_string(),
+        }
+    };
+    Ok(authority)
+}
+
 fn stage_dispatch_env(
     cfg: &Config,
     agent_name: &str,
     stage_name: &str,
     row_id: i64,
+    run_gen: i64,
+    launch_id: &str,
+    config_digest: &str,
 ) -> Result<Vec<(String, String)>> {
-    let config_digest =
+    let current_digest =
         thegn_core::pipeline_launch_digest::stage_launch_digest(cfg, agent_name, stage_name)
             .map_err(anyhow::Error::msg)?;
-    let launch = crate::daemon::stage_launch::mint_launch_id()
-        .ok_or_else(|| anyhow::anyhow!("no entropy for a stage launch id"))?;
+    if current_digest != config_digest {
+        anyhow::bail!("stage launch config changed after its intent was persisted");
+    }
     Ok(vec![
         (
             thegn_core::issue::DISPATCH_ROW_ENV.into(),
             row_id.to_string(),
         ),
-        (crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(), launch),
+        (
+            crate::daemon::stage_launch::STAGE_LAUNCH_ENV.into(),
+            launch_id.to_string(),
+        ),
+        (
+            crate::daemon::stage_launch::STAGE_RUN_GEN_ENV.into(),
+            run_gen.to_string(),
+        ),
         (
             thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV.into(),
-            config_digest,
+            config_digest.to_string(),
         ),
     ])
 }
@@ -1681,6 +1919,7 @@ async fn open_stage(cfg: &Config, client: &ControlClient, d: StageDispatch<'_>) 
         lease_gen: d.lease_gen,
         bind: d.bind,
         adopt: d.adopt,
+        launch_id: None,
     };
     let opened = match open_stage_dispatch(cfg, client, request).await {
         Ok(opened) => opened,
@@ -1734,6 +1973,8 @@ pub(crate) struct StageOpenRequest<'a> {
     pub lease_gen: Option<i64>,
     pub bind: bool,
     pub adopt: bool,
+    /// A registry slot reserved before the executor inserts its child row.
+    pub launch_id: Option<&'a str>,
 }
 
 impl<'a> StageOpenRequest<'a> {
@@ -1754,6 +1995,7 @@ impl<'a> StageOpenRequest<'a> {
             lease_gen: None,
             bind: false,
             adopt: false,
+            launch_id: None,
         }
     }
 }
@@ -1874,7 +2116,7 @@ pub(crate) async fn open_stage_dispatch(
     //    propagates only when the stage prompt reads issue fields (a silently
     //    empty body is how a worker implements nothing); otherwise the
     //    snapshot records `"fetched": false` so no stale file survives.
-    let (facts, snap) = gather_issue_facts(client, stage, d.issue, Some(&wt), true).await?;
+    let (facts, snap) = gather_issue_facts(client, stage, &issue, Some(&wt), true).await?;
     let snap = snap.ok_or_else(|| anyhow::anyhow!("issue snapshot was not produced"))?;
     write_issue_snapshot(Path::new(&wt), &snap)?;
     // 5. Chunk scope is prepared before the DB lock by shared admission.
@@ -1984,7 +2226,26 @@ pub(crate) async fn open_stage_dispatch(
         // behavior for an unknown override. This is deliberately after claim:
         // resolution failures belong to the named failed roster row.
         crate::daemon::agent_open::ensure_configured_agent(cfg, &agent_name)?;
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, row_id)?;
+        let issuer = stage_launch_issuer(d.automation_origin.as_ref(), proof)?;
+        let intent = persist_stage_launch_intent(
+            &db,
+            cfg,
+            row_id,
+            &wt,
+            &agent_name,
+            &stage.name,
+            &issuer,
+            d.launch_id,
+        )?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            row_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let vars = stage_task_vars(
             &facts,
             &branch,
@@ -1997,6 +2258,8 @@ pub(crate) async fn open_stage_dispatch(
         let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2025,6 +2288,8 @@ pub(crate) async fn open_stage_dispatch(
             }),
             adopt: d.adopt,
             already_capped: false,
+            pane_request_id: None,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2048,29 +2313,41 @@ pub(crate) async fn open_stage_dispatch(
                 branch,
             })
         }
-        Err(e) => {
-            let (_reconciled, row_error) =
-                match fail_reserved_row(&db, row_id, &format!("open failed: {e}")) {
-                    Ok(session) => {
-                        let teardown = match session {
-                            Some(session) => match client.kill(&session).await {
-                                Ok(()) => format!("; bound session {session} torn down"),
-                                Err(kill) => format!(
-                                    "; teardown of bound session {session} failed: {kill:#}"
-                                ),
-                            },
-                            None => String::new(),
-                        };
-                        (teardown, None)
-                    }
-                    Err(error) => (String::new(), Some(error)),
-                };
-            match row_error {
-                Some(error) => Err(e).with_context(|| {
-                    format!("dispatch {row_id} failed; row reconciliation failed: {error:#}")
-                }),
-                None => Err(stage_open_public_refusal(row_id)),
-            }
+        Err(e) => Err(reconcile_failed_stage_open(&db, client, row_id, e).await),
+    }
+}
+
+/// Close the reserved row of a stage dispatch whose open failed, tear down any
+/// session the daemon bound to it, and build the caller's error. If teardown
+/// cannot be confirmed, the public refusal reports that its state may be
+/// unknown (THE-3309).
+async fn reconcile_failed_stage_open(
+    db: &Db,
+    client: &ControlClient,
+    row_id: i64,
+    e: anyhow::Error,
+) -> anyhow::Error {
+    let session = match fail_reserved_row(db, row_id, &format!("open failed: {e}")) {
+        Ok(session) => session,
+        Err(error) => {
+            return e.context(format!(
+                "dispatch {row_id} failed; row reconciliation failed: {error:#}"
+            ));
+        }
+    };
+    let Some(session) = session else {
+        return stage_open_public_refusal(row_id);
+    };
+    match client.kill(&session).await {
+        Ok(()) => stage_open_public_refusal(row_id),
+        Err(_) => {
+            tracing::warn!(
+                row_id,
+                session = %session,
+                "stage dispatch open failed and teardown of its bound session failed; \
+                 the worker may still be running under a failed row"
+            );
+            stage_open_teardown_failed_refusal(row_id, &session)
         }
     }
 }
@@ -2479,9 +2756,30 @@ async fn resume_work(
     // 7. Open — the same headless, stage-layered launch a fresh dispatch
     //    builds, seeded with the finisher prompt instead of the bare task.
     let opened = async {
-        let env = stage_dispatch_env(cfg, &agent_name, &stage.name, new_row)?;
+        let issuer = stage_launch_issuer(None, proof)?;
+        let intent = persist_stage_launch_intent(
+            &db,
+            cfg,
+            new_row,
+            &wt,
+            &agent_name,
+            &stage.name,
+            &issuer,
+            None,
+        )?;
+        let env = stage_dispatch_env(
+            cfg,
+            &agent_name,
+            &stage.name,
+            new_row,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )?;
         let spec = OpenSpec {
             automation_origin: None,
+            program: None,
+            parent_session: None,
             argv: Vec::new(),
             cwd: None,
             env,
@@ -2512,6 +2810,8 @@ async fn resume_work(
             }),
             adopt,
             already_capped: false,
+            pane_request_id: None,
+            secret_env_file_path: None,
         };
         let info = crate::daemon::stage_launch::open_with_reconcile(|| client.open(&spec)).await?;
         confirm_opened(client, &info.id).await?;
@@ -2579,9 +2879,62 @@ pub(crate) fn is_public_request_error(error: &anyhow::Error) -> bool {
     error.downcast_ref::<SessionRequestError>().is_some()
 }
 
+pub(crate) fn valid_control_request_id(id: &str) -> bool {
+    let Some((timestamp, sequence)) = id.split_once('-') else {
+        return false;
+    };
+    !timestamp.is_empty()
+        && !sequence.is_empty()
+        && id.len() <= 64
+        && timestamp.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && sequence.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+pub(crate) fn configured_tool_refusal(
+    error: &thegn_svc::control::client::ControlRequestError,
+) -> Option<String> {
+    if error.code() != Some(thegn_svc::control::ControlErrorCode::BadRequest) {
+        return None;
+    }
+    let prefix = "invalid argument: `";
+    let suffix = "` is configured as a tool; `--agent` accepts configured agents or provider ids";
+    let name = error.message().strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(format!(
+        "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+    ))
+}
+
 pub(crate) fn stage_open_public_refusal(row_id: i64) -> anyhow::Error {
     crate::public_refusal(format!(
         "dispatch {row_id} session open did not complete; inspect the row status and daemon configuration"
+    ))
+}
+
+/// The stage-open refusal when the bound session could not be torn down. The
+/// session id is daemon-minted; it is named only when it is plainly
+/// terminal-safe, otherwise the clause stays generic.
+pub(crate) fn stage_open_teardown_failed_refusal(row_id: i64, session: &str) -> anyhow::Error {
+    let safe = !session.is_empty()
+        && session.len() <= 128
+        && session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'));
+    let who = if safe {
+        format!("bound session {session}")
+    } else {
+        "its bound session".to_string()
+    };
+    crate::public_refusal(format!(
+        "dispatch {row_id} session open did not complete and teardown failed for {who}; \
+         it may still be running: inspect the row status and stop the session"
     ))
 }
 
@@ -3119,13 +3472,17 @@ mod session_line_tests {
 mod open_stage_tests {
     use super::{
         IssueFacts, SessionAction, SessionRequestError, git_text, open_action_preflight,
-        open_preflight, policy_admission, required_open_worktree, required_resolved_prompt,
-        resolve_open_agent, session_info_object, stage_or_bail, stage_task_vars,
+        open_preflight, persist_stage_launch_intent, policy_admission, required_open_worktree,
+        required_resolved_prompt, resolve_open_agent, session_info_object, stage_or_bail,
+        stage_task_vars,
     };
     use clap::Parser as _;
     use thegn_core::agent_task::render_prompt;
     use thegn_core::config::Config;
     use thegn_core::config_pipeline::PipelineStage;
+    use thegn_core::db::Db;
+    use thegn_core::issue::NewDispatch;
+    use thegn_core::store::NotificationStore as _;
 
     fn cfg_with_stage() -> Config {
         let mut cfg = Config::default();
@@ -3515,21 +3872,67 @@ mod open_stage_tests {
     #[test]
     fn stage_dispatch_env_carries_row_launch_id_and_digest() {
         let cfg = cfg_with_stage();
-        let env = super::stage_dispatch_env(&cfg, "claude", "code", 42).expect("dispatch env");
-        assert_eq!(env.len(), 3);
-        assert!(
-            env.iter().any(|(key, value)| {
-                key == thegn_core::issue::DISPATCH_ROW_ENV && value == "42"
+        let db = Db::open_memory().expect("memory DB");
+        let row_id = db
+            .put_agent_dispatch(NewDispatch {
+                stage: Some("code"),
+                ..NewDispatch::new("linear:THE-272", "/wt/launch", "claude")
             })
-        );
+            .expect("persist queued stage row");
+        let intent = persist_stage_launch_intent(
+            &db,
+            &cfg,
+            row_id,
+            "/wt/launch",
+            "claude",
+            "code",
+            "interactive",
+            None,
+        )
+        .expect("persist stage launch intent");
+        let digest =
+            thegn_core::pipeline_launch_digest::stage_launch_digest(&cfg, "claude", "code")
+                .expect("digest");
+        assert_eq!(intent.config_digest, digest);
+        let env = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "code",
+            intent.dispatch_id,
+            intent.run_gen,
+            &intent.launch_id,
+            &intent.config_digest,
+        )
+        .expect("dispatch env");
+        assert_eq!(env.len(), 4);
+        assert!(env.iter().any(|(key, value)| {
+            key == thegn_core::issue::DISPATCH_ROW_ENV && value == &intent.dispatch_id.to_string()
+        }));
         let spec = thegn_svc::control::OpenSpec {
             env: env.clone(),
             ..Default::default()
         };
         assert!(matches!(
             crate::daemon::stage_launch::launch_id_of(&spec),
-            Some(Ok(_))
+            Some(Ok(ref id)) if id == &intent.launch_id
         ));
+        let reserved = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "code",
+            42,
+            intent.run_gen,
+            "reserved-id",
+            &intent.config_digest,
+        )
+        .expect("reserved launch id");
+        assert!(reserved.iter().any(|(key, value)| {
+            key == crate::daemon::stage_launch::STAGE_LAUNCH_ENV && value == "reserved-id"
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            key == crate::daemon::stage_launch::STAGE_RUN_GEN_ENV
+                && value == &intent.run_gen.to_string()
+        }));
         let digest = env
             .iter()
             .find(|(key, _)| key == thegn_core::pipeline_launch_digest::STAGE_CONFIG_DIGEST_ENV)
@@ -3542,8 +3945,17 @@ mod open_stage_tests {
 
     #[test]
     fn stage_dispatch_env_refuses_an_unknown_stage() {
-        let error = super::stage_dispatch_env(&cfg_with_stage(), "claude", "missing", 42)
-            .expect_err("unknown stage refuses");
+        let cfg = cfg_with_stage();
+        let error = super::stage_dispatch_env(
+            &cfg,
+            "claude",
+            "missing",
+            42,
+            0,
+            "0123456789abcdef0123456789abcdef",
+            "digest",
+        )
+        .expect_err("unknown stage refuses");
         assert!(
             error
                 .to_string()
@@ -4014,6 +4426,8 @@ pub fn cli_control_caps() -> Vec<&'static str> {
     // Streaming caps driven by dedicated verbs, not the generic client.
     v.push("sessions.attach"); // thegn attach / session attach
     v.push("events.subscribe"); // thegn events tail
+    v.push("session.subscribe_layout"); // semantic layout stream
+    v.push("views.subscribe"); // thegn views tail
     v.push("launch.preset"); // thegn open --preset (intents mailbox, not a route)
     // Local operator verbs driven by a dedicated `thegn` subcommand (not the
     // generic control client): the debug bundle reads local files directly.
@@ -4138,7 +4552,7 @@ mod catalog_tests {
 
 #[cfg(test)]
 mod fail_reserved_row_tests {
-    use super::{close_unrendered_finisher, fail_reserved_row};
+    use super::{close_unrendered_finisher, fail_reserved_row, reconcile_failed_stage_open};
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, NewDispatch};
     use thegn_core::store::NotificationStore;
@@ -4165,6 +4579,115 @@ mod fail_reserved_row_tests {
             db.get_dispatch(row).expect("read row").unwrap().status,
             AgentDispatchStatus::Failed
         );
+    }
+
+    /// Serve `replies` HTTP responses with `status`, returning each request line.
+    async fn scripted_daemon(
+        status: &'static str,
+        replies: usize,
+    ) -> (
+        thegn_svc::control::client::ControlClient,
+        tokio::task::JoinHandle<Vec<String>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..replies {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "client closed before sending request");
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let body = r#"{"error":"kill refused"}"#;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+                lines.push(
+                    String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            lines
+        });
+        let client = thegn_svc::control::client::ControlClient::new(
+            thegn_svc::control::client::ControlAddr::HttpOrigin {
+                origin: format!("http://{addr}"),
+                token: "test-token".into(),
+            },
+        );
+        (client, server)
+    }
+
+    /// THE-3309: a failed teardown of the session bound to a failed stage
+    /// open must reach the caller, not be dropped behind the generic refusal.
+    #[tokio::test]
+    async fn failed_open_reports_a_failed_teardown_of_the_bound_session() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        assert!(
+            db.bind_dispatch_session(row, "s-bound")
+                .expect("bind session")
+        );
+        let (client, server) = scripted_daemon("500 Internal Server Error", 1).await;
+
+        let error =
+            reconcile_failed_stage_open(&db, &client, row, anyhow::anyhow!("open lost")).await;
+
+        let refusal = error
+            .downcast_ref::<crate::PublicRefusal>()
+            .expect("stays a public refusal")
+            .to_string();
+        assert!(
+            refusal.contains("teardown failed for bound session s-bound"),
+            "{refusal}"
+        );
+        assert!(!refusal.contains("kill refused"), "{refusal}");
+        assert_eq!(
+            db.get_dispatch(row).expect("read row").unwrap().status,
+            AgentDispatchStatus::Failed
+        );
+        let lines = server.await.unwrap();
+        assert!(
+            lines[0].starts_with("DELETE /v1/sessions/s-bound "),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_open_with_a_clean_teardown_keeps_the_generic_refusal() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        assert!(
+            db.bind_dispatch_session(row, "s-bound")
+                .expect("bind session")
+        );
+        let (client, server) = scripted_daemon("200 OK", 1).await;
+
+        let error =
+            reconcile_failed_stage_open(&db, &client, row, anyhow::anyhow!("open lost")).await;
+
+        assert_eq!(
+            error.to_string(),
+            super::stage_open_public_refusal(row).to_string()
+        );
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn teardown_refusal_omits_an_unsafe_session_id() {
+        let refusal = super::stage_open_teardown_failed_refusal(7, "s\x1b[2Jx").to_string();
+        assert!(refusal.contains("its bound session"), "{refusal}");
+        assert!(!refusal.contains('\x1b'), "{refusal}");
     }
 
     #[test]
@@ -4716,5 +5239,182 @@ mod unwrap_ratchet_tests {
         let source = "#[cfg(test)]\nfn helper() { value.expect(\"test\"); }\n\
             fn production() { value.expect(\"production\"); }";
         assert_eq!(production_call_count(source), 1);
+    }
+}
+
+#[cfg(test)]
+mod hunt_host_36_tests {
+    use super::{
+        SessionAction, dispatch_only_flags_preflight, gather_issue_facts, open_action_preflight,
+        search_hit_line, search_scope_worktree,
+    };
+    use thegn_core::config::Config;
+    use thegn_core::config_pipeline::PipelineStage;
+    use thegn_svc::control::SessionSearchHit;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+    #[test]
+    fn search_hit_line_escapes_terminal_control_from_history() {
+        let hit = SessionSearchHit {
+            session_id: "s\u{1b}]0;id\u{7}".into(),
+            worktree: Some("/wt/\u{1b}[2Jone".into()),
+            pane: "p\u{202e}".into(),
+            line: "build \u{1b}]52;c;cHduZWQ=\u{7} ok \u{1b}[31mred".into(),
+            captured_at_ms: Some(42),
+            closed_at_ms: None,
+        };
+        let line = search_hit_line(&hit, 1_000);
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\u{202e}'), "{line:?}");
+        assert!(line.contains("build"), "{line:?}");
+        assert!(line.contains(" · 42 · "), "{line:?}");
+    }
+
+    #[test]
+    fn search_hit_line_reports_close_age_for_tombstone_hits() {
+        let hit = SessionSearchHit {
+            session_id: "s1".into(),
+            worktree: None,
+            pane: "s1".into(),
+            line: "done".into(),
+            captured_at_ms: None,
+            closed_at_ms: Some(1_000),
+        };
+        assert_eq!(
+            search_hit_line(&hit, 7_201_000),
+            "workspace · session s1 · pane s1 · closed 2h ago · done"
+        );
+    }
+
+    #[test]
+    fn worktree_search_scope_from_a_subdirectory_names_the_worktree_root() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Test fixture: a one-shot synchronous `git init`, no event loop.
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let sub = repo.join("src").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let scope = search_scope_worktree(None, Ok(sub)).unwrap();
+        assert_eq!(
+            std::path::Path::new(&scope).canonicalize().unwrap(),
+            repo.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn worktree_search_scope_prefers_nested_checkout_over_env_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let outer = t.path().join("outer");
+        std::fs::create_dir_all(&outer).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&outer)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let inner = outer.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&inner)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let env_wt = outer.to_string_lossy().into_owned();
+        let inner_hit = inner.join("session");
+        let outer_hit = outer.join("session");
+        let scope = search_scope_worktree(Some(env_wt), Ok(inner.clone())).unwrap();
+        let resolved_root = std::path::Path::new(&scope).canonicalize().unwrap();
+        assert_eq!(resolved_root, inner.canonicalize().unwrap());
+        // Match the daemon's starts_with scope predicate: the inner checkout
+        // is included, while a session in the enclosing checkout is excluded.
+        assert!(inner_hit.starts_with(&resolved_root));
+        assert!(!outer_hit.starts_with(&resolved_root));
+    }
+
+    #[test]
+    fn worktree_search_scope_preserves_current_dir_error() {
+        let err =
+            search_scope_worktree(None, Err(std::io::Error::other("cwd unavailable"))).unwrap_err();
+        assert!(err.to_string().contains("cwd unavailable"), "{err}");
+    }
+
+    #[test]
+    fn dispatch_only_flags_without_issue_are_refused() {
+        let err = dispatch_only_flags_preflight(false, false, false, true).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--chunk applies only to a stage dispatch (--stage --issue)"
+        );
+        let err = dispatch_only_flags_preflight(false, true, true, false).unwrap_err();
+        assert!(err.to_string().starts_with("--parent, --parent-artifact "));
+        dispatch_only_flags_preflight(true, true, true, true).unwrap();
+        dispatch_only_flags_preflight(false, false, false, false).unwrap();
+    }
+
+    #[test]
+    fn plain_stage_open_with_chunk_is_refused_offline() {
+        let mut cfg = Config::default();
+        cfg.pipeline.stages.push(PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: "implement {issue_number}".into(),
+            ..Default::default()
+        });
+        let action = SessionAction::Open {
+            agent: None,
+            worktree: Some("/tmp/build-host-1-wt".into()),
+            prompt: String::new(),
+            brief_file: None,
+            vars: Vec::new(),
+            headless: false,
+            bind: false,
+            adopt: false,
+            track: Some("linear:THE-1".into()),
+            account: None,
+            stage: Some("code".into()),
+            permissions: Vec::new(),
+            widen_permissions: false,
+            issue: None,
+            parent: None,
+            parent_artifact: None,
+            chunk: Some(".thegn/pipeline/THE-1/code/chunk-1.md".into()),
+            lease: None,
+            owner: None,
+            lease_gen: None,
+            resume_work: None,
+            json: false,
+        };
+        let err = open_action_preflight(&cfg, &action, Some(""))
+            .expect_err("--chunk without --issue would skip the scope gate");
+        assert!(err.to_string().contains("--chunk"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn issue_snapshot_names_the_canonical_issue_id() {
+        let dir = tempfile::tempdir().unwrap();
+        // No daemon listens here: the tracker lookup fails, and the stage
+        // prompt reads no issue field, so the unfetched snapshot is written.
+        let client = ControlClient::new(ControlAddr::Unix(dir.path().join("absent.sock")));
+        let stage = PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: "implement {issue_number}".into(),
+            ..Default::default()
+        };
+        let (facts, snap) = gather_issue_facts(&client, &stage, " LINEAR:THE-9 ", None, true)
+            .await
+            .unwrap();
+        let snap: serde_json::Value = serde_json::from_str(&snap.unwrap()).unwrap();
+        assert_eq!(snap["id"], "linear:THE-9");
+        assert_eq!(snap["fetched"], false);
+        assert_eq!(facts.number, "THE-9");
     }
 }

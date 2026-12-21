@@ -1,0 +1,2 @@
+- [x] Specify whitespace-only and case-insensitive reserved zone names.
+- [x] Specify that non-repository assignment leaves the registry unchanged.

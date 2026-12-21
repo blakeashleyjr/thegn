@@ -39,13 +39,19 @@ never meets half a surrogate pair.
 `decode_request_env` removes every request-prefixed entry — case-insensitively,
 because the Windows environment is — before it validates anything, so the
 remaining vector can go straight into the workload environment without leaking
-the request or a later proxy URL. Errors carry a fixed string or a chunk index
+the request or a later proxy URL. It also rejects requests whose MXC policy is
+missing or present for the wrong mode, CPU rates outside `1..=10000`, a version
+other than `WIN_PROTO_VERSION`, an empty or non-absolute `argv[0]`, relative
+`cwd` or filesystem-policy paths, NUL in any string, control characters in
+paths, profile, status or network policy strings, and empty or `=`-bearing or
+control-bearing environment names. Errors carry fixed strings or a chunk index
 only, never request content (B30).
 
 ## `win_cmdline` — argv quoting
 
-`join` implements the MSVCRT/`CommandLineToArgvW` rules: an argument is quoted
-when it is empty or holds a space, a tab or a quote; backslashes before a quote
+`join` implements the `CommandLineToArgvW` rules: an argument is quoted when it
+is empty or holds ASCII whitespace (space, tab, line feed, vertical tab, form
+feed, carriage return or `0x1C`..=`0x1F`) or a quote; backslashes before a quote
 are doubled and an embedded quote is escaped; trailing backslashes inside a
 quoted argument are doubled. NUL is refused, as is a line longer than 32,766
 UTF-16 units.

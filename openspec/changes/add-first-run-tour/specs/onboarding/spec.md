@@ -2,6 +2,25 @@
 
 ## ADDED Requirements
 
+### Requirement: Release candidates pass first-run checks before tagging
+
+Before a release tag is pushed, the exact commit SHALL have passing first-run
+smoke and harness regression results for both the GNU Linux and Darwin release
+candidates. The GNU result SHALL include the configured glibc floor check.
+Missing or failed results on either platform SHALL block tagging. The Linux
+candidate SHALL run in the constrained release container, and the Darwin smoke
+SHALL isolate process ownership so cleanup cannot signal unrelated jobs.
+
+#### Scenario: Both release platform checks pass
+
+- **WHEN** the pre-tag workflow completes for the commit being released
+- **THEN** the Linux and macOS candidate smoke and harness checks pass, and the GNU candidate meets glibc 2.28
+
+#### Scenario: A platform result is missing or failed
+
+- **WHEN** either platform has no completed passing result for the release commit
+- **THEN** the release procedure does not create or push the tag
+
 ### Requirement: First launch opens a skippable welcome tour
 
 On first launch (no `onboarding_done` marker) thegn SHALL open a full-screen
@@ -38,7 +57,8 @@ configuration SHALL produce no write.
 
 #### Scenario: Unchanged walk-through
 
-- **WHEN** the user presses `Enter` through every chapter without changing anything
+- **WHEN** the user presses `Enter` through every chapter without changing anything and
+  the configured agent is already a detected harness
 - **THEN** the finish chapter shows no changes and saving writes nothing
 
 #### Scenario: Default agent
@@ -46,19 +66,37 @@ configuration SHALL produce no write.
 - **WHEN** the user picks an installed harness that is not the current default
 - **THEN** saving makes it the first `[[agents]]` entry and keeps every other entry
 
+#### Scenario: No known configured agent
+
+- **WHEN** no configured default agent matches a detected harness and the tour highlights an installed harness
+- **THEN** the highlighted harness remains a new choice and confirming it makes it the default
+
+#### Scenario: Configured keymap alias
+
+- **WHEN** the configured keymap preset is an alias such as `code`, `VSCode` or `IntelliJ`
+- **THEN** the setup surfaces select its canonical preset and leave it unchanged unless the user picks another preset
+
 ### Requirement: The sandbox chapter is honest about protection and availability
 
 The sandbox chapter SHALL show what the `open`, `standard` and `sealed` tiers
 allow and deny, SHALL state what no tier protects, and SHALL show each backend
 in the chain with the same support state `thegn doctor` reports (ready, not
 running with its remedy, not installed, unsupported), probed off the event
-loop. When no backend is ready it SHALL say that sandboxed launches will be
-refused.
+loop. The Auto status rows and readiness warning SHALL use only
+`backend_chain`. If the configured backend is outside that chain, the chapter
+SHALL show its status separately without treating it as an Auto candidate.
+When no backend in the chain is ready it SHALL say that sandboxed launches
+will be refused.
 
 #### Scenario: Stopped runtime
 
 - **WHEN** docker is installed but its daemon is not running
 - **THEN** the chapter shows docker as not running with the remedy, and `r` re-probes
+
+#### Scenario: Configured backend outside the Auto chain
+
+- **WHEN** Docker is configured explicitly, but `backend_chain` contains only bwrap
+- **THEN** the chapter shows Docker's status separately and bases Auto readiness only on bwrap
 
 ### Requirement: The key drill uses the live keymap
 

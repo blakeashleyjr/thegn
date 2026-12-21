@@ -103,12 +103,16 @@ fn openai_text(content: Option<&Value>) -> String {
     texts.join("\n")
 }
 
-/// Concatenates all `system`-role messages, separated by blank lines. Mirrors
+/// Concatenates all `system`- and `developer`-role messages (OpenAI's newer
+/// name for system instructions), separated by blank lines. Mirrors
 /// `openAISystem`.
 fn openai_system(msgs: &[Value]) -> String {
     let mut parts = Vec::new();
     for m in msgs {
-        if m.get("role").and_then(Value::as_str) == Some("system") {
+        if matches!(
+            m.get("role").and_then(Value::as_str),
+            Some("system" | "developer")
+        ) {
             let text = openai_text(m.get("content"));
             if !text.is_empty() {
                 parts.push(text);
@@ -129,7 +133,7 @@ fn openai_messages_to_anthropic(msgs: &[Value]) -> Vec<Value> {
     for m in msgs {
         let role = m.get("role").and_then(Value::as_str).unwrap_or("");
         match role {
-            "system" => continue,
+            "system" | "developer" => continue,
             "assistant" => {
                 let mut blocks = Vec::new();
                 let text = openai_text(m.get("content"));
@@ -257,6 +261,7 @@ fn openai_tool_choice(raw: Option<&Value>) -> Option<Value> {
         return match s {
             "auto" => Some(json!({"type": "auto"})),
             "required" => Some(json!({"type": "any"})),
+            "none" => Some(json!({"type": "none"})),
             _ => None,
         };
     }
@@ -301,6 +306,16 @@ pub fn anthropic_to_openai_completion(
     now_unix: i64,
 ) -> Result<Value, serde_json::Error> {
     let msg: Value = serde_json::from_slice(raw)?;
+    Ok(anthropic_to_openai_completion_from_value(&msg, model, now_unix))
+}
+
+/// Translates an already-parsed Anthropic `messages` response into an OpenAI
+/// chat completion. `now_unix` populates the `created` field.
+pub fn anthropic_to_openai_completion_from_value(
+    msg: &Value,
+    model: &str,
+    now_unix: i64,
+) -> Value {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     if let Some(content) = msg.get("content").and_then(Value::as_array) {
@@ -351,7 +366,7 @@ pub fn anthropic_to_openai_completion(
         .unwrap_or(0);
     let stop = msg.get("stop_reason").and_then(Value::as_str).unwrap_or("");
 
-    Ok(json!({
+    json!({
         "id": msg.get("id").and_then(Value::as_str).unwrap_or(""),
         "object": "chat.completion",
         "created": now_unix,
@@ -364,9 +379,9 @@ pub fn anthropic_to_openai_completion(
         "usage": {
             "prompt_tokens": prompt,
             "completion_tokens": output,
-            "total_tokens": prompt + output,
+            "total_tokens": prompt.saturating_add(output),
         },
-    }))
+    })
 }
 
 /// Anthropic prompt tokens = `input + cache_creation + cache_read`. Mirrors
@@ -374,7 +389,9 @@ pub fn anthropic_to_openai_completion(
 fn anthropic_prompt_tokens(usage: Option<&Value>) -> u64 {
     let Some(u) = usage else { return 0 };
     let f = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    f("input_tokens") + f("cache_creation_input_tokens") + f("cache_read_input_tokens")
+    f("input_tokens")
+        .saturating_add(f("cache_creation_input_tokens"))
+        .saturating_add(f("cache_read_input_tokens"))
 }
 
 /// Maps an Anthropic `stop_reason` to an OpenAI `finish_reason`. Mirrors
@@ -533,9 +550,11 @@ pub fn anthropic_to_openai(raw: &[u8]) -> Result<Value, serde_json::Error> {
             }));
         }
         body.insert("tools".into(), Value::Array(out_tools));
-        if let Some(tc) = anthropic_tool_choice(req.get("tool_choice")) {
-            body.insert("tool_choice".into(), tc);
-        }
+    }
+    // Keep an explicit opt-out even when the caller supplied no tools. The
+    // router may inject default tools, but must not infer that they are allowed.
+    if let Some(tc) = anthropic_tool_choice(req.get("tool_choice")) {
+        body.insert("tool_choice".into(), tc);
     }
     Ok(Value::Object(body))
 }
@@ -571,6 +590,7 @@ fn anthropic_tool_choice(raw: Option<&Value>) -> Option<Value> {
     match raw.get("type").and_then(Value::as_str) {
         Some("auto") => Some(json!("auto")),
         Some("any") => Some(json!("required")),
+        Some("none") => Some(json!("none")),
         Some("tool") => Some(json!({
             "type": "function",
             "function": {"name": raw.get("name").and_then(Value::as_str).unwrap_or("")},
@@ -617,7 +637,9 @@ pub fn anthropic_content_blocks(completion: &Value) -> Vec<Value> {
                 .and_then(|f| f.get("arguments"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let input = serde_json::from_str::<Value>(args).unwrap_or_else(|_| json!({}));
+            // Anthropic requires `input` to be an object; `null`, arrays and
+            // scalars from a sloppy upstream collapse to `{}`.
+            let input = openai_tool_input(args);
             blocks.push(json!({
                 "type": "tool_use",
                 "id": tc.get("id").and_then(Value::as_str).unwrap_or(""),
@@ -746,19 +768,19 @@ pub fn openai_completion_to_stream(
     if let Some(usage) = resp.get("usage") {
         let prompt = usage
             .get("prompt_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let completion = usage
             .get("completion_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         let mut total = usage
             .get("total_tokens")
-            .and_then(Value::as_i64)
+            .and_then(Value::as_u64)
             .unwrap_or(0);
         if total > 0 || prompt > 0 || completion > 0 {
             if total == 0 {
-                total = prompt + completion;
+                total = prompt.saturating_add(completion);
             }
             let usage_chunk = json!({
                 "id": id,
@@ -891,6 +913,55 @@ mod tests {
     }
 
     #[test]
+    fn openai_developer_role_becomes_system() {
+        let raw = br#"{
+            "model": "gpt-x",
+            "messages": [
+                {"role": "developer", "content": "follow the rules"},
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"}
+            ]
+        }"#;
+        let out = openai_to_anthropic(raw, "claude-x").unwrap();
+        assert_eq!(out["system"], json!("follow the rules\n\nbe brief"));
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "developer must not become a user turn");
+        assert_eq!(msgs[0]["role"], json!("user"));
+        assert_eq!(msgs[0]["content"][0]["text"], json!("hi"));
+    }
+
+    #[test]
+    fn tool_choice_none_survives_both_directions() {
+        let raw = br#"{
+            "model": "gpt-x",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": "none"
+        }"#;
+        let out = openai_to_anthropic(raw, "claude-x").unwrap();
+        assert_eq!(out["tool_choice"], json!({"type": "none"}));
+
+        let raw =
+            br#"{"model":"c","messages":[],"tools":[{"name":"f"}],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(raw).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn anthropic_tool_choice_none_survives_without_tool_definitions() {
+        let raw = br#"{"model":"c","messages":[],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(raw).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+        assert!(out.get("tools").is_none());
+
+        let empty_tools =
+            br#"{"model":"c","messages":[],"tools":[],"tool_choice":{"type":"none"}}"#;
+        let out = anthropic_to_openai(empty_tools).unwrap();
+        assert_eq!(out["tool_choice"], json!("none"));
+        assert!(out.get("tools").is_none());
+    }
+
+    #[test]
     fn tool_choice_mappings() {
         assert_eq!(
             openai_tool_choice(Some(&json!("auto"))),
@@ -906,7 +977,17 @@ mod tests {
             )),
             Some(json!({"type": "tool", "name": "f"}))
         );
-        assert_eq!(openai_tool_choice(Some(&json!("none"))), None);
+        // "none" must survive the bridge: dropping it would let the upstream
+        // default to auto and return tool calls the client forbade.
+        assert_eq!(
+            openai_tool_choice(Some(&json!("none"))),
+            Some(json!({"type": "none"}))
+        );
+        assert_eq!(
+            anthropic_tool_choice(Some(&json!({"type": "none"}))),
+            Some(json!("none"))
+        );
+        assert_eq!(openai_tool_choice(Some(&json!("bogus"))), None);
         assert_eq!(openai_tool_choice(Some(&Value::Null)), None);
     }
 
@@ -943,6 +1024,24 @@ mod tests {
         assert_eq!(out["usage"]["prompt_tokens"], json!(15));
         assert_eq!(out["usage"]["completion_tokens"], json!(7));
         assert_eq!(out["usage"]["total_tokens"], json!(22));
+    }
+
+    #[test]
+    fn anthropic_completion_from_value_matches_bytes() {
+        let raw = br#"{
+            "id": "msg_1",
+            "stop_reason": "tool_use",
+            "content": [{"type": "text", "text": "hello"}],
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 5, "output_tokens": 7}
+        }"#;
+        let msg: Value = serde_json::from_slice(raw).unwrap();
+        let from_bytes = anthropic_to_openai_completion(raw, "claude-x", 1234).unwrap();
+        let from_value = anthropic_to_openai_completion_from_value(&msg, "claude-x", 1234);
+        assert_eq!(from_value, from_bytes);
+        // prompt = 10 + 0 + 5 = 15; total = 15 + 7.
+        assert_eq!(from_value["usage"]["prompt_tokens"], json!(15));
+        assert_eq!(from_value["usage"]["total_tokens"], json!(22));
+        assert!(anthropic_to_openai_completion(b"{", "claude-x", 1234).is_err());
     }
 
     #[test]
@@ -1160,6 +1259,46 @@ mod tests {
     fn request_without_stream_passthrough_on_nonobject() {
         // A non-object body is returned unchanged.
         assert_eq!(openai_request_without_stream(b"[1,2]"), b"[1,2]");
+    }
+
+    #[test]
+    fn anthropic_content_blocks_coerce_non_object_arguments() {
+        for args in ["null", "[1,2]", "\"x\"", "42", "not json", ""] {
+            let c = json!({
+                "choices": [{"message": {"tool_calls": [
+                    {"id": "x", "function": {"name": "f", "arguments": args}}
+                ]}}]
+            });
+            let blocks = anthropic_content_blocks(&c);
+            assert_eq!(blocks[0]["input"], json!({}), "arguments {args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_token_sums_saturate_instead_of_overflowing() {
+        let raw = format!(
+            r#"{{"id":"m","content":[],"usage":{{"input_tokens":{max},"cache_read_input_tokens":{max},"output_tokens":{max}}}}}"#,
+            max = u64::MAX
+        );
+        let out = anthropic_to_openai_completion(raw.as_bytes(), "x", 0).unwrap();
+        assert_eq!(out["usage"]["prompt_tokens"], json!(u64::MAX));
+        assert_eq!(out["usage"]["total_tokens"], json!(u64::MAX));
+
+        let raw = format!(
+            r#"{{"choices":[{{"index":0,"message":{{"content":"hi"}}}}],"usage":{{"prompt_tokens":{max},"completion_tokens":1}}}}"#,
+            max = u64::MAX
+        );
+        let sse = String::from_utf8(openai_completion_to_stream(raw.as_bytes(), 1, "f").unwrap())
+            .unwrap();
+        assert!(
+            sse.contains(&format!("\"prompt_tokens\":{}", u64::MAX)),
+            "{sse}"
+        );
+        assert!(sse.contains("\"completion_tokens\":1"), "{sse}");
+        assert!(
+            sse.contains(&format!("\"total_tokens\":{}", u64::MAX)),
+            "{sse}"
+        );
     }
 
     #[test]

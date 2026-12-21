@@ -43,7 +43,10 @@ pub(crate) fn step_notification(
         )),
         MqStatus::NeedsHuman => Some((
             NotificationKind::QueueNeedsHuman,
-            format!("merge queue: {branch} needs a human — {detail}"),
+            format!(
+                "merge queue: {branch} needs a human — {}",
+                bounded_needs_human_headline(detail)
+            ),
         )),
         MqStatus::GateError | MqStatus::AgentBlocked => {
             if let Some(headline) = thegn_core::merge_identity_drift::hold_headline(detail) {
@@ -103,6 +106,21 @@ pub(crate) fn hold_signature(status: MqStatus, branch: &str) -> Option<String> {
 pub(crate) fn bounded_headline(detail: &str) -> String {
     let headline = detail.lines().next().unwrap_or_default();
     thegn_core::notification_render::truncate_chars(headline, 200, "…")
+}
+
+fn bounded_needs_human_headline(detail: &str) -> String {
+    let headline = detail.lines().next().unwrap_or_default();
+    let gate_suffix = format!(" — {}", crate::integrate::UNTRUSTED_GATE_LABEL);
+    if let Some(diagnostic) = headline.strip_suffix(&gate_suffix) {
+        let diagnostic_limit = 200usize.saturating_sub(gate_suffix.chars().count());
+        format!(
+            "{}{}",
+            thegn_core::notification_render::truncate_chars(diagnostic, diagnostic_limit, "…"),
+            gate_suffix
+        )
+    } else {
+        thegn_core::notification_render::truncate_chars(headline, 200, "…")
+    }
 }
 
 pub(crate) fn done_notifications(out: &DriveOutcome) -> Vec<(NotificationKind, String, String)> {
@@ -198,12 +216,19 @@ pub(crate) fn record_cli_drain(cfg: &Config, db: &Db, steps: &[CliDrainStep], ou
         }
     }
 
-    for (kind, _, message) in done_notifications(out) {
+    for (kind, source_ref, message) in done_notifications(out) {
         let decision = notification_route::decide(kind, "", &message, "", &effective, &ctx);
-        if decision.record
-            && let Err(error) = db.put_notification_once(kind.as_str(), "", &message, "")
-        {
-            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue bookkeeping notification");
+        if !decision.record {
+            continue;
+        }
+        let result = if source_ref.starts_with("persistence:") {
+            db.put_notification_if_unread_absent(kind.as_str(), "", &message, "")
+                .map(|id| id.is_some())
+        } else {
+            db.put_notification_once(kind.as_str(), "", &message, "")
+        };
+        if let Err(error) = result {
+            tracing::warn!(target: "thegn::merge", %error, "could not record CLI merge queue completion notification");
         }
     }
 }
@@ -365,6 +390,25 @@ mod tests {
     }
 
     #[test]
+    fn persistence_notice_is_recorded_again_after_the_previous_notice_was_read() {
+        let db = Db::open_memory().unwrap();
+        let config = Config::default();
+        let out = DriveOutcome {
+            persistence_errors: vec!["/wt/feat: database is locked".into()],
+            ..DriveOutcome::default()
+        };
+
+        record_cli_drain(&config, &db, &[], &out);
+        let unread = db.get_unread_notifications().unwrap();
+        assert_eq!(unread.len(), 1);
+        db.mark_notification_read(unread[0].id).unwrap();
+
+        record_cli_drain(&config, &db, &[], &out);
+        assert_eq!(db.get_unread_notifications().unwrap().len(), 1);
+        assert_eq!(db.get_all_notifications(10).unwrap().len(), 2);
+    }
+
+    #[test]
     fn hold_messages_start_with_their_signature() {
         for status in [MqStatus::Deferred, MqStatus::GateFailed] {
             let signature = hold_signature(status, "feature").unwrap();
@@ -372,6 +416,44 @@ mod tests {
             assert!(message.starts_with(&signature), "{status:?}: {message}");
         }
         assert_eq!(hold_signature(MqStatus::Landed, "feature"), None);
+    }
+
+    #[test]
+    fn needs_human_notification_is_one_bounded_line() {
+        // A conflict the agent could not fix carries the same multi-line,
+        // per-path detail as a deferred conflict; the inbox notice must stay
+        // a single bounded headline like every other hold.
+        let detail = format!("conflict in 2 path(s)\n{}", "src/a.rs\n".repeat(2_000));
+        let (kind, message) = step_notification(MqStatus::NeedsHuman, "feat", &detail).unwrap();
+        assert_eq!(kind, NotificationKind::QueueNeedsHuman);
+        assert_eq!(
+            message,
+            "merge queue: feat needs a human — conflict in 2 path(s)"
+        );
+
+        let (_, message) =
+            step_notification(MqStatus::NeedsHuman, "feat", &"x".repeat(5_000)).unwrap();
+        assert!(message.chars().count() <= 270, "{}", message.len());
+        assert!(message.ends_with('…'));
+    }
+
+    #[test]
+    fn needs_human_notification_preserves_host_gate_label_after_truncation() {
+        let detail = format!(
+            "{} — {}",
+            "x".repeat(250),
+            crate::integrate::UNTRUSTED_GATE_LABEL
+        );
+        let (kind, message) = step_notification(MqStatus::NeedsHuman, "feat", &detail).unwrap();
+
+        assert_eq!(kind, NotificationKind::QueueNeedsHuman);
+        assert!(message.ends_with(crate::integrate::UNTRUSTED_GATE_LABEL));
+        assert!(
+            message.chars().count() <= 270,
+            "{}",
+            message.chars().count()
+        );
+        assert!(!message.contains('\n'));
     }
 
     #[test]

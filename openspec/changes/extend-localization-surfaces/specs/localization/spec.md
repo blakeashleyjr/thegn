@@ -41,6 +41,14 @@ key is unavailable rather than returning an empty value or panicking.
 - **WHEN** runtime lookup cannot find a localized value
 - **THEN** the en-US value renders rather than an empty label or panic
 
+#### Scenario: Portable default locale does not emit a warning
+
+- **WHEN** `LC_ALL` or `LANG` selects `C` or `POSIX`, with or without a
+  codeset suffix such as `.UTF-8`
+- **THEN** startup selects the built-in default locale, preserves the
+  environment variable as the locale source, and emits no invalid-language
+  diagnostic
+
 ### Requirement: The e2e freeze pins the locale
 
 Under `THEGN_E2E=1` the active locale SHALL resolve to `en-US` regardless of `[ui] language` and the host locale, so muse baselines are locale-deterministic; the pseudolocale hook MUST be inert under the freeze.
@@ -105,6 +113,13 @@ Relative ages, durations, and the month/weekday names thegn draws SHALL render t
 - **WHEN** the masthead date widget renders its configured `%a %b %-d` under a locale with translated name tables
 - **THEN** the weekday/month names come from the locale tables while the user's configured token structure and numerics are unchanged
 
+#### Scenario: Calendar popup names follow the active catalog
+
+- **WHEN** the calendar popup renders a month title, weekday header, or short
+  date under `ja-JP`
+- **THEN** month and weekday names come from the Japanese catalog while the
+  `en-US` output remains byte-compatible with its previous English labels
+
 ### Requirement: RTL locales are withheld and RTL user data is neutralized
 
 thegn SHALL NOT embed an RTL locale until it has a terminal-bidi rendering story (an RTL `[ui] language` value resolves with per-key fallback to en-US); bidi control characters (U+202A–U+202E, U+2066–U+2069, LRM/RLM) in user-supplied strings MUST be neutralized at the chrome compose edge so they cannot reorder or spoof thegn-drawn text, while pane content passes through untouched.
@@ -127,3 +142,17 @@ The active locale SHALL resolve exactly once at startup; editing `[ui] language`
 
 - **WHEN** `[ui] language` changes while thegn is running
 - **THEN** chrome language is unchanged until the next start
+
+### Requirement: Automatic locale follows POSIX message precedence
+
+With `[ui] language = "auto"` the startup locale SHALL be taken from the first non-empty of `LC_ALL`, `LC_MESSAGES` and `LANG`, in that order, falling back to `en-US`. POSIX spellings (`ja_JP.UTF-8`, `ja_JP@calendar`) MUST be normalized to BCP-47 before parsing. An explicit `[ui] language` value, the e2e freeze and the pseudolocale hook take precedence over the environment.
+
+#### Scenario: LC_MESSAGES overrides LANG
+
+- **WHEN** `[ui] language` is `auto`, `LC_ALL` is unset, `LC_MESSAGES=ja_JP.UTF-8` and `LANG=en_US.UTF-8`
+- **THEN** the active locale is `ja-JP`
+
+#### Scenario: LC_ALL overrides LC_MESSAGES
+
+- **WHEN** `[ui] language` is `auto`, `LC_ALL=de_DE.UTF-8` and `LC_MESSAGES=ja_JP.UTF-8`
+- **THEN** the active locale is `de-DE`

@@ -28,15 +28,124 @@ use std::path::{Path, PathBuf};
 
 const OWNER_MANIFEST: &str = ".thegn-account-owner";
 const OWNER_MANIFEST_LIMIT: u64 = 4 * 1024;
+// The manifest hex-encodes the exact name. Leave room for its header,
+// provider, field names, and newlines so every accepted name can be read back.
+const OWNER_NAME_MAX_BYTES: usize = 1_900;
 // `fsperm::PrivateDir::write_owner_only_atomic` uses this prefix for its
 // same-directory temporary. A freshly claimed home can contain only residue
 // from this claim attempt, so it is safe to remove those entries by handle.
 const OWNER_MANIFEST_TEMP_PREFIX: &str = ".secret.tmp-";
+static ACCOUNT_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod test_probe {
+    use std::cell::Cell;
+    use std::sync::Mutex;
+
+    thread_local! {
+        static REGISTRY_READS: Cell<usize> = const { Cell::new(0) };
+        static LEGACY_OWNER_SCANS: Cell<usize> = const { Cell::new(0) };
+        static FULL_REGISTRY_CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    type Hook = Box<dyn FnOnce() + Send>;
+    static HOME_LOCK_HOOK: Mutex<Option<(String, String, Hook)>> = Mutex::new(None);
+    static MIGRATION_PERSIST_HOOK: Mutex<Option<(String, String, Hook)>> = Mutex::new(None);
+
+    pub(super) fn reset_metrics() {
+        REGISTRY_READS.with(|cell| cell.set(0));
+        LEGACY_OWNER_SCANS.with(|cell| cell.set(0));
+        FULL_REGISTRY_CHECKS.with(|cell| cell.set(0));
+    }
+
+    pub(super) fn note_registry_read() {
+        REGISTRY_READS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn registry_reads() -> usize {
+        REGISTRY_READS.with(|cell| cell.get())
+    }
+
+    pub(super) fn note_legacy_owner_scan() {
+        LEGACY_OWNER_SCANS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn legacy_owner_scans() -> usize {
+        LEGACY_OWNER_SCANS.with(|cell| cell.get())
+    }
+
+    pub(super) fn note_full_registry_check() {
+        FULL_REGISTRY_CHECKS.with(|cell| cell.set(cell.get() + 1));
+    }
+
+    pub(super) fn full_registry_checks() -> usize {
+        FULL_REGISTRY_CHECKS.with(|cell| cell.get())
+    }
+
+    pub(super) fn set_home_lock_hook(
+        provider: &str,
+        name: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *HOME_LOCK_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((provider.to_owned(), name.to_owned(), Box::new(hook)));
+    }
+
+    pub(super) fn before_home_lock(provider: &str, name: &str) {
+        let hook = {
+            let mut slot = HOME_LOCK_HOOK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot.as_ref().is_some_and(|(hook_provider, hook_name, _)| {
+                hook_provider.as_str() == provider && hook_name.as_str() == name
+            }) {
+                slot.take().map(|(_, _, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn set_migration_persist_hook(
+        provider: &str,
+        name: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *MIGRATION_PERSIST_HOOK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) =
+            Some((provider.to_owned(), name.to_owned(), Box::new(hook)));
+    }
+
+    pub(super) fn before_migration_persist(provider: &str, name: &str) {
+        let hook = {
+            let mut slot = MIGRATION_PERSIST_HOOK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if slot.as_ref().is_some_and(|(hook_provider, hook_name, _)| {
+                hook_provider.as_str() == provider && hook_name.as_str() == name
+            }) {
+                slot.take().map(|(_, _, hook)| hook)
+            } else {
+                None
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
 
 /// A managed credential home could not be safely established or verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccountHomeError {
-    /// The exact account name is empty or consists only of whitespace.
+    /// The exact account name is blank, reserved, contains control characters,
+    /// or exceeds the manifest bound.
     InvalidName,
     /// A managed path component or manifest could not be safely opened or written.
     UnsafePath { path: PathBuf, error: String },
@@ -115,7 +224,11 @@ fn owner_manifest(provider_id: &str, name: &str) -> Vec<u8> {
 }
 
 fn validate_account_name(name: &str) -> Result<(), AccountHomeError> {
-    if name.trim().is_empty() {
+    if name.trim().is_empty()
+        || name.len() > OWNER_NAME_MAX_BYTES
+        || name.chars().any(char::is_control)
+        || matches!(name, "." | "..")
+    {
         Err(AccountHomeError::InvalidName)
     } else {
         Ok(())
@@ -173,8 +286,14 @@ fn parse_owner_manifest(bytes: &[u8]) -> Option<(&str, String)> {
 /// Establish or verify the private, owner-bound credential home for an account.
 /// Legacy managed homes without a manifest are claimed on first use.
 pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    let _guard = ACCOUNT_HOME_LOCK
+        .lock()
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: managed_dir(provider_id, name),
+            error: format!("account-home lock poisoned: {error}"),
+        })?;
     validate_account_name(name)?;
-    ensure_managed_home_claiming(provider_id, name, &[])
+    ensure_managed_home_claiming(provider_id, name, &[], false)
 }
 
 /// Establish the credential home for a NEW managed account. Unlike
@@ -183,6 +302,21 @@ pub fn ensure_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
 /// exclusive mkdir, so exactly one of any number of concurrent creators of a
 /// name succeeds; the rest get [`AccountHomeError::HomeExists`].
 pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, AccountHomeError> {
+    create_managed_home_with_identity(provider_id, name).map(|(path, _)| path)
+}
+
+/// Create a managed account home and return the identity of the directory
+/// created by this call for registration rollback fencing.
+pub fn create_managed_home_with_identity(
+    provider_id: &str,
+    name: &str,
+) -> Result<(PathBuf, same_file::Handle), AccountHomeError> {
+    let _guard = ACCOUNT_HOME_LOCK
+        .lock()
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: managed_dir(provider_id, name),
+            error: format!("account-home lock poisoned: {error}"),
+        })?;
     validate_account_name(name)?;
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
@@ -201,41 +335,127 @@ pub fn create_managed_home(provider_id: &str, name: &str) -> Result<PathBuf, Acc
         &Path::new("accounts").join(provider_id),
     )
     .map_err(|error| unsafe_path(&path, error))?;
-    // The exclusive mkdir is the claim: it fails with AlreadyExists for a
-    // directory, file or (dangling) symlink, so only the creator proceeds.
-    match std::fs::create_dir(parent.path().join(home_component(name))) {
-        Ok(()) => {}
+    // The exclusive mkdir is the claim and is anchored to the held parent, so
+    // a renamed or replaced provider pathname cannot redirect the claim.
+    let component = home_component(name);
+    let private = match parent.create_private_child_dir_exclusive(&component) {
+        Ok(private) => private,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(AccountHomeError::HomeExists { path });
         }
+        // No directory identity was captured, so leave the claimed name
+        // untouched rather than risking removal of a replacement.
         Err(error) => return Err(unsafe_path(&path, error)),
-    }
-    let rel = Path::new("accounts")
-        .join(provider_id)
-        .join(home_component(name));
-    let private = match crate::fsperm::ensure_private_dir_beneath(&anchor, &rel) {
-        Ok(private) => private,
-        Err(error) => {
-            return Err(created_home_error(
+    };
+    match ensure_managed_home_in_private(&private, provider_id, name, &[]) {
+        Ok(path) => match private.identity_handle() {
+            Ok(identity) => Ok((path, identity)),
+            Err(error) => Err(created_home_error(
                 &path,
-                None,
+                &parent,
+                &component,
+                Some(&private),
                 AccountHomeError::UnsafePath {
                     path: path.clone(),
                     error: error.to_string(),
                 },
-            ));
-        }
-    };
-    match ensure_managed_home_in_private(&private, provider_id, name, &[]) {
-        Ok(path) => Ok(path),
-        Err(error) => Err(created_home_error(&path, Some(&private), error)),
+            )),
+        },
+        Err(error) => Err(created_home_error(
+            &path,
+            &parent,
+            &component,
+            Some(&private),
+            error,
+        )),
     }
+}
+
+/// Undo a successful [`create_managed_home`] whose registration then failed.
+///
+/// The home is removed only while it still holds nothing but this account's
+/// owner manifest, so a login that already wrote credentials (or any other
+/// user entry) is never deleted. Returns `Ok(true)` when the home was removed
+/// and `Ok(false)` when it was absent or left in place.
+pub fn discard_created_home(
+    provider_id: &str,
+    name: &str,
+    created_identity: &same_file::Handle,
+) -> std::io::Result<bool> {
+    let _guard = ACCOUNT_HOME_LOCK
+        .lock()
+        .map_err(|error| std::io::Error::other(format!("account-home lock poisoned: {error}")))?;
+    if validate_account_name(name).is_err() || provider(provider_id).is_none() {
+        return Ok(false);
+    }
+    let anchor = util::xdg_state_home().join("thegn");
+    let parent = crate::fsperm::ensure_private_dir_beneath(
+        &anchor,
+        &Path::new("accounts").join(provider_id),
+    )?;
+    let component = home_component(name);
+    let Some(home) = parent.open_child_nofollow(&component)? else {
+        return Ok(false);
+    };
+    if &home.identity_handle()? != created_identity {
+        return Ok(false);
+    }
+    let entries = home.file_names()?;
+    if entries.len() != 1 || entries[0] != OWNER_MANIFEST {
+        return Ok(false);
+    }
+    if home.read_regular(OWNER_MANIFEST, OWNER_MANIFEST_LIMIT)?
+        != Some(owner_manifest(provider_id, name))
+    {
+        return Ok(false);
+    }
+    home.remove_file(OWNER_MANIFEST)?;
+    let still_created_home = parent
+        .open_child_nofollow(&component)?
+        .is_some_and(|current| {
+            current
+                .identity_handle()
+                .is_ok_and(|id| &id == created_identity)
+        });
+    if !still_created_home {
+        restore_owner_manifest(&home, provider_id, name, created_identity)?;
+        return Ok(false);
+    }
+    match parent.remove_empty_child_dir(&component) {
+        Ok(true) => Ok(true),
+        Ok(false) => {
+            restore_owner_manifest(&home, provider_id, name, created_identity)?;
+            Ok(false)
+        }
+        Err(error) => {
+            restore_owner_manifest(&home, provider_id, name, created_identity)?;
+            Err(error)
+        }
+    }
+}
+
+fn restore_owner_manifest(
+    home: &crate::fsperm::PrivateDir,
+    provider_id: &str,
+    name: &str,
+    created_identity: &same_file::Handle,
+) -> std::io::Result<()> {
+    if &home.identity_handle()? == created_identity
+        && !home.entry_exists_nofollow(OWNER_MANIFEST)?
+    {
+        use std::io::Write as _;
+        let mut marker = home.create_owner_only_exclusive(OWNER_MANIFEST)?;
+        marker.write_all(&owner_manifest(provider_id, name))?;
+        marker.sync_all()?;
+    }
+    Ok(())
 }
 
 fn ensure_managed_home_claiming(
     provider_id: &str,
     name: &str,
     legacy_aliases: &[String],
+    discover_legacy_owners: bool,
 ) -> Result<PathBuf, AccountHomeError> {
     if provider(provider_id).is_none() {
         return Err(AccountHomeError::UnknownProvider {
@@ -248,6 +468,9 @@ fn ensure_managed_home_claiming(
         error: error.to_string(),
     };
     std::fs::create_dir_all(&anchor).map_err(anchor_error)?;
+    if discover_legacy_owners {
+        migrate_legacy_home(provider_id, name, legacy_aliases)?;
+    }
     let rel = Path::new("accounts")
         .join(provider_id)
         .join(home_component(name));
@@ -260,6 +483,176 @@ fn ensure_managed_home_claiming(
     ensure_managed_home_in_private(&private, provider_id, name, legacy_aliases)
 }
 
+/// Move one unambiguous legacy slug directory to its canonical home. The
+/// provider directory handle anchors both names so a replaced ancestor cannot
+/// redirect the rename. A colliding legacy slug stays in place for explicit
+/// ownership resolution.
+fn migrate_legacy_home(
+    provider_id: &str,
+    name: &str,
+    legacy_aliases: &[String],
+) -> Result<(), AccountHomeError> {
+    let legacy_component = util::slugify(name);
+    let canonical_component = home_component(name);
+    if legacy_component.is_empty() || legacy_component == canonical_component {
+        return Ok(());
+    }
+
+    let anchor = util::xdg_state_home().join("thegn");
+    let provider_rel = Path::new("accounts").join(provider_id);
+    let provider_dir =
+        crate::fsperm::ensure_private_dir_beneath(&anchor, &provider_rel).map_err(|error| {
+            AccountHomeError::UnsafePath {
+                path: anchor.join(&provider_rel),
+                error: error.to_string(),
+            }
+        })?;
+    let legacy = match provider_dir
+        .open_child_nofollow(&legacy_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(&legacy_component),
+            error: error.to_string(),
+        })? {
+        Some(legacy) => legacy,
+        None => {
+            let destination = provider_dir
+                .open_child_nofollow(&canonical_component)
+                .map_err(|error| AccountHomeError::UnsafePath {
+                    path: provider_dir.path().join(&canonical_component),
+                    error: error.to_string(),
+                })?;
+            if provider_dir
+                .entry_exists_nofollow(&legacy_component)
+                .map_err(|error| AccountHomeError::UnsafePath {
+                    path: provider_dir.path().join(&legacy_component),
+                    error: error.to_string(),
+                })?
+            {
+                return Err(AccountHomeError::UnsafePath {
+                    path: provider_dir.path().join(&legacy_component),
+                    error: "legacy entry is a symlink or is not a directory".into(),
+                });
+            }
+            if let Some(destination) = destination {
+                verify_existing_owner(&destination, provider_id, name)?;
+            }
+            return Ok(());
+        }
+    };
+    let legacy_path = legacy.path().to_path_buf();
+    if !legacy_aliases.is_empty() {
+        return Err(AccountHomeError::AmbiguousLegacyHome {
+            path: legacy_path,
+            aliases: legacy_aliases.to_vec(),
+        });
+    }
+    legacy
+        .restrict_to_owner()
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: legacy_path.clone(),
+            error: error.to_string(),
+        })?;
+    if provider_dir
+        .entry_exists_nofollow(&canonical_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(&canonical_component),
+            error: error.to_string(),
+        })?
+    {
+        return Err(AccountHomeError::HomeExists {
+            path: provider_dir.path().join(canonical_component),
+        });
+    }
+    if !provider_dir
+        .child_is_same_directory(&legacy_component, &legacy)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: legacy_path.clone(),
+            error: error.to_string(),
+        })?
+    {
+        return Err(AccountHomeError::UnsafePath {
+            path: legacy_path,
+            error: "legacy directory changed during migration".into(),
+        });
+    }
+    // Write the owner-only witness through the verified directory handle
+    // before moving. The handle pins the source inode while the provider
+    // handle pins the rename.
+    ensure_managed_home_in_private(&legacy, provider_id, name, &[])?;
+    if !provider_dir
+        .child_is_same_directory(&legacy_component, &legacy)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: legacy.path().to_path_buf(),
+            error: error.to_string(),
+        })?
+    {
+        return Err(AccountHomeError::UnsafePath {
+            path: legacy.path().to_path_buf(),
+            error: "legacy directory changed before publication".into(),
+        });
+    }
+    provider_dir
+        .rename_child_noreplace(&legacy_component, &canonical_component)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: legacy.path().to_path_buf(),
+            error: error.to_string(),
+        })?;
+    if !provider_dir
+        .child_is_same_directory(&canonical_component, &legacy)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(&canonical_component),
+            error: error.to_string(),
+        })?
+    {
+        if let Err(rollback_error) =
+            provider_dir.rename_child_noreplace(&canonical_component, &legacy_component)
+        {
+            return Err(AccountHomeError::UnsafePath {
+                path: provider_dir.path().join(canonical_component),
+                error: format!("source changed and migration rollback failed: {rollback_error}"),
+            });
+        }
+        return Err(AccountHomeError::UnsafePath {
+            path: provider_dir.path().join(legacy_component),
+            error: "legacy directory changed during publication".into(),
+        });
+    }
+    Ok(())
+}
+
+fn verify_existing_owner(
+    private: &crate::fsperm::PrivateDir,
+    provider_id: &str,
+    name: &str,
+) -> Result<(), AccountHomeError> {
+    let path = private.path().join(OWNER_MANIFEST);
+    let file = private
+        .open_regular_nofollow(OWNER_MANIFEST)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: path.clone(),
+            error: error.to_string(),
+        })?;
+    verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
+        path: path.clone(),
+        error: error.to_string(),
+    })?;
+    let bytes = private
+        .read_regular(OWNER_MANIFEST, OWNER_MANIFEST_LIMIT)
+        .map_err(|error| AccountHomeError::UnsafePath {
+            path: path.clone(),
+            error: error.to_string(),
+        })?
+        .ok_or_else(|| AccountHomeError::MalformedManifest { path: path.clone() })?;
+    match parse_owner_manifest(&bytes) {
+        Some((provider, actual_name)) if provider == provider_id && actual_name == name => Ok(()),
+        Some((provider, actual_name)) => Err(AccountHomeError::ForeignManifest {
+            provider: provider.to_owned(),
+            name: actual_name,
+        }),
+        None => Err(AccountHomeError::MalformedManifest { path }),
+    }
+}
+
 fn ensure_managed_home_in_private(
     private: &crate::fsperm::PrivateDir,
     provider_id: &str,
@@ -269,6 +662,10 @@ fn ensure_managed_home_in_private(
     let path = private.path().to_path_buf();
     let manifest = match private.open_regular_nofollow(OWNER_MANIFEST) {
         Ok(file) => {
+            verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
+                path: path.join(OWNER_MANIFEST),
+                error: error.to_string(),
+            })?;
             let mut bytes = Vec::new();
             file.take(OWNER_MANIFEST_LIMIT + 1)
                 .read_to_end(&mut bytes)
@@ -336,9 +733,50 @@ fn ensure_managed_home_in_private(
                     path: path.join(OWNER_MANIFEST),
                     error: error.to_string(),
                 })?;
+            let file = private
+                .open_regular_nofollow(OWNER_MANIFEST)
+                .map_err(|error| AccountHomeError::UnsafePath {
+                    path: path.join(OWNER_MANIFEST),
+                    error: error.to_string(),
+                })?;
+            verify_owner_manifest_file(&file).map_err(|error| AccountHomeError::UnsafePath {
+                path: path.join(OWNER_MANIFEST),
+                error: error.to_string(),
+            })?;
         }
     }
     Ok(path)
+}
+
+fn verify_owner_manifest_file(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let metadata = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != nix::unistd::geteuid().as_raw() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "owner manifest belongs to another user",
+            ));
+        }
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "owner manifest is not owner-only",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot establish owner-only manifest boundary on this platform",
+        ));
+    }
+    #[cfg(unix)]
+    Ok(())
 }
 
 /// Roll back only the directory claimed by `create_managed_home` when the
@@ -346,12 +784,17 @@ fn ensure_managed_home_in_private(
 /// removed, and no recursive deletion is permitted here.
 fn created_home_error(
     path: &Path,
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
     private: Option<&crate::fsperm::PrivateDir>,
     original: AccountHomeError,
 ) -> AccountHomeError {
     let rollback = match private {
-        Some(private) => rollback_created_home(private),
-        None => std::fs::remove_dir(path),
+        Some(private) => rollback_created_home(parent, component, private),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity is unavailable; refusing rollback",
+        )),
     };
     let error = match rollback {
         Ok(()) => format!("{original}; managed account home rolled back"),
@@ -365,7 +808,11 @@ fn created_home_error(
     }
 }
 
-fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result<()> {
+fn rollback_created_home(
+    parent: &crate::fsperm::PrivateDir,
+    component: &str,
+    private: &crate::fsperm::PrivateDir,
+) -> std::io::Result<()> {
     for entry in private.file_names()? {
         let name = entry.to_str().ok_or_else(|| {
             std::io::Error::new(
@@ -383,7 +830,19 @@ fn rollback_created_home(private: &crate::fsperm::PrivateDir) -> std::io::Result
             "created home contains entries; refusing rollback",
         ));
     }
-    std::fs::remove_dir(private.path())
+    if !parent.child_is_same_directory(component, private)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "created home identity changed before rollback",
+        ));
+    }
+    match parent.remove_empty_child_dir(component)? {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::DirectoryNotEmpty,
+            "created home changed before rollback",
+        )),
+    }
 }
 
 /// A `[[accounts]]` entry — one credential home for a coding-agent provider
@@ -460,12 +919,130 @@ pub fn provider(id: &str) -> Option<&'static Provider> {
 }
 
 /// Infer the provider from a command line's program basename
-/// (`/usr/bin/codex --foo` → codex).
+/// (`/usr/bin/codex --foo` → codex). The command is shell-word split, so a
+/// quoted or escaped path with spaces is one word. Leading `NAME=value`
+/// assignments and `env` wrappers with only `NAME=value` arguments are
+/// supported; option-bearing `env` wrappers are left uninferred because they
+/// can change which executable runs or discard the selected credential home.
 pub fn infer_provider(command: &str) -> Option<&'static Provider> {
-    let prog = command.split_whitespace().next()?;
+    let words = shell_words(command)?;
+    let (program_index, prog) = program_word(&words)?;
     // Both separators + `.exe` so `C:\…\codex.exe` infers like `/usr/bin/codex`.
     let base = crate::util::basename(prog);
-    provider(base.strip_suffix(".exe").unwrap_or(base))
+    let stem = match base.len().checked_sub(4) {
+        Some(at) if base.is_char_boundary(at) && base[at..].eq_ignore_ascii_case(".exe") => {
+            // A Windows executable name is case-insensitive.
+            base[..at].to_ascii_lowercase()
+        }
+        _ => base.to_string(),
+    };
+    let provider = provider(&stem)?;
+    if words[..program_index].iter().any(|word| {
+        word.split_once('=')
+            .is_some_and(|(name, _)| name == provider.home_env)
+    }) {
+        return None;
+    }
+    Some(provider)
+}
+
+/// POSIX-ish word split: whitespace separates words, `'..'` is literal,
+/// `".."` groups (with `\` escaping `"`, `\`, `$` and `` ` `` inside it), and
+/// a bare `\` escapes the next character. No expansion. `None` when a quote is
+/// unterminated.
+fn shell_words(s: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        q => cur.push(q),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            e @ ('"' | '\\' | '$' | '`') => cur.push(e),
+                            e => {
+                                cur.push('\\');
+                                cur.push(e);
+                            }
+                        },
+                        q => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                let drive_path = cur.len() >= 2
+                    && cur.as_bytes()[0].is_ascii_alphabetic()
+                    && cur.as_bytes()[1] == b':';
+                if drive_path {
+                    cur.push('\\');
+                } else {
+                    // A trailing lone `\` is kept literally (a Windows path's last char).
+                    cur.push(chars.next().unwrap_or('\\'));
+                }
+            }
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Some(out)
+}
+
+/// `NAME=value` where `NAME` is a shell identifier.
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The word that names the program, past leading assignments and safe `env`
+/// assignments. Options are refused because they may alter execution or clear
+/// the credential-home variable injected by thegn.
+fn program_word(words: &[String]) -> Option<(usize, &str)> {
+    let mut in_env = false;
+    for (index, w) in words.iter().map(String::as_str).enumerate() {
+        if !in_env && crate::util::basename(w) == "env" {
+            in_env = true;
+            continue;
+        }
+        if is_env_assignment(w) {
+            continue;
+        }
+        if in_env && w.starts_with('-') {
+            return None;
+        }
+        return Some((index, w));
+    }
+    None
 }
 
 /// The provider for an agent `choice`: an explicit `provider` field on the
@@ -482,6 +1059,9 @@ pub fn provider_for(cfg: &Config, choice: &str) -> Option<&'static Provider> {
     infer_provider(&nc.command)
 }
 
+/// Longest file name (in bytes) common filesystems accept (`NAME_MAX`).
+const MAX_HOME_COMPONENT: usize = 255;
+
 /// Root of every thegn-managed account dir (`$XDG_STATE_HOME/thegn/accounts`).
 pub fn managed_root() -> PathBuf {
     util::xdg_state_home().join("thegn").join("accounts")
@@ -490,9 +1070,13 @@ pub fn managed_root() -> PathBuf {
 /// Canonical, lossless component used for every managed account-home path.
 /// Existing canonical slugs keep their paths; other names carry a digest of
 /// the exact configured name so slug aliases cannot share credential bytes.
+/// A canonical slug longer than a filesystem path component allows (255
+/// bytes) is hashed too; no existing home can have such a component, since
+/// creating it always failed. The two forms cannot collide: a slug never
+/// contains `_`, and every digest form contains exactly one.
 pub fn home_component(name: &str) -> String {
     let slug = util::slugify(name);
-    if !slug.is_empty() && slug == name {
+    if !slug.is_empty() && slug == name && slug.len() <= MAX_HOME_COMPONENT {
         return slug;
     }
     use sha2::{Digest, Sha256};
@@ -528,23 +1112,68 @@ fn marked_authed(provider_id: &str, dir: &std::path::Path) -> bool {
     }
 }
 
+fn list_accounts_snapshot(
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<(String, String, bool)>> {
+    #[cfg(test)]
+    test_probe::note_registry_read();
+    db.list_accounts(provider_id)
+}
+
 /// The credential-home dir for a named account: config entries first
 /// (adopted `dir`, or its managed dir), then the DB-managed table.
 pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Option<PathBuf> {
     if validate_account_name(name).is_err() {
         return None;
     }
-    let entries = resolved_entries(cfg, db, provider_id);
-    let aliases = legacy_aliases(&entries, name);
-    let shared = shared_dirs(
-        &entries
-            .iter()
-            .map(|(n, d, _)| (n.clone(), d.clone()))
-            .collect::<Vec<_>>(),
-    );
-    if shared.contains(name) {
+    #[cfg(test)]
+    test_probe::before_home_lock(provider_id, name);
+    let _guard = match ACCOUNT_HOME_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(error) => {
+            crate::msg::warn(&format!("account-home lock unavailable: {error}"));
+            return None;
+        }
+    };
+    let accounts = match list_accounts_snapshot(db, provider_id) {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            crate::msg::warn(&format!(
+                "could not discover coding-agent account owners for {provider_id}: {error}"
+            ));
+            return None;
+        }
+    };
+    let entries = resolved_entries_from_accounts(cfg, provider_id, &accounts);
+    account_dir_from_entries(cfg, db, provider_id, name, &accounts, entries)
+}
+
+/// Resolve one account from a registry snapshot. The caller holds
+/// `ACCOUNT_HOME_LOCK` across any managed-home claim or migration.
+fn account_dir_from_entries(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+    name: &str,
+    accounts: &[(String, String, bool)],
+    entries: Vec<(String, PathBuf, bool)>,
+) -> Option<PathBuf> {
+    if has_conflicting_name(&entries, name) {
+        crate::msg::warn(&format!(
+            "account '{name}' has conflicting configured or stored credential homes; refusing to use it"
+        ));
+        return None;
+    }
+    if shares_dir_with_other(&entries, name) {
         crate::msg::warn(&format!(
             "account '{name}' shares a credential directory with another account; refusing to use it"
+        ));
+        return None;
+    }
+    if normalization_conflicts(&entries, name) {
+        crate::msg::warn(&format!(
+            "account '{name}' is indistinguishable after Unicode normalization from another account; refusing to use it"
         ));
         return None;
     }
@@ -556,8 +1185,28 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
         return None;
     }
     if managed {
-        match ensure_managed_home_claiming(provider_id, name, &aliases) {
-            Ok(verified) => Some(verified),
+        let owners = raw_owner_entries(cfg, provider_id, accounts);
+        let aliases = legacy_aliases(&owners, provider_id, name);
+        match ensure_managed_home_claiming(provider_id, name, &aliases, true) {
+            Ok(verified) => {
+                if dir != verified {
+                    #[cfg(test)]
+                    test_probe::before_migration_persist(provider_id, name);
+                    if let Err(error) = db.put_account(
+                        provider_id,
+                        name,
+                        &verified.to_string_lossy(),
+                        true,
+                        util::now(),
+                    ) {
+                        crate::msg::warn(&format!(
+                            "could not persist migrated coding-agent account home for {provider_id}:{name}: {error}"
+                        ));
+                        return None;
+                    }
+                }
+                Some(verified)
+            }
             Err(error) => {
                 crate::msg::warn(&format!(
                     "account '{name}' has an unsafe credential home; refusing to use it: {error}"
@@ -565,17 +1214,76 @@ pub fn account_dir(cfg: &Config, db: &Db, provider_id: &str, name: &str) -> Opti
                 None
             }
         }
+    } else if cfg.accounts.iter().any(|account| {
+        account.provider == provider_id
+            && account.name == name
+            && account
+                .dir
+                .as_deref()
+                .is_some_and(|value| value.trim().is_empty())
+    }) || dir.as_os_str().is_empty()
+    {
+        crate::msg::warn(&format!(
+            "account '{name}' has an empty credential directory; refusing to use it"
+        ));
+        None
     } else {
         Some(dir)
     }
 }
 
-fn legacy_aliases(entries: &[(String, PathBuf, bool)], name: &str) -> Vec<String> {
-    let component = home_component(name);
+/// Resolve a named account while preserving refusal and registry-read errors.
+/// `Ok(None)` means the name is not registered; an error means a registered
+/// account was refused or the registry could not be read safely.
+pub fn account_dir_checked(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+    name: &str,
+) -> anyhow::Result<Option<PathBuf>> {
+    if validate_account_name(name).is_err() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    test_probe::before_home_lock(provider_id, name);
+    let _guard = ACCOUNT_HOME_LOCK
+        .lock()
+        .map_err(|error| anyhow::anyhow!("account-home lock unavailable: {error}"))?;
+    let accounts = list_accounts_snapshot(db, provider_id)?;
+    let entries = resolved_entries_from_accounts(cfg, provider_id, &accounts);
+    if !entries.iter().any(|(entry_name, _, _)| entry_name == name) {
+        // A configured mapping with a refused adopted dir is still registered
+        // (and shadows any DB row): report the refusal, not an absent name.
+        if cfg
+            .accounts
+            .iter()
+            .any(|account| account.provider == provider_id && account.name == name)
+        {
+            anyhow::bail!("account '{name}' has no safe, uniquely owned credential home");
+        }
+        return Ok(None);
+    }
+    account_dir_from_entries(cfg, db, provider_id, name, &accounts, entries)
+        .map(Some)
+        .ok_or_else(|| {
+            anyhow::anyhow!("account '{name}' has no safe, uniquely owned credential home")
+        })
+}
+
+fn legacy_aliases(
+    entries: &[(String, PathBuf, bool)],
+    provider_id: &str,
+    name: &str,
+) -> Vec<String> {
+    let component = util::slugify(name);
+    let legacy = managed_root().join(provider_id).join(&component);
+    let legacy_key = dir_key(&legacy);
     let mut aliases: Vec<_> = entries
         .iter()
-        .filter(|(other, _, managed)| {
-            other != name && *managed && util::slugify(other) == component
+        .filter(|(other, dir, managed)| {
+            other != name
+                && ((!component.is_empty() && *managed && util::slugify(other) == component)
+                    || dir_key(dir) == legacy_key)
         })
         .map(|(other, _, _)| other.clone())
         .collect();
@@ -584,13 +1292,41 @@ fn legacy_aliases(entries: &[(String, PathBuf, bool)], name: &str) -> Vec<String
     aliases
 }
 
+fn raw_owner_entries(
+    cfg: &Config,
+    provider_id: &str,
+    accounts: &[(String, String, bool)],
+) -> Vec<(String, PathBuf, bool)> {
+    #[cfg(test)]
+    test_probe::note_legacy_owner_scan();
+    let mut entries = Vec::new();
+    for account in cfg
+        .accounts
+        .iter()
+        .filter(|account| account.provider == provider_id)
+    {
+        let dir = match &account.dir {
+            Some(dir) => PathBuf::from(util::expand_tilde(dir)),
+            None => managed_dir(provider_id, &account.name),
+        };
+        entries.push((account.name.clone(), dir, account.dir.is_none()));
+    }
+    entries.extend(
+        accounts
+            .iter()
+            .map(|(name, dir, managed)| (name.clone(), PathBuf::from(dir.as_str()), *managed)),
+    );
+    entries
+}
+
 fn managed_home_check(
     provider_id: &str,
     name: &str,
     stored: &Path,
 ) -> Result<(), AccountHomeError> {
     let expected = managed_dir(provider_id, name);
-    if stored == expected {
+    let legacy = managed_root().join(provider_id).join(util::slugify(name));
+    if stored == expected || (!util::slugify(name).is_empty() && stored == legacy) {
         Ok(())
     } else {
         Err(AccountHomeError::RelocatedManagedHome {
@@ -600,23 +1336,110 @@ fn managed_home_check(
     }
 }
 
-fn resolved_entries(cfg: &Config, db: &Db, provider_id: &str) -> Vec<(String, PathBuf, bool)> {
+/// Resolve an adopted account `dir` to an absolute path. A relative path uses
+/// thegn's config dir as its base; refuse empty paths and results whose base is
+/// still relative so neither can depend on the launched agent's working dir.
+fn adopted_dir(raw: &str, home: &Path, config_dir: &Path) -> Option<PathBuf> {
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let dir = PathBuf::from(util::expand_tilde_in(raw, home));
+    let resolved = if dir.is_absolute() {
+        dir
+    } else {
+        config_dir.join(dir)
+    };
+    resolved.is_absolute().then_some(resolved)
+}
+
+fn resolved_entries(
+    cfg: &Config,
+    db: &Db,
+    provider_id: &str,
+) -> anyhow::Result<Vec<(String, PathBuf, bool)>> {
+    let accounts = list_accounts_snapshot(db, provider_id)?;
+    Ok(resolved_entries_from_accounts(cfg, provider_id, &accounts))
+}
+
+fn resolved_entries_from_accounts(
+    cfg: &Config,
+    provider_id: &str,
+    accounts: &[(String, String, bool)],
+) -> Vec<(String, PathBuf, bool)> {
     let mut entries = Vec::new();
-    let mut seen = HashSet::new();
+    // Every configured name, including one whose adopted home is refused.
+    let mut configured = HashSet::new();
+    let home = util::home();
+    let config_dir = util::thegn_config_dir();
     for account in cfg.accounts.iter().filter(|a| a.provider == provider_id) {
+        configured.insert(account.name.clone());
         let dir = match &account.dir {
-            Some(d) => PathBuf::from(util::expand_tilde(d)),
+            Some(d) => match adopted_dir(d, &home, &config_dir) {
+                Some(dir) => dir,
+                None => {
+                    crate::msg::warn(&format!(
+                        "account '{}' has an empty or non-absolute adopted credential home; refusing to use it",
+                        account.name
+                    ));
+                    continue;
+                }
+            },
             None => managed_dir(provider_id, &account.name),
         };
-        seen.insert(account.name.clone());
-        entries.push((account.name.clone(), dir, account.dir.is_none()));
-    }
-    for (name, dir, managed) in db.list_accounts(provider_id).unwrap_or_default() {
-        if seen.insert(name.clone()) {
-            entries.push((name, PathBuf::from(dir), managed));
+        let managed = account.dir.is_none();
+        if !entries.iter().any(|(name, existing, existing_managed)| {
+            name == &account.name && existing == &dir && *existing_managed == managed
+        }) {
+            entries.push((account.name.clone(), dir, managed));
         }
     }
+    for (name, dir, managed) in accounts {
+        // Configuration is the authority for its names: a stored row with a
+        // configured name is shadowed, even when the configured home was
+        // refused. Conflicting declarations inside the configuration are
+        // what `conflicting_names` refuses (THE-509).
+        if configured.contains(name) {
+            continue;
+        }
+        entries.push((name.clone(), PathBuf::from(dir.as_str()), *managed));
+    }
     entries
+}
+
+/// True when `name` declares more than one home or ownership mode.
+fn has_conflicting_name(entries: &[(String, PathBuf, bool)], name: &str) -> bool {
+    let mut seen: Option<(&Path, bool)> = None;
+    for (entry_name, dir, managed) in entries {
+        if entry_name.as_str() != name {
+            continue;
+        }
+        let mapping = (dir.as_path(), *managed);
+        match seen {
+            Some(previous) if previous != mapping => return true,
+            Some(_) => {}
+            None => seen = Some(mapping),
+        }
+    }
+    false
+}
+
+/// Exact names with more than one declared home or ownership mode.
+fn conflicting_names(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
+    let mut mappings: std::collections::HashMap<&str, HashSet<(&Path, bool)>> =
+        std::collections::HashMap::new();
+    for (name, dir, managed) in entries {
+        mappings
+            .entry(name)
+            .or_default()
+            .insert((dir.as_path(), *managed));
+    }
+    mappings
+        .into_iter()
+        .filter(|(_, homes)| homes.len() > 1)
+        .map(|(name, _)| name.to_owned())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -640,17 +1463,76 @@ fn dir_key(dir: &Path) -> DirKey {
 /// (`.` and trailing slashes are normalized; `..` and symlinks are not).
 /// Repeated records for the same exact logical name do not constitute a
 /// collision.
-fn shared_dirs(entries: &[(String, PathBuf)]) -> HashSet<String> {
+fn shared_dirs(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
     let mut owners: std::collections::HashMap<DirKey, HashSet<&str>> =
         std::collections::HashMap::new();
-    for (name, dir) in entries {
-        owners.entry(dir_key(dir)).or_default().insert(name);
+    for (name, dir, _) in entries {
+        owners
+            .entry(dir_key(dir))
+            .or_default()
+            .insert(name.as_str());
     }
     owners
         .into_values()
         .filter(|names| names.len() > 1)
         .flat_map(|names| names.into_iter().map(str::to_owned))
         .collect()
+}
+
+/// True when `name` shares a physical directory with a differently named
+/// entry. Computes the target's key once instead of grouping every entry.
+fn shares_dir_with_other(entries: &[(String, PathBuf, bool)], name: &str) -> bool {
+    let mut target_keys = Vec::new();
+    for (entry_name, dir, _) in entries {
+        if entry_name.as_str() == name {
+            target_keys.push(dir_key(dir));
+        }
+    }
+    if target_keys.is_empty() {
+        return false;
+    }
+    entries.iter().any(|(entry_name, dir, _)| {
+        entry_name.as_str() != name && target_keys.contains(&dir_key(dir))
+    })
+}
+
+/// Exact names that differ in bytes but are canonically equivalent (NFC) to
+/// another configured or stored name. They render identically in every
+/// picker and config file, so neither alias may select credentials: thegn
+/// refuses both rather than guess which one the user meant.
+fn normalization_ambiguous(entries: &[(String, PathBuf, bool)]) -> HashSet<String> {
+    #[cfg(test)]
+    test_probe::note_full_registry_check();
+    let mut forms: std::collections::HashMap<std::borrow::Cow<'_, str>, HashSet<&str>> =
+        std::collections::HashMap::new();
+    for (name, _, _) in entries {
+        forms.entry(nfc_form(name)).or_default().insert(name);
+    }
+    forms
+        .into_values()
+        .filter(|names| names.len() > 1)
+        .flat_map(|names| names.into_iter().map(str::to_owned))
+        .collect()
+}
+
+fn nfc_form(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.is_ascii() {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        use unicode_normalization::UnicodeNormalization;
+        std::borrow::Cow::Owned(name.nfc().collect::<String>())
+    }
+}
+
+/// True when a differently named entry normalizes to the same NFC form.
+fn normalization_conflicts(entries: &[(String, PathBuf, bool)], name: &str) -> bool {
+    let target = nfc_form(name);
+    let target: &str = &target;
+    entries
+        .iter()
+        .any(|(other, _, _)| other.as_str() != name && &*nfc_form(other.as_str()) == target)
 }
 
 /// The agent's effective on-host config dir when thegn does **not** manage
@@ -685,13 +1567,23 @@ fn resolve_config_dir(
 /// The full merged account list for a provider (config + DB-managed), for the
 /// picker. Config entries take precedence on name collisions.
 pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
-    let entries = resolved_entries(cfg, db, provider_id);
-    let shared = shared_dirs(
-        &entries
-            .iter()
-            .map(|(n, d, _)| (n.clone(), d.clone()))
-            .collect::<Vec<_>>(),
-    );
+    match list_checked(cfg, db, provider_id) {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            crate::msg::warn(&format!(
+                "could not discover coding-agent account owners for {provider_id}: {error}"
+            ));
+            Vec::new()
+        }
+    }
+}
+
+/// Checked picker listing. A failed account registry read is surfaced so the
+/// picker cannot present a partial list as complete.
+pub fn list_checked(cfg: &Config, db: &Db, provider_id: &str) -> anyhow::Result<Vec<AccountInfo>> {
+    let entries = resolved_entries(cfg, db, provider_id)?;
+    let conflicting = conflicting_names(&entries);
+    let shared = shared_dirs(&entries);
     if !shared.is_empty() {
         let mut names: Vec<_> = shared.iter().cloned().collect();
         names.sort();
@@ -700,9 +1592,23 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
             names.join(", ")
         ));
     }
-    entries
+    let ambiguous = normalization_ambiguous(&entries);
+    if !ambiguous.is_empty() {
+        let mut names: Vec<_> = ambiguous.iter().map(|n| format!("{n:?}")).collect();
+        names.sort();
+        crate::msg::warn(&format!(
+            "refusing coding-agent accounts whose names are identical after Unicode normalization: {}",
+            names.join(", ")
+        ));
+    }
+    Ok(entries
         .into_iter()
-        .filter(|(name, _, _)| !shared.contains(name) && validate_account_name(name).is_ok())
+        .filter(|(name, _, _)| {
+            !shared.contains(name)
+                && !conflicting.contains(name)
+                && !ambiguous.contains(name)
+                && validate_account_name(name).is_ok()
+        })
         .map(|(name, dir, managed)| AccountInfo {
             authed: marked_authed(provider_id, &dir),
             managed,
@@ -710,7 +1616,7 @@ pub fn list(cfg: &Config, db: &Db, provider_id: &str) -> Vec<AccountInfo> {
             provider: provider_id.to_string(),
             dir,
         })
-        .collect()
+        .collect())
 }
 
 // --- active-account pointers (over the ui_state KV store) -------------------
@@ -855,7 +1761,15 @@ pub fn launch_env_checked(
     let Some(name) = active_name_checked(cfg, db, worktree, slug, p.id)? else {
         return Ok(None);
     };
-    let Some(dir) = account_dir(cfg, db, p.id, &name) else {
+    // A refused or unreadable registry keeps the launch refusal's message on
+    // top and the underlying cause in the error chain.
+    let checked = anyhow::Context::with_context(account_dir_checked(cfg, db, p.id, &name), || {
+        format!(
+            "selected {} account {name:?} has no safe, uniquely owned credential home",
+            p.id
+        )
+    })?;
+    let Some(dir) = checked else {
         anyhow::bail!(
             "selected {} account {name:?} has no safe, uniquely owned credential home",
             p.id
@@ -886,6 +1800,8 @@ mod tests {
     fn agent(name: &str, command: &str, provider: Option<&str>) -> NamedCommand {
         NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: name.into(),
             command: command.into(),
             hints: vec![],
@@ -913,6 +1829,119 @@ mod tests {
     }
 
     #[test]
+    fn infer_provider_shell_splits_quoted_paths_and_skips_env_assignments() {
+        let id = |c: &str| infer_provider(c).map(|p| p.id);
+        assert_eq!(id("\"/opt/My Tools/codex\" --foo"), Some("codex"));
+        assert_eq!(id("'/opt/My Tools/claude'"), Some("claude"));
+        assert_eq!(id(r"/opt/My\ Tools/codex"), Some("codex"));
+        assert_eq!(id("X=1 codex"), Some("codex"));
+        assert_eq!(id("env X=1 codex resume"), Some("codex"));
+        assert_eq!(id("env FOO='a b' claude"), Some("claude"));
+        assert_eq!(id("CODEX_HOME=/tmp/other codex"), None);
+        assert_eq!(id("env CLAUDE_CONFIG_DIR=/tmp/other claude"), None);
+        assert_eq!(id("/usr/bin/env -i FOO='a b' claude"), None);
+        assert_eq!(id("env -u HOME codex"), None);
+        assert_eq!(id("env -S 'claude' codex"), None);
+        assert_eq!(id("env"), None);
+        assert_eq!(id("X=1"), None);
+        assert_eq!(id("\"unterminated codex"), None);
+        // `--name=value` is a flag of the program, not an env assignment.
+        assert_eq!(id("vim --cmd=codex"), None);
+    }
+
+    #[test]
+    fn infer_provider_preserves_native_windows_path_separators() {
+        assert_eq!(
+            infer_provider(r"C:\Tools\codex.exe --foo").map(|p| p.id),
+            Some("codex")
+        );
+    }
+
+    #[test]
+    fn relative_adopted_dir_resolves_against_the_config_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let config_dir = util::thegn_config_dir();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let absolute = _state.root().join("absolute-creds");
+        cfg.accounts.extend([
+            Account {
+                name: "rel".into(),
+                provider: "codex".into(),
+                dir: Some("creds".into()),
+            },
+            Account {
+                name: "abs".into(),
+                provider: "codex".into(),
+                dir: Some(absolute.to_string_lossy().into_owned()),
+            },
+        ]);
+        let entries = resolved_entries(&cfg, &db, "codex").unwrap();
+        let dir_of = |n: &str| entries.iter().find(|(e, _, _)| e == n).unwrap().1.clone();
+        let rel = dir_of("rel");
+        assert!(
+            rel.is_absolute(),
+            "relative dir injected unresolved: {rel:?}"
+        );
+        assert_eq!(rel, config_dir.join("creds"));
+        assert_eq!(dir_of("abs"), absolute);
+        assert_eq!(
+            adopted_dir("~/creds", _state.root(), &config_dir),
+            Some(_state.root().join("creds"))
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn relative_config_base_refuses_adopted_relative_dir_at_launch() {
+        let _state = crate::testenv::IsolatedState::with_env(&[("XDG_CONFIG_HOME", "relative")]);
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
+        cfg.accounts.push(Account {
+            name: "relative".into(),
+            provider: "codex".into(),
+            dir: Some("creds".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "relative").unwrap();
+        // A relative XDG_CONFIG_HOME is ignored, so the base stays absolute;
+        // a relative base would still be refused by `adopted_dir`.
+        assert!(util::thegn_config_dir().is_absolute());
+        assert_eq!(
+            adopted_dir("creds", _state.root(), Path::new("relative")),
+            None
+        );
+        let launched = launch_env_checked(&cfg, &db, "/wt", None, "codex").unwrap();
+        assert!(
+            launched.as_ref().is_none_or(|(_, dir)| dir.is_absolute()),
+            "{launched:?}"
+        );
+    }
+
+    #[test]
+    fn overlong_alphanumeric_names_get_a_bounded_hashed_component() {
+        let long = "a".repeat(300);
+        let component = home_component(&long);
+        assert!(
+            component.len() <= MAX_HOME_COMPONENT,
+            "component is {} bytes",
+            component.len()
+        );
+        assert_ne!(component, home_component(&"a".repeat(301)));
+        // Names that already fit keep their existing path.
+        let fits = "b".repeat(MAX_HOME_COMPONENT);
+        assert_eq!(home_component(&fits), fits);
+    }
+
+    #[test]
+    fn overlong_alphanumeric_name_creates_a_managed_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let long = "a".repeat(300);
+        let home = ensure_managed_home("codex", &long).unwrap();
+        assert!(home.is_dir());
+    }
+
+    #[test]
     fn provider_for_prefers_explicit_then_infers() {
         let mut cfg = Config::default();
         // Explicit provider field overrides the command basename.
@@ -924,6 +1953,32 @@ mod tests {
         assert_eq!(provider_for(&cfg, "codex").map(|p| p.id), Some("codex"));
         assert_eq!(provider_for(&cfg, "plain"), None);
         assert_eq!(provider_for(&cfg, "missing"), None);
+    }
+
+    #[test]
+    fn option_bearing_env_wrapper_does_not_select_an_account_at_launch() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents
+            .push(agent("wrapped", "env -S 'claude' codex", None));
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/codex-work".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "work").unwrap();
+        assert_eq!(provider_for(&cfg, "wrapped"), None);
+        assert_eq!(
+            launch_env_checked(&cfg, &db, "/wt", None, "wrapped").unwrap(),
+            None
+        );
+
+        cfg.agents[0].command = "env -i CODEX_HOME=/injected codex".into();
+        assert_eq!(provider_for(&cfg, "wrapped"), None);
+        assert_eq!(
+            launch_env_checked(&cfg, &db, "/wt", None, "wrapped").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -987,7 +2042,7 @@ mod tests {
         assert_eq!(account_dir(&cfg, &db, "codex", "work"), None);
         assert!(!home.join(OWNER_MANIFEST).exists());
         assert!(matches!(
-            ensure_managed_home_claiming("codex", "work", &["Work".to_string()]),
+            ensure_managed_home_claiming("codex", "work", &["Work".to_string()], false),
             Err(AccountHomeError::AmbiguousLegacyHome { aliases, .. })
                 if aliases == vec!["Work".to_string()]
         ));
@@ -1002,7 +2057,10 @@ mod tests {
             ("work/x".to_string(), PathBuf::new(), true),
         ];
 
-        assert_eq!(legacy_aliases(&entries, "work"), vec!["Work".to_string()]);
+        assert_eq!(
+            legacy_aliases(&entries, "codex", "work"),
+            vec!["Work".to_string()]
+        );
     }
 
     #[test]
@@ -1028,6 +2086,146 @@ mod tests {
             std::fs::read(home.join(OWNER_MANIFEST)).unwrap(),
             owner_manifest("codex", "work")
         );
+    }
+
+    #[test]
+    fn unambiguous_legacy_slug_home_moves_to_the_canonical_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Work".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        let resolved = account_dir(&cfg, &db, "codex", "Work").unwrap();
+
+        assert_eq!(resolved, managed_dir("codex", "Work"));
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read(resolved.join("auth.json")).unwrap(),
+            b"legacy credential"
+        );
+        assert_eq!(
+            std::fs::read(resolved.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "Work")
+        );
+    }
+
+    #[test]
+    fn colliding_legacy_slug_home_stays_quarantined() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.extend([
+            Account {
+                name: "Work".into(),
+                provider: "codex".into(),
+                dir: None,
+            },
+            Account {
+                name: "work".into(),
+                provider: "codex".into(),
+                dir: None,
+            },
+        ]);
+
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert_eq!(account_dir(&cfg, &db, "codex", "work"), None);
+        assert!(legacy.join("auth.json").exists());
+        assert!(!managed_dir("codex", "Work").exists());
+        assert!(!legacy.join(OWNER_MANIFEST).exists());
+    }
+
+    #[test]
+    fn legacy_owner_scan_includes_db_rows_hidden_by_config_precedence() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        db.put_account("codex", "work", &legacy.to_string_lossy(), true, 1)
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Work".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert!(legacy.join("auth.json").exists());
+        assert!(!managed_dir("codex", "Work").exists());
+    }
+
+    #[test]
+    fn legacy_move_retries_after_database_persistence_failure() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        db.put_account("codex", "Work", &legacy.to_string_lossy(), true, 1)
+            .unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_account_move BEFORE UPDATE ON accounts
+                 BEGIN SELECT RAISE(FAIL, 'simulated persistence failure'); END;",
+            )
+            .unwrap();
+
+        assert_eq!(account_dir(&Config::default(), &db, "codex", "Work"), None);
+        let canonical = managed_dir("codex", "Work");
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read(canonical.join("auth.json")).unwrap(),
+            b"legacy credential"
+        );
+        db.conn()
+            .execute_batch("DROP TRIGGER fail_account_move;")
+            .unwrap();
+
+        assert_eq!(
+            account_dir(&Config::default(), &db, "codex", "Work"),
+            Some(canonical.clone())
+        );
+        assert_eq!(
+            db.account_dir("codex", "Work").unwrap().as_deref(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
+    }
+
+    #[test]
+    fn legacy_owner_scan_fails_closed_on_an_unreadable_db_row() {
+        let _state = crate::testenv::IsolatedState::new();
+        let legacy = managed_root().join("codex/work");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        let db = Db::open_memory().unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO accounts(provider, name, dir, managed, created_at)
+                 VALUES ('codex', 'other', ?1, 'not-an-integer', 1)",
+                [&legacy.to_string_lossy()],
+            )
+            .unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Work".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        assert_eq!(account_dir(&cfg, &db, "codex", "Work"), None);
+        assert!(legacy.join("auth.json").exists());
+        assert!(!managed_dir("codex", "Work").exists());
     }
 
     #[test]
@@ -1098,6 +2296,243 @@ mod tests {
     }
 
     #[test]
+    fn digest_components_cannot_be_spelled_as_a_verbatim_name() {
+        // A name chosen to equal another name's digest component is itself
+        // non-canonical because slugify normalizes `_`, so it gets its own digest.
+        let target = home_component("Work");
+        assert!(target.contains('_'));
+        assert_ne!(home_component(&target), target);
+        assert!(!home_component("work").contains('_'));
+    }
+
+    #[test]
+    fn overlong_account_names_get_bounded_distinct_components() {
+        let long_a = "a".repeat(300);
+        let long_b = format!("{}b", "a".repeat(299));
+        let a = home_component(&long_a);
+        let b = home_component(&long_b);
+        assert_ne!(a, b);
+        assert!(a.len() <= 64, "{a}");
+        assert!(b.len() <= 64, "{b}");
+        // The boundary name is still verbatim; one byte more is digested.
+        let edge = "a".repeat(MAX_HOME_COMPONENT);
+        assert_eq!(home_component(&edge), edge);
+        assert_ne!(home_component(&format!("{edge}a")), format!("{edge}a"));
+
+        let _state = crate::testenv::IsolatedState::new();
+        let home = create_managed_home("codex", &long_a).unwrap();
+        assert_eq!(home, managed_dir("codex", &long_a));
+        assert!(matches!(
+            create_managed_home("codex", &long_b),
+            Ok(other) if other != home
+        ));
+    }
+
+    #[test]
+    fn unicode_normalization_aliases_are_refused() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        // "café" precomposed (NFC) in config and decomposed (NFD) in the DB.
+        let nfc = "caf\u{e9}";
+        let nfd = "cafe\u{301}";
+        cfg.accounts.push(Account {
+            name: nfc.into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+        db.put_account(
+            "codex",
+            nfd,
+            &managed_dir("codex", nfd).to_string_lossy(),
+            true,
+            1,
+        )
+        .unwrap();
+        cfg.accounts.push(Account {
+            name: "plain".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        // Distinct physical components, but neither alias may be selected.
+        assert_ne!(managed_dir("codex", nfc), managed_dir("codex", nfd));
+        assert_eq!(account_dir(&cfg, &db, "codex", nfc), None);
+        assert_eq!(account_dir(&cfg, &db, "codex", nfd), None);
+        assert!(!managed_dir("codex", nfc).exists());
+        assert!(!managed_dir("codex", nfd).exists());
+        let names: Vec<_> = list(&cfg, &db, "codex")
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, vec!["plain".to_string()]);
+        // A single non-ASCII name with no alias is still usable.
+        assert!(normalization_ambiguous(&[(nfc.into(), PathBuf::new(), true)]).is_empty());
+    }
+
+    #[test]
+    fn same_name_under_two_providers_has_separate_owned_homes() {
+        let _state = crate::testenv::IsolatedState::new();
+        let codex = ensure_managed_home("codex", "work").unwrap();
+        let claude = ensure_managed_home("claude", "work").unwrap();
+        assert_ne!(codex, claude);
+        assert_eq!(
+            std::fs::read(codex.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "work")
+        );
+        assert_eq!(
+            std::fs::read(claude.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("claude", "work")
+        );
+        // Swapping one provider's home into the other's slot is refused.
+        std::fs::remove_dir_all(&claude).unwrap();
+        std::fs::rename(&codex, &claude).unwrap();
+        assert!(matches!(
+            ensure_managed_home("claude", "work"),
+            Err(AccountHomeError::ForeignManifest { provider, name })
+                if provider == "codex" && name == "work"
+        ));
+    }
+
+    #[test]
+    fn renamed_or_removed_account_never_reopens_the_old_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let cfg = Config::default();
+        let old = create_managed_home("claude", "Work").unwrap();
+        std::fs::write(old.join(".credentials.json"), b"old-secret").unwrap();
+        db.put_account("claude", "Work", &old.to_string_lossy(), true, 1)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "claude", "Work"), Some(old.clone()));
+
+        // Rename: the new exact name gets a fresh, separately owned home.
+        db.del_account("claude", "Work").unwrap();
+        let renamed = create_managed_home("claude", "work").unwrap();
+        assert_ne!(renamed, old);
+        assert!(!renamed.join(".credentials.json").exists());
+        db.put_account("claude", "work", &renamed.to_string_lossy(), true, 2)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "claude", "Work"), None);
+        assert_eq!(
+            account_dir(&cfg, &db, "claude", "work"),
+            Some(renamed.clone())
+        );
+
+        // Removal then re-add under the old name refuses the leftover bytes.
+        assert!(matches!(
+            create_managed_home("claude", "Work"),
+            Err(AccountHomeError::HomeExists { path }) if path == old
+        ));
+        assert_eq!(
+            std::fs::read(old.join(".credentials.json")).unwrap(),
+            b"old-secret"
+        );
+    }
+
+    #[test]
+    fn pre_change_canonical_homes_survive_the_component_bound_change() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        let config_name = "c".repeat(65);
+        let db_name = "d".repeat(65);
+        let config_home = managed_dir("codex", &config_name);
+        let db_home = managed_dir("codex", &db_name);
+        std::fs::create_dir_all(&config_home).unwrap();
+        std::fs::create_dir_all(&db_home).unwrap();
+        std::fs::write(config_home.join("credentials.json"), b"config-secret").unwrap();
+        std::fs::write(db_home.join("credentials.json"), b"db-secret").unwrap();
+        cfg.accounts.push(Account {
+            name: config_name.clone(),
+            provider: "codex".into(),
+            dir: None,
+        });
+        db.put_account("codex", &db_name, &db_home.to_string_lossy(), true, 1)
+            .unwrap();
+
+        assert_eq!(home_component(&config_name), config_name);
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", &config_name),
+            Some(config_home.clone())
+        );
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", &db_name),
+            Some(db_home.clone())
+        );
+        assert_eq!(
+            std::fs::read(config_home.join("credentials.json")).unwrap(),
+            b"config-secret"
+        );
+        assert_eq!(
+            std::fs::read(db_home.join("credentials.json")).unwrap(),
+            b"db-secret"
+        );
+    }
+
+    #[test]
+    fn account_name_bound_covers_manifest_encoding_and_multibyte_names() {
+        let _state = crate::testenv::IsolatedState::new();
+        let accepted = "é".repeat(OWNER_NAME_MAX_BYTES / 2);
+        let rejected = format!("{accepted}é");
+        assert_eq!(accepted.len(), OWNER_NAME_MAX_BYTES);
+        assert!(ensure_managed_home("codex", &accepted).is_ok());
+        assert!(matches!(
+            create_managed_home("codex", &rejected),
+            Err(AccountHomeError::InvalidName)
+        ));
+        assert!(!managed_dir("codex", &rejected).exists());
+        assert!(matches!(
+            create_managed_home("codex", "."),
+            Err(AccountHomeError::InvalidName)
+        ));
+        assert!(matches!(
+            create_managed_home("codex", "bad\nname"),
+            Err(AccountHomeError::InvalidName)
+        ));
+    }
+
+    #[test]
+    fn duplicate_exact_names_with_conflicting_homes_are_not_resolved() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "shared-name".into(),
+            provider: "codex".into(),
+            dir: Some("/first/home".into()),
+        });
+        cfg.accounts.push(Account {
+            name: "shared-name".into(),
+            provider: "codex".into(),
+            dir: Some("/second/home".into()),
+        });
+        db.put_account("codex", "shared-name", "/third/home", true, 1)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "shared-name"), None);
+        assert!(
+            !list(&cfg, &db, "codex")
+                .iter()
+                .any(|account| account.name == "shared-name")
+        );
+    }
+
+    #[test]
+    fn identical_config_and_db_mappings_collapse_to_one_authority() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "same".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+        let home = managed_dir("codex", "same");
+        db.put_account("codex", "same", &home.to_string_lossy(), true, 1)
+            .unwrap();
+        assert_eq!(account_dir(&cfg, &db, "codex", "same"), Some(home));
+        assert_eq!(list(&cfg, &db, "codex").len(), 1);
+    }
+
+    #[test]
     fn empty_account_names_are_rejected_before_managed_home_creation() {
         let _state = crate::testenv::IsolatedState::new();
 
@@ -1130,6 +2565,305 @@ mod tests {
     }
 
     #[test]
+    fn empty_adopted_dir_is_refused_not_injected_as_empty_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        for (name, dir) in [("blank", ""), ("spaces", "  ")] {
+            let mut cfg = Config::default();
+            cfg.agents.push(agent("codex", "codex", None));
+            cfg.accounts.push(Account {
+                name: name.into(),
+                provider: "codex".into(),
+                dir: Some(dir.into()),
+            });
+            set_active(&db, Bind::Worktree, "/wt", None, "codex", name).unwrap();
+            assert_eq!(account_dir(&cfg, &db, "codex", name), None);
+            assert!(list(&cfg, &db, "codex").is_empty());
+            assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
+        }
+    }
+
+    #[test]
+    fn account_dir_checked_refuses_registered_account_with_refused_adopted_dir() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "blank".into(),
+            provider: "codex".into(),
+            dir: Some(String::new()),
+        });
+
+        assert!(account_dir_checked(&cfg, &db, "codex", "blank").is_err());
+        assert_eq!(
+            account_dir_checked(&cfg, &db, "codex", "absent").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn targeted_account_refusal_checks_match_full_registry_checks() {
+        let entries = vec![
+            ("work".to_string(), PathBuf::from("/thegn-check/p1"), true),
+            ("work".to_string(), PathBuf::from("/thegn-check/p5"), true),
+            ("Work".to_string(), PathBuf::from("/thegn-check/p2"), false),
+            ("other".to_string(), PathBuf::from("/thegn-check/p1"), false),
+            ("other".to_string(), PathBuf::from("/thegn-check/p1"), false),
+            (
+                "caf\u{e9}".to_string(),
+                PathBuf::from("/thegn-check/p3"),
+                true,
+            ),
+            (
+                "cafe\u{301}".to_string(),
+                PathBuf::from("/thegn-check/p4"),
+                true,
+            ),
+        ];
+        let conflicting = conflicting_names(&entries);
+        let shared = shared_dirs(&entries);
+        let ambiguous = normalization_ambiguous(&entries);
+        for (name, _, _) in &entries {
+            assert_eq!(
+                has_conflicting_name(&entries, name),
+                conflicting.contains(name)
+            );
+            assert_eq!(shares_dir_with_other(&entries, name), shared.contains(name));
+            assert_eq!(
+                normalization_conflicts(&entries, name),
+                ambiguous.contains(name)
+            );
+        }
+    }
+
+    fn run_concurrent_migration_race(checked: bool, suffix: &str) {
+        use std::sync::{Arc, Barrier};
+
+        let db = Db::open_memory().unwrap();
+        let managed_name = format!("WorkRace{suffix}");
+        let adopted_name = format!("AdoptedRace{suffix}");
+        let legacy = managed_root()
+            .join("codex")
+            .join(util::slugify(&managed_name));
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("auth.json"), b"legacy credential").unwrap();
+        db.put_account("codex", &managed_name, &legacy.to_string_lossy(), true, 1)
+            .unwrap();
+        let canonical = managed_dir("codex", &managed_name);
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: adopted_name.clone(),
+            provider: "codex".into(),
+            dir: Some(canonical.to_string_lossy().into_owned()),
+        });
+
+        let migration_entered = Arc::new(Barrier::new(2));
+        let migration_release = Arc::new(Barrier::new(2));
+        {
+            let entered = migration_entered.clone();
+            let release = migration_release.clone();
+            test_probe::set_migration_persist_hook("codex", &managed_name, move || {
+                entered.wait();
+                release.wait();
+            });
+        }
+        let competitor_entered = Arc::new(Barrier::new(2));
+        let competitor_release = Arc::new(Barrier::new(2));
+        {
+            let entered = competitor_entered.clone();
+            let release = competitor_release.clone();
+            test_probe::set_home_lock_hook("codex", &adopted_name, move || {
+                entered.wait();
+                release.wait();
+            });
+        }
+
+        let migration_db = db.open_peer().unwrap();
+        let migration_cfg = cfg.clone();
+        let migration_name = managed_name.clone();
+        let migration = std::thread::spawn(move || -> Result<bool, String> {
+            if checked {
+                account_dir_checked(&migration_cfg, &migration_db, "codex", &migration_name)
+                    .map(|dir| dir.is_some())
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(account_dir(&migration_cfg, &migration_db, "codex", &migration_name).is_some())
+            }
+        });
+        migration_entered.wait();
+
+        let competitor_db = db.open_peer().unwrap();
+        let competitor_cfg = cfg.clone();
+        let competitor_name = adopted_name.clone();
+        let competitor = std::thread::spawn(move || -> Result<Option<PathBuf>, String> {
+            if checked {
+                account_dir_checked(&competitor_cfg, &competitor_db, "codex", &competitor_name)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(account_dir(
+                    &competitor_cfg,
+                    &competitor_db,
+                    "codex",
+                    &competitor_name,
+                ))
+            }
+        });
+        competitor_entered.wait();
+
+        migration_release.wait();
+        assert!(migration.join().unwrap().unwrap());
+        assert!(!legacy.exists());
+        assert!(canonical.exists());
+        competitor_release.wait();
+        let outcome = competitor.join().unwrap();
+        if checked {
+            assert!(
+                outcome.is_err(),
+                "checked lookup used a pre-migration snapshot: {outcome:?}"
+            );
+        } else {
+            assert_eq!(
+                outcome,
+                Ok(None),
+                "lookup accepted a home shared with the migrated account"
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_migration_makes_competing_lookup_refuse_the_shared_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        run_concurrent_migration_race(false, "A");
+        run_concurrent_migration_race(true, "B");
+    }
+
+    #[test]
+    fn named_lookups_read_registry_once_and_skip_full_registry_checks() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        for index in 0..8 {
+            db.put_account(
+                "codex",
+                &format!("db{index}"),
+                &format!("/creds/db{index}"),
+                true,
+                index,
+            )
+            .unwrap();
+        }
+        cfg.accounts.push(Account {
+            name: "adopted".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/adopted".into()),
+        });
+        let adopted = PathBuf::from("/creds/adopted");
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "adopted"),
+            Some(adopted.clone())
+        );
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 0);
+        assert_eq!(test_probe::legacy_owner_scans(), 0);
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir_checked(&cfg, &db, "codex", "adopted").unwrap(),
+            Some(adopted.clone())
+        );
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 0);
+        assert_eq!(test_probe::legacy_owner_scans(), 0);
+
+        test_probe::reset_metrics();
+        assert_eq!(list_checked(&cfg, &db, "codex").unwrap().len(), 9);
+        assert_eq!(test_probe::registry_reads(), 1);
+        assert_eq!(test_probe::full_registry_checks(), 3);
+    }
+
+    #[test]
+    fn managed_lookup_runs_legacy_owner_scan() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "Managed".into(),
+            provider: "codex".into(),
+            dir: None,
+        });
+
+        test_probe::reset_metrics();
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "Managed"),
+            Some(managed_dir("codex", "Managed"))
+        );
+        assert_eq!(test_probe::legacy_owner_scans(), 1);
+    }
+
+    #[test]
+    fn nfc_form_borrows_ascii_names() {
+        let ascii = "account_name_1";
+        match nfc_form(ascii) {
+            std::borrow::Cow::Borrowed(form) => {
+                assert_eq!(form.as_ptr(), ascii.as_ptr());
+            }
+            std::borrow::Cow::Owned(_) => panic!("ASCII name allocated an NFC-normalized copy"),
+        }
+        let decomposed = "cafe\u{301}";
+        match nfc_form(decomposed) {
+            std::borrow::Cow::Owned(form) => assert_eq!(form, "caf\u{e9}"),
+            std::borrow::Cow::Borrowed(_) => panic!("non-ASCII name was not NFC-normalized"),
+        }
+    }
+
+    #[test]
+    fn adopted_dir_spelling_is_preserved_in_resolver_and_picker() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/work ".into()),
+        });
+
+        let expected = PathBuf::from("/creds/work ");
+        assert_eq!(
+            account_dir(&cfg, &db, "codex", "work"),
+            Some(expected.clone())
+        );
+        assert_eq!(list_checked(&cfg, &db, "codex").unwrap()[0].dir, expected);
+    }
+
+    #[test]
+    fn checked_account_resolution_propagates_registry_read_failure() {
+        let db = Db::open_memory().unwrap();
+        let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
+        cfg.accounts.push(Account {
+            name: "work".into(),
+            provider: "codex".into(),
+            dir: Some("/creds/work".into()),
+        });
+        set_active(&db, Bind::Global, "/wt", None, "codex", "work").unwrap();
+        db.conn().execute_batch("DROP TABLE accounts;").unwrap();
+
+        assert!(launch_env_checked(&cfg, &db, "/wt", None, "codex").is_err());
+        assert!(list_checked(&cfg, &db, "codex").is_err());
+    }
+
+    #[test]
+    fn infer_provider_accepts_any_case_exe_suffix() {
+        assert_eq!(
+            infer_provider("C:\\Tools\\CODEX.EXE --x").map(|p| p.id),
+            Some("codex")
+        );
+        assert_eq!(infer_provider("claude.Exe").map(|p| p.id), Some("claude"));
+    }
+
+    #[test]
     fn colliding_db_rows_are_refused() {
         let db = Db::open_memory().unwrap();
         let cfg = Config::default();
@@ -1152,12 +2886,20 @@ mod tests {
     fn colliding_config_and_db_accounts_are_refused() {
         let db = Db::open_memory().unwrap();
         let mut cfg = Config::default();
+        cfg.agents.push(agent("codex", "codex", None));
         cfg.accounts.push(Account {
             name: "cfg".into(),
             provider: "codex".into(),
             dir: Some("/shared/creds".into()),
         });
         db.put_account("codex", "dbrow", "/shared/creds", true, 1)
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO accounts (provider, name, dir, managed, created_at) \
+                 VALUES ('codex', 'broken', X'FF', 1, 2)",
+                [],
+            )
             .unwrap();
 
         assert_eq!(account_dir(&cfg, &db, "codex", "cfg"), None);
@@ -1167,6 +2909,13 @@ mod tests {
             !listed
                 .iter()
                 .any(|account| account.name == "cfg" || account.name == "dbrow")
+        );
+        set_active(&db, Bind::Global, "/wt", None, "codex", "cfg").unwrap();
+        assert!(
+            launch_env_checked(&cfg, &db, "/wt", None, "codex")
+                .unwrap_err()
+                .to_string()
+                .contains("no safe, uniquely owned credential home")
         );
     }
 
@@ -1350,6 +3099,13 @@ mod tests {
         assert_eq!(db.slug_for_repo(&real, "foo").unwrap(), "foo-2");
         let mut cfg = foo_config();
         cfg.workspace.get_mut("foo").unwrap().repo_path = Some(real);
+        // THE-3504: a symlinked spelling matches only through the identity
+        // captured at config admission, so capture it as admission would.
+        crate::workspace_overlay::normalize_repo_paths(
+            &mut cfg.workspace,
+            &crate::config::PathExpansionContext::from_home(dir.real_path().to_path_buf()),
+        );
+        crate::workspace_overlay::capture_repo_identities(&mut cfg.workspace);
         for slug in ["foo", "foo-2"] {
             assert_eq!(
                 active_name(&cfg, &db, "/wt", Some(slug), "codex").as_deref(),
@@ -1831,6 +3587,15 @@ mod tests {
         .unwrap();
         let home = private.path().to_path_buf();
         std::fs::write(home.join(OWNER_MANIFEST), owner_manifest("claude", "other")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                home.join(OWNER_MANIFEST),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
         assert!(matches!(
             ensure_managed_home("claude", "primary"),
             Err(AccountHomeError::ForeignManifest { provider, name })
@@ -1848,9 +3613,37 @@ mod tests {
                 .unwrap();
         let home = private.path();
         std::fs::write(home.join(OWNER_MANIFEST), b"not an owner record\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                home.join(OWNER_MANIFEST),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
         assert!(matches!(
             ensure_managed_home("codex", "primary"),
             Err(AccountHomeError::MalformedManifest { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_home_refuses_a_permissive_owner_manifest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _state = crate::testenv::IsolatedState::new();
+        let home = ensure_managed_home("codex", "permissive-manifest").unwrap();
+        std::fs::set_permissions(
+            home.join(OWNER_MANIFEST),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            ensure_managed_home("codex", "permissive-manifest"),
+            Err(AccountHomeError::UnsafePath { .. })
         ));
     }
 
@@ -1965,7 +3758,7 @@ mod tests {
     }
 
     #[test]
-    fn managed_row_with_a_legacy_slug_path_is_refused() {
+    fn managed_row_with_a_legacy_slug_path_is_migrated_and_persisted() {
         let _state = crate::testenv::IsolatedState::new();
         let db = Db::open_memory().unwrap();
         let stored = managed_root().join("codex").join("work");
@@ -1974,9 +3767,16 @@ mod tests {
         db.put_account("codex", "Work", &stored.to_string_lossy(), true, 1)
             .unwrap();
 
-        assert_eq!(account_dir(&Config::default(), &db, "codex", "Work"), None);
-        assert!(stored.is_dir());
-        assert!(!managed_dir("codex", "Work").exists());
+        let canonical = managed_dir("codex", "Work");
+        assert_eq!(
+            account_dir(&Config::default(), &db, "codex", "Work"),
+            Some(canonical.clone())
+        );
+        assert!(!stored.exists());
+        assert_eq!(
+            db.account_dir("codex", "Work").unwrap().as_deref(),
+            Some(canonical.to_string_lossy().as_ref())
+        );
     }
 
     #[test]
@@ -2004,6 +3804,77 @@ mod tests {
             account_dir(&Config::default(), &db, "codex", "primary"),
             Some(adopted)
         );
+    }
+
+    #[test]
+    fn discard_created_home_removes_only_a_manifest_only_home() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (home, identity) = create_managed_home_with_identity("codex", "discard").unwrap();
+        assert!(discard_created_home("codex", "discard", &identity).unwrap());
+        assert!(!home.exists());
+        assert!(!discard_created_home("codex", "discard", &identity).unwrap());
+
+        let (used, used_identity) =
+            create_managed_home_with_identity("codex", "logged-in").unwrap();
+        std::fs::write(used.join("auth.json"), b"credentials").unwrap();
+        assert!(!discard_created_home("codex", "logged-in", &used_identity).unwrap());
+        assert_eq!(
+            std::fs::read(used.join("auth.json")).unwrap(),
+            b"credentials"
+        );
+        assert!(used.join(OWNER_MANIFEST).is_file());
+
+        let (foreign, foreign_identity) =
+            create_managed_home_with_identity("codex", "foreign").unwrap();
+        std::fs::write(
+            foreign.join(OWNER_MANIFEST),
+            owner_manifest("codex", "other"),
+        )
+        .unwrap();
+        assert!(!discard_created_home("codex", "foreign", &foreign_identity).unwrap());
+        assert!(foreign.is_dir());
+    }
+
+    #[test]
+    fn discard_created_home_preserves_same_name_replacement() {
+        let state = crate::testenv::IsolatedState::new();
+        let (original, identity) = create_managed_home_with_identity("codex", "swap").unwrap();
+        let aside = state.root().join("original-home-aside");
+        std::fs::rename(&original, &aside).unwrap();
+        let (replacement, replacement_identity) =
+            create_managed_home_with_identity("codex", "swap").unwrap();
+
+        assert_ne!(identity, replacement_identity);
+        assert!(!discard_created_home("codex", "swap", &identity).unwrap());
+        assert!(replacement.is_dir());
+        assert_eq!(
+            std::fs::read(replacement.join(OWNER_MANIFEST)).unwrap(),
+            owner_manifest("codex", "swap")
+        );
+        assert!(aside.is_dir());
+    }
+
+    #[test]
+    fn failed_home_removal_restores_its_owner_marker() {
+        let state = crate::testenv::IsolatedState::new();
+        let (home_path, identity) =
+            create_managed_home_with_identity("codex", "restore-marker").unwrap();
+        let anchor = state.state_home().join("thegn");
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let home = parent
+            .open_child_nofollow(&home_component("restore-marker"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(home.identity_handle().unwrap(), identity);
+
+        home.remove_file(OWNER_MANIFEST).unwrap();
+        std::fs::write(home_path.join("new-entry"), b"kept").unwrap();
+        restore_owner_manifest(&home, "codex", "restore-marker", &identity).unwrap();
+
+        assert!(home.entry_exists_nofollow(OWNER_MANIFEST).unwrap());
+        assert_eq!(std::fs::read(home_path.join("new-entry")).unwrap(), b"kept");
     }
 
     #[test]
@@ -2174,15 +4045,18 @@ mod tests {
         let state = crate::testenv::IsolatedState::new();
         let anchor = state.state_home().join("thegn");
         std::fs::create_dir_all(&anchor).unwrap();
-        let private = crate::fsperm::ensure_private_dir_beneath(
-            &anchor,
-            Path::new("accounts/codex/rollback-failure"),
-        )
-        .unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let private =
+            crate::fsperm::ensure_private_dir_beneath(parent.path(), Path::new("rollback-failure"))
+                .unwrap();
         std::fs::write(private.path().join("user-entry"), b"keep").unwrap();
 
         let AccountHomeError::UnsafePath { error, .. } = created_home_error(
             private.path(),
+            &parent,
+            "rollback-failure",
             Some(&private),
             AccountHomeError::UnsafePath {
                 path: private.path().to_path_buf(),
@@ -2196,13 +4070,22 @@ mod tests {
     }
 
     #[test]
-    fn created_home_error_without_a_private_handle_removes_the_empty_home() {
-        let _state = crate::testenv::IsolatedState::new();
-        let home = managed_dir("codex", "no-private-handle");
+    fn created_home_error_without_a_private_handle_preserves_unverified_child() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let home = parent.path().join("no-private-handle");
         std::fs::create_dir_all(&home).unwrap();
+        let unrelated = parent.path().join("unrelated-entry");
+        std::fs::write(&unrelated, b"keep this content").unwrap();
 
         let result = created_home_error(
             &home,
+            &parent,
+            "no-private-handle",
             None,
             AccountHomeError::UnsafePath {
                 path: home.clone(),
@@ -2210,8 +4093,107 @@ mod tests {
             },
         );
 
-        assert!(matches!(result, AccountHomeError::UnsafePath { .. }));
-        assert!(!home.exists());
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("could not verify home"), "{error}");
+        assert!(error.contains("home rollback failed"), "{error}");
+        assert!(home.is_dir());
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep this content");
+    }
+
+    #[test]
+    fn created_home_rollback_uses_held_parent_after_path_replacement() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let parent_path = parent.path().to_path_buf();
+        let moved_parent = anchor.join("accounts/codex-held");
+        std::fs::rename(&parent_path, &moved_parent).unwrap();
+        let replacement_parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let component = "renamed-parent-home";
+        let replacement = replacement_parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        std::fs::write(replacement.path().join("keep"), b"replacement content").unwrap();
+        let private = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        let neighbor = moved_parent.join("neighbor");
+        std::fs::write(&neighbor, b"neighbor content").unwrap();
+
+        let result = created_home_error(
+            private.path(),
+            &parent,
+            component,
+            Some(&private),
+            AccountHomeError::UnsafePath {
+                path: private.path().to_path_buf(),
+                error: "original manifest error".into(),
+            },
+        );
+
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("original manifest error"), "{error}");
+        assert!(
+            error.contains("managed account home rolled back"),
+            "{error}"
+        );
+        assert!(!moved_parent.join(component).exists());
+        assert_eq!(std::fs::read(neighbor).unwrap(), b"neighbor content");
+        assert_eq!(
+            std::fs::read(replacement.path().join("keep")).unwrap(),
+            b"replacement content"
+        );
+    }
+
+    #[test]
+    fn created_home_rollback_refuses_replacement_child_identity() {
+        let state = crate::testenv::IsolatedState::new();
+        let anchor = state.state_home().join("thegn");
+        std::fs::create_dir_all(&anchor).unwrap();
+        let parent =
+            crate::fsperm::ensure_private_dir_beneath(&anchor, Path::new("accounts/codex"))
+                .unwrap();
+        let component = "replacement-home";
+        let private = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        let moved_home = parent.path().join("claimed-home");
+        std::fs::rename(private.path(), &moved_home).unwrap();
+        let replacement = parent
+            .create_private_child_dir_exclusive(component)
+            .unwrap();
+        std::fs::write(replacement.path().join("keep"), b"replacement content").unwrap();
+
+        let result = created_home_error(
+            private.path(),
+            &parent,
+            component,
+            Some(&private),
+            AccountHomeError::UnsafePath {
+                path: private.path().to_path_buf(),
+                error: "original manifest error".into(),
+            },
+        );
+
+        let AccountHomeError::UnsafePath { error, .. } = result else {
+            panic!("created_home_error should return UnsafePath");
+        };
+        assert!(error.contains("original manifest error"), "{error}");
+        assert!(error.contains("home rollback failed"), "{error}");
+        assert!(moved_home.is_dir());
+        assert_eq!(
+            std::fs::read(replacement.path().join("keep")).unwrap(),
+            b"replacement content"
+        );
     }
 
     #[test]

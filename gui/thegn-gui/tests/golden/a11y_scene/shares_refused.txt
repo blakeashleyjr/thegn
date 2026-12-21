@@ -1,0 +1,7 @@
+window "thegn"
+  dialog "Shares" [modal]
+    button "Close" (actionable)
+    text "Refused: This pairing cannot read shares. Re-pair with --allow-topic shares."
+  status "Notifications"
+    status "Error notification: refused (forbidden_topic:shares): denied" [live] (actionable)
+    button "Dismiss notification: refused (forbidden_topic:shares): denied" (actionable)

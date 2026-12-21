@@ -21,7 +21,10 @@ pub(crate) fn issue_branch_tail(number: &str, title: &str, hint: Option<&str>) -
             prev_dash = true;
         }
     }
-    out.trim_matches('-').chars().take(48).collect()
+    // Cap first, then trim: a cut that lands on a separator must not leave a
+    // trailing dash.
+    let capped: String = out.trim_matches('-').chars().take(48).collect();
+    capped.trim_end_matches('-').to_string()
 }
 
 #[cfg(test)]
@@ -68,5 +71,15 @@ mod tests {
         let tail = issue_branch_tail("1", &long, None);
         assert_eq!(tail.chars().count(), 48);
         assert!(tail.starts_with("1-aaaa"));
+    }
+
+    #[test]
+    fn cap_never_leaves_a_trailing_dash() {
+        // "1-" + 45 'a' is 47 chars; the separator before "bc" would be the
+        // 48th and must be trimmed after the cap.
+        let title = format!("{} bc", "a".repeat(45));
+        let tail = issue_branch_tail("1", &title, None);
+        assert!(!tail.ends_with('-'), "{tail:?}");
+        assert_eq!(tail.chars().count(), 47);
     }
 }

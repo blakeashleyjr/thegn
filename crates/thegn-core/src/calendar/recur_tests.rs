@@ -1874,3 +1874,436 @@ fn a_date_series_utc_until_is_independent_of_the_home_zone() {
             .collect::<Vec<_>>()
     );
 }
+
+// --- THE-3371: sub-daily BYSETPOS and BYWEEKNO under WKST ------------------
+
+#[test]
+fn subdaily_bysetpos_selects_within_each_frequency_interval() {
+    // RFC 5545 applies BYSETPOS to the set of each FREQ interval. An HOURLY
+    // rule with only limiting parts has one candidate per hour, so position 2
+    // selects nothing; the issue's original position-1 example keeps each hour.
+    let hourly = |rule: &str| {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        expand_local(&rec, dt(2026, 8, 1, 0, 0), d(2026, 8, 1), d(2026, 8, 1))
+    };
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=2"), vec![]);
+    assert_eq!(
+        hourly("FREQ=MINUTELY;BYHOUR=9;BYMINUTE=0;BYSETPOS=3"),
+        vec![]
+    );
+    // Position 1 (or -1) is the interval's lone candidate, so it is kept.
+    let all = vec![
+        dt(2026, 8, 1, 9, 0),
+        dt(2026, 8, 1, 10, 0),
+        dt(2026, 8, 1, 11, 0),
+    ];
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=1"), all);
+    assert_eq!(hourly("FREQ=HOURLY;BYHOUR=9,10,11;BYSETPOS=-1,2"), all);
+
+    // RFC expansion makes several candidates within each hourly interval.
+    // Until BYSETPOS can select from that full set, the fallible API refuses
+    // this rule instead of returning an incorrect empty result.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=HOURLY;BYHOUR=9,10;BYMINUTE=0,30;BYSETPOS=2").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 9, 30),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Err(ExpansionError::UnsupportedRecurrence)
+    );
+
+    for rule in [
+        "FREQ=HOURLY;BYSECOND=0,30;BYSETPOS=2",
+        "FREQ=MINUTELY;BYSECOND=0,30;BYSETPOS=2",
+    ] {
+        let rec = Recurrence {
+            rules: vec![RRule::parse(rule).unwrap()],
+            ..Default::default()
+        };
+        let mut budget = ExpansionBudget::default();
+        assert_eq!(
+            expand_local_bounded(
+                &rec,
+                dt(2026, 8, 1, 9, 30),
+                d(2026, 8, 1),
+                d(2026, 8, 1),
+                &mut budget,
+            ),
+            Err(ExpansionError::UnsupportedRecurrence),
+            "{rule}"
+        );
+    }
+
+    // Even a single expanded minute can differ from DTSTART's minute, so it
+    // cannot be treated as a filter when BYSETPOS is requested.
+    let rec = Recurrence {
+        rules: vec![RRule::parse("FREQ=HOURLY;BYMINUTE=0;BYSETPOS=1").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 1, 9, 30),
+            d(2026, 8, 1),
+            d(2026, 8, 1),
+            &mut budget,
+        ),
+        Err(ExpansionError::UnsupportedRecurrence)
+    );
+}
+
+#[test]
+fn subdaily_bysetpos_scans_are_charged_to_recurrence_work() {
+    let mut rule = RRule::parse("FREQ=SECONDLY;BYDAY=MO").unwrap();
+    // Duplicate entries are retained by the model and each is scanned for
+    // every matching step. This shape used to exceed the shared work ceiling
+    // without charging those comparisons.
+    rule.by_set_pos = vec![2; 400];
+    let rec = Recurrence {
+        rules: vec![rule],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget {
+        max_recurrence_work: 500_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 3, 0, 0),
+            d(2026, 8, 3),
+            d(2026, 8, 3),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))
+    );
+}
+
+#[test]
+fn yearly_byweekno_numbers_weeks_from_wkst() {
+    // 2026-01-01 is a Thursday. ISO week 1 starts Monday 2025-12-29, but with
+    // WKST=SU week 1 is the Sunday-start week holding Jan 4: 2026-01-04..10.
+    let got = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO;WKST=SU",
+        dt(2025, 6, 2, 9, 0),
+        d(2025, 12, 1),
+        d(2026, 1, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 5)]);
+    // WKST=MO (the default) is still the ISO calendar.
+    let iso = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYDAY=MO",
+        dt(2025, 6, 2, 9, 0),
+        d(2025, 12, 1),
+        d(2026, 1, 31),
+    );
+    assert_eq!(iso, vec![d(2025, 12, 29)]);
+}
+
+#[test]
+fn byweekno_filter_numbers_weeks_from_wkst() {
+    let got = dates(
+        "FREQ=DAILY;BYWEEKNO=1;WKST=SU",
+        dt(2025, 12, 20, 9, 0),
+        d(2025, 12, 20),
+        d(2026, 1, 20),
+    );
+    assert_eq!(got, (4..=10).map(|day| d(2026, 1, day)).collect::<Vec<_>>());
+    // The last Sunday-start week of 2025 is week 53: 2025-12-28..2026-01-03.
+    let last = dates(
+        "FREQ=DAILY;BYWEEKNO=-1;WKST=SU",
+        dt(2025, 12, 20, 9, 0),
+        d(2025, 12, 20),
+        d(2026, 1, 20),
+    );
+    assert_eq!(last.first(), Some(&d(2025, 12, 28)));
+    assert!(last.contains(&d(2026, 1, 3)) && !last.contains(&d(2026, 1, 4)));
+}
+
+#[test]
+fn byweekno_boundaries_work_at_chrono_date_limits() {
+    let min_year = NaiveDate::MIN.year();
+    let jan4 = d(min_year, 1, 4);
+    let days_back = (i64::from(jan4.weekday().num_days_from_monday())
+        - i64::from(Weekday::Mon.num_days_from_monday()))
+    .rem_euclid(7);
+    let expected_friday = jan4
+        .checked_add_signed(chrono::Duration::days(4 - days_back))
+        .unwrap();
+    let min_rule = Recurrence {
+        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=1;BYDAY=FR;WKST=MO").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_bounded(
+            &min_rule,
+            NaiveDate::MIN.and_hms_opt(9, 0, 0).unwrap(),
+            NaiveDate::MIN,
+            expected_friday,
+            &mut budget,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.date())
+        .collect::<Vec<_>>(),
+        vec![expected_friday]
+    );
+
+    let max_year = NaiveDate::MAX.year();
+    let jan4 = d(max_year, 1, 4);
+    let daily = Recurrence {
+        rules: vec![RRule::parse("FREQ=DAILY;BYWEEKNO=1").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert_eq!(
+        expand_local_bounded(
+            &daily,
+            jan4.and_hms_opt(9, 0, 0).unwrap(),
+            jan4,
+            jan4,
+            &mut budget,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.date())
+        .collect::<Vec<_>>(),
+        vec![jan4]
+    );
+
+    // This last representable year has week 53 with a Friday week start; its
+    // Friday (Dec 28) is in range, while DTSTART's Thursday would fall past MAX.
+    let yearly = Recurrence {
+        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=53;BYDAY=FR;WKST=FR").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::default();
+    assert!(
+        !expand_local_bounded(
+            &yearly,
+            jan4.and_hms_opt(9, 0, 0).unwrap(),
+            d(max_year, 1, 1),
+            NaiveDate::MAX,
+            &mut budget,
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+// --- HUNT-core-9 regressions -------------------------------------------------
+
+#[test]
+fn an_rdate_only_series_still_includes_dtstart() {
+    // RFC 5545 §3.8.5.2: the recurrence set is DTSTART plus RRULE and RDATE
+    // instances, minus EXDATE. With no RRULE, an RDATE adds to DTSTART; it
+    // does not replace it.
+    let rec = Recurrence {
+        rdates: vec![EventTime::Zoned {
+            local: dt(2026, 8, 5, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+        ..Default::default()
+    };
+    let got = expand_local(&rec, dt(2026, 8, 3, 9, 0), d(2026, 8, 1), d(2026, 8, 10));
+    assert_eq!(got, vec![dt(2026, 8, 3, 9, 0), dt(2026, 8, 5, 9, 0)]);
+
+    // An EXDATE still removes the DTSTART instance.
+    let excluded = Recurrence {
+        exdates: vec![EventTime::Zoned {
+            local: dt(2026, 8, 3, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+        ..rec
+    };
+    let got = expand_local(
+        &excluded,
+        dt(2026, 8, 3, 9, 0),
+        d(2026, 8, 1),
+        d(2026, 8, 10),
+    );
+    assert_eq!(got, vec![dt(2026, 8, 5, 9, 0)]);
+}
+
+#[test]
+fn yearly_byday_without_bymonth_spans_the_whole_year() {
+    // RFC 5545 example: "Every 20th Monday of the year, forever".
+    let got = dates(
+        "FREQ=YEARLY;BYDAY=20MO",
+        dt(1997, 5, 19, 9, 0),
+        d(1997, 1, 1),
+        d(1999, 12, 31),
+    );
+    assert_eq!(got, vec![d(1997, 5, 19), d(1998, 5, 18), d(1999, 5, 17)]);
+
+    // Without an ordinal, every such weekday in the year — not just the ones
+    // in DTSTART's month.
+    let mondays = dates(
+        "FREQ=YEARLY;BYDAY=MO",
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(mondays.len(), 52);
+    assert!(mondays.iter().all(|d| d.weekday() == Weekday::Mon));
+
+    // The last Friday of the year.
+    let last_friday = dates(
+        "FREQ=YEARLY;BYDAY=-1FR",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2027, 12, 31),
+    );
+    assert_eq!(last_friday, vec![d(2026, 12, 25), d(2027, 12, 31)]);
+}
+
+#[test]
+fn yearly_bymonthday_without_bymonth_expands_to_every_month() {
+    // BYMONTHDAY expands for YEARLY (RFC 5545 §3.3.10 table): with no BYMONTH
+    // it names that day of every month, not only DTSTART's month.
+    let got = dates(
+        "FREQ=YEARLY;BYMONTHDAY=1",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got.len(), 12);
+    assert!(got.iter().all(|d| d.day() == 1));
+}
+
+#[test]
+fn yearly_byyearday_is_limited_by_bymonth_and_byday() {
+    // Day 1, 100 and 200 of 2026 are Jan 1, Apr 10 and Jul 19. BYMONTH=4
+    // keeps only the April one.
+    let got = dates(
+        "FREQ=YEARLY;BYYEARDAY=1,100,200;BYMONTH=4",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 4, 10)]);
+
+    // BYDAY limits BYYEARDAY (RFC 5545 note 2): Apr 10 2026 is a Friday.
+    let got = dates(
+        "FREQ=YEARLY;BYYEARDAY=1,100,200;BYDAY=FR",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 4, 10)]);
+}
+
+#[test]
+fn yearly_ordinal_cost_tracks_the_branch_and_filters_before_discarding() {
+    let week_rule = Recurrence {
+        rules: vec![RRule::parse("FREQ=YEARLY;BYWEEKNO=2;BYDAY=MO").unwrap()],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(31, 10, 200, 10, 10, 10_000);
+    let got = expand_local_bounded(
+        &week_rule,
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 5),
+        d(2026, 1, 5),
+        &mut budget,
+    )
+    .unwrap();
+    assert_eq!(got, vec![dt(2026, 1, 5, 9, 0)]);
+
+    let year_days = (1..=300)
+        .chain(std::iter::once(366))
+        .map(|day| day.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let scan_rule = Recurrence {
+        rules: vec![
+            RRule::parse(&format!("FREQ=YEARLY;BYYEARDAY={year_days};BYMONTH=11,12")).unwrap(),
+        ],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(366, 10, 500, 10, 10, 10_000);
+    assert_eq!(
+        expand_local_bounded(
+            &scan_rule,
+            dt(2025, 1, 1, 9, 0),
+            d(2025, 1, 1),
+            d(2025, 12, 31),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(ExpansionLimit::RecurrenceWork))
+    );
+}
+
+#[test]
+fn yearly_numeric_byday_limits_byyearday_candidates() {
+    let got = dates(
+        "FREQ=YEARLY;BYYEARDAY=5,12;BYDAY=1MO",
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 5)]);
+
+    let month_scoped = dates(
+        "FREQ=YEARLY;BYYEARDAY=5,12;BYMONTH=1;BYDAY=2MO",
+        dt(2026, 1, 5, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(month_scoped, vec![d(2026, 1, 12)]);
+}
+
+#[test]
+fn yearly_byweekno_with_monthday_expands_weekdays_before_filtering() {
+    let got = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYMONTHDAY=1,2",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert_eq!(got, vec![d(2026, 1, 1), d(2026, 1, 2)]);
+
+    let outside_month = dates(
+        "FREQ=YEARLY;BYWEEKNO=1;BYMONTH=2;BYMONTHDAY=1,2",
+        dt(2026, 1, 1, 9, 0),
+        d(2026, 1, 1),
+        d(2026, 12, 31),
+    );
+    assert!(outside_month.is_empty());
+}
+
+#[test]
+fn rdate_only_dtstart_and_rdate_are_both_budgeted() {
+    let rec = Recurrence {
+        rdates: vec![EventTime::Zoned {
+            local: dt(2026, 8, 5, 9, 0),
+            zone: TzRef::new("UTC"),
+        }],
+        ..Default::default()
+    };
+    let mut budget = ExpansionBudget::limited(31, 10, 10, 1, 10, 10_000);
+    assert_eq!(
+        expand_local_bounded(
+            &rec,
+            dt(2026, 8, 3, 9, 0),
+            d(2026, 8, 1),
+            d(2026, 8, 10),
+            &mut budget,
+        ),
+        Err(ExpansionError::Budget(
+            ExpansionLimit::MaterializedOccurrences
+        ))
+    );
+}

@@ -5,12 +5,7 @@ use std::process::Command;
 
 /// THE-225: host-automatic Git in candidate-derived worktrees never runs
 /// repository hooks or fsmonitor; user-invoked Git remains the user-owned exception.
-pub(super) const HOST_GIT_FENCE: [&str; 4] = [
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "core.fsmonitor=false",
-];
+pub(super) const HOST_GIT_FENCE: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 pub(super) fn cmd(dir: &Path) -> Command {
     let mut command = thegn_core::util::git_cmd(dir);
@@ -23,7 +18,6 @@ pub(super) fn cmd(dir: &Path) -> Command {
     reason = "fold paths run off the UI loop (CLI or spawn_blocking)"
 )]
 pub(super) fn ok(dir: &Path, args: &[&str]) -> bool {
-    thegn_core::util::note_core_git_spawn_at_site();
     cmd(dir)
         .args(args)
         .output()
@@ -40,7 +34,6 @@ pub(super) fn out(dir: &Path, args: &[&str]) -> Option<String> {
     reason = "fold paths run off the UI loop (CLI or spawn_blocking)"
 )]
 pub(super) fn out_allow_empty(dir: &Path, args: &[&str]) -> Option<String> {
-    thegn_core::util::note_core_git_spawn_at_site();
     let output = cmd(dir).args(args).output().ok()?;
     output
         .status

@@ -3,7 +3,7 @@
 //! estimated cost. `fleet lanes` is the separate durable agent-job queue; it
 //! does not inspect or control provider sandboxes.
 //!
-//! The read itself lives in [`crate::fleet_read`] (shared with the masthead
+//! The read itself lives in `crate::fleet_read` (shared with the masthead
 //! `fleet` widget). Each env with an API provider is inventoried once (20 s
 //! budget per env, all envs concurrently). An env whose provider cannot be built (its token
 //! does not resolve) or whose read fails is reported as unavailable, not as a
@@ -34,6 +34,11 @@
 //! - `cost.budget[]`: `provider`, `level` (`"warn"` | `"max"`), `hourly`,
 //!   `limit` — providers whose burn reached a `[placement.fleet_budget]`
 //!   limit (empty under `fleet list --env`, which reads only one env).
+//! - `cost.sprites` (`null` when no Sprites usage was read, or when a
+//!   configured Sprites rate already prices a row): `today_usd`,
+//!   `mtd_usd`, `burn_usd_per_hour` (an estimate), `unrecorded`, `partial`
+//!   (`true` when the usage API reported an incomplete window: the amounts
+//!   are a lower bound).
 //!
 //! - `vercel_usage[]` (`fleet cost` only; absent when no `provider = "vercel"`
 //!   env is configured): `envs`, `complete`, `error`, `rows[]` with `name`,
@@ -183,7 +188,7 @@ fn fleet_list_json_with_all(
 
 pub(crate) fn sanitize_json(value: &mut serde_json::Value) {
     match value {
-        serde_json::Value::String(text) => *text = sanitize_text(text, 4096),
+        serde_json::Value::String(text) => *text = strip_terminal_sensitive(text, 4096),
         serde_json::Value::Array(items) => items.iter_mut().for_each(sanitize_json),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(sanitize_json),
         _ => {}
@@ -201,6 +206,8 @@ struct SpritesUsage {
     account: Option<SpritesAccountUsage>,
     /// The earlier env whose account row covers this one.
     account_shared_with: Option<String>,
+    #[serde(skip)]
+    has_configured_price: bool,
     rows: Vec<SpritesUsageRow>,
 }
 
@@ -257,9 +264,18 @@ fn usage_is_pending(recent: bool, reported: bool, cpu_hours: f64, gb_hours: f64)
 }
 
 pub(crate) fn sanitize_text(value: &str, max_chars: usize) -> String {
+    thegn_core::terminal_text::display_text(value)
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+/// Data values (JSON fields, join keys) drop terminal-sensitive scalars rather
+/// than gaining visible replacements; `sanitize_text` is for human output.
+fn strip_terminal_sensitive(value: &str, max_chars: usize) -> String {
     value
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !thegn_core::terminal_text::is_terminal_sensitive(*c))
         .take(max_chars)
         .collect()
 }
@@ -301,6 +317,7 @@ fn sprites_usage(cfg: &Config) -> Option<Vec<SpritesUsage>> {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: price.is_some(),
             rows: Vec::new(),
         };
         match crate::provider_factory::provider_for_named(&envc.provider, "") {
@@ -454,8 +471,15 @@ fn sprites_row(
 fn render_sprites(usage: &[SpritesUsage]) -> String {
     let mut out = Vec::new();
     for env in usage {
+        // "unpriced" only when no row carries a price: with a `sprites`
+        // entry in `[placement.price]` the USD column is filled.
+        let pricing = if env.has_configured_price {
+            "priced from [placement.price]"
+        } else {
+            "unpriced"
+        };
         out.push(format!(
-            "sprites (usage from the Sprites API; unpriced): {}",
+            "sprites (usage from the Sprites API; {pricing}): {}",
             env.env
         ));
         if let Some(shared_with) = &env.account_shared_with {
@@ -665,7 +689,7 @@ fn render_vercel(usage: &[VercelUsage]) -> String {
             account.envs.join(", ")
         ));
         if let Some(error) = &account.error {
-            out.push(format!("  unavailable: {error}"));
+            out.push(format!("  unavailable: {}", sanitize_text(error, 256)));
             continue;
         }
         if account.rows.is_empty() {
@@ -713,15 +737,15 @@ fn remote_agents_with(
             continue;
         };
         agents.insert(
-            sanitize_text(worktree, 4096),
+            strip_terminal_sensitive(worktree, 4096),
             FleetAgent {
-                agent: sanitize_text(&dispatch.agent_name, 32),
-                status: sanitize_text(dispatch.status.as_str(), 32),
-                issue: sanitize_text(&dispatch.issue_id, 32),
+                agent: strip_terminal_sensitive(&dispatch.agent_name, 32),
+                status: strip_terminal_sensitive(dispatch.status.as_str(), 32),
+                issue: strip_terminal_sensitive(&dispatch.issue_id, 32),
                 stage: dispatch
                     .stage
                     .as_deref()
-                    .map(|stage| sanitize_text(stage, 32)),
+                    .map(|stage| strip_terminal_sensitive(stage, 32)),
             },
         );
     }
@@ -746,26 +770,35 @@ fn remote_agents(view: &FleetView) -> std::collections::BTreeMap<String, FleetAg
     }
 }
 
+/// At most this many SSH probes run at once under one shared phase deadline.
+const SSH_PROBE_CONCURRENCY: usize = 8;
+const SSH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// One registered SSH worktree awaiting its host probe.
+struct SshCandidate {
+    worktree: String,
+    ssh: thegn_core::placement::SshPlacement,
+    path: String,
+}
+
 /// SSH worktrees are not provider inventory rows. Read their registered location
-/// and make one bounded probe per worktree, on the command/control worker only.
+/// and probe each distinct SSH placement once, concurrently, on the
+/// command/control worker only.
 fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> {
-    use thegn_core::store::WorkspaceStore;
-    let rows = match thegn_core::db::Db::open().and_then(|db| db.worktrees()) {
-        Ok(rows) => rows,
-        Err(error) => {
-            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
-            return Vec::new();
-        }
+    let (db, rows) = ssh_worktree_records(thegn_core::db::Db::open_read_only_current);
+    let Some(db) = db.as_ref() else {
+        return Vec::new();
     };
-    rows.into_iter()
+    let candidates = rows
+        .into_iter()
         .filter_map(|row| {
             let location = thegn_core::remote::GitLoc::from_db(&row.worktree, Some(&row.location));
             let path = match &location {
-                thegn_core::remote::GitLoc::Remote { path, .. } => Some(path.as_str()),
+                thegn_core::remote::GitLoc::Remote { path, .. } => path.clone(),
                 thegn_core::remote::GitLoc::Local(_)
                 | thegn_core::remote::GitLoc::Provider { .. } => return None,
             };
-            let env = match super::env::resolve_for(cfg, Some(row.worktree.clone())) {
+            let env = match super::env::resolve_for_with_db(cfg, &row.worktree, Some(db)) {
                 Ok(env) => env,
                 Err(error) => {
                     tracing::debug!(target: "thegn::fleet", worktree = %row.worktree, %error, "SSH worktree env unresolved");
@@ -778,16 +811,127 @@ fn ssh_worktrees(cfg: &Config, only_env: Option<&str>) -> Vec<SshFleetWorktree> 
             if only_env.is_some_and(|name| name != env.name.as_str()) {
                 return None;
             }
-            let status = crate::ssh_probe::probe(&ssh, path);
-            Some(SshFleetWorktree {
+            Some(SshCandidate {
                 worktree: row.worktree,
-                host: status.host,
-                state: if status.reachable {
+                ssh,
+                path,
+            })
+        })
+        .collect();
+    let deadline = std::time::Instant::now() + SSH_PROBE_TIMEOUT;
+    probe_ssh_candidates_until(
+        candidates,
+        &|ssh, path, deadline| crate::ssh_probe::probe_until(ssh, path, deadline),
+        deadline,
+    )
+}
+
+/// The registered worktree rows, read without creating or migrating the state
+/// DB: a fleet report is a read, and a missing DB simply has no SSH worktrees.
+fn ssh_worktree_records(
+    open: impl FnOnce() -> Result<Option<thegn_core::db::Db>>,
+) -> (
+    Option<thegn_core::db::Db>,
+    Vec<thegn_core::models::WorktreeRow>,
+) {
+    use thegn_core::store::WorkspaceStore;
+    match open() {
+        Ok(Some(db)) => {
+            let rows = db.worktrees().unwrap_or_else(|error| {
+                tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+                Vec::new()
+            });
+            (Some(db), rows)
+        }
+        Ok(None) => (None, Vec::new()),
+        Err(error) => {
+            tracing::debug!(target: "thegn::fleet", %error, "SSH worktree records unavailable");
+            (None, Vec::new())
+        }
+    }
+}
+
+/// Probe each distinct SSH placement once (worktrees sharing a host share its
+/// answer), running up to `SSH_PROBE_CONCURRENCY` probes at a time so N
+/// worktrees on unreachable hosts cost about one probe timeout, not N.
+#[cfg(test)]
+fn probe_ssh_candidates(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(&thegn_core::placement::SshPlacement, Option<&str>) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+) -> Vec<SshFleetWorktree> {
+    probe_ssh_candidates_with_budget(candidates, probe, SSH_PROBE_TIMEOUT)
+}
+
+#[cfg(test)]
+fn probe_ssh_candidates_with_budget(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(&thegn_core::placement::SshPlacement, Option<&str>) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+    budget: std::time::Duration,
+) -> Vec<SshFleetWorktree> {
+    let deadline = std::time::Instant::now() + budget;
+    probe_ssh_candidates_until(candidates, &|ssh, path, _| probe(ssh, path), deadline)
+}
+
+fn probe_ssh_candidates_until(
+    candidates: Vec<SshCandidate>,
+    probe: &(
+         dyn Fn(
+        &thegn_core::placement::SshPlacement,
+        Option<&str>,
+        std::time::Instant,
+    ) -> crate::ssh_probe::SshStatus
+             + Sync
+     ),
+    deadline: std::time::Instant,
+) -> Vec<SshFleetWorktree> {
+    let mut distinct: Vec<(String, &SshCandidate)> = Vec::new();
+    for candidate in &candidates {
+        let key = crate::ssh_probe::placement_key(&candidate.ssh);
+        if !distinct.iter().any(|(seen, _)| *seen == key) {
+            distinct.push((key, candidate));
+        }
+    }
+    let mut statuses = std::collections::HashMap::new();
+    for batch in distinct.chunks(SSH_PROBE_CONCURRENCY) {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|(key, candidate)| {
+                    let handle =
+                        scope.spawn(move || probe(&candidate.ssh, Some(&candidate.path), deadline));
+                    (key, handle)
+                })
+                .collect();
+            for (key, handle) in handles {
+                if let Ok(status) = handle.join() {
+                    statuses.insert(key.clone(), status);
+                }
+            }
+        });
+    }
+    candidates
+        .iter()
+        .map(|candidate| {
+            let status = statuses.get(&crate::ssh_probe::placement_key(&candidate.ssh));
+            SshFleetWorktree {
+                worktree: candidate.worktree.clone(),
+                host: status
+                    .map_or_else(|| candidate.ssh.host.clone(), |status| status.host.clone()),
+                state: if status.is_some_and(|status| status.reachable) {
                     "reachable".into()
                 } else {
                     "unreachable".into()
                 },
-            })
+            }
         })
         .collect()
 }
@@ -818,9 +962,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
     // Budgets compare a provider's WHOLE burn: a one-env read cannot judge
     // them, so `--env` reports none rather than an undercount.
     let cost = if only_env.is_none() {
-        let mut cost = crate::fleet_read::priced(cfg, &view, now_ms);
-        crate::fleet_read::apply_sprites(cfg, &view, &mut cost, now_ms);
-        cost
+        crate::fleet_read::priced_with_sprites(cfg, &view, now_ms)
     } else {
         fleet_cost::fleet_cost(
             &view,
@@ -892,7 +1034,7 @@ pub(crate) fn age(created_ms: Option<i64>, now_ms: i64) -> String {
     let Some(created) = created_ms else {
         return "?".into();
     };
-    let mins = (now_ms - created).max(0) / 60_000;
+    let mins = (i128::from(now_ms) - i128::from(created)).max(0) / 60_000;
     let (days, hours, minutes) = (mins / 1440, (mins % 1440) / 60, mins % 60);
     if days > 0 {
         format!("{days}d{hours}h")
@@ -903,8 +1045,18 @@ pub(crate) fn age(created_ms: Option<i64>, now_ms: i64) -> String {
     }
 }
 
-/// Left-aligned columns, two spaces apart, trailing spaces trimmed.
+/// Left-aligned columns, two spaces apart, trailing spaces trimmed. Terminal
+/// terminal-sensitive characters are neutralized in every cell before widths
+/// are measured: cells carry provider API strings that must not drive the terminal.
 pub(crate) fn table(rows: &[Vec<String>]) -> String {
+    let rows: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| sanitize_text(cell, usize::MAX))
+                .collect()
+        })
+        .collect();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|c| {
@@ -956,7 +1108,11 @@ fn partial_section(view: &FleetView, out: &mut Vec<String>) {
     out.push(String::new());
     out.push("Incomplete envs:".into());
     for env in &view.partial {
-        out.push(format!("  {}: {}", env.env, env.reason));
+        out.push(format!(
+            "  {}: {}",
+            sanitize_text(&env.env, 128),
+            sanitize_text(&env.reason, 512)
+        ));
     }
 }
 
@@ -1128,7 +1284,7 @@ fn render_cost(view: &FleetView, cost: &FleetCost) -> String {
     }
     if let Some(spend) = &cost.sprites {
         out.push(format!(
-            "sprites (from usage): today {} · MTD {} · burn ~{}/h est.{}",
+            "sprites (from usage): today {} · MTD {} · burn ~{}/h est.{}{}",
             usd(spend.today_usd, 2),
             usd(spend.mtd_usd, 2),
             usd(spend.burn_usd_per_hour, 2),
@@ -1139,6 +1295,11 @@ fn render_cost(view: &FleetView, cost: &FleetCost) -> String {
                 )
             } else {
                 String::new()
+            },
+            if spend.partial {
+                " · partial usage window (lower bound)"
+            } else {
+                ""
             },
         ));
     }
@@ -1401,6 +1562,34 @@ mod tests {
         );
     }
 
+    /// THE-3460: an incomplete Sprites usage window is called out as a lower
+    /// bound on the sprites line; a complete one prints no such note.
+    #[test]
+    fn cost_summary_marks_a_partial_sprites_window_as_a_lower_bound() {
+        use thegn_core::placement::fleet_cost::SpritesSpend;
+        let view = view();
+        let mut cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        cost.sprites = Some(SpritesSpend {
+            today_usd: 0.5,
+            ..SpritesSpend::default()
+        });
+        assert!(!render_cost(&view, &cost).contains("partial"));
+        cost.sprites = Some(SpritesSpend {
+            today_usd: 0.5,
+            partial: true,
+            ..SpritesSpend::default()
+        });
+        let text = render_cost(&view, &cost);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("sprites (from usage):"))
+            .unwrap_or_default();
+        assert!(
+            line.ends_with(" · partial usage window (lower bound)"),
+            "{text}"
+        );
+    }
+
     #[test]
     fn cost_summary_prints_one_line_per_breach() {
         use thegn_core::placement::fleet_cost::{BudgetBreach, BudgetLevel};
@@ -1497,6 +1686,47 @@ mod tests {
     }
 
     #[test]
+    fn human_fleet_output_strips_terminal_controls_from_provider_strings() {
+        let mut view = view();
+        view.rows[0].state = Some("started\u{1b}]52;c;aGk=\u{7}".into());
+        view.rows[0].region = Some("iad\u{1b}[2J".into());
+        view.partial[0].reason = "unavailable: 500 \u{1b}[31mboom\r\n".into();
+        let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
+        let text = render_list(&view, &cost, NOW, &Default::default(), 0, &[]);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}') && !text.contains('\r'), "{text:?}");
+        assert!(
+            text.contains("do: unavailable: 500 \u{fffd}[31mboom\u{fffd}"),
+            "{text}"
+        );
+
+        let mut usage = vercel_fixture();
+        usage[0].rows[0].name = "tg-run\u{1b}[8m".into();
+        usage[1].error = Some("HTTP 502: \u{1b}]0;owned\u{7}".into());
+        let text = render_vercel(&usage);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn sprites_block_says_unpriced_only_without_a_price() {
+        let mut usage = sprites_fixture();
+        usage[0].has_configured_price = false;
+        for row in &mut usage[0].rows {
+            row.usd = None;
+        }
+        let text = render_sprites(&usage);
+        assert!(
+            text.starts_with("sprites (usage from the Sprites API; unpriced): sp"),
+            "{text}"
+        );
+        let text = render_sprites(&sprites_fixture());
+        assert!(!text.lines().next().unwrap().contains("unpriced"), "{text}");
+    }
+
+    #[test]
     fn no_vercel_env_keeps_the_report_byte_identical() {
         let cfg = Config::default();
         assert!(vercel_usage(&cfg).is_none());
@@ -1539,6 +1769,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![
                 sprites_row(
                     "tg-a",
@@ -1579,7 +1810,7 @@ mod tests {
         let text = render_sprites(&sprites_fixture());
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
-            lines[0], "sprites (usage from the Sprites API; unpriced): sp",
+            lines[0], "sprites (usage from the Sprites API; priced from [placement.price]): sp",
             "{text}"
         );
         assert!(lines[1].starts_with("  NAME"), "{text}");
@@ -1605,6 +1836,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1631,6 +1863,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1651,6 +1884,7 @@ mod tests {
                 error: None,
             }),
             account_shared_with: None,
+            has_configured_price: true,
             rows: Vec::new(),
         }];
 
@@ -1696,9 +1930,17 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![row],
         }];
         let text = render_sprites(&usage);
+        assert!(
+            text.starts_with(concat!(
+                "sprites (usage from the Sprites API; ",
+                "priced from [placement.price]): sp"
+            )),
+            "configured pricing is shown while fresh usage is pending: {text}"
+        );
         assert!(
             text.lines()
                 .any(|line| line.contains("tg-new") && line.contains("yes")),
@@ -1724,6 +1966,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![row],
         }];
         let text = render_sprites(&usage);
@@ -1742,6 +1985,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![SpritesUsageRow {
                 name: "tg-late".into(),
                 status: "ready".into(),
@@ -1785,6 +2029,7 @@ mod tests {
             error: None,
             account: None,
             account_shared_with: None,
+            has_configured_price: true,
             rows: vec![
                 SpritesUsageRow {
                     name: "tg-good".into(),
@@ -1952,6 +2197,7 @@ mod tests {
             view,
             cost,
             ai: Default::default(),
+            workers: Default::default(),
         };
         let json = fleet_list_json(&snapshot, agents, Vec::new()).unwrap();
 
@@ -2018,6 +2264,15 @@ mod tests {
     }
 
     #[test]
+    fn control_report_on_empty_state_does_not_create_the_database() {
+        let _state = crate::testenv::IsolatedState::new();
+        let path = thegn_core::db::state_db_path();
+        assert!(!path.exists());
+        control_report(&Config::default()).expect("empty control report");
+        assert!(!path.exists(), "the read-only report created the state DB");
+    }
+
+    #[test]
     fn render_list_appends_agents_section_only_when_present() {
         let view = view();
         let cost = fleet_cost::fleet_cost(&view, TABLE, &Default::default(), NOW);
@@ -2080,6 +2335,125 @@ mod tests {
         assert!(text.contains("reachable"), "{text}");
     }
 
+    fn ssh_candidate(worktree: &str, host: &str) -> SshCandidate {
+        SshCandidate {
+            worktree: worktree.into(),
+            ssh: thegn_core::placement::SshPlacement::plain(
+                host.into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+            path: format!("/srv/{worktree}"),
+        }
+    }
+
+    fn unreachable_status(host: &str) -> crate::ssh_probe::SshStatus {
+        crate::ssh_probe::probe_with(
+            &thegn_core::placement::SshPlacement::plain(
+                host.into(),
+                22,
+                false,
+                thegn_core::placement::TransportKind::Ssh,
+            ),
+            None,
+            |_, _| Some((crate::ssh_probe::SshProbeResult::TimedOut, String::new())),
+        )
+    }
+
+    #[test]
+    fn ssh_worktrees_on_one_host_share_one_probe() {
+        // Identical placements are deduplicated before the worker batch is
+        // scheduled, so one host is probed once for all its worktrees.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let candidates = (0..10)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), "build-host-1"))
+            .collect();
+        let rows = probe_ssh_candidates(candidates, &|ssh, _| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            unreachable_status(&ssh.host)
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rows.len(), 10);
+        assert!(
+            rows.iter()
+                .all(|row| row.host == "build-host-1" && row.state == "unreachable")
+        );
+        assert_eq!(rows[3].worktree, "wt-3");
+    }
+
+    #[test]
+    fn ssh_probes_of_distinct_hosts_run_concurrently() {
+        // Regression (THE-3296): distinct hosts were probed one after another,
+        // so each slow host added a full probe timeout. Every fake probe waits
+        // until all four are in flight; run in sequence, none of them sees that.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let in_flight = AtomicUsize::new(0);
+        let saw_all = AtomicUsize::new(0);
+        let candidates = (1..=4)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), &format!("build-host-{index}")))
+            .collect();
+        let rows = probe_ssh_candidates(candidates, &|ssh, _| {
+            in_flight.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while in_flight.load(Ordering::SeqCst) < 4 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if in_flight.load(Ordering::SeqCst) >= 4 {
+                saw_all.fetch_add(1, Ordering::SeqCst);
+            }
+            unreachable_status(&ssh.host)
+        });
+        assert_eq!(saw_all.load(Ordering::SeqCst), 4, "probes ran sequentially");
+        let hosts: Vec<_> = rows.iter().map(|row| row.host.as_str()).collect();
+        assert_eq!(
+            hosts,
+            [
+                "build-host-1",
+                "build-host-2",
+                "build-host-3",
+                "build-host-4"
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_probe_budget_does_not_schedule_a_later_batch_after_deadline() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = AtomicUsize::new(0);
+        let candidates = (1..=SSH_PROBE_CONCURRENCY + 1)
+            .map(|index| ssh_candidate(&format!("wt-{index}"), &format!("build-host-{index}")))
+            .collect();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+        let rows = probe_ssh_candidates_until(
+            candidates,
+            &|ssh, _, _| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                unreachable_status(&ssh.host)
+            },
+            deadline,
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), SSH_PROBE_CONCURRENCY);
+        assert_eq!(rows.len(), SSH_PROBE_CONCURRENCY + 1);
+        assert!(rows.last().is_some_and(|row| row.state == "unreachable"));
+    }
+
+    #[test]
+    fn ssh_worktree_read_does_not_create_the_state_db() {
+        // Regression (THE-3296): the SSH worktree read opened the state DB
+        // read-write, creating it on a fresh machine as a side effect of
+        // `fleet list`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn").join("thegn.db");
+        let (db, rows) =
+            ssh_worktree_records(|| thegn_core::db::Db::open_read_only_current_at(&path));
+        assert!(rows.is_empty());
+        assert!(db.is_none());
+        assert!(!path.exists(), "a read created the state DB");
+        assert!(!path.parent().unwrap().exists());
+    }
+
     #[test]
     fn sprites_json_shape_and_absent_without_env() {
         let cfg = Config::default();
@@ -2125,5 +2499,6 @@ mod tests {
         assert_eq!(age(Some(0), NOW), "2h5m");
         assert_eq!(age(Some(0), 3 * 86_400_000 + 4 * 3_600_000), "3d4h");
         assert_eq!(age(Some(10), 0), "0m");
+        assert!(age(Some(i64::MIN), 0).ends_with('h'));
     }
 }

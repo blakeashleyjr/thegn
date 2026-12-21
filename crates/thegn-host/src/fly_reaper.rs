@@ -312,6 +312,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: account.to_string(),
             worktree: String::new(),
@@ -373,11 +374,8 @@ mod tests {
     }
 
     #[test]
-    fn account_gate_lets_legacy_and_same_account_records_proceed() {
-        assert_eq!(
-            account_quarantine(&account_record(""), &Ok("acct1-a".into())),
-            None
-        );
+    fn account_gate_quarantines_legacy_and_accepts_same_account_records() {
+        assert!(account_quarantine(&account_record(""), &Ok("acct1-a".into())).is_some());
         assert_eq!(
             account_quarantine(&account_record("acct1-a"), &Ok("acct1-a".into())),
             None

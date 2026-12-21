@@ -1,6 +1,6 @@
 //! Automation throttle state and bounded audit-log persistence seam.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 
@@ -14,7 +14,7 @@ pub struct AutomationStateRow {
     pub last_fired_at: Option<i64>,
     pub recent_fires: Vec<i64>,
     pub action_fires: BTreeMap<String, Vec<i64>>,
-    pub once_keys: BTreeSet<EventKey>,
+    pub once_keys: Vec<EventKey>,
     pub updated_at: i64,
 }
 
@@ -52,6 +52,8 @@ pub struct AutomationRunRow {
     /// Effective autonomy recorded at admission (schema v112); NULL on rows
     /// written before v112 and on skips.
     pub autonomy: Option<String>,
+    /// Typed headless capability refusal, recovered from the audit detail.
+    pub headless_capability_code: Option<crate::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,9 @@ pub enum AutomationAdmission {
 /// Object-safe synchronous store. Callers keep SQLite work off the render loop.
 pub trait AutomationStore {
     fn automation_state(&self, rule_id: &str) -> Result<Option<AutomationStateRow>>;
+    /// Whether an existing ledger row for a rule can be decoded. A corrupt
+    /// row is false; database access failures remain errors.
+    fn automation_rule_ledger_readable(&self, rule_id: &str) -> Result<bool>;
     fn put_automation_state(&self, state: &AutomationStateRow) -> Result<()>;
 
     /// Cross-process admission boundary. Evaluation, every accepted state
@@ -129,6 +134,11 @@ pub trait AutomationStore {
     /// Newest-first, capped internally even when the caller asks for more.
     fn automation_runs(&self, rule_id: Option<&str>, limit: usize)
     -> Result<Vec<AutomationRunRow>>;
+
+    /// Newest-first Lead runs only: a Lead-authored rule (`lead:` prefix) or
+    /// a `lead.wake` action, so the Lead bar is not crowded out by other
+    /// rules' runs. Capped internally like [`Self::automation_runs`].
+    fn lead_automation_runs(&self, limit: usize, now_secs: i64) -> Result<Vec<AutomationRunRow>>;
 
     /// Keep at most `retain_per_rule` newest rows for each stable rule id.
     fn prune_automation_runs(&self, retain_per_rule: usize) -> Result<usize>;

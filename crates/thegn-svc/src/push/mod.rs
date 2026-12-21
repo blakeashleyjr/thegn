@@ -137,6 +137,12 @@ pub trait PushProvider: Send + Sync {
         };
         Box::pin(async move { self.publish(&msg).await })
     }
+    /// Total re-attempts this provider has made after a failed POST (its own
+    /// bounded retry). The worker reads the delta around each delivery so the
+    /// delivery view counts real retries, never local rate-limit waits.
+    fn retries_made(&self) -> u64 {
+        0
+    }
     /// Provider caps are synchronous and safe to show in doctor.
     fn caps(&self) -> PushCaps {
         PushCaps::ntfy()
@@ -329,7 +335,19 @@ pub(crate) fn transport_error(error: &reqwest::Error) -> PushError {
     }
 }
 
-pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> RenderedNotification {
+/// Adapt a legacy [`PushMessage`] to the rendered shape. Slack and Discord
+/// use the title when the body is empty; other providers keep the original
+/// body as their versioned or provider-specific message field.
+pub(crate) fn legacy_rendered(msg: &PushMessage, flavor: MarkdownFlavor) -> RenderedNotification {
+    let message = if msg.body.is_empty()
+        && matches!(flavor, MarkdownFlavor::Slack | MarkdownFlavor::Discord)
+    {
+        msg.title.clone()
+    } else if flavor == MarkdownFlavor::Slack {
+        thegn_core::notification_render::escape_text(&msg.body, flavor)
+    } else {
+        msg.body.clone()
+    };
     RenderedNotification {
         kind: thegn_core::notification::NotificationKind::Assigned,
         priority: msg.priority,
@@ -337,7 +355,7 @@ pub(crate) fn legacy_rendered(msg: &PushMessage, _flavor: MarkdownFlavor) -> Ren
         worktree: String::new(),
         timestamp: 0,
         title: msg.title.clone(),
-        message: msg.body.clone(),
+        message,
     }
 }
 

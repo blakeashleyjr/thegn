@@ -11,7 +11,7 @@
 //!
 //! That is not a cosmetic drift. `model.load_steps` is derived every frame from
 //! `loading_state[(active group, active tab index)]`, and
-//! [`crate::handlers::startup_watchdog::tick`] arms whenever those steps are in
+//! `crate::handlers::startup_watchdog::tick` arms whenever those steps are in
 //! the shell-wait shape. Inheriting a closed tab's shell-wait splash therefore
 //! points the watchdog at the surviving neighbour's LIVE, long-lived pane —
 //! whose `pane_age` is trivially past the deadline — and the watchdog's remedy
@@ -121,6 +121,49 @@ impl TabScopedState<'_> {
     /// entries and shift the tabs to its right down one, so no surviving tab
     /// inherits state that was addressed to a different tab.
     pub(crate) fn on_tab_closed(&mut self, group: &str, gi: usize, closed: usize) {
+        self.on_named_tab_closed(group, closed);
+        GroupIndexedState {
+            respawn_crash_count: &mut *self.respawn_crash_count,
+            shell_watchdog_fired: &mut *self.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *self.shell_watchdog_extended,
+        }
+        .on_tab_closed(gi, closed);
+    }
+
+    /// Re-key group-name state for a tab removed from a parked workspace.
+    /// Its group index belongs to that resident session, not the active loop.
+    pub(crate) fn on_named_tab_closed(&mut self, group: &str, closed: usize) {
+        NamedTabScopedState {
+            loading_state: &mut *self.loading_state,
+            loading_remote: &mut *self.loading_remote,
+            loading_retired: &mut *self.loading_retired,
+            materialize_inflight: &mut *self.materialize_inflight,
+            materialize_failed: &mut *self.materialize_failed,
+            prewarm_inflight: &mut *self.prewarm_inflight,
+            prewarm_failed: &mut *self.prewarm_failed,
+            halt_dismissed: &mut *self.halt_dismissed,
+            creating_tabs: &mut *self.creating_tabs,
+        }
+        .on_tab_closed(group, closed);
+    }
+
+}
+
+/// Group-name-keyed loop state for PTY exits in a parked workspace.
+pub(crate) struct NamedTabScopedState<'a> {
+    pub loading_state: &'a mut crate::loading::track::LoadingTracker,
+    pub loading_remote: &'a mut HashMap<(String, usize), bool>,
+    pub loading_retired: &'a mut HashSet<(String, usize)>,
+    pub materialize_inflight: &'a mut HashSet<(String, usize)>,
+    pub materialize_failed: &'a mut HashSet<(String, usize)>,
+    pub prewarm_inflight: &'a mut HashSet<(String, usize)>,
+    pub prewarm_failed: &'a mut HashSet<(String, usize)>,
+    pub halt_dismissed: &'a mut HashSet<(String, usize)>,
+    pub creating_tabs: &'a mut HashSet<(String, usize)>,
+}
+
+impl NamedTabScopedState<'_> {
+    pub(crate) fn on_tab_closed(&mut self, group: &str, closed: usize) {
         self.loading_state.on_tab_closed(group, closed);
         shift_named_map(self.loading_remote, group, closed);
         shift_named_set(self.loading_retired, group, closed);
@@ -130,10 +173,80 @@ impl TabScopedState<'_> {
         shift_named_set(self.prewarm_failed, group, closed);
         shift_named_set(self.halt_dismissed, group, closed);
         shift_named_set(self.creating_tabs, group, closed);
+    }
+
+    pub(crate) fn on_group_closed(&mut self, group: &str) {
+        self.loading_state.remove_group(group);
+        self.loading_remote.retain(|(g, _), _| g != group);
+        self.loading_retired.retain(|(g, _)| g != group);
+        self.materialize_inflight.retain(|(g, _)| g != group);
+        self.materialize_failed.retain(|(g, _)| g != group);
+        self.prewarm_inflight.retain(|(g, _)| g != group);
+        self.prewarm_failed.retain(|(g, _)| g != group);
+        self.halt_dismissed.retain(|(g, _)| g != group);
+        self.creating_tabs.retain(|(g, _)| g != group);
+    }
+}
+
+/// The loop-local state keyed by `(group index, tab index)` that must move
+/// when removing a whole group shifts later groups down one position.
+pub(crate) struct GroupIndexedState<'a> {
+    pub respawn_crash_count: &'a mut HashMap<(usize, usize), u32>,
+    pub shell_watchdog_fired: &'a mut HashSet<(usize, usize)>,
+    pub shell_watchdog_extended: &'a mut HashSet<(usize, usize)>,
+}
+
+impl GroupIndexedState<'_> {
+    /// Re-key positional marks after tab `closed` is removed from group `gi`.
+    pub(crate) fn on_tab_closed(&mut self, gi: usize, closed: usize) {
         shift_indexed_map(self.respawn_crash_count, gi, closed);
         shift_indexed_set(self.shell_watchdog_fired, gi, closed);
         shift_indexed_set(self.shell_watchdog_extended, gi, closed);
     }
+
+    /// Drop keys for removed group `gi` and shift later group indices down.
+    pub(crate) fn on_group_removed(&mut self, gi: usize) {
+        shift_removed_group_map(self.respawn_crash_count, gi);
+        shift_removed_group_set(self.shell_watchdog_fired, gi);
+        shift_removed_group_set(self.shell_watchdog_extended, gi);
+    }
+
+    /// Clear positional marks when a group is replaced at the same index.
+    pub(crate) fn on_group_replaced(&mut self, gi: usize) {
+        self.respawn_crash_count.retain(|(g, _), _| *g != gi);
+        self.shell_watchdog_fired.retain(|(g, _)| *g != gi);
+        self.shell_watchdog_extended.retain(|(g, _)| *g != gi);
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.respawn_crash_count.clear();
+        self.shell_watchdog_fired.clear();
+        self.shell_watchdog_extended.clear();
+    }
+}
+
+fn shifted_group(g: usize, removed: usize) -> Option<usize> {
+    match g.cmp(&removed) {
+        Ordering::Less => Some(g),
+        Ordering::Equal => None,
+        Ordering::Greater => Some(g - 1),
+    }
+}
+
+fn shift_removed_group_set(set: &mut HashSet<(usize, usize)>, removed: usize) {
+    let taken = std::mem::take(set);
+    *set = taken
+        .into_iter()
+        .filter_map(|(g, ti)| shifted_group(g, removed).map(|g| (g, ti)))
+        .collect();
+}
+
+fn shift_removed_group_map<V>(map: &mut HashMap<(usize, usize), V>, removed: usize) {
+    let taken = std::mem::take(map);
+    *map = taken
+        .into_iter()
+        .filter_map(|((g, ti), value)| shifted_group(g, removed).map(|g| ((g, ti), value)))
+        .collect();
 }
 
 #[cfg(test)]
@@ -201,6 +314,23 @@ mod tests {
         shift_indexed_map(&mut m, 0, 1);
         assert_eq!(m.get(&(0, 1)), Some(&3));
         assert_eq!(m.get(&(1, 0)), Some(&9));
+    }
+
+    #[test]
+    fn removing_a_group_drops_its_keys_and_shifts_later_groups() {
+        let mut counts = HashMap::from([((0, 0), 1), ((1, 2), 3), ((2, 1), 4)]);
+        let mut fired = HashSet::from([(0, 0), (1, 2), (2, 1)]);
+        let mut extended = fired.clone();
+        GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        }
+        .on_group_removed(1);
+
+        assert_eq!(counts, HashMap::from([((0, 0), 1), ((1, 1), 4)]));
+        assert_eq!(fired, HashSet::from([(0, 0), (1, 1)]));
+        assert_eq!(extended, HashSet::from([(0, 0), (1, 1)]));
     }
 
     // --- The close-targeting regression, at the session + loop-state level. ---
@@ -377,8 +507,17 @@ mod tests {
         let mut lp = Loop::default();
         lp.loading_state
             .set(k("app/home", 2), vec![LoadStep::active("clone")]);
+        lp.loading_remote.insert(k("app/home", 2), true);
+        lp.loading_retired.insert(k("app/home", 2));
         lp.materialize_inflight.insert(k("app/home", 2));
+        lp.materialize_failed.insert(k("app/home", 2));
+        lp.prewarm_inflight.insert(k("app/home", 2));
+        lp.prewarm_failed.insert(k("app/home", 2));
+        lp.halt_dismissed.insert(k("app/home", 2));
+        lp.creating_tabs.insert(k("app/home", 2));
         lp.respawn_crash_count.insert((0, 2), 2);
+        lp.shell_watchdog_fired.insert((0, 2));
+        lp.shell_watchdog_extended.insert((0, 2));
 
         close_active(&mut session, &mut panes, &mut lp);
 
@@ -391,7 +530,16 @@ mod tests {
         );
         assert!(lp.materialize_inflight.contains(&k("app/home", 1)));
         assert!(!lp.materialize_inflight.contains(&k("app/home", 2)));
+        assert!(lp.materialize_failed.contains(&k("app/home", 1)));
+        assert!(lp.prewarm_inflight.contains(&k("app/home", 1)));
+        assert!(lp.prewarm_failed.contains(&k("app/home", 1)));
+        assert!(lp.halt_dismissed.contains(&k("app/home", 1)));
+        assert!(lp.creating_tabs.contains(&k("app/home", 1)));
+        assert_eq!(lp.loading_remote.get(&k("app/home", 1)), Some(&true));
+        assert!(lp.loading_retired.contains(&k("app/home", 1)));
         assert_eq!(lp.respawn_crash_count.get(&(0, 1)), Some(&2));
+        assert!(lp.shell_watchdog_fired.contains(&(0, 1)));
+        assert!(lp.shell_watchdog_extended.contains(&(0, 1)));
     }
 
     /// Closing the rightmost tab clamps focus to its left neighbour, and the

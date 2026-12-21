@@ -91,9 +91,15 @@ impl MediaPanelState {
             self.sources_stale = true;
         }
         let Some(state) = state else {
-            self.sources.clear();
-            self.sources_truncated = false;
-            self.sources_unavailable = false;
+            // Only a transition into "no player" (or a watcher restart)
+            // invalidates the source list. Re-marking it stale on every loop
+            // turn respawned the listing each wake and wiped its delivery.
+            if watcher_changed || self.snapshot_identity.is_some() {
+                self.sources.clear();
+                self.sources_truncated = false;
+                self.sources_unavailable = false;
+                self.sources_stale = true;
+            }
             self.clear_queue();
             self.caps = None;
             if self.snapshot_identity.is_some() {
@@ -103,7 +109,6 @@ impl MediaPanelState {
             self.art = None;
             self.queue_identity = None;
             self.queue_request = None;
-            self.sources_stale = true;
             self.art_identity = None;
             self.art_requested = None;
             return;
@@ -121,6 +126,11 @@ impl MediaPanelState {
         if self.art_identity.as_deref() != state.art_url.as_deref() {
             self.art = None;
             self.art_identity = None;
+        }
+        // Pending fetches track the snapshot URL independently of the cached
+        // artwork. In particular, an in-flight URL must be released when the
+        // snapshot removes art even though both cached URLs are `None`.
+        if self.art_requested.as_deref() != state.art_url.as_deref() {
             self.art_requested = None;
         }
     }
@@ -136,7 +146,12 @@ impl MediaPanelState {
     pub(crate) fn begin_request(&mut self, state: Option<&MediaState>) {
         self.generation = self.generation.wrapping_add(1);
         self.snapshot_identity = state.map(Self::identity);
-        self.clear_queue();
+        // A refresh of the same player/track keeps the last good rows visible
+        // (THE-497); clearing `queue_identity` keeps them non-dispatchable until
+        // a fresh page or a failed read re-binds them.
+        if self.queue_identity.is_none() || self.queue_identity != state.map(Self::identity) {
+            self.clear_queue();
+        }
         self.queue_identity = None;
         self.queue_request = state
             .map(Self::identity)
@@ -216,8 +231,8 @@ impl MediaPanelState {
                     self.queue_error = None;
                 }
                 Err(error) => {
-                    self.queue.clear();
-                    self.queue_truncated = 0;
+                    // Keep the last known rows visible for this identity, but
+                    // mark the read as unavailable and refuse to dispatch them.
                     self.queue_error = Some(error);
                 }
             }
@@ -340,6 +355,9 @@ impl MediaPanelState {
     }
 
     pub(crate) fn queue_lease_at(&self, index: usize) -> Option<QueueItemLease> {
+        if self.queue_error.is_some() {
+            return None;
+        }
         let item = self.queue_at(index)?;
         let (player, _) = self.queue_identity.as_ref()?;
         Some(QueueItemLease {
@@ -387,6 +405,83 @@ mod tests {
         assert!(panel.wants_art(Some(&current), true).is_none());
         panel.begin_request(Some(&current));
         assert!(panel.wants_art(Some(&current), true).is_some());
+    }
+
+    /// Regression: every loop turn calls `sync_snapshot` before `wants_art`.
+    /// While the first fetch was in flight that cleared `art_requested`, so
+    /// each wake respawned the fetch (superseding the previous one).
+    #[test]
+    fn steady_snapshot_keeps_the_in_flight_art_request() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.set_art_enabled(true);
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert!(panel.wants_art(Some(&current), true).is_some());
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert!(panel.wants_art(Some(&current), true).is_none());
+
+        let changed = MediaState {
+            art_url: Some("file:///other.jpg".into()),
+            ..current
+        };
+        panel.sync_snapshot(Some(&changed), Some(MediaCaps::default()), 0);
+        assert_eq!(
+            panel.wants_art(Some(&changed), true).as_deref(),
+            Some("file:///other.jpg")
+        );
+    }
+
+    #[test]
+    fn removed_art_url_releases_request_and_allows_a_returning_url() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.set_art_enabled(true);
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert_eq!(
+            panel.wants_art(Some(&current), true).as_deref(),
+            Some("file:///cover.jpg")
+        );
+
+        let removed = MediaState {
+            art_url: None,
+            ..current.clone()
+        };
+        panel.sync_snapshot(Some(&removed), Some(MediaCaps::default()), 0);
+        assert!(panel.art_requested.is_none());
+        panel.set_art(
+            Some(&removed),
+            ArtMosaic {
+                url: "file:///cover.jpg".into(),
+                lines: Vec::new(),
+            },
+        );
+        assert!(panel.art.is_none());
+
+        panel.sync_snapshot(Some(&current), Some(MediaCaps::default()), 0);
+        assert_eq!(
+            panel.wants_art(Some(&current), true).as_deref(),
+            Some("file:///cover.jpg")
+        );
+    }
+
+    /// Regression: with no player, every loop turn's `sync_snapshot(None)`
+    /// cleared the delivered source list and re-armed the listing request, so
+    /// the open Media section respawned a listing on each wake.
+    #[test]
+    fn steady_no_player_snapshot_keeps_sources_and_does_not_relist() {
+        let mut panel = MediaPanelState::default();
+        panel.sync_snapshot(None, None, 0);
+        panel.begin_request(None);
+        let request = panel.take_sources_request(None).expect("first listing");
+        panel.set_sources(request, None, vec!["mpd".into()]);
+        panel.sync_snapshot(None, None, 0);
+        assert_eq!(panel.sources, ["mpd"]);
+        assert!(panel.take_sources_request(None).is_none());
+
+        // A watcher restart still invalidates the list.
+        panel.sync_snapshot(None, None, 1);
+        assert!(panel.sources.is_empty());
+        assert!(panel.take_sources_request(None).is_some());
     }
 
     #[test]
@@ -599,6 +694,44 @@ mod tests {
 
         assert_eq!(panel.queue.len(), 3);
         assert_eq!(panel.queue_truncated, 897);
+    }
+
+    #[test]
+    fn failed_queue_refresh_keeps_last_good_rows_but_disables_them() {
+        let mut panel = MediaPanelState::default();
+        let current = state();
+        panel.begin_request(Some(&current));
+        let first = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue(
+            first,
+            Some(&current),
+            Ok(vec![QueueItem {
+                id: "q1".into(),
+                ..Default::default()
+            }]),
+        );
+
+        panel.begin_request(Some(&current));
+        let refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(refresh, Some(&current), Err("provider unavailable".into()));
+
+        assert_eq!(panel.queue.len(), 1);
+        assert_eq!(panel.queue[0].id, "q1");
+        assert_eq!(panel.queue_error.as_deref(), Some("provider unavailable"));
+        assert_eq!(panel.queue_lease_at(0), None);
+
+        panel.begin_request(Some(&current));
+        let empty_refresh = panel.take_queue_request(Some(&current)).unwrap();
+        panel.set_queue_page(
+            empty_refresh,
+            Some(&current),
+            Ok(QueuePage {
+                items: Vec::new(),
+                total: 0,
+            }),
+        );
+        assert!(panel.queue.is_empty());
+        assert_eq!(panel.queue_error, None);
     }
 
     #[test]

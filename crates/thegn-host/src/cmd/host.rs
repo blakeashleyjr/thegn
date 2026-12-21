@@ -29,6 +29,15 @@ pub enum Action {
         /// SSH user for an iroh (dumbpipe) target.
         #[arg(long)]
         user: Option<String>,
+        /// SSH port (overrides a port embedded in the target).
+        #[arg(long)]
+        port: Option<u16>,
+        /// SSH jump host (`ssh -J`).
+        #[arg(long)]
+        jump_host: Option<String>,
+        /// SSH pane transport: `ssh` or `mosh` (default: `mosh`).
+        #[arg(long)]
+        transport: Option<String>,
         /// Runtime-install consent for this host: never | ask | auto.
         #[arg(long, default_value = "ask")]
         install: String,
@@ -108,17 +117,25 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             target,
             name,
             user,
+            port,
+            jump_host,
+            transport,
             install,
             image,
             replace,
         } => add(
             cfg,
             &target,
-            name.as_deref(),
-            user.as_deref(),
-            &install,
-            image.as_deref(),
-            replace,
+            AddOptions {
+                name,
+                user,
+                port,
+                jump_host,
+                transport,
+                install,
+                image,
+                replace,
+            },
         ),
         Action::Rm { name, force } => rm(cfg, &name, force),
         Action::Drain { name } => drain(cfg, &name),
@@ -179,36 +196,54 @@ fn now() -> i64 {
         .unwrap_or(0)
 }
 
-fn add(
-    cfg: &Config,
-    target: &str,
-    name: Option<&str>,
-    user: Option<&str>,
-    install: &str,
-    image: Option<&str>,
+struct AddOptions {
+    name: Option<String>,
+    user: Option<String>,
+    port: Option<u16>,
+    jump_host: Option<String>,
+    transport: Option<String>,
+    install: String,
+    image: Option<String>,
     replace: bool,
-) -> Result<()> {
+}
+
+fn add(cfg: &Config, target: &str, options: AddOptions) -> Result<()> {
     use thegn_core::host_config::{InstallConsent, parse_host_target, validate_host_alias};
-    let (derived, mut hc) = parse_host_target(target, user).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(name) = name {
+    let (derived, mut hc) =
+        parse_host_target(target, options.user.as_deref()).map_err(|e| anyhow::anyhow!(e))?;
+    apply_ssh_options(
+        &mut hc,
+        options.port,
+        options.jump_host.as_deref(),
+        options.transport.as_deref(),
+    )?;
+    if let Some(name) = options.name.as_deref() {
         validate_host_alias(name).map_err(anyhow::Error::msg)?;
     }
     let db = Db::open()?;
     let db_defs = db.host_defs()?;
-    let name = resolve_add_name(name, &derived, &hc, replace, &db_defs, &|candidate| {
-        cfg.host.contains_key(candidate) && !db_defs.iter().any(|(stored, _)| stored == candidate)
-    })?;
+    let name = resolve_add_name(
+        options.name.as_deref(),
+        &derived,
+        &hc,
+        options.replace,
+        &db_defs,
+        &|candidate| {
+            cfg.host.contains_key(candidate)
+                && !db_defs.iter().any(|(stored, _)| stored == candidate)
+        },
+    )?;
     if cfg.host.contains_key(&name) && !db_defs.iter().any(|(stored, _)| stored == &name) {
         anyhow::bail!(
             "[host.{name}] is defined in config.toml — edit it there (config shadows DB hosts)"
         );
     }
     hc.install_runtime =
-        InstallConsent::from_str_validated(install).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(img) = image {
+        InstallConsent::from_str_validated(&options.install).map_err(|e| anyhow::anyhow!(e))?;
+    if let Some(img) = options.image {
         hc.image = img.to_string();
     }
-    if replace {
+    if options.replace {
         use thegn_core::store::PlacementStore;
         // This short guard can race with a placement admitted before the
         // replace transaction starts; the transaction still clears atomically.
@@ -239,6 +274,31 @@ fn add(
              `thegn host provision {name}` or just open a worktree on it",
             hc.reach.as_str()
         );
+    }
+    Ok(())
+}
+
+fn apply_ssh_options(
+    config: &mut thegn_core::host_config::HostConfig,
+    port: Option<u16>,
+    jump_host: Option<&str>,
+    transport: Option<&str>,
+) -> Result<()> {
+    if port.is_some() || jump_host.is_some() || transport.is_some() {
+        anyhow::ensure!(
+            config.reach == thegn_core::host_config::HostReach::Ssh,
+            "--port, --jump-host, and --transport apply only to SSH targets"
+        );
+    }
+    if let Some(port) = port {
+        config.ssh.port = port;
+    }
+    if let Some(jump_host) = jump_host {
+        config.ssh.jump_host = jump_host.trim().to_string();
+    }
+    if let Some(transport) = transport {
+        config.ssh.transport = thegn_core::config::RemoteTransport::from_str_validated(transport)
+            .map_err(|error| anyhow::anyhow!("--transport: {error}"))?;
     }
     Ok(())
 }
@@ -308,9 +368,8 @@ fn rm(cfg: &Config, name: &str, force: bool) -> Result<()> {
             return Ok(());
         }
         RmDecision::ReleaseThenDelete(names) => {
-            use thegn_core::store::PlacementStore;
             for name in &names {
-                let _ = db.tenancy_release(name, now()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                let _ = crate::autoscale::release_tenancy(&db, name, now()); // best-effort cache write
             }
         }
         RmDecision::Delete => {}
@@ -366,6 +425,10 @@ fn drain(cfg: &Config, name: &str) -> Result<()> {
 }
 
 fn list(cfg: &Config, json: bool) -> Result<()> {
+    let db = Db::open()?;
+    let defs = db.host_defs()?;
+    let mut cfg = cfg.clone();
+    thegn_core::host_config::merge_host_defs(&mut cfg, &defs);
     if cfg.host.is_empty() {
         if json {
             return super::emit_json(&Vec::<()>::new());
@@ -373,13 +436,13 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         outln!("no [host.*] hosts defined");
         return Ok(());
     }
-    let db = Db::open()?;
     let t = now();
     let mut rows_out = Vec::new();
     for (name, hc) in &cfg.host {
-        let row = cfg
-            .host_binding(name)
-            .and_then(|b| db.host_get(&b.id).ok().flatten());
+        let row = match cfg.host_binding(name) {
+            Some(b) => recorded_state(name, db.host_get(&b.id))?,
+            None => None,
+        };
         let (state, runtime, probed) = match &row {
             Some(r) => (
                 state_label(&r.state),
@@ -419,6 +482,13 @@ fn list(cfg: &Config, json: bool) -> Result<()> {
         return super::emit_json(&rows_out);
     }
     Ok(())
+}
+
+/// A host's recorded state for `host list`. A failed read (a locked or corrupt
+/// state DB) is an error, never "unprovisioned": rendering it as a fresh host
+/// would hide the failure and exit 0, while `host status` already propagates it.
+fn recorded_state<T>(name: &str, got: Result<T>) -> Result<T> {
+    got.with_context(|| format!("could not read host {name}'s recorded state"))
 }
 
 fn status(cfg: &Config, name: &str) -> Result<()> {
@@ -562,7 +632,8 @@ fn rm_cache(cfg: &Config, name: &str, force: bool) -> Result<()> {
         );
     }
     let db = Db::open()?;
-    db.host_delete(&binding.id)?;
+    // Keep a `thegn host add` definition: rm-cache forgets state, not the host.
+    db.host_forget_state(&binding.id, now())?;
     outln!("{name}: state + inventory forgotten; next use re-provisions");
     outln!(
         "on-host thegn.managed images/volumes remain \u{2014} reclaim them with `thegn sandbox prune --host {name}`"
@@ -744,21 +815,38 @@ fn check_tailnet_node_identity(
     db_defs: &[(String, thegn_core::host_config::HostConfig)],
 ) -> Result<()> {
     let normalized_fqdn = normalize_tailnet_fqdn(fqdn);
-    let config_has_conflict = cfg.host.values().any(|existing| {
-        existing.reach == thegn_core::host_config::HostReach::Ssh
-            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
-            && existing.tailnet_node_id.as_deref() != Some(node_id)
-    });
-    let db_has_conflict = db_defs.iter().any(|(_, existing)| {
-        existing.reach == thegn_core::host_config::HostReach::Ssh
-            && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
-            && existing.tailnet_node_id.as_deref() != Some(node_id)
-    });
-    if config_has_conflict || db_has_conflict {
-        anyhow::bail!(concat!(
-            "tailnet host {fqdn:?} is already pinned to a different node id; choose a new authority ",
-            "after reviewing the machine identity"
-        ));
+    let same_machine = cfg
+        .host
+        .iter()
+        .chain(db_defs.iter().map(|(name, hc)| (name, hc)))
+        .filter(|(_, existing)| {
+            existing.reach == thegn_core::host_config::HostReach::Ssh
+                && normalize_tailnet_fqdn(&existing.ssh.host) == normalized_fqdn
+        });
+    for (alias, existing) in same_machine {
+        match existing.tailnet_node_id.as_deref() {
+            Some(pinned) if pinned == node_id => {}
+            Some(_) => {
+                return Err(crate::public_refusal(format!(
+                    "tailnet host {fqdn:?} is already pinned to a different node id; \
+                     choose a new authority after reviewing the machine identity"
+                )));
+            }
+            // An unpinned SSH host (e.g. `thegn host add me@box.tailnet.ts.net`)
+            // has no identity to compare against, so it is not a node-id
+            // conflict; but promoting would define the same machine twice.
+            None => {
+                let safe_alias = if thegn_core::host_config::validate_host_alias(alias).is_ok() {
+                    alias
+                } else {
+                    "an existing host"
+                };
+                return Err(crate::public_refusal(format!(
+                    "tailnet candidate conflicts with host alias {safe_alias}, which has no node ID; \
+                     resolve that host definition before promoting this candidate"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -789,6 +877,77 @@ mod tests {
     }
 
     #[test]
+    fn host_add_ssh_options_round_trip_and_build_proxyjump_argv() {
+        let _state = crate::testenv::IsolatedState::new();
+        let cli = Cli::try_parse_from([
+            "t",
+            "add",
+            "user@builder.invalid",
+            "--port",
+            "60022",
+            "--jump-host",
+            "user@mac",
+            "--transport",
+            "ssh",
+        ])
+        .unwrap();
+        let Action::Add {
+            target,
+            name,
+            user,
+            port,
+            jump_host,
+            transport,
+            install,
+            image,
+            replace,
+        } = cli.action
+        else {
+            panic!("expected host add");
+        };
+        add(
+            &Config::default(),
+            &target,
+            AddOptions {
+                name,
+                user,
+                port,
+                jump_host,
+                transport,
+                install,
+                image,
+                replace,
+            },
+        )
+        .unwrap();
+        let db = Db::open().unwrap();
+        let definitions = db.host_defs().unwrap();
+        let saved = &definitions[0].1;
+        assert_eq!(saved.ssh.host, "user@builder.invalid");
+        assert_eq!(saved.ssh.port, 60022);
+        assert_eq!(saved.ssh.jump_host, "user@mac");
+        assert_eq!(
+            saved.ssh.transport,
+            thegn_core::config::RemoteTransport::Ssh
+        );
+        let mut config = Config::default();
+        thegn_core::host_config::merge_host_defs(&mut config, &definitions);
+        let binding = config.host_binding("builder-invalid").unwrap();
+        let thegn_core::host::Reach::Ssh(placement) = binding.reach else {
+            panic!("expected SSH placement");
+        };
+        let argv = placement.ssh_base(true);
+        assert!(
+            argv.windows(2).any(|pair| pair == ["-p", "60022"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|pair| pair == ["-J", "user@mac"]),
+            "{argv:?}"
+        );
+    }
+
+    #[test]
     fn host_add_alias_explicit_name_is_validated() {
         let (_, hc) = thegn_core::host_config::parse_host_target("me@box", None).unwrap();
         assert!(resolve_add_name(Some("Bad_Name"), "box", &hc, false, &[], &|_| false).is_err());
@@ -810,9 +969,14 @@ mod tests {
         existing.tailnet_node_id = Some("node:original".into());
         let definitions = vec![("box-example".into(), existing.clone())];
         let cfg = Config::default();
-        assert!(
+        let message = format!(
+            "{:#}",
             check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &definitions)
-                .is_err()
+                .unwrap_err()
+        );
+        assert!(
+            message.contains("tailnet host \"box.example\" is already pinned"),
+            "{message}"
         );
         assert!(
             check_tailnet_node_identity(&cfg, "box.example", "node:original", &definitions).is_ok()
@@ -831,6 +995,59 @@ mod tests {
 
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:replacement", &[]).is_err());
         assert!(check_tailnet_node_identity(&cfg, "box.example", "node:original", &[]).is_ok());
+    }
+
+    #[test]
+    fn tailnet_identity_refusal_names_the_host() {
+        let (_, mut existing) =
+            thegn_core::host_config::parse_host_target("build-host-1.example", None).unwrap();
+        existing.tailnet_node_id = Some("node:original".into());
+        let definitions = vec![("build-host-1".into(), existing)];
+        let error = check_tailnet_node_identity(
+            &Config::default(),
+            "build-host-1.example",
+            "node:replacement",
+            &definitions,
+        )
+        .unwrap_err();
+        let message = crate::user_error_message(&error);
+        assert!(
+            message.contains("\"build-host-1.example\""),
+            "the refusal must interpolate the FQDN: {message}"
+        );
+        assert!(!message.contains("{fqdn"), "{message}");
+    }
+
+    #[test]
+    fn rm_cache_keeps_a_db_added_host_definition() {
+        use thegn_core::store::HostStore;
+        let _state = crate::testenv::IsolatedState::new();
+        let (_, hc) = thegn_core::host_config::parse_host_target("me@build-host-1", None).unwrap();
+        let db = Db::open().unwrap();
+        db.put_host_def("build-host-1", &hc, 1).unwrap();
+        let mut cfg = Config::default();
+        cfg.host.insert("build-host-1".into(), hc);
+        let binding = binding_for(&cfg, "build-host-1").unwrap();
+        db.host_checkpoint(
+            &binding.id,
+            "build-host-1",
+            "ssh",
+            &HostState::Ready,
+            None,
+            2,
+        )
+        .unwrap();
+        db.host_event(&binding.id, "provision", "done", 3).unwrap();
+
+        rm_cache(&cfg, "build-host-1", true).unwrap();
+
+        assert!(
+            is_db_host(&db, "build-host-1").unwrap(),
+            "rm-cache must not delete the `host add` definition"
+        );
+        let row = db.host_get(&binding.id).unwrap().expect("definition row");
+        assert!(!matches!(row.state, HostState::Ready), "state is forgotten");
+        assert!(db.host_events_recent(&binding.id, 8).unwrap().is_empty());
     }
 
     #[test]
@@ -881,6 +1098,59 @@ mod tests {
     fn missing_host_is_a_config_error() {
         let cfg = Config::default();
         assert!(binding_for(&cfg, "nope").is_err());
+    }
+
+    #[test]
+    fn tailnet_promotion_names_an_unpinned_host_instead_of_a_node_id_conflict() {
+        let (_, existing) =
+            thegn_core::host_config::parse_host_target("me@box.tailnet.ts.net", None).unwrap();
+        assert_eq!(existing.tailnet_node_id, None);
+        let definitions = vec![("box".to_string(), existing.clone())];
+        let rendered = crate::user_error_message(
+            &check_tailnet_node_identity(
+                &Config::default(),
+                "box.tailnet.ts.net.",
+                "node:abc",
+                &definitions,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(
+            rendered,
+            "tailnet candidate conflicts with host alias box, which has no node ID; resolve that host definition before promoting this candidate"
+        );
+        assert!(!rendered.contains("host rm"));
+        let mut cfg = Config::default();
+        cfg.host.insert("cfg-box".into(), existing);
+        let rendered = crate::user_error_message(
+            &check_tailnet_node_identity(&cfg, "box.tailnet.ts.net.", "node:abc", &[]).unwrap_err(),
+        );
+        assert_eq!(
+            rendered,
+            "tailnet candidate conflicts with host alias cfg-box, which has no node ID; resolve that host definition before promoting this candidate"
+        );
+    }
+
+    #[test]
+    fn host_list_surfaces_an_unreadable_state_db() {
+        let state = thegn_core::testenv::IsolatedState::new();
+        let db_path = state.state_home().join("thegn/thegn.db");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        std::fs::create_dir(&db_path).unwrap();
+
+        let result = run(&Config::default(), Action::List { json: false });
+        assert!(
+            result.is_err(),
+            "host list must fail when its state DB is unreadable"
+        );
+    }
+
+    #[test]
+    fn host_list_succeeds_for_an_empty_catalog() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+
+        assert!(run(&Config::default(), Action::List { json: false }).is_ok());
+        assert!(run(&Config::default(), Action::List { json: true }).is_ok());
     }
 
     #[test]

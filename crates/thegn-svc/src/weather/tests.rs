@@ -191,3 +191,88 @@ fn consecutive_fetches_reuse_one_connection() {
     server_thread.join().unwrap();
     assert_eq!(peers.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn oversized_chunked_body_is_refused_at_the_cap_not_buffered_until_timeout() {
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_thread = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            // No Content-Length; 2 MiB, then a stall longer than the client timeout.
+            // Only a streaming cap answers before the timeout (and a buffered
+            // read of an endless body would exhaust memory instead).
+            let app = axum::Router::new().fallback(axum::routing::any(|| async {
+                use futures_util::StreamExt;
+                let chunks = futures_util::stream::iter(
+                    (0..32).map(|_| Ok::<_, std::io::Error>(vec![b' '; 64 * 1024])),
+                )
+                .chain(
+                    futures_util::stream::once(tokio::time::sleep(std::time::Duration::from_secs(
+                        10,
+                    )))
+                    .filter_map(|()| async { None }),
+                );
+                (
+                    axum::http::StatusCode::OK,
+                    axum::body::Body::from_stream(chunks),
+                )
+            }));
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    shutdown_rx.await.unwrap();
+                })
+                .await
+                .unwrap();
+        });
+    });
+
+    let base = format!("http://{address}/").leak();
+    let mut config = cfg("Oslo");
+    config.timeout_secs = 3;
+    let backend = wttr_in::WttrInBackend::with_base(&config, Units::Metric, base);
+    let result = crate::bg_runtime::block_on(backend.fetch()).expect("shared runtime");
+
+    shutdown_tx.send(()).unwrap();
+    server_thread.join().unwrap();
+    match result {
+        Err(WeatherError::Api(message)) => assert!(message.contains("too large"), "{message}"),
+        other => panic!("expected the size cap to refuse the body, got {other:?}"),
+    }
+}
+
+#[test]
+fn weather_fetch_does_not_follow_redirects() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        stream
+            .write_all(
+                b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+    });
+
+    let base = format!("http://{address}/").leak();
+    let backend = wttr_in::WttrInBackend::with_base(&cfg("Oslo"), Units::Metric, base);
+    let result = crate::bg_runtime::block_on(backend.fetch()).expect("shared runtime");
+    server_thread.join().unwrap();
+    assert!(
+        matches!(&result, Err(WeatherError::Api(message)) if message.contains("HTTP 302")),
+        "redirect response should be rejected instead of followed: {result:?}"
+    );
+}

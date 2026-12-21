@@ -294,7 +294,9 @@ fn plan_harness(
         .ok_or_else(|| ForkError::NativeSessionIdUnavailable {
             harness: harness_id.into(),
         })?;
-    checked_session_id(native_session_id)?;
+    if !harness::fork_session_id_ok(native_session_id) {
+        return Err(ForkError::InvalidSessionId(native_session_id.into()));
+    }
     let command = harness_command(harness_id, native_session_id)?;
     let lineage = format!("{harness_id}:{native_session_id}");
     Ok(ForkPlan::Harness {
@@ -506,6 +508,41 @@ mod tests {
             ),
             Err(ForkError::NativeSessionIdUnavailable { .. })
         ));
+    }
+
+    #[test]
+    fn option_shaped_native_ids_are_refused() {
+        // Regression: `session_id_ok` admits `-`, so a caller-supplied id like
+        // this one became `claude --resume --dangerously-skip-permissions
+        // --fork-session` — a flag smuggled into the vendor command.
+        for harness in ["claude", "codex"] {
+            for id in ["--dangerously-skip-permissions", "-c"] {
+                assert_eq!(
+                    plan(&native(harness, id), &ForkOptions::default()),
+                    Err(ForkError::InvalidSessionId(id.into())),
+                    "{harness} {id}"
+                );
+            }
+        }
+        // A daemon agent recipe's recorded native id gets the same check.
+        assert!(matches!(
+            plan(
+                &ForkSource::DaemonSession {
+                    id: "daemon-1".into(),
+                    recipe: DaemonRecipe::Agent {
+                        harness: "claude".into(),
+                        native_session_id: Some("--help".into()),
+                        agent: None,
+                        cwd: None,
+                        worktree: None,
+                    },
+                },
+                &ForkOptions::default(),
+            ),
+            Err(ForkError::InvalidSessionId(_))
+        ));
+        // An interior dash is still an ordinary id.
+        assert!(plan(&native("claude", "abc-123"), &ForkOptions::default()).is_ok());
     }
 
     #[test]

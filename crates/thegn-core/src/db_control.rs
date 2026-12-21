@@ -11,7 +11,14 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::db::Db;
-use crate::store::{ControlStore, DaemonRow, LeaseRow, PairingRow};
+use crate::idempotency::{
+    Fingerprint, IDEMPOTENCY_ROWS_PER_PRINCIPAL, IDEMPOTENCY_TTL_MS, IdempotencyKey,
+    IdempotencyRecord, IdempotencyState, StoredResponse,
+};
+use crate::store::{
+    ControlStore, DaemonRow, IdempotencyStore, LeaseRow, PairingRow, RouteCredentialRotation,
+    RouteCredentialState,
+};
 
 /// Create the control-plane tables. Idempotent (`IF NOT EXISTS`), so re-running
 /// an already-migrated DB is a no-op.
@@ -52,7 +59,8 @@ pub(crate) fn migrate_v40(conn: &Connection) -> Result<()> {
             expires_at  INTEGER,
             redeemed_at INTEGER,
             approved_at INTEGER,
-            revoked_at  INTEGER
+            revoked_at  INTEGER,
+            allow_topics TEXT NOT NULL DEFAULT '[]'
         );
         "#,
     )?;
@@ -76,6 +84,177 @@ pub(crate) fn migrate_v68(conn: &Connection) -> Result<()> {
 pub(crate) fn verify_v68_schema(conn: &Connection) -> Result<()> {
     conn.prepare("SELECT tcp_addr, control_origin FROM daemons LIMIT 0")?;
     Ok(())
+}
+
+/// v133: persist secret-free route credential publication progress.
+pub(crate) fn migrate_v133(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS route_credential_rotations (
+            operation_id TEXT PRIMARY KEY,
+            owner TEXT NOT NULL,
+            worktree TEXT NOT NULL,
+            generation TEXT NOT NULL,
+            predecessor_pairing_id TEXT,
+            successor_pairing_id TEXT,
+            state TEXT NOT NULL CHECK (state IN ('pending', 'verified', 'active', 'retiring')),
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_route_credential_rotation_scope
+            ON route_credential_rotations(owner, worktree, updated_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_route_credential_rotation_generation
+            ON route_credential_rotations(owner, worktree, generation);",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_v133_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT operation_id, owner, worktree, generation, predecessor_pairing_id, \
+         successor_pairing_id, state, updated_at FROM route_credential_rotations LIMIT 0",
+    )?;
+    Ok(())
+}
+
+/// v136: pairings gain nullable `device_kind`, `device_policy` and
+/// `bound_peer` (THE-3142-S1). Existing rows read back NULL in all three.
+/// Idempotent: each column is added only when missing.
+pub(crate) fn migrate_v136(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    for column in ["device_kind", "device_policy", "bound_peer"] {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = ?1)",
+            params![column],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            let definition = if column == "device_kind" {
+                "device_kind TEXT CHECK (device_kind IS NULL OR device_kind = 'phone')"
+            } else {
+                column
+            };
+            tx.execute(&format!("ALTER TABLE pairings ADD COLUMN {definition}"), [])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn verify_v136_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT device_kind, device_policy, bound_peer FROM pairings LIMIT 0")
+        .map_err(|e| {
+            anyhow::anyhow!("schema v136 pairings table is missing device columns ({e})")
+        })?;
+    Ok(())
+}
+
+/// Schema step for `pairings.allow_topics` (numbered at [`crate::db::SCHEMA_VERSION`]): persist per-pairing user-level view grants.
+pub(crate) fn migrate_pairing_allow_topics(conn: &Connection) -> Result<()> {
+    let has_allow_topics: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('pairings') WHERE name = 'allow_topics')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_allow_topics {
+        conn.execute(
+            "ALTER TABLE pairings ADD COLUMN allow_topics TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_pairing_allow_topics_schema(conn: &Connection) -> Result<()> {
+    conn.prepare("SELECT allow_topics FROM pairings LIMIT 0")?;
+    Ok(())
+}
+
+/// Schema step for `control_idempotency` (numbered at [`crate::db::SCHEMA_VERSION`]): durable idempotency claims and replayable control API responses.
+pub(crate) fn migrate_control_idempotency(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS control_idempotency (
+            principal     TEXT NOT NULL,
+            key           TEXT NOT NULL,
+            capability    TEXT NOT NULL,
+            fingerprint   BLOB NOT NULL CHECK(length(fingerprint) = 32),
+            state         TEXT NOT NULL CHECK(state IN ('in_flight', 'done', 'unknown')),
+            status        INTEGER,
+            code          TEXT,
+            body          BLOB,
+            body_truncated INTEGER NOT NULL DEFAULT 0 CHECK(body_truncated IN (0, 1)),
+            epoch         TEXT NOT NULL,
+            created_ms    INTEGER NOT NULL,
+            completed_ms  INTEGER,
+            PRIMARY KEY (principal, key),
+            CHECK ((state = 'done' AND status IS NOT NULL AND completed_ms IS NOT NULL)
+                OR (state != 'done' AND status IS NULL AND code IS NULL AND body IS NULL
+                    AND body_truncated = 0 AND completed_ms IS NULL))
+        );
+        CREATE INDEX IF NOT EXISTS idx_control_idempotency_completed
+            ON control_idempotency(principal, completed_ms, key) WHERE state = 'done';
+        CREATE TABLE IF NOT EXISTS control_idempotency_maintenance (
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            last_evicted_ms INTEGER NOT NULL
+        );
+        INSERT OR IGNORE INTO control_idempotency_maintenance(singleton, last_evicted_ms)
+            VALUES (1, 0);
+        "#,
+    )?;
+    Ok(())
+}
+
+pub(crate) fn verify_control_idempotency_schema(conn: &Connection) -> Result<()> {
+    conn.prepare(
+        "SELECT principal, key, capability, fingerprint, state, status, code, body, \
+                body_truncated, epoch, created_ms, completed_ms \
+         FROM control_idempotency LIMIT 0",
+    )?;
+    conn.prepare("SELECT last_evicted_ms FROM control_idempotency_maintenance LIMIT 0")?;
+    Ok(())
+}
+
+fn idempotency_row(row: &Row<'_>) -> rusqlite::Result<IdempotencyRecord> {
+    let digest: Vec<u8> = row.get(3)?;
+    let fingerprint: [u8; 32] = digest.try_into().map_err(|bytes: Vec<u8>| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Blob,
+            format!(
+                "expected 32-byte idempotency fingerprint, got {} bytes",
+                bytes.len()
+            )
+            .into(),
+        )
+    })?;
+    let state_name: String = row.get(4)?;
+    let status_raw: Option<i64> = row.get(5)?;
+    let code: Option<String> = row.get(6)?;
+    let body: Option<Vec<u8>> = row.get(7)?;
+    let truncated: bool = row.get(8)?;
+    let state = match state_name.as_str() {
+        "in_flight" => IdempotencyState::InFlight,
+        "unknown" => IdempotencyState::Unknown,
+        "done" => IdempotencyState::Done(StoredResponse {
+            status: u16::try_from(status_raw.ok_or_else(|| rusqlite::Error::InvalidQuery)?)
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+            code,
+            body,
+            truncated,
+        }),
+        _ => return Err(rusqlite::Error::InvalidQuery),
+    };
+    Ok(IdempotencyRecord {
+        identity: IdempotencyKey {
+            principal: row.get(0)?,
+            key: row.get(1)?,
+        },
+        capability: row.get(2)?,
+        fingerprint: Fingerprint(fingerprint),
+        state,
+        epoch: row.get(9)?,
+        created_ms: row.get(10)?,
+        completed_ms: row.get(11)?,
+    })
 }
 
 fn daemon_row(r: &Row<'_>) -> rusqlite::Result<DaemonRow> {
@@ -121,6 +300,7 @@ fn pairing_row(r: &Row<'_>) -> rusqlite::Result<PairingRow> {
         kind: r.get(1)?,
         token_hash: r.get(2)?,
         scope: r.get(3)?,
+        allow_topics: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
         label: r.get(4)?,
         parent_id: r.get(5)?,
         created_at: r.get(6)?,
@@ -128,11 +308,31 @@ fn pairing_row(r: &Row<'_>) -> rusqlite::Result<PairingRow> {
         redeemed_at: r.get(8)?,
         approved_at: r.get(9)?,
         revoked_at: r.get(10)?,
+        device_kind: r.get(11)?,
+        device_policy: r.get(12)?,
+        bound_peer: r.get(13)?,
+    })
+}
+
+fn route_credential_rotation_row(r: &Row<'_>) -> rusqlite::Result<RouteCredentialRotation> {
+    let state: String = r.get(6)?;
+    Ok(RouteCredentialRotation {
+        operation_id: r.get(0)?,
+        owner: r.get(1)?,
+        worktree: r.get(2)?,
+        generation: r.get(3)?,
+        predecessor_pairing_id: r.get(4)?,
+        successor_pairing_id: r.get(5)?,
+        state: RouteCredentialState::parse(&state)?,
+        updated_at: r.get(7)?,
     })
 }
 
 const PAIRING_COLS: &str = "pairing_id, kind, token_hash, scope, label, parent_id, \
-                            created_at, expires_at, redeemed_at, approved_at, revoked_at";
+                            created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+                            device_kind, device_policy, bound_peer, allow_topics";
+const ROUTE_CREDENTIAL_ROTATION_COLS: &str = "operation_id, owner, worktree, generation, \
+    predecessor_pairing_id, successor_pairing_id, state, updated_at";
 
 impl ControlStore for Db {
     fn put_daemon(&self, row: &DaemonRow) -> Result<()> {
@@ -224,7 +424,7 @@ impl ControlStore for Db {
             "SELECT {DAEMON_COLS} FROM daemons \
              WHERE scope = ?1 AND heartbeat_at >= ?2 ORDER BY started_at"
         ))?;
-        let rows = stmt.query_map(params![scope, now_ms - ttl_ms], daemon_row)?;
+        let rows = stmt.query_map(params![scope, now_ms.saturating_sub(ttl_ms)], daemon_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -242,7 +442,7 @@ impl ControlStore for Db {
                      WHERE scope = ?1 AND heartbeat_at >= ?2 \
                      ORDER BY heartbeat_at DESC, started_at DESC, daemon_id DESC LIMIT 1"
                 ),
-                params![scope, now_ms - ttl_ms],
+                params![scope, now_ms.saturating_sub(ttl_ms)],
                 daemon_row,
             )
             .optional()?)
@@ -323,8 +523,9 @@ impl ControlStore for Db {
         self.conn().execute(
             "INSERT OR REPLACE INTO pairings \
              (pairing_id, kind, token_hash, scope, label, parent_id, \
-              created_at, expires_at, redeemed_at, approved_at, revoked_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              created_at, expires_at, redeemed_at, approved_at, revoked_at, \
+              device_kind, device_policy, bound_peer, allow_topics) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 row.pairing_id,
                 row.kind,
@@ -336,7 +537,11 @@ impl ControlStore for Db {
                 row.expires_at,
                 row.redeemed_at,
                 row.approved_at,
-                row.revoked_at
+                row.revoked_at,
+                row.device_kind,
+                row.device_policy,
+                row.bound_peer,
+                serde_json::to_string(&row.allow_topics).unwrap_or_else(|_| "[]".into())
             ],
         )?;
         Ok(())
@@ -348,6 +553,46 @@ impl ControlStore for Db {
         ))?;
         let rows = stmt.query_map([], pairing_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn pairing_by_id(&self, pairing_id: &str) -> Result<Option<PairingRow>> {
+        let row = self
+            .conn()
+            .query_row(
+                &format!("SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1"),
+                params![pairing_id],
+                pairing_row,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn pending_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {PAIRING_COLS} FROM pairings \
+                     WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL \
+                       AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)"
+                ),
+                params![pairing_id, now_ms],
+                pairing_row,
+            )
+            .optional()?)
+    }
+
+    fn pairing_code(&self, pairing_id: &str) -> Result<Option<PairingRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                &format!(
+                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'code'"
+                ),
+                params![pairing_id],
+                pairing_row,
+            )
+            .optional()?)
     }
 
     fn pairing_for_auth(&self, pairing_id: &str, now_ms: i64) -> Result<Option<PairingRow>> {
@@ -387,21 +632,27 @@ impl ControlStore for Db {
         Ok(row)
     }
 
-    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()> {
-        self.conn().execute(
+    fn approve_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool> {
+        let changed = self.conn().execute(
             "UPDATE pairings SET approved_at = ?2 \
-             WHERE pairing_id = ?1 AND approved_at IS NULL AND revoked_at IS NULL",
+             WHERE pairing_id = ?1 AND kind = 'token' \
+               AND approved_at IS NULL AND revoked_at IS NULL \
+               AND (expires_at IS NULL OR expires_at > ?2)",
             params![pairing_id, now_ms],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
-    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<()> {
-        self.conn().execute(
-            "UPDATE pairings SET revoked_at = ?2 WHERE pairing_id = ?1 AND revoked_at IS NULL",
+    fn revoke_pairing(&self, pairing_id: &str, now_ms: i64) -> Result<bool> {
+        // Revoking a `code` pairing also revokes the tokens redeemed from it.
+        let changed = self.conn().execute(
+            "UPDATE pairings SET revoked_at = ?2 \
+             WHERE revoked_at IS NULL AND (pairing_id = ?1 OR \
+               (parent_id = ?1 AND EXISTS (SELECT 1 FROM pairings parent \
+                 WHERE parent.pairing_id = ?1 AND parent.kind = 'code'))) ",
             params![pairing_id, now_ms],
         )?;
-        Ok(())
+        Ok(changed > 0)
     }
 
     fn slide_pairing_expiry(&self, pairing_id: &str, expires_at: i64) -> Result<bool> {
@@ -411,11 +662,478 @@ impl ControlStore for Db {
         )?;
         Ok(changed > 0)
     }
+
+    fn put_route_credential_rotation(&self, row: &RouteCredentialRotation) -> Result<()> {
+        let changed = self.conn().execute(
+            "INSERT INTO route_credential_rotations \
+             (operation_id, owner, worktree, generation, predecessor_pairing_id, \
+              successor_pairing_id, state, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+             ON CONFLICT(operation_id) DO UPDATE SET \
+              predecessor_pairing_id = excluded.predecessor_pairing_id, \
+              successor_pairing_id = excluded.successor_pairing_id, \
+              state = excluded.state, updated_at = excluded.updated_at \
+             WHERE owner = excluded.owner AND worktree = excluded.worktree \
+               AND generation = excluded.generation \
+               AND (state = excluded.state \
+                 OR (state = 'pending' AND excluded.state = 'verified') \
+                 OR (state IN ('verified', 'active') AND excluded.state = 'retiring') \
+                 OR (state IN ('verified', 'retiring') AND excluded.state = 'active'))",
+            params![
+                row.operation_id,
+                row.owner,
+                row.worktree,
+                row.generation,
+                row.predecessor_pairing_id,
+                row.successor_pairing_id,
+                row.state.as_str(),
+                row.updated_at,
+            ],
+        )?;
+        anyhow::ensure!(
+            changed == 1,
+            "route credential rotation identity or phase changed before update"
+        );
+        Ok(())
+    }
+
+    fn route_credential_rotations(&self) -> Result<Vec<RouteCredentialRotation>> {
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {ROUTE_CREDENTIAL_ROTATION_COLS} FROM route_credential_rotations \
+             ORDER BY updated_at, operation_id"
+        ))?;
+        let rows = stmt.query_map([], route_credential_rotation_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn delete_route_credential_rotation(&self, operation_id: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM route_credential_rotations WHERE operation_id = ?1",
+            params![operation_id],
+        )?;
+        Ok(())
+    }
+
+    fn bind_pairing_peer(&self, pairing_id: &str, peer: &str) -> Result<bool> {
+        // The NULL guard sits in the single UPDATE, so two racing binds cannot
+        // both win and a bound peer is never overwritten.
+        let changed = self.conn().execute(
+            "UPDATE pairings SET bound_peer = ?2 \
+             WHERE pairing_id = ?1 AND kind = 'token' AND revoked_at IS NULL \
+               AND bound_peer IS NULL",
+            params![pairing_id, peer],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+/// Reply bodies one principal may keep for replay, in total.
+const IDEMPOTENCY_PRINCIPAL_BODY_BUDGET_BYTES: i64 = 1024 * 1024;
+
+/// Free enough of `principal`'s stored reply bytes for `incoming` more, by
+/// dropping the OLDEST completed bodies first. The row itself stays (status,
+/// code, `body_truncated`): a duplicate of an old request still finds its key
+/// and answers `already_applied`; deleting the row would make that duplicate
+/// run the mutation again. In-flight and unknown rows hold no body and are
+/// never touched.
+fn make_room_for_reply_body(
+    tx: &rusqlite::Transaction<'_>,
+    principal: &str,
+    incoming: i64,
+) -> Result<()> {
+    let mut current: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(length(body)), 0) FROM control_idempotency \
+         WHERE principal = ?1 AND state = 'done'",
+        params![principal],
+        |row| row.get(0),
+    )?;
+    if current.saturating_add(incoming) <= IDEMPOTENCY_PRINCIPAL_BODY_BUDGET_BYTES {
+        return Ok(());
+    }
+    let oldest: Vec<(String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT key, length(body) FROM control_idempotency \
+             WHERE principal = ?1 AND state = 'done' AND body IS NOT NULL \
+             ORDER BY completed_ms, key",
+        )?;
+        let rows = stmt.query_map(params![principal], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (key, len) in oldest {
+        if current.saturating_add(incoming) <= IDEMPOTENCY_PRINCIPAL_BODY_BUDGET_BYTES {
+            break;
+        }
+        tx.execute(
+            "UPDATE control_idempotency SET body = NULL, body_truncated = 1 \
+             WHERE principal = ?1 AND key = ?2 AND state = 'done'",
+            params![principal, key],
+        )?;
+        current -= len;
+    }
+    Ok(())
+}
+
+impl IdempotencyStore for Db {
+    fn idempotency_record(&self, identity: &IdempotencyKey) -> Result<Option<IdempotencyRecord>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT principal, key, capability, fingerprint, state, status, code, body, \
+                        body_truncated, epoch, created_ms, completed_ms \
+                 FROM control_idempotency WHERE principal = ?1 AND key = ?2",
+                params![identity.principal, identity.key],
+                idempotency_row,
+            )
+            .optional()?)
+    }
+
+    fn insert_idempotency_if_absent(&self, row: &IdempotencyRecord) -> Result<bool> {
+        let changed = self.conn().execute(
+            "INSERT OR IGNORE INTO control_idempotency \
+             (principal, key, capability, fingerprint, state, epoch, created_ms) \
+             VALUES (?1, ?2, ?3, ?4, 'in_flight', ?5, ?6)",
+            params![
+                row.identity.principal,
+                row.identity.key,
+                row.capability,
+                row.fingerprint.0.as_slice(),
+                row.epoch,
+                row.created_ms
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn complete_idempotency(&self, row: &IdempotencyRecord, completed_ms: i64) -> Result<bool> {
+        let IdempotencyState::Done(response) = &row.state else {
+            return Ok(false);
+        };
+        let capped = StoredResponse::capped(
+            response.status,
+            response.code.clone(),
+            response.body.clone(),
+        );
+        let response = StoredResponse {
+            truncated: response.truncated || capped.truncated,
+            ..capped
+        };
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        // `capped` bounds one body at 64 KiB, far below the budget, so making
+        // room always succeeds.
+        if let Some(body) = &response.body {
+            make_room_for_reply_body(&tx, &row.identity.principal, body.len() as i64)?;
+        }
+        let changed = tx.execute(
+            "UPDATE control_idempotency SET state = 'done', status = ?3, code = ?4, \
+                    body = ?5, body_truncated = ?6, completed_ms = ?7 \
+             WHERE principal = ?1 AND key = ?2 AND state = 'in_flight' \
+               AND fingerprint = ?8 AND epoch = ?9",
+            params![
+                row.identity.principal,
+                row.identity.key,
+                i64::from(response.status),
+                response.code,
+                response.body,
+                response.truncated,
+                completed_ms,
+                row.fingerprint.0.as_slice(),
+                row.epoch
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
+    fn release_idempotency(&self, row: &IdempotencyRecord) -> Result<bool> {
+        let changed = self.conn().execute(
+            "DELETE FROM control_idempotency \
+             WHERE principal = ?1 AND key = ?2 AND state = 'in_flight' \
+               AND fingerprint = ?3 AND epoch = ?4",
+            params![
+                row.identity.principal,
+                row.identity.key,
+                row.fingerprint.0.as_slice(),
+                row.epoch
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn mark_idempotency_unknown(&self, identity: &IdempotencyKey) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE control_idempotency SET state = 'unknown' \
+             WHERE principal = ?1 AND key = ?2 AND state = 'in_flight'",
+            params![identity.principal, identity.key],
+        )?;
+        Ok(changed == 1)
+    }
+
+    fn evict_idempotency(&self, now_ms: i64) -> Result<Vec<IdempotencyKey>> {
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let expiry = now_ms.saturating_sub(IDEMPOTENCY_TTL_MS);
+        let expired = {
+            let mut stmt = tx.prepare(
+                "SELECT principal, key FROM control_idempotency \
+                 WHERE (state = 'done' AND completed_ms < ?1) \
+                    OR (state = 'unknown' AND created_ms < ?1) \
+                 ORDER BY created_ms, key",
+            )?;
+            let rows = stmt.query_map(params![expiry], |row| {
+                Ok(IdempotencyKey {
+                    principal: row.get(0)?,
+                    key: row.get(1)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.execute(
+            "DELETE FROM control_idempotency \
+             WHERE (state = 'done' AND completed_ms < ?1) \
+                OR (state = 'unknown' AND created_ms < ?1)",
+            params![expiry],
+        )?;
+
+        let principals = {
+            let mut stmt = tx.prepare("SELECT DISTINCT principal FROM control_idempotency")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut removed = expired;
+        for principal in principals {
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM control_idempotency WHERE principal = ?1",
+                params![principal],
+                |row| row.get(0),
+            )?;
+            let excess = count.saturating_sub(IDEMPOTENCY_ROWS_PER_PRINCIPAL as i64);
+            if excess <= 0 {
+                continue;
+            }
+            let oldest = {
+                let mut stmt = tx.prepare(
+                    "SELECT principal, key FROM control_idempotency \
+                     WHERE principal = ?1 AND state = 'done' \
+                     ORDER BY completed_ms, key LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![principal, excess], |row| {
+                    Ok(IdempotencyKey {
+                        principal: row.get(0)?,
+                        key: row.get(1)?,
+                    })
+                })?;
+                rows.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            for identity in oldest {
+                tx.execute(
+                    "DELETE FROM control_idempotency WHERE principal = ?1 AND key = ?2 AND state = 'done'",
+                    params![identity.principal, identity.key],
+                )?;
+                removed.push(identity);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    fn evict_idempotency_if_due(&self, now_ms: i64) -> Result<Vec<IdempotencyKey>> {
+        const EVICTION_INTERVAL_MS: i64 = 60_000;
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE control_idempotency_maintenance SET last_evicted_ms = ?1 \
+             WHERE singleton = 1 AND last_evicted_ms <= ?2",
+            params![now_ms, now_ms.saturating_sub(EVICTION_INTERVAL_MS)],
+        )?;
+        if changed == 1 {
+            self.evict_idempotency(now_ms)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn delete_idempotency_principal(&self, principal: &str) -> Result<usize> {
+        Ok(self.conn().execute(
+            "DELETE FROM control_idempotency WHERE principal = ?1",
+            params![principal],
+        )?)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn idem_record(key: &str, state: IdempotencyState) -> IdempotencyRecord {
+        IdempotencyRecord {
+            identity: IdempotencyKey {
+                principal: "t:pairing-1".into(),
+                key: key.into(),
+            },
+            capability: "worktrees.create".into(),
+            fingerprint: Fingerprint([7; 32]),
+            state,
+            epoch: "epoch-1".into(),
+            created_ms: 100,
+            completed_ms: None,
+        }
+    }
+
+    #[test]
+    fn the_control_idempotency_migration_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate_control_idempotency(&conn).unwrap();
+        migrate_control_idempotency(&conn).unwrap();
+        verify_control_idempotency_schema(&conn).unwrap();
+
+        const { assert!(crate::db::SCHEMA_VERSION >= 120) };
+        let db = Db::open_memory().unwrap();
+        let version: i64 = db
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        verify_control_idempotency_schema(db.conn()).unwrap();
+    }
+
+    #[test]
+    fn idempotency_store_claim_complete_unknown_and_evict_round_trip() {
+        let db = Db::open_memory().unwrap();
+        let row = idem_record("key-1", IdempotencyState::InFlight);
+        assert!(db.insert_idempotency_if_absent(&row).unwrap());
+        assert!(!db.insert_idempotency_if_absent(&row).unwrap());
+        assert_eq!(
+            db.idempotency_record(&row.identity).unwrap(),
+            Some(row.clone())
+        );
+
+        let mut done = row.clone();
+        done.state = IdempotencyState::Done(StoredResponse::capped(
+            201,
+            Some("created".into()),
+            Some(b"{}".to_vec()),
+        ));
+        assert!(db.complete_idempotency(&done, 200).unwrap());
+        assert!(!db.complete_idempotency(&done, 201).unwrap());
+        assert_eq!(
+            db.idempotency_record(&row.identity).unwrap(),
+            Some(IdempotencyRecord {
+                state: done.state.clone(),
+                completed_ms: Some(200),
+                ..row.clone()
+            })
+        );
+        assert_eq!(
+            db.evict_idempotency(200 + IDEMPOTENCY_TTL_MS + 1).unwrap(),
+            vec![row.identity.clone()]
+        );
+        assert_eq!(db.idempotency_record(&row.identity).unwrap(), None);
+
+        let pending = idem_record("key-2", IdempotencyState::InFlight);
+        db.insert_idempotency_if_absent(&pending).unwrap();
+        assert!(db.mark_idempotency_unknown(&pending.identity).unwrap());
+        assert!(!db.mark_idempotency_unknown(&pending.identity).unwrap());
+        let stored = db.idempotency_record(&pending.identity).unwrap().unwrap();
+        assert_eq!(stored.state, IdempotencyState::Unknown);
+        assert!(
+            db.evict_idempotency(100 + IDEMPOTENCY_TTL_MS)
+                .unwrap()
+                .is_empty(),
+            "an unknown row lives for the whole TTL"
+        );
+        assert_eq!(
+            db.evict_idempotency(100 + IDEMPOTENCY_TTL_MS + 1).unwrap(),
+            vec![pending.identity.clone()],
+            "and is then evicted like any other expired row"
+        );
+        db.insert_idempotency_if_absent(&pending).unwrap();
+        db.mark_idempotency_unknown(&pending.identity).unwrap();
+        assert_eq!(db.delete_idempotency_principal("t:pairing-1").unwrap(), 1);
+        assert!(db.idempotency_record(&pending.identity).unwrap().is_none());
+    }
+
+    #[test]
+    fn idempotency_body_storage_has_a_per_principal_byte_budget() {
+        let db = Db::open_memory().unwrap();
+        for n in 0..17 {
+            let key = format!("key-{n}");
+            let row = idem_record(&key, IdempotencyState::InFlight);
+            assert!(db.insert_idempotency_if_absent(&row).unwrap());
+            let mut done = row.clone();
+            done.state = IdempotencyState::Done(StoredResponse::capped(
+                200,
+                None,
+                Some(vec![n as u8; 64 * 1024]),
+            ));
+            assert!(db.complete_idempotency(&done, 1_000 + n).unwrap());
+        }
+        let stored = |key: &str| {
+            let row = db
+                .idempotency_record(&IdempotencyKey {
+                    principal: "t:pairing-1".into(),
+                    key: key.into(),
+                })
+                .unwrap()
+                .expect("a completed row is never deleted to make room for a body");
+            let IdempotencyState::Done(response) = row.state else {
+                panic!("completed response must remain done")
+            };
+            response
+        };
+        // The newest reply keeps its body; the OLDEST completed body made room.
+        let newest = stored("key-16");
+        assert!(newest.body.is_some() && !newest.truncated);
+        let oldest = stored("key-0");
+        assert!(
+            oldest.body.is_none() && oldest.truncated,
+            "oldest body dropped"
+        );
+        assert_eq!(
+            oldest.status, 200,
+            "status survives: a replay is `already_applied`"
+        );
+        assert!(stored("key-1").body.is_some(), "only as many as needed");
+    }
+
+    #[test]
+    fn idempotency_eviction_is_throttled_between_begins() {
+        let db = Db::open_memory().unwrap();
+        let row = idem_record(
+            "old-key",
+            IdempotencyState::Done(StoredResponse::capped(200, None, None)),
+        );
+        let mut completed = row.clone();
+        completed.completed_ms = Some(1);
+        assert!(
+            db.insert_idempotency_if_absent(&IdempotencyRecord {
+                state: IdempotencyState::InFlight,
+                completed_ms: None,
+                ..row.clone()
+            })
+            .unwrap()
+        );
+        assert!(db.complete_idempotency(&completed, 1).unwrap());
+        assert_eq!(
+            db.evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 10)
+                .unwrap(),
+            vec![row.identity.clone()]
+        );
+
+        let mut later = row.clone();
+        later.identity.key = "expires-soon-but-not-yet-scanned".into();
+        later.state = IdempotencyState::InFlight;
+        later.created_ms = 2;
+        assert!(db.insert_idempotency_if_absent(&later).unwrap());
+        let mut later_done = later.clone();
+        later_done.state = IdempotencyState::Done(StoredResponse::capped(200, None, None));
+        assert!(db.complete_idempotency(&later_done, 2).unwrap());
+        assert!(
+            db.evict_idempotency_if_due(IDEMPOTENCY_TTL_MS + 30_000)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(db.idempotency_record(&later.identity).unwrap().is_some());
+    }
 
     fn daemon(id: &str, scope: &str, hb: i64) -> DaemonRow {
         DaemonRow {
@@ -438,6 +1156,7 @@ mod tests {
             kind: kind.into(),
             token_hash: hash.into(),
             scope: "read,git".into(),
+            allow_topics: Vec::new(),
             label: "phone".into(),
             parent_id: None,
             created_at: 1_000,
@@ -445,7 +1164,168 @@ mod tests {
             redeemed_at: None,
             approved_at: Some(1_000),
             revoked_at: None,
+            device_kind: None,
+            device_policy: None,
+            bound_peer: None,
         }
+    }
+
+    fn pairing_by_id(db: &Db, id: &str) -> PairingRow {
+        db.pairings()
+            .unwrap()
+            .into_iter()
+            .find(|pairing| pairing.pairing_id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn v136_adds_device_columns_to_existing_pairings_and_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("thegn.db");
+        drop(Db::open_at(&path).unwrap());
+        {
+            // Rewind to the true v135 shape and seed an ordinary live token.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE pairings RENAME TO pairings_with_device_columns;
+                 CREATE TABLE pairings (
+                    pairing_id TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    token_hash TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    parent_id TEXT,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER,
+                    redeemed_at INTEGER,
+                    approved_at INTEGER,
+                    revoked_at INTEGER
+                 );
+                 INSERT INTO pairings
+                    (pairing_id, kind, token_hash, scope, label, parent_id,
+                     created_at, expires_at, redeemed_at, approved_at, revoked_at)
+                 SELECT pairing_id, kind, token_hash, scope, label, parent_id,
+                        created_at, expires_at, redeemed_at, approved_at, revoked_at
+                 FROM pairings_with_device_columns;
+                 DROP TABLE pairings_with_device_columns;
+                 INSERT INTO pairings
+                    (pairing_id, kind, token_hash, scope, label, parent_id,
+                     created_at, expires_at, redeemed_at, approved_at, revoked_at)
+                 VALUES ('old', 'token', 'hash-old', 'read', 'legacy', NULL,
+                         1000, NULL, NULL, 1000, NULL);",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 135).unwrap();
+        }
+
+        let db = Db::open_at(&path).unwrap();
+        let version: i64 = db
+            .conn()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
+        let old = pairing_by_id(&db, "old");
+        assert_eq!(old.token_hash, "hash-old");
+        assert_eq!(old.device_kind, None);
+        assert_eq!(old.device_policy, None);
+        assert_eq!(old.bound_peer, None);
+        assert_eq!(db.pairing_for_auth("old", 2_000).unwrap(), Some(old));
+        drop(db);
+
+        let reopened = Db::open_at(&path).unwrap();
+        assert_eq!(
+            reopened.pairing_for_auth("old", 2_000).unwrap(),
+            Some(pairing_by_id(&reopened, "old"))
+        );
+        super::verify_v136_schema(reopened.conn()).unwrap();
+    }
+
+    #[test]
+    fn migrate_v136_is_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        super::migrate_v40(&conn).unwrap();
+        assert!(super::verify_v136_schema(&conn).is_err());
+        super::migrate_v136(&conn).unwrap();
+        super::migrate_v136(&conn).unwrap();
+        super::verify_v136_schema(&conn).unwrap();
+    }
+
+    #[test]
+    fn pairing_device_fields_round_trip_through_auth_lookup() {
+        let db = Db::open_memory().unwrap();
+        let mut device = pairing("dev", "token", "hash-d", Some(9_000));
+        device.device_kind = Some("phone".into());
+        device.device_policy = Some(r#"{"scopes":["read"]}"#.into());
+        device.bound_peer = Some("peer-a".into());
+        db.put_pairing(&device).unwrap();
+        assert_eq!(pairing_by_id(&db, "dev"), device);
+        assert_eq!(db.pairing_for_auth("dev", 2_000).unwrap(), Some(device));
+
+        let mut code = pairing("code-d", "code", "hash-c", Some(9_000));
+        code.device_kind = Some("phone".into());
+        code.device_policy = Some(r#"{"scopes":["read"]}"#.into());
+        db.put_pairing(&code).unwrap();
+        let redeemed = db.redeem_pairing_code("code-d", 2_000).unwrap().unwrap();
+        assert_eq!(redeemed.device_kind.as_deref(), Some("phone"));
+        assert_eq!(
+            redeemed.device_policy.as_deref(),
+            Some(r#"{"scopes":["read"]}"#)
+        );
+        assert_eq!(redeemed.bound_peer, None);
+    }
+
+    #[test]
+    fn pairing_rejects_unsupported_device_kind() {
+        let db = Db::open_memory().unwrap();
+        let mut device = pairing("dev", "token", "hash-d", Some(9_000));
+        device.device_kind = Some("laptop".into());
+        assert!(db.put_pairing(&device).is_err());
+    }
+
+    #[test]
+    fn bind_pairing_peer_sets_once_and_never_overwrites() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("tok", "token", "h", None)).unwrap();
+        assert!(db.bind_pairing_peer("tok", "peer-a").unwrap());
+        assert!(!db.bind_pairing_peer("tok", "peer-b").unwrap());
+        assert!(!db.bind_pairing_peer("tok", "peer-a").unwrap());
+        assert_eq!(
+            pairing_by_id(&db, "tok").bound_peer.as_deref(),
+            Some("peer-a")
+        );
+        assert!(!db.bind_pairing_peer("missing", "peer-a").unwrap());
+    }
+
+    #[test]
+    fn bind_pairing_peer_skips_revoked_and_code_rows() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("gone", "token", "h1", None))
+            .unwrap();
+        db.revoke_pairing("gone", 2_000).unwrap();
+        db.put_pairing(&pairing("code", "code", "h2", None))
+            .unwrap();
+        assert!(!db.bind_pairing_peer("gone", "peer-a").unwrap());
+        assert!(!db.bind_pairing_peer("code", "peer-a").unwrap());
+        assert_eq!(pairing_by_id(&db, "gone").bound_peer, None);
+        assert_eq!(pairing_by_id(&db, "code").bound_peer, None);
+    }
+
+    #[test]
+    fn pairing_by_id_returns_one_row_of_any_kind_or_state() {
+        let db = Db::open_memory().unwrap();
+        db.put_pairing(&pairing("code-1", "code", "h1", Some(5_000)))
+            .unwrap();
+        db.put_pairing(&pairing("tok-1", "token", "h2", None))
+            .unwrap();
+        db.revoke_pairing("tok-1", 2_000).unwrap();
+        let code = db.pairing_by_id("code-1").unwrap().expect("code row");
+        assert_eq!(
+            (code.kind.as_str(), code.token_hash.as_str()),
+            ("code", "h1")
+        );
+        let revoked = db.pairing_by_id("tok-1").unwrap().expect("revoked row");
+        assert_eq!(revoked.revoked_at, Some(2_000));
+        assert!(db.pairing_by_id("missing").unwrap().is_none());
     }
 
     #[test]
@@ -473,6 +1353,39 @@ mod tests {
             .find(|p| p.pairing_id == "gone")
             .unwrap();
         assert_eq!(gone.expires_at, Some(5_000));
+    }
+
+    #[test]
+    fn route_rotation_progress_round_trips_without_secret_fields() {
+        let db = Db::open_memory().unwrap();
+        migrate_v133(db.conn()).unwrap();
+        let pending = RouteCredentialRotation {
+            operation_id: "pairing-public-id".into(),
+            owner: "owner-label".into(),
+            worktree: "/worktree/a".into(),
+            generation: "generation-1".into(),
+            predecessor_pairing_id: Some("prior-public-id".into()),
+            successor_pairing_id: Some("pairing-public-id".into()),
+            state: RouteCredentialState::Pending,
+            updated_at: 10,
+        };
+        db.put_route_credential_rotation(&pending).unwrap();
+        let mut verified = pending.clone();
+        verified.state = RouteCredentialState::Verified;
+        verified.updated_at = 11;
+        db.put_route_credential_rotation(&verified).unwrap();
+        assert!(
+            db.put_route_credential_rotation(&pending).is_err(),
+            "a stale retry must not move a verified operation back to pending"
+        );
+
+        assert_eq!(db.route_credential_rotations().unwrap(), vec![verified]);
+        let stored = db.route_credential_rotations().unwrap();
+        let debug = format!("{stored:?}");
+        assert!(!debug.contains("token"));
+        db.delete_route_credential_rotation("pairing-public-id")
+            .unwrap();
+        assert!(db.route_credential_rotations().unwrap().is_empty());
     }
 
     #[test]
@@ -504,6 +1417,22 @@ mod tests {
             db.live_daemons("/state/a", 20_000, 60_000)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_daemon_queries_saturate_heartbeat_cutoff_at_i64_min() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&daemon("old-clock", "/state", i64::MIN))
+            .unwrap();
+
+        let now_ms = i64::MIN + 1;
+        assert_eq!(db.live_daemons("/state", now_ms, 2).unwrap().len(), 1);
+        assert_eq!(
+            db.freshest_live_daemon("/state", now_ms, 2)
+                .unwrap()
+                .map(|row| row.daemon_id),
+            Some("old-clock".into())
         );
     }
 
@@ -627,6 +1556,52 @@ mod tests {
     }
 
     #[test]
+    fn pairing_user_topic_grants_round_trip_and_default_empty() {
+        let db = Db::open_memory().unwrap();
+        let mut row = pairing("pairing", "code", "hash", Some(9_000));
+        assert!(row.allow_topics.is_empty());
+        row.allow_topics = vec!["weather".into(), "usage".into()];
+        db.put_pairing(&row).unwrap();
+        assert_eq!(db.pairings().unwrap()[0].allow_topics, row.allow_topics);
+    }
+
+    #[test]
+    fn the_allow_topics_migration_adds_an_empty_grant_to_existing_pairing_rows_idempotently() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE pairings (pairing_id TEXT PRIMARY KEY); \
+             INSERT INTO pairings(pairing_id) VALUES ('legacy');",
+        )
+        .unwrap();
+        migrate_pairing_allow_topics(&conn).unwrap();
+        migrate_pairing_allow_topics(&conn).unwrap();
+        verify_pairing_allow_topics_schema(&conn).unwrap();
+        let grant: String = conn
+            .query_row(
+                "SELECT allow_topics FROM pairings WHERE pairing_id='legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(grant, "[]");
+    }
+
+    #[test]
+    fn revoking_a_pairing_code_revokes_every_redeemed_token_child() {
+        let db = Db::open_memory().unwrap();
+        let mut code = pairing("code-parent", "code", "hash-c", None);
+        code.redeemed_at = Some(1_500);
+        let mut child = pairing("token-child", "token", "hash-t", None);
+        child.parent_id = Some(code.pairing_id.clone());
+        db.put_pairing(&code).unwrap();
+        db.put_pairing(&child).unwrap();
+
+        db.revoke_pairing("code-parent", 2_000).unwrap();
+        assert!(db.pairing_for_auth("token-child", 2_001).unwrap().is_none());
+        assert_eq!(db.pending_pairing("token-child", 2_001).unwrap(), None);
+    }
+
+    #[test]
     fn redeem_pairing_code_is_single_use_and_atomic() {
         let db = Db::open_memory().unwrap();
         db.put_pairing(&pairing("code1", "code", "hash-c", Some(10_000)))
@@ -661,11 +1636,11 @@ mod tests {
         db.put_pairing(&parked).unwrap();
         assert!(db.pairing_for_auth("tok-p", 2_000).unwrap().is_none());
 
-        db.approve_pairing("tok-p", 3_000).unwrap();
+        assert!(db.approve_pairing("tok-p", 3_000).unwrap());
         let ok = db.pairing_for_auth("tok-p", 4_000).unwrap().unwrap();
         assert_eq!(ok.approved_at, Some(3_000));
         // Approval never resurrects a revoked row; approve is idempotent.
-        db.approve_pairing("tok-p", 9_000).unwrap();
+        assert!(!db.approve_pairing("tok-p", 9_000).unwrap());
         assert_eq!(
             db.pairing_for_auth("tok-p", 9_500)
                 .unwrap()
@@ -673,9 +1648,58 @@ mod tests {
                 .approved_at,
             Some(3_000)
         );
-        db.revoke_pairing("tok-p", 10_000).unwrap();
-        db.approve_pairing("tok-p", 11_000).unwrap();
+        assert!(db.revoke_pairing("tok-p", 10_000).unwrap());
+        assert!(!db.approve_pairing("tok-p", 11_000).unwrap());
         assert!(db.pairing_for_auth("tok-p", 12_000).unwrap().is_none());
+    }
+
+    /// THE-3454: approve/revoke report whether a row actually moved, so the
+    /// HTTP handler can refuse instead of announcing a phantom approval.
+    #[test]
+    fn approve_and_revoke_report_whether_a_row_matched() {
+        let db = Db::open_memory().unwrap();
+        // Missing id.
+        assert!(!db.approve_pairing("nope", 1_000).unwrap());
+        assert!(!db.revoke_pairing("nope", 1_000).unwrap());
+
+        // Revoke is idempotent but only the first call reports a change.
+        db.put_pairing(&pairing("tok-r", "token", "h", None))
+            .unwrap();
+        assert!(db.revoke_pairing("tok-r", 1_000).unwrap());
+        assert!(!db.revoke_pairing("tok-r", 2_000).unwrap());
+    }
+
+    /// THE-3454: only a live parked `token` row is approvable — never a
+    /// `code` row, never a token already expired at approval time.
+    #[test]
+    fn approve_pairing_refuses_code_and_expired_rows() {
+        let db = Db::open_memory().unwrap();
+        let mut code = pairing("code-p", "code", "h", None);
+        code.approved_at = None;
+        db.put_pairing(&code).unwrap();
+        assert!(!db.approve_pairing("code-p", 1_000).unwrap());
+
+        let mut expired = pairing("tok-x", "token", "h", Some(5_000));
+        expired.approved_at = None;
+        db.put_pairing(&expired).unwrap();
+        // Expiry boundary matches pairing_for_auth: dead at expires_at.
+        assert!(!db.approve_pairing("tok-x", 5_000).unwrap());
+        assert!(!db.approve_pairing("tok-x", 6_000).unwrap());
+
+        let stamped: Vec<_> = db
+            .pairings()
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.approved_at.is_some())
+            .map(|p| p.pairing_id)
+            .collect();
+        assert!(stamped.is_empty(), "nothing approved: {stamped:?}");
+
+        // Still approvable strictly before expiry.
+        let mut live = pairing("tok-l", "token", "h", Some(5_000));
+        live.approved_at = None;
+        db.put_pairing(&live).unwrap();
+        assert!(db.approve_pairing("tok-l", 4_999).unwrap());
     }
 
     #[test]
@@ -816,9 +1840,57 @@ mod tests {
         let db = Db::open_memory().unwrap();
         super::migrate_v40(db.conn()).expect("re-migrate");
         super::migrate_v68(db.conn()).expect("re-migrate v68");
+        super::migrate_v136(db.conn()).expect("re-migrate v136");
         super::verify_v68_schema(db.conn()).expect("verify v68");
+        super::verify_v136_schema(db.conn()).expect("verify v136");
         db.put_daemon(&daemon("d", "/s", 1)).unwrap();
         assert_eq!(db.daemons().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_pairing_and_pairing_code_are_indexed_id_lookups() {
+        let db = Db::open_memory().unwrap();
+        let mut pending = pairing("pending", "token", "hash-p", None);
+        pending.approved_at = None;
+        db.put_pairing(&pending).unwrap();
+        db.put_pairing(&pairing("code", "code", "hash-c", None))
+            .unwrap();
+
+        assert_eq!(db.pending_pairing("pending", 2_000).unwrap(), Some(pending));
+        assert_eq!(db.pending_pairing("code", 2_000).unwrap(), None);
+        assert_eq!(db.pairing_code("code").unwrap().unwrap().pairing_id, "code");
+        assert!(db.pairing_code("missing").unwrap().is_none());
+
+        for (query, expected) in [
+            (
+                "pending_pairing",
+                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+            ),
+            (
+                "pairing_code",
+                "SEARCH pairings USING INDEX sqlite_autoindex_pairings_1",
+            ),
+        ] {
+            let sql = match query {
+                "pending_pairing" => format!(
+                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'token' AND approved_at IS NULL AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?2)"
+                ),
+                _ => format!(
+                    "SELECT {PAIRING_COLS} FROM pairings WHERE pairing_id = ?1 AND kind = 'code'"
+                ),
+            };
+            let mut stmt = db
+                .conn()
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let details = if query == "pending_pairing" {
+                stmt.query_row(params!["pending", 2_000_i64], |row| row.get::<_, String>(3))
+            } else {
+                stmt.query_row(params!["code"], |row| row.get::<_, String>(3))
+            }
+            .unwrap();
+            assert!(details.contains(expected), "{query}: {details}");
+        }
     }
 
     #[test]
@@ -889,6 +1961,35 @@ mod tests {
             db.freshest_live_daemon("/state/a", 10_000, 6_000)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    /// Regression (THE-3482): `now_ms - ttl_ms` overflowed for an extreme TTL
+    /// (a panic in debug, a wrapped cutoff in release that flipped the
+    /// liveness filter). The cutoff now saturates.
+    #[test]
+    fn extreme_ttl_saturates_the_liveness_cutoff() {
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&daemon("d", "/state/a", 9_000)).unwrap();
+
+        // A huge negative TTL saturates the cutoff at i64::MAX: nothing is live.
+        assert!(
+            db.live_daemons("/state/a", 10_000, i64::MIN)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            db.freshest_live_daemon("/state/a", 10_000, i64::MIN)
+                .unwrap()
+                .is_none()
+        );
+
+        // A huge TTL from a negative clock saturates at i64::MIN: everything is live.
+        assert_eq!(db.live_daemons("/state/a", -10, i64::MAX).unwrap().len(), 1);
+        assert!(
+            db.freshest_live_daemon("/state/a", -10, i64::MAX)
+                .unwrap()
+                .is_some()
         );
     }
 }

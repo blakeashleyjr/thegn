@@ -51,7 +51,12 @@ fn unsupported_platform_holds_review_before_proof_preparation_or_launch() {
         forbid_prepare,
         forbid_launch,
     );
-    assert!(matches!(result, Err(error) if error.contains("THE-235")));
+    let error = result.unwrap_err();
+    assert!(error.contains("THE-235"));
+    assert_eq!(
+        thegn_core::agent_task::HeadlessCapabilityCode::from_hold_detail(&error),
+        Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+    );
     assert_eq!(forge.proof_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -190,6 +195,37 @@ fn non_utf8_worktree_cannot_authorize_its_lossy_sibling() {
     // resolving a forge; it never reaches the configured command.
     assert!(
         run(&Config::default(), &queue(), &request)
+            .unwrap_err()
+            .contains("lossless UTF-8")
+    );
+}
+
+#[test]
+fn broader_policy_refuses_a_non_utf8_worktree_before_launch() {
+    let Some(name) = crate::platform::gate_path::history_test_nonunicode() else {
+        return;
+    };
+    let fixture = Fixture::new();
+    let original = fixture.dir.path().join(name);
+    if let Err(error) = std::fs::create_dir(&original) {
+        if cfg!(target_os = "linux") {
+            panic!("create non-UTF-8 directory: {error}");
+        }
+        return;
+    }
+    let broader = PrQueueConfig {
+        own_prs_only: false,
+        ..Default::default()
+    };
+    let mut request = request(&fixture);
+    request.worktree = original;
+    request.snapshot.worktree_key = GitLoc::worktree_cache_key(&request.worktree);
+    // Without the fix the broader policy prepared a sandbox and launched the
+    // agent in the lossy U+FFFD sibling path.
+    let result = execute(&broader, &request, None, forbid_prepare, forbid_launch);
+    assert!(result.unwrap_err().contains("lossless UTF-8"));
+    assert!(
+        run(&Config::default(), &broader, &request)
             .unwrap_err()
             .contains("lossless UTF-8")
     );

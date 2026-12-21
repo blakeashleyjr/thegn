@@ -16,6 +16,7 @@
 
 use super::{GitBackend, gpg_args, run_status, run_w};
 use anyhow::{Context, Result, anyhow, bail};
+use std::io::Read;
 use std::time::Duration;
 use thegn_core::git_operand as op;
 use thegn_core::rebase_todo::{
@@ -27,6 +28,15 @@ use thegn_core::util::sh_quote;
 /// Per-process sequence for unique scratch names; the PID separates concurrent
 /// Thegn processes and the counter separates concurrent operations in one.
 static TODO_SCRATCH_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+type AmendRollbackHook = Option<Box<dyn FnMut(&GitLoc)>>;
+
+#[cfg(test)]
+thread_local! {
+    static AMEND_ROLLBACK_HOOK: std::cell::RefCell<AmendRollbackHook> =
+        std::cell::RefCell::new(None);
+}
 
 /// Read sequencer markers without conflating read failures with absence.
 fn read_rebase_marker(loc: &GitLoc, rel: &str) -> Result<Option<Vec<u8>>> {
@@ -41,6 +51,7 @@ const APPLY_BACKEND_MARKERS: [&str; 3] = [
     "rebase-apply/rebasing",
     "rebase-apply/applying",
 ];
+const PENDING_TODO_READ_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Resolve and read the local live todo without following a final-component
 /// symlink. A missing path is distinct from an unreadable or non-regular one.
@@ -101,8 +112,8 @@ fn replace_local_pending_todo(path: &std::path::Path, expected: &[u8], bytes: &[
 }
 
 /// Re-read an already-resolved local todo path without following links.
-fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
-    let mut file = match thegn_core::fsperm::open_regular_file_nofollow(path) {
+pub(super) fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec<u8>>> {
+    let file = match thegn_core::fsperm::open_regular_file_nofollow(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::symlink_metadata(path) {
@@ -120,7 +131,12 @@ fn read_local_pending_todo_for_path(path: &std::path::Path) -> Result<Option<Vec
         Err(error) => return Err(error).context("open live rebase todo without following links"),
     };
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut file, &mut bytes).context("read live rebase todo")?;
+    file.take(PENDING_TODO_READ_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .context("read live rebase todo")?;
+    if bytes.len() > PENDING_TODO_READ_LIMIT {
+        bail!("live rebase todo exceeds the {PENDING_TODO_READ_LIMIT}-byte read limit");
+    }
     Ok(Some(bytes))
 }
 
@@ -240,6 +256,11 @@ fn rebase_with_todo_pinned(
     opts: &RebaseOpts,
     before_launch: &mut dyn FnMut(),
 ) -> Result<RebaseOutcome> {
+    if loc.is_remote() || crate::bridge::for_loc(loc).is_some() {
+        bail!(
+            "interactive rebase requires a local stable sequence-editor handoff; this placement cannot pin the approved todo bytes, so nothing was changed"
+        );
+    }
     if let Some(entry) = todo.iter().find(|entry| entry.action.is_commit())
         && matches!(
             &entry.action,
@@ -267,17 +288,22 @@ fn rebase_with_todo_pinned(
         };
         let revs = run_read(loc, &["rev-list", "--reverse", &range])
             .context("verify rebase range before starting")?;
-        let expected: Vec<String> = revs.split_whitespace().map(str::to_owned).collect();
+        let expected = revs
+            .split_whitespace()
+            .map(|oid| canonical_commit_id(oid, "rebase range"))
+            .collect::<Result<Vec<_>>>()?;
+        let merges = run_read(loc, &["rev-list", "--merges", &range])
+            .context("verify rebase range has no merges")?;
+        if !merges.trim().is_empty() {
+            bail!("range contains merge commits — rebase them manually");
+        }
         // Panel-built todos carry abbreviated ids. Compare canonical commit ids
         // and ignore structural/no-op actions that have no commit identity.
         let mut planned = Vec::new();
         for entry in todo.iter().filter(|entry| entry.action.is_commit()) {
             let expression = format!("{}^{{commit}}", entry.sha);
-            planned.push(
-                run_read(loc, &["rev-parse", "--verify", &expression])?
-                    .trim()
-                    .to_owned(),
-            );
+            let oid = run_read(loc, &["rev-parse", "--verify", &expression])?;
+            planned.push(canonical_commit_id(oid.trim(), "planned todo")?);
         }
         let expected_set: std::collections::HashSet<_> =
             expected.iter().map(String::as_str).collect();
@@ -381,38 +407,87 @@ fn rebase_with_todo_pinned(
     result
 }
 
+fn canonical_commit_id(value: &str, source: &str) -> Result<String> {
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("git returned a malformed canonical object id for {source}");
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
 /// Map a rebase invocation result onto Done/Conflict/Paused by probing the
 /// repo. Both exit statuses need the probe: `edit`/`break` stops exit ZERO
 /// (a zero exit with `rebase-merge/` still present is a pause, not
 /// completion), while conflicts exit non-zero; a non-zero exit with no
 /// rebase in progress is a real error.
 fn classify(loc: &GitLoc, res: Result<String>) -> Result<RebaseOutcome> {
-    let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")?.is_some();
+    let merge_backend = read_rebase_marker(loc, "rebase-merge/onto")
+        .map_err(uncertain_rebase)?
+        .is_some();
     for marker in APPLY_BACKEND_MARKERS {
-        if read_rebase_marker(loc, marker)?.is_some() {
+        if read_rebase_marker(loc, marker)
+            .map_err(uncertain_rebase)?
+            .is_some()
+        {
             bail!(
-                "cannot classify interactive rebase while non-interactive sequencer state is present \
-                 ({marker}); inspect the Git state and use git rebase --continue/--abort or git am \
-                 --continue/--abort as appropriate"
+                "cannot classify interactive rebase with {marker}; inspect the Git state and \
+                 recover manually"
             );
         }
     }
     match res {
         Ok(_) if !merge_backend => Ok(RebaseOutcome::Done),
-        Ok(_) => Ok(RebaseOutcome::Paused),
+        Ok(_) => {
+            verify_interactive_pause(loc, false).map_err(uncertain_rebase)?;
+            Ok(RebaseOutcome::Paused)
+        }
         Err(e) => {
             if !merge_backend {
                 return Err(e);
             }
-            let conflicts = run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
-                .context("probe unmerged paths while classifying rebase")?;
-            if !conflicts.trim().is_empty() {
+            verify_interactive_pause(loc, false).map_err(uncertain_rebase)?;
+            // This is only a presence probe; `-z` makes any path bytes safe to
+            // frame, and even a lossy display conversion remains nonempty.
+            let conflicts = run_read(loc, &["diff", "--name-only", "-z", "--diff-filter=U"])
+                .context("probe unmerged paths while classifying rebase")
+                .map_err(uncertain_rebase)?;
+            if !conflicts.is_empty() {
                 Ok(RebaseOutcome::Conflict)
             } else {
+                verify_interactive_pause(loc, true).map_err(uncertain_rebase)?;
                 Ok(RebaseOutcome::Paused)
             }
         }
     }
+}
+
+fn uncertain_rebase(error: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!(
+        "interactive rebase state is uncertain ({error}); inspect the repository and use git \
+         rebase --continue, --skip, or --abort manually only after confirming its state"
+    )
+}
+
+fn verify_interactive_pause(loc: &GitLoc, require_stopped_sha: bool) -> Result<()> {
+    for marker in [
+        "rebase-merge/onto",
+        "rebase-merge/head-name",
+        "rebase-merge/done",
+        "rebase-merge/git-rebase-todo",
+    ] {
+        let bytes = read_rebase_marker(loc, marker)?
+            .ok_or_else(|| anyhow!("required marker {marker} is absent"))?;
+        std::str::from_utf8(&bytes)
+            .with_context(|| format!("required marker {marker} is malformed"))?;
+    }
+    if require_stopped_sha {
+        let stopped_sha = read_rebase_marker(loc, "rebase-merge/stopped-sha")?
+            .ok_or_else(|| anyhow!("no stopped-sha proves an edit or break stop"))?;
+        let stopped_sha = std::str::from_utf8(&stopped_sha)
+            .context("stopped-sha marker is malformed")?
+            .trim();
+        canonical_commit_id(stopped_sha, "stopped-sha")?;
+    }
+    Ok(())
 }
 
 /// The base argument for rewriting history that includes `sha`: its parent,
@@ -583,6 +658,28 @@ pub trait RebaseOps: GitBackend {
         reword_within(self, loc, sha, message, opts, super::MUTATION_LOCK_WAIT)
     }
 
+    /// Change a commit's author identity and/or author timestamp while keeping
+    /// its message and tree. An older target is edited by its exact object id;
+    /// staged changes are parked and restored as staged around the rebase.
+    fn amend_author_date(
+        &self,
+        loc: &GitLoc,
+        sha: &str,
+        identity: Option<&str>,
+        date: Option<&str>,
+        opts: &RebaseOpts,
+    ) -> Result<()> {
+        amend_author_date_within(
+            self,
+            loc,
+            sha,
+            identity,
+            date,
+            opts,
+            super::MUTATION_LOCK_WAIT,
+        )
+    }
+
     /// Amend an old commit with the currently staged changes: a fixup commit
     /// placed (by sha, immune to subject collisions) directly after its
     /// target, then an autosquash-style rebase.
@@ -597,25 +694,71 @@ pub trait RebaseOps: GitBackend {
             &["commit", "--fixup"],
             super::MUTATION_LOCK_WAIT,
             || {
-                let staged = loc
-                    .git_command(&["diff", "--cached", "--quiet"])
-                    .output()
-                    .map(|o| !o.status.success())
-                    .unwrap_or(false);
-                if !staged {
+                if !index_has_staged_changes(loc)? {
                     bail!("nothing staged to amend into the commit");
                 }
+                for marker in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] {
+                    if loc.read_git_path_checked(marker)?.is_some() {
+                        bail!(
+                            "cannot amend an old commit while {marker} exists (another Git operation owns the index); finish or abort it first; nothing was changed"
+                        );
+                    }
+                }
+                let before = head_oid(loc).context("read HEAD before the fixup commit")?;
+                let branch = loc
+                    .git_text(&["symbolic-ref", "--quiet", "HEAD"])
+                    .map_err(|e| {
+                        anyhow!("cannot identify the current branch before the fixup commit: {e}")
+                    })?
+                    .trim()
+                    .to_owned();
                 let mut args = gpg_args(opts.override_gpg).to_vec();
                 let fixup = format!("--fixup={target}");
                 args.extend(["commit", "--no-verify", &fixup]);
                 run_w(loc, &[], &args)?;
-                let fixup_sha = loc
-                    .git_text(&["rev-parse", "HEAD"])
-                    .map_err(|e| anyhow!("no HEAD after fixup commit: {e}"))?;
-                let base = base_for(loc, target)?;
-                let todo = todo_for(loc, &base)?;
-                let todo = place_fixup(&todo, &fixup_sha, target)?;
-                rebase_with_todo(loc, &base, &todo, opts)
+                let fixup_sha = head_oid(loc).context("read HEAD after the fixup commit")?;
+                let identity = loc.git_text(&["show", "-s", "--format=%P%x00%s", &fixup_sha])?;
+                let mut fields = identity.trim_end().split('\0');
+                let parent = fields.next().unwrap_or_default();
+                let subject = fields.next().unwrap_or_default();
+                if parent != before || !subject.starts_with("fixup! ") {
+                    bail!(
+                        "HEAD moved while creating the fixup commit; refusing to amend from an unverified commit"
+                    );
+                }
+                let res = (|| {
+                    let base = base_for(loc, target)?;
+                    let todo = todo_for(loc, &base)?;
+                    let todo = place_fixup(&todo, &fixup_sha, target)?;
+                    rebase_with_todo(loc, &base, &todo, opts)
+                })();
+                // A rebase that never started (unstaged changes, merges in the
+                // range, a target that is not an ancestor, …) must not strand
+                // the `fixup!` commit on HEAD while reporting failure: undo it
+                // so the changes are staged again, exactly as before.
+                if let Err(error) = res {
+                    let rebase_started = read_rebase_marker(loc, "rebase-merge/onto")
+                        .map(|m| m.is_some())
+                        .unwrap_or(true);
+                    if rebase_started {
+                        return Err(error);
+                    }
+                    #[cfg(test)]
+                    AMEND_ROLLBACK_HOOK.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().as_mut() {
+                            hook(loc);
+                        }
+                    });
+                    return match run_w(loc, &[], &["update-ref", &branch, &before, &fixup_sha]) {
+                        Ok(_) => Err(error.context(
+                            "amend into the old commit did not start; the fixup commit was undone and the changes are staged again",
+                        )),
+                        Err(undo) => Err(error.context(format!(
+                            "amend into the old commit did not start; could not safely undo fixup commit {fixup_sha}, so branch state was left untouched ({undo:#})"
+                        ))),
+                    };
+                }
+                res
             },
         )
     }
@@ -631,6 +774,8 @@ pub trait RebaseOps: GitBackend {
         marked_base: &str,
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
+        op::revision(target)?;
+        op::revision(marked_base)?;
         let mut args = gpg_args(opts.override_gpg).to_vec();
         args.extend(["rebase", "--onto", target, marked_base]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
@@ -643,23 +788,36 @@ pub trait RebaseOps: GitBackend {
         branch: &str,
         opts: &RebaseOpts,
     ) -> Result<RebaseOutcome> {
+        let branch = op::revision(branch)?;
         let mut args = gpg_args(opts.override_gpg).to_vec();
-        args.extend(["rebase", branch]);
+        args.extend(["rebase", "--", branch]);
         classify(loc, run_w(loc, &[("GIT_EDITOR", ":")], &args))
     }
 
+    /// Continue a paused rebase. A patch that `move_patch_to_index` parked
+    /// for this rebase lands in the index once it completes.
     fn rebase_continue(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
-            loc,
-            run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--continue"]),
-        )
+        super::patch::with_mutation_txn(loc, &["rebase", "--continue"], || {
+            let pending = super::patch::read_pending_patch(loc)?;
+            let outcome = classify(
+                loc,
+                run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--continue"]),
+            )?;
+            super::patch::finish_pending_patch(loc, pending, outcome)
+        })
     }
 
+    /// Skip the stopped commit; like [`RebaseOps::rebase_continue`], a parked
+    /// moved patch lands in the index once the rebase completes.
     fn rebase_skip(&self, loc: &GitLoc) -> Result<RebaseOutcome> {
-        classify(
-            loc,
-            run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--skip"]),
-        )
+        super::patch::with_mutation_txn(loc, &["rebase", "--skip"], || {
+            let pending = super::patch::read_pending_patch(loc)?;
+            let outcome = classify(
+                loc,
+                run_w(loc, &[("GIT_EDITOR", ":")], &["rebase", "--skip"]),
+            )?;
+            super::patch::finish_pending_patch(loc, pending, outcome)
+        })
     }
 
     fn rebase_abort(&self, loc: &GitLoc) -> Result<()> {
@@ -712,13 +870,15 @@ pub trait RebaseOps: GitBackend {
             b.map(|b| String::from_utf8_lossy(&b).trim().to_string())
                 .unwrap_or_default()
         };
-        let conflicts = match run_read(loc, &["diff", "--name-only", "--diff-filter=U"])
+        // Only presence is consumed here. NUL framing means a newline or other
+        // delimiter in a path cannot be mistaken for a record boundary.
+        let conflicts = match run_read(loc, &["diff", "--name-only", "-z", "--diff-filter=U"])
             .context("probe unmerged paths in rebase status")
         {
             Ok(conflicts) => conflicts,
             Err(error) => return Ok(RebaseState::Unknown(format!("{error:#}"))),
         };
-        let conflicted = !conflicts.trim().is_empty();
+        let conflicted = !conflicts.is_empty();
         let stopped_sha = match read_rebase_marker(loc, "rebase-merge/stopped-sha") {
             Ok(stopped_sha) => stopped_sha,
             Err(error) => return Ok(RebaseState::Unknown(format!("{error:#}"))),
@@ -827,7 +987,15 @@ fn reword_within<T: RebaseOps + ?Sized>(
         let head = loc
             .git_text(&["rev-parse", "HEAD"])
             .map_err(|e| anyhow!("no HEAD: {e}"))?;
-        let is_head = head.starts_with(sha) || sha.starts_with(&head);
+        // Compare full object ids: a symbolic or abbreviated revision
+        // (`HEAD`, `main~0`, a short sha) must still be recognised as HEAD,
+        // and the rebase path below addresses the commit by its full id.
+        let commit_expr = format!("{sha}^{{commit}}");
+        let target = loc
+            .git_text(&["rev-parse", "--verify", "-q", &commit_expr])
+            .map_err(|e| anyhow!("resolve reword target {sha}: {e}"))?;
+        let sha = target.trim();
+        let is_head = sha == head.trim();
         let amend = |loc: &GitLoc| -> Result<()> {
             let mut args = gpg_args(opts.override_gpg).to_vec();
             args.extend([
@@ -844,11 +1012,7 @@ fn reword_within<T: RebaseOps + ?Sized>(
         if is_head {
             return amend(loc);
         }
-        let staged = loc
-            .git_command(&["diff", "--cached", "--quiet"])
-            .output()
-            .map(|o| !o.status.success())
-            .unwrap_or(false);
+        let staged = index_has_staged_changes(loc)?;
         if staged {
             let args = ["stash", "push", "--staged", "--quiet", "-m", "thegn reword"];
             run_w(loc, &[], &args).context("park staged changes for the reword rebase")?;
@@ -873,6 +1037,30 @@ fn reword_within<T: RebaseOps + ?Sized>(
         };
         let res = rewrite();
         if staged {
+            // On the error path the rebase may still be paused (e.g. the
+            // amend failed at the `edit` stop). Popping into that state would
+            // drop the stash and leave the changes where `rebase --abort`'s
+            // hard reset destroys them, so keep them parked instead.
+            let rebase_running = read_rebase_marker(loc, "rebase-merge/onto")
+                .and_then(|merge| {
+                    if merge.is_some() {
+                        Ok(true)
+                    } else {
+                        APPLY_BACKEND_MARKERS
+                            .iter()
+                            .try_fold(false, |active, marker| {
+                                Ok::<bool, anyhow::Error>(
+                                    active || read_rebase_marker(loc, marker)?.is_some(),
+                                )
+                            })
+                    }
+                })
+                .unwrap_or(true);
+            if res.is_err() && rebase_running {
+                return res.context(
+                    "your staged changes are parked in the stash \"thegn reword\"; finish or abort the rebase, then pop it",
+                );
+            }
             // Best-effort on the error path (a conflicted worktree cannot
             // take the pop); the stash stays recoverable either way.
             let pop = run_w(loc, &[], &["stash", "pop", "--index", "--quiet"]);
@@ -882,6 +1070,267 @@ fn reword_within<T: RebaseOps + ?Sized>(
         }
         res
     })
+}
+
+/// Whether the index differs from HEAD. `git diff --cached --quiet` exits 1
+/// for staged changes and 0 for none; anything else (a spawn failure, a
+/// corrupt index, a signal) is an error, never a guess either way.
+fn index_has_staged_changes(loc: &GitLoc) -> Result<bool> {
+    let (status, _) = run_status(loc, &["diff", "--cached", "--quiet"])
+        .context("check whether anything is staged")?;
+    staged_from_diff_status(status)
+}
+
+fn staged_from_diff_status(status: i32) -> Result<bool> {
+    match status {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => {
+            bail!("could not tell whether anything is staged (git diff --cached exited {other})")
+        }
+    }
+}
+
+/// Validate optional author fields before a history rewrite is admitted.
+pub fn validate_author_metadata(identity: Option<&str>, date: Option<&str>) -> Result<()> {
+    parse_author_metadata(identity, date).map(|_| ())
+}
+
+fn parse_author_metadata(
+    identity: Option<&str>,
+    date: Option<&str>,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let (name, email) = match identity {
+        Some(identity) => {
+            let Some((name, email)) = identity
+                .trim()
+                .strip_suffix('>')
+                .and_then(|value| value.rsplit_once(" <"))
+            else {
+                bail!("author must use Name <email> format");
+            };
+            let (name, email) = (name.trim(), email.trim());
+            let has_control =
+                |value: &str| value.chars().any(|ch| matches!(ch, '\n' | '\r' | '\0'));
+            if name.is_empty()
+                || email.is_empty()
+                || email.contains('<')
+                || email.contains('>')
+                || has_control(name)
+                || has_control(email)
+            {
+                bail!("author must use a non-empty Name <email> identity");
+            }
+            (Some(name.to_owned()), Some(email.to_owned()))
+        }
+        None => (None, None),
+    };
+    let normalized_date = match date {
+        Some(date) => {
+            let parsed = chrono::DateTime::parse_from_rfc3339(date.trim()).map_err(|_| {
+                anyhow!("author date must be RFC3339, for example 2025-04-03T12:30:00Z")
+            })?;
+            if parsed.timestamp() < 0 {
+                bail!("author date must not be before the Unix epoch");
+            }
+            Some(parsed.format("%s %z").to_string())
+        }
+        None => None,
+    };
+    if name.is_none() && normalized_date.is_none() {
+        bail!("enter an author identity or timestamp");
+    }
+    Ok((name, email, normalized_date))
+}
+
+fn amend_author_date_within<T: RebaseOps + ?Sized>(
+    backend: &T,
+    loc: &GitLoc,
+    sha: &str,
+    identity: Option<&str>,
+    date: Option<&str>,
+    opts: &RebaseOpts,
+    wait: Duration,
+) -> Result<()> {
+    let (name, email, normalized_date) = parse_author_metadata(identity, date)?;
+    let sha = op::revision(sha)?;
+    refuse_existing_rebase(loc)?;
+
+    with_rebase_txn(loc, &["rebase", "-i"], wait, || {
+        let selected = run_read(
+            loc,
+            &["rev-parse", "--verify", &format!("{sha}^{{commit}}")],
+        )?;
+        let head = head_oid(loc)?;
+        let is_head = selected.trim() == head;
+        let amend = |loc: &GitLoc| -> Result<()> {
+            let mut args = gpg_args(opts.override_gpg).to_vec();
+            args.extend([
+                "commit",
+                "--amend",
+                "--only",
+                "--allow-empty",
+                "--allow-empty-message",
+                "--no-verify",
+                "--no-edit",
+                "--cleanup=verbatim",
+            ]);
+            let author = match (name.as_deref(), email.as_deref()) {
+                (Some(name), Some(email)) => Some(format!("{name} <{email}>")),
+                _ => None,
+            };
+            if let Some(author) = author.as_deref() {
+                args.push("--author");
+                args.push(author);
+            }
+            if let Some(date) = normalized_date.as_deref() {
+                args.push("--date");
+                args.push(date);
+            }
+            run_w(loc, &[], &args).map(|_| ())
+        };
+        if is_head {
+            return amend(loc);
+        }
+
+        let (status, _) = run_status(loc, &["diff", "--cached", "--quiet"])?;
+        let staged = match status {
+            0 => false,
+            1 => true,
+            code => bail!("cannot inspect staged changes (git exited {code})"),
+        };
+        let parked_stash = if staged {
+            run_w(
+                loc,
+                &[],
+                &[
+                    "stash",
+                    "push",
+                    "--staged",
+                    "--quiet",
+                    "-m",
+                    "thegn author update",
+                ],
+            )
+            .context("park staged changes for the author update rebase")?;
+            Some(
+                run_read(loc, &["rev-parse", "--verify", "refs/stash"])
+                    .context("identify staged changes parked for the author update")?
+                    .trim()
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let rewrite = || -> Result<()> {
+            let base = base_for(loc, sha)?;
+            let todo = todo_for(loc, &base)?;
+            let todo = retag(&todo, &[sha], TodoAction::Edit)?;
+            match rebase_with_todo(loc, &base, &todo, opts)? {
+                RebaseOutcome::Paused => {
+                    let state = backend.rebase_status(loc)?;
+                    if !matches!(state, RebaseState::Running(ref status) if status.stopped_sha.as_deref().is_some_and(|stopped| stopped == selected.trim()))
+                    {
+                        bail!("rebase did not stop at the selected commit");
+                    }
+                }
+                RebaseOutcome::Conflict => {
+                    bail!("rebase hit a conflict before the author update stop")
+                }
+                RebaseOutcome::Done => bail!("rebase did not stop at the selected commit"),
+            }
+            amend(loc)?;
+            match backend.rebase_continue(loc)? {
+                RebaseOutcome::Done => Ok(()),
+                RebaseOutcome::Conflict => {
+                    bail!("conflict while replaying commits after the author update")
+                }
+                RebaseOutcome::Paused => {
+                    bail!("rebase paused unexpectedly after the author update")
+                }
+            }
+        };
+        let result = rewrite();
+        if let Some(stash_id) = parked_stash.as_deref() {
+            if has_rebase_state(loc).with_context(|| {
+                format!("check sequencer state before restoring staged stash {stash_id}")
+            })? {
+                return match result {
+                    Err(error) => Err(error.context(format!(
+                        "staged changes remain parked in stash {stash_id}; finish or abort the rebase before restoring them"
+                    ))),
+                    Ok(()) => bail!(
+                        "rebase remains paused; staged changes remain parked in stash {stash_id}"
+                    ),
+                };
+            }
+            restore_author_update_stash(loc, stash_id)?;
+        }
+        result
+    })
+}
+
+fn has_rebase_state(loc: &GitLoc) -> Result<bool> {
+    for marker in [
+        "rebase-merge/onto",
+        "rebase-merge/head-name",
+        "rebase-merge/git-rebase-todo",
+        "rebase-merge/done",
+        "rebase-merge/stopped-sha",
+    ] {
+        if read_rebase_marker(loc, marker)?.is_some() {
+            return Ok(true);
+        }
+    }
+    for marker in APPLY_BACKEND_MARKERS {
+        if read_rebase_marker(loc, marker)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn refuse_existing_rebase(loc: &GitLoc) -> Result<()> {
+    if has_rebase_state(loc)? {
+        bail!("cannot amend author metadata while a rebase or sequencer is already in progress");
+    }
+    Ok(())
+}
+
+fn restore_author_update_stash(loc: &GitLoc, stash_id: &str) -> Result<()> {
+    run_w(loc, &[], &["stash", "apply", "--index", stash_id]).with_context(|| {
+        format!("restore staged changes from stash {stash_id}; recover it manually if needed")
+    })?;
+    let (code, stdout) = run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
+        .with_context(|| format!("locate restored stash {stash_id}"))?;
+    if code != 0 {
+        bail!(
+            "staged changes restored from stash {stash_id}, but its stash entry could not be located (git exited {code})"
+        );
+    }
+    let selector = stdout.lines().find_map(|line| {
+        let (selector, oid) = line.split_once('\u{1f}')?;
+        (oid == stash_id).then_some(selector)
+    });
+    if selector.is_some() {
+        let (current_code, current) = run_status(loc, &["stash", "list", "--format=%gd%x1f%H"])
+            .with_context(|| format!("verify stash {stash_id} before removing it"))?;
+        if current_code != 0 {
+            bail!(
+                "staged changes restored, but stash {stash_id} could not be verified for removal"
+            );
+        }
+        let current_selector = current.lines().find_map(|line| {
+            let (selector, oid) = line.split_once('\u{1f}')?;
+            (oid == stash_id).then_some(selector)
+        });
+        if let Some(selector) = current_selector {
+            run_w(loc, &[], &["stash", "drop", selector]).with_context(|| {
+                format!("staged changes were restored, but stash {stash_id} could not be removed")
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn rewrite_live_todo_within(
@@ -897,12 +1346,8 @@ fn rewrite_live_todo_within(
         let Some((path, disk)) = read_local_pending_todo(loc)? else {
             bail!("no interactive rebase in progress");
         };
-        if let Some(baseline) = baseline {
-            let text = String::from_utf8(disk.clone())
-                .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
-            if parse_todo(&text) != baseline {
-                bail!("rebase todo changed on disk — reload the editor before rewriting");
-            }
+        if !validate_todo_edit(&disk, todo, baseline)? {
+            return Ok(());
         }
         return replace_local_pending_todo(&path, &disk, bytes.as_bytes())
             .context("rewrite live rebase todo");
@@ -910,15 +1355,40 @@ fn rewrite_live_todo_within(
     let Some(disk) = read_rebase_marker(loc, "rebase-merge/git-rebase-todo")? else {
         bail!("no interactive rebase in progress");
     };
-    if let Some(baseline) = baseline {
-        let text = String::from_utf8(disk.clone())
-            .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
-        if parse_todo(&text) != baseline {
-            bail!("rebase todo changed on disk — reload the editor before rewriting");
-        }
+    if !validate_todo_edit(&disk, todo, baseline)? {
+        return Ok(());
     }
     loc.write_git_path_if_unchanged("rebase-merge/git-rebase-todo", &disk, bytes.as_bytes())
         .context("rewrite live rebase todo")
+}
+
+/// Permit checked edits only when their parsed representation accounts for
+/// every byte that serialization would replace. A no-op leaves the original
+/// bytes untouched, including comments and line endings.
+fn validate_todo_edit(
+    disk: &[u8],
+    todo: &[TodoEntry],
+    baseline: Option<&[TodoEntry]>,
+) -> Result<bool> {
+    let Some(baseline) = baseline else {
+        return Ok(true);
+    };
+    let text = String::from_utf8(disk.to_vec())
+        .map_err(|_| anyhow!("rebase todo is not valid UTF-8; refusing a lossy rewrite"))?;
+    let parsed = parse_todo(&text);
+    if parsed != baseline {
+        bail!("rebase todo changed on disk — reload the editor before rewriting");
+    }
+    if todo == baseline {
+        return Ok(false);
+    }
+    if serialize_todo(&parsed).as_bytes() != disk {
+        bail!(
+            "rebase todo contains formatting or comments that cannot be preserved; \
+             refusing a lossy rewrite"
+        );
+    }
+    Ok(true)
 }
 
 impl<T: GitBackend + ?Sized> RebaseOps for T {}
@@ -1002,6 +1472,18 @@ mod tests {
             todo_log_args("base..HEAD", false),
             vec!["log", "--reverse", "--format=%x1f%H%x1f%s", "base..HEAD",]
         );
+    }
+
+    #[test]
+    fn rebase_branch_refuses_a_leading_dash_ref() {
+        // Operand validation refuses an option-like revision before git runs,
+        // even though the argv also ends options with `--`.
+        let r = linear("rebase-leading-dash-ref");
+        git_in(&r.dir, &["update-ref", "refs/heads/--help", "HEAD"]);
+        let head = r.head();
+
+        assert!(CliGit.rebase_branch(&r.loc(), "--help", &opts()).is_err());
+        assert_eq!(r.head(), head);
     }
 
     #[test]
@@ -1233,6 +1715,73 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("exactly cover"));
         assert_eq!(r.out(&["rev-parse", "HEAD"]), before);
+    }
+
+    #[test]
+    fn rebase_interactive_allows_intentional_todo_reordering() {
+        let r = linear("todo-range-reordered");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let mut todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        todo.swap(0, 1);
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let outcome = CliGit
+            .rebase_interactive(&r.loc(), &base, &todo, &opts())
+            .unwrap();
+
+        assert_eq!(outcome, RebaseOutcome::Done);
+        assert_ne!(r.out(&["rev-parse", "HEAD"]), before);
+        assert_eq!(r.subjects(), ["c4", "c2", "c3", "c1"]);
+    }
+
+    #[test]
+    fn rebase_interactive_refuses_merge_source_range_before_staging() {
+        let r = repo("interactive-merge-source-range");
+        r.commit_file("base.txt", "base\n", "base");
+        let base = r.sha_of("base");
+        r.out(&["checkout", "-q", "-b", "topic"]);
+        r.commit_file("topic.txt", "topic\n", "topic");
+        r.out(&["checkout", "-q", "main"]);
+        r.commit_file("main.txt", "main\n", "main");
+        r.out(&["merge", "--no-ff", "topic", "-m", "merge"]);
+        let range = format!("{base}..HEAD");
+        let todo_output = r.out(&todo_log_args(&range, true));
+        let todo = todo_from_log(&todo_output).unwrap();
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let error = CliGit
+            .rebase_interactive(&r.loc(), &base, &todo, &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("merge commits"));
+        assert_eq!(r.out(&["rev-parse", "HEAD"]), before);
+        assert!(!r.dir.join(".git/rebase-merge").exists());
+    }
+
+    #[test]
+    fn remote_rebase_handoff_refuses_before_staging() {
+        let r = linear("remote-rebase-handoff-refused");
+        let c2 = r.sha_of("c2");
+        let base = base_for(&r.loc(), &c2).unwrap();
+        let todo = CliGit.rebase_todo_for(&r.loc(), &c2).unwrap();
+        let remote = GitLoc::provider(vec!["env".into()], r.dir.to_string_lossy());
+        let before = r.out(&["rev-parse", "HEAD"]);
+
+        let error = CliGit
+            .rebase_interactive(&remote, &base, &todo, &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("cannot pin the approved todo bytes"));
+        assert_eq!(r.out(&["rev-parse", "HEAD"]), before);
+        assert!(!r.dir.join(".git/rebase-merge").exists());
+        assert!(std::fs::read_dir(r.dir.join(".git")).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("thegn-todo-")
+        }));
     }
 
     #[test]
@@ -1482,6 +2031,56 @@ mod tests {
     }
 
     #[test]
+    fn classify_success_with_missing_pause_files_is_uncertain() {
+        let r = repo("classify-success-missing-pause-files");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::write(rebase_merge.join("onto"), "0".repeat(40)).unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("an onto marker alone does not prove a paused rebase");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("manual"), "{message}");
+    }
+
+    #[test]
+    fn classify_failure_without_proven_stop_is_uncertain() {
+        let r = repo("classify-failure-without-stop");
+        r.commit_file("initial.txt", "initial\n", "initial");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::write(rebase_merge.join("onto"), r.head()).unwrap();
+        std::fs::write(rebase_merge.join("head-name"), "refs/heads/main\n").unwrap();
+        std::fs::write(rebase_merge.join("done"), "pick deadbeef initial\n").unwrap();
+        std::fs::write(rebase_merge.join("git-rebase-todo"), "").unwrap();
+
+        let error = classify(&r.loc(), Err(anyhow!("simulated git failure")))
+            .expect_err("an unsuccessful command without conflicts or stopped-sha is uncertain");
+
+        let message = format!("{error:#}");
+        assert!(message.contains("uncertain"), "{message}");
+        assert!(message.contains("stopped-sha"), "{message}");
+    }
+
+    #[test]
+    fn classify_refuses_coexisting_interactive_and_apply_sequencers() {
+        let r = repo("classify-coexisting-sequencers");
+        let rebase_merge = r.dir.join(".git/rebase-merge");
+        let rebase_apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&rebase_merge).unwrap();
+        std::fs::create_dir_all(&rebase_apply).unwrap();
+        std::fs::write(rebase_merge.join("onto"), "0".repeat(40)).unwrap();
+        std::fs::write(rebase_apply.join("onto"), "0".repeat(40)).unwrap();
+
+        let error = classify(&r.loc(), Ok(String::new()))
+            .expect_err("coexisting sequencers cannot be classified");
+
+        assert!(format!("{error:#}").contains("rebase-apply/onto"));
+    }
+
+    #[test]
     fn rebase_status_with_no_sequencer_state_is_not_running() {
         let r = repo("rebase-status-clean");
         r.commit_file("initial.txt", "initial\n", "initial");
@@ -1715,6 +2314,248 @@ mod tests {
     }
 
     #[test]
+    fn amend_author_date_targets_exact_sha_and_preserves_staged_changes() {
+        let r = repo("author-date");
+        r.commit_file("f1.txt", "1\n", "c1");
+        std::fs::write(r.dir.join("message.txt"), "dup\n\nbody with spaces  \n\n").unwrap();
+        std::fs::write(r.dir.join("f2.txt"), "2\n").unwrap();
+        git_in(&r.dir, &["add", "f2.txt"]);
+        git_in(
+            &r.dir,
+            &[
+                "-c",
+                "commit.cleanup=verbatim",
+                "commit",
+                "-q",
+                "-F",
+                "message.txt",
+            ],
+        );
+        std::fs::remove_file(r.dir.join("message.txt")).unwrap();
+        let older_dup = r.head();
+        r.commit_file("f3.txt", "3\n", "c3");
+        r.commit_file("f4.txt", "4\n", "dup");
+        let old_tree = r.out(&["show", "-s", "--format=%T", &older_dup]);
+        let old_message = commit_message(&r, &older_dup);
+        let older_date = r.out(&["show", "-s", "--format=%aI", &older_dup]);
+        std::fs::write(r.dir.join("f1.txt"), "staged contents\n").unwrap();
+        git_in(&r.dir, &["add", "f1.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                &older_dup,
+                Some("Updated Author <updated@example.test>"),
+                None,
+                &opts(),
+            )
+            .unwrap();
+
+        assert_eq!(r.subjects(), ["dup", "c3", "dup", "c1"]);
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
+        let dups = r.out(&["log", "--format=%H%x1f%s"]);
+        let dup_shas: Vec<&str> = dups
+            .lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                (subject == "dup").then_some(sha)
+            })
+            .collect();
+        assert_eq!(dup_shas.len(), 2);
+        let older_author = r.out(&["show", "-s", "--format=%an%x1f%ae%x1f%aI", dup_shas[1]]);
+        assert_eq!(
+            older_author,
+            format!("Updated Author\u{1f}updated@example.test\u{1f}{older_date}")
+        );
+        assert_ne!(dup_shas[1], older_dup);
+        assert_eq!(r.out(&["show", "-s", "--format=%T", dup_shas[1]]), old_tree);
+        assert_eq!(commit_message(&r, dup_shas[1]), old_message);
+
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                dup_shas[1],
+                None,
+                Some("2001-02-03T04:05:06+02:00"),
+                &opts(),
+            )
+            .unwrap();
+        let dups_after_date = r.out(&["log", "--format=%H%x1f%s"]);
+        let older_after_date = dups_after_date
+            .lines()
+            .filter_map(|line| {
+                let (sha, subject) = line.split_once('\u{1f}')?;
+                (subject == "dup").then_some(sha)
+            })
+            .nth(1)
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%aI", older_after_date]),
+            "2001-02-03T04:05:06+02:00"
+        );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae", older_after_date]),
+            "Updated Author\u{1f}updated@example.test"
+        );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%T", older_after_date]),
+            old_tree
+        );
+        assert_eq!(commit_message(&r, older_after_date), old_message);
+
+        let head_before = r.head();
+        let head_tree = r.out(&["show", "-s", "--format=%T", "HEAD"]);
+        let head_message = commit_message(&r, &head_before);
+        let previous_date = r.out(&["show", "-s", "--format=%aI", "HEAD"]);
+        CliGit
+            .amend_author_date(
+                &r.loc(),
+                &head_before,
+                Some("Head Author <head@example.test>"),
+                None,
+                &opts(),
+            )
+            .unwrap();
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae", "HEAD"]),
+            "Head Author\u{1f}head@example.test"
+        );
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%aI", "HEAD"]),
+            previous_date
+        );
+        assert_eq!(r.out(&["show", "-s", "--format=%T", "HEAD"]), head_tree);
+        assert_eq!(commit_message(&r, "HEAD"), head_message);
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
+    }
+
+    fn commit_message(r: &TestRepo, revision: &str) -> Vec<u8> {
+        let commit = r.out_bytes(&["cat-file", "commit", revision]);
+        let separator = commit
+            .windows(2)
+            .position(|window| window == b"\n\n")
+            .expect("commit object has a header/message separator");
+        commit[separator + 2..].to_vec()
+    }
+
+    #[test]
+    fn older_author_metadata_rejects_invalid_input_before_parking_changes() {
+        let r = linear("author-date-invalid-older");
+        let selected = r.sha_of("c2");
+        let head = r.head();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+        let stashes = r.out_bytes(&["stash", "list", "--format=%H"]);
+
+        for (identity, date) in [
+            (Some("Name <first@example.test><second@example.test>"), None),
+            (None, Some("1960-01-02T03:04:05Z")),
+        ] {
+            let error = CliGit
+                .amend_author_date(&r.loc(), &selected, identity, date, &opts())
+                .unwrap_err();
+            assert!(error.to_string().contains("author"), "{error}");
+            assert_eq!(r.head(), head);
+            assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
+            assert_eq!(r.out_bytes(&["stash", "list", "--format=%H"]), stashes);
+        }
+    }
+
+    #[test]
+    fn existing_edit_rebase_is_refused_without_changing_its_state() {
+        let r = linear("author-date-existing-rebase");
+        let selected = r.sha_of("c2");
+        let stop_at = r.head();
+        let base = base_for(&r.loc(), &stop_at).unwrap();
+        let todo = todo_for(&r.loc(), &base).unwrap();
+        let todo = retag(&todo, &[&stop_at], TodoAction::Edit).unwrap();
+        assert_eq!(
+            CliGit
+                .rebase_interactive(&r.loc(), &base, &todo, &opts())
+                .unwrap(),
+            RebaseOutcome::Paused
+        );
+        let head = r.head();
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let live_todo = std::fs::read(&todo_path).unwrap();
+        std::fs::write(r.dir.join("staged.txt"), "staged\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+
+        let error = CliGit
+            .amend_author_date(
+                &r.loc(),
+                &selected,
+                Some("Someone Else <someone@example.test>"),
+                None,
+                &opts(),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("already in progress"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(std::fs::read(todo_path).unwrap(), live_todo);
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
+        CliGit.rebase_abort(&r.loc()).unwrap();
+    }
+
+    #[test]
+    fn parked_author_update_stash_is_restored_by_id_after_stack_moves() {
+        let r = linear("author-date-stash-shift");
+        std::fs::write(r.dir.join("staged.txt"), "staged contents\n").unwrap();
+        git_in(&r.dir, &["add", "staged.txt"]);
+        let staged_patch = r.out_bytes(&["diff", "--cached", "--binary"]);
+        run_w(
+            &r.loc(),
+            &[],
+            &[
+                "stash",
+                "push",
+                "--staged",
+                "--quiet",
+                "-m",
+                "thegn author update",
+            ],
+        )
+        .unwrap();
+        let parked_id = r.out(&["rev-parse", "refs/stash"]);
+        std::fs::write(r.dir.join("unrelated.txt"), "unrelated\n").unwrap();
+        git_in(&r.dir, &["add", "unrelated.txt"]);
+        git_in(&r.dir, &["commit", "-q", "-m", "unrelated stash base"]);
+        std::fs::write(r.dir.join("unrelated.txt"), "new unrelated\n").unwrap();
+        git_in(
+            &r.dir,
+            &["stash", "push", "--quiet", "-m", "unrelated stash"],
+        );
+        let unrelated_id = r.out(&["rev-parse", "refs/stash"]);
+
+        restore_author_update_stash(&r.loc(), &parked_id).unwrap();
+
+        assert_eq!(r.out_bytes(&["diff", "--cached", "--binary"]), staged_patch);
+        let stashes = r.out(&["stash", "list", "--format=%H %s"]);
+        assert!(stashes.contains("unrelated stash"), "{stashes}");
+        assert!(stashes.contains(&unrelated_id), "{stashes}");
+        assert!(!stashes.contains(&parked_id), "{stashes}");
+    }
+
+    #[test]
+    fn malformed_author_date_is_rejected_before_mutation() {
+        let r = linear("author-date-invalid");
+        let head = r.head();
+        let author = r.out(&["show", "-s", "--format=%an%x1f%ae%x1f%aI", "HEAD"]);
+        let error = CliGit
+            .amend_author_date(&r.loc(), &head, None, Some("not a date"), &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("RFC3339"), "{error}");
+        assert_eq!(r.head(), head);
+        assert_eq!(
+            r.out(&["show", "-s", "--format=%an%x1f%ae%x1f%aI", "HEAD"]),
+            author
+        );
+    }
+
+    #[test]
     fn amend_old_commit_targets_by_sha_not_subject() {
         let r = repo("amend");
         r.commit_file("f1.txt", "1\n", "c1");
@@ -1755,6 +2596,116 @@ mod tests {
             "newer dup gained the amend"
         );
         assert_eq!(r.out(&["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn amend_old_commit_that_cannot_start_leaves_no_fixup_commit() {
+        let r = linear("amend-dirty");
+        let head = r.head();
+        std::fs::write(r.dir.join("amend.txt"), "amended\n").unwrap();
+        git_in(&r.dir, &["add", "amend.txt"]);
+        // An unstaged edit makes `git rebase -i` refuse to start.
+        std::fs::write(r.dir.join("f1.txt"), "dirty\n").unwrap();
+
+        let err = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("undone"), "{err:#}");
+        assert_eq!(r.head(), head, "the fixup! commit must not be stranded");
+        assert_eq!(r.subjects(), ["c4", "c3", "c2", "c1"]);
+        let status = r.out(&["status", "--porcelain"]);
+        assert!(status.lines().any(|l| l == "A  amend.txt"), "{status}");
+        assert!(status.lines().any(|l| l == " M f1.txt"), "{status}");
+    }
+
+    #[test]
+    fn amend_rollback_preserves_a_branch_tip_advanced_by_another_writer() {
+        let r = linear("amend-rollback-cas");
+        std::fs::write(r.dir.join("amend.txt"), "amended\n").unwrap();
+        git_in(&r.dir, &["add", "amend.txt"]);
+        std::fs::write(r.dir.join("f1.txt"), "dirty\n").unwrap();
+        AMEND_ROLLBACK_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|loc| {
+                git_in(
+                    std::path::Path::new(&loc.path()),
+                    &["commit", "--allow-empty", "-m", "writer"],
+                );
+            }));
+        });
+
+        let error = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+        AMEND_ROLLBACK_HOOK.with(|hook| *hook.borrow_mut() = None);
+
+        assert!(format!("{error:#}").contains("left untouched"), "{error:#}");
+        assert_eq!(r.out(&["log", "-1", "--format=%s"]).trim(), "writer");
+    }
+
+    #[test]
+    fn amend_old_commit_refuses_merge_owned_index_without_consuming_merge_state() {
+        let r = linear("amend-merge-index");
+        let main = r.out(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        git_in(&r.dir, &["checkout", "-q", "-b", "merge-side"]);
+        r.commit_file("merge.txt", "merge\n", "side");
+        git_in(&r.dir, &["checkout", "-q", &main]);
+        git_in(
+            &r.dir,
+            &["merge", "-q", "--no-commit", "--no-ff", "merge-side"],
+        );
+        let head = r.head();
+        let index = r.out(&["diff", "--cached"]);
+
+        let error = CliGit
+            .amend_old_commit(&r.loc(), &r.sha_of("c2"), &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("MERGE_HEAD"), "{error:#}");
+        assert_eq!(r.head(), head);
+        assert_eq!(r.out(&["diff", "--cached"]), index);
+        assert!(r.dir.join(".git/MERGE_HEAD").exists());
+    }
+
+    #[test]
+    fn reword_failing_at_the_edit_stop_keeps_staged_changes_parked() {
+        let r = linear("reword-fail");
+        std::fs::write(r.dir.join("junk.txt"), "junk\n").unwrap();
+        git_in(&r.dir, &["add", "junk.txt"]);
+
+        // An empty message makes the amend at the `edit` stop fail while the
+        // rebase is still paused.
+        let c2 = r.sha_of("c2");
+        assert!(CliGit.reword(&r.loc(), &c2, "", &opts()).is_err());
+
+        let stashes = r.out(&["stash", "list"]);
+        assert!(
+            stashes.contains("thegn reword"),
+            "stash was popped: {stashes}"
+        );
+        git_in(&r.dir, &["rebase", "--abort"]);
+        git_in(&r.dir, &["stash", "pop", "--index", "-q"]);
+        assert_eq!(r.out(&["status", "--porcelain"]), "A  junk.txt");
+    }
+
+    #[test]
+    fn reword_leaves_staged_changes_parked_during_apply_backend_rebase() {
+        let r = linear("reword-apply-backend");
+        std::fs::write(r.dir.join("parked.txt"), "parked\n").unwrap();
+        git_in(&r.dir, &["add", "parked.txt"]);
+        let apply = r.dir.join(".git/rebase-apply");
+        std::fs::create_dir_all(&apply).unwrap();
+        std::fs::write(apply.join("onto"), "base\n").unwrap();
+        std::fs::write(apply.join("rebasing"), "").unwrap();
+
+        let error = CliGit
+            .reword(&r.loc(), &r.sha_of("c2"), "renamed", &opts())
+            .unwrap_err();
+
+        assert!(format!("{error:#}").contains("thegn reword"), "{error:#}");
+        assert!(r.out(&["stash", "list"]).contains("thegn reword"));
+        assert!(r.out(&["diff", "--cached"]).is_empty());
+        assert!(apply.join("onto").exists());
     }
 
     #[test]
@@ -2033,6 +2984,86 @@ mod tests {
         assert!(t.contains("m1.txt") && !t.contains("d1.txt"), "{t}");
     }
 
+    /// Regression (THE-3434): an operand beginning with `-` must be refused,
+    /// not handed to `git rebase` where it parses as an option.
+    #[test]
+    fn rebase_onto_and_branch_refuse_option_shaped_operands() {
+        let r = repo("onto-options");
+        r.commit_file("base.txt", "0\n", "c0");
+        git_in(&r.dir, &["checkout", "-q", "-b", "feat"]);
+        r.commit_file("fa.txt", "a\n", "f1");
+        git_in(&r.dir, &["checkout", "-q", "main"]);
+        r.commit_file("m1.txt", "m\n", "m1");
+        git_in(&r.dir, &["checkout", "-q", "feat"]);
+        git_in(&r.dir, &["branch", "-q", "--set-upstream-to", "main"]);
+        let head = r.head();
+        let evil = "--exec=touch pwned";
+
+        assert!(
+            op::revision(evil).is_err(),
+            "branch operand must be rejected"
+        );
+        let error = CliGit.rebase_branch(&r.loc(), evil, &opts()).unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "marked base must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), "main", evil, &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(op::revision(evil).is_err(), "target must be rejected");
+        let error = CliGit
+            .rebase_onto(&r.loc(), evil, "main", &opts())
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid revision"), "{error}");
+        assert!(!r.dir.join("pwned").exists(), "--exec ran");
+        assert_eq!(r.head(), head, "nothing was rebased");
+    }
+
+    /// Regression (THE-3434): a symbolic revision naming HEAD rewords in
+    /// place instead of going down the rebase path.
+    #[test]
+    fn reword_recognises_a_symbolic_head_revision() {
+        let r = linear("reword-symbolic");
+        CliGit
+            .reword(&r.loc(), "HEAD", "c4 reworded", &opts())
+            .unwrap();
+        assert_eq!(r.subjects(), ["c4 reworded", "c3", "c2", "c1"]);
+        CliGit
+            .reword(&r.loc(), "HEAD~2", "c2 reworded", &opts())
+            .unwrap();
+        assert_eq!(r.subjects(), ["c4 reworded", "c3", "c2 reworded", "c1"]);
+    }
+
+    /// Regression (THE-3434): a failing staged check is an error, not a
+    /// guess. A corrupt index makes `git diff --cached` exit 128.
+    #[test]
+    fn staged_check_failure_is_an_error_for_amend_and_reword() {
+        let r = linear("staged-check-fails");
+        let c2 = r.sha_of("c2");
+        std::fs::write(r.dir.join(".git/index"), b"not an index").unwrap();
+
+        let err = CliGit.amend_old_commit(&r.loc(), &c2, &opts()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not tell whether anything is staged"),
+            "{err:#}"
+        );
+        let err = CliGit
+            .reword(&r.loc(), &c2, "c2 reworded", &opts())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not tell whether anything is staged"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn staged_from_diff_status_maps_exit_codes() {
+        assert!(!staged_from_diff_status(0).unwrap());
+        assert!(staged_from_diff_status(1).unwrap());
+        assert!(staged_from_diff_status(128).is_err());
+        assert!(staged_from_diff_status(-1).is_err());
+    }
+
     #[test]
     fn allow_empty_commit_survives_rewrite() {
         let r = repo("empty");
@@ -2280,7 +3311,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_roundtrip_crlf_todo_is_accepted_and_normalised_to_lf() {
+    fn todo_roundtrip_crlf_todo_is_preserved_on_noop() {
         let r = linear("todo-roundtrip-crlf");
         let c2 = r.sha_of("c2");
         assert_eq!(
@@ -2301,8 +3332,38 @@ mod tests {
             .rewrite_pending_todo_checked(&r.loc(), &baseline, &baseline)
             .unwrap();
         let bytes = std::fs::read(&todo_path).unwrap();
-        assert!(!bytes.contains(&b'\r'));
+        assert_eq!(bytes, crlf_text.as_bytes());
+        assert!(bytes.contains(&b'\r'));
         assert_eq!(parse_todo(&String::from_utf8(bytes).unwrap()), baseline);
+    }
+
+    #[test]
+    fn checked_todo_edit_refuses_comment_only_bytes_it_cannot_preserve() {
+        let r = linear("todo-comment-only-change");
+        let c2 = r.sha_of("c2");
+        assert_eq!(
+            CliGit
+                .rebase_retag(&r.loc(), &c2, &[&c2], TodoAction::Edit, &opts())
+                .unwrap(),
+            RebaseOutcome::Paused
+        );
+        let todo_path = r.dir.join(".git/rebase-merge/git-rebase-todo");
+        let original = std::fs::read(&todo_path).unwrap();
+        let baseline = parse_todo(std::str::from_utf8(&original).unwrap());
+        let changed = [original.as_slice(), b"# user note\n"].concat();
+        std::fs::write(&todo_path, &changed).unwrap();
+        let edited: Vec<TodoEntry> = baseline
+            .iter()
+            .filter(|entry| entry.subject != "c3")
+            .cloned()
+            .collect();
+
+        let error = CliGit
+            .rewrite_pending_todo_checked(&r.loc(), &edited, &baseline)
+            .expect_err("comment bytes cannot be represented by the parser");
+
+        assert!(format!("{error:#}").contains("cannot be preserved"));
+        assert_eq!(std::fs::read(&todo_path).unwrap(), changed);
     }
 
     #[test]

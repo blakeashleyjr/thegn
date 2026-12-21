@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use thegn_svc::provider::{Provider, RemoteProvider, SpritesProvider};
+use thegn_svc::provider::{Provider, SpritesProvider};
 use thegn_svc::provider_conformance::{Fixture, suite};
 use thegn_svc::sprites::ledger::OwnerScope;
 use thegn_svc::vps::registry;
@@ -265,6 +265,7 @@ async fn sprites_passes_the_conformance_suite() {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1_700_000_000,
+            intent_id: None,
             owner: scope.owner.clone(),
             account: scope.account.clone(),
             worktree: String::new(),
@@ -334,12 +335,25 @@ async fn sprites_passes_the_conformance_suite() {
                     && rule.get("action").and_then(serde_json::Value::as_str) == Some("deny")
             }))
         })),
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
+            "conformance_delete_missing_is_ok",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "stopped_run_is_retried_once",
             "create_respects_cap",
             "stop_resume_round_trip"
@@ -423,6 +437,9 @@ fn delete_counter(
 fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, "mock-token");
     let requests: Requests = Arc::new(Mutex::new(Vec::new()));
     let deleted = Arc::new(Mutex::new(HashSet::new()));
     let hold_after_delete = Arc::new(Mutex::new(false));
@@ -430,10 +447,12 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
     let deleted_server = deleted.clone();
     let hold_server = hold_after_delete.clone();
     thread::spawn(move || {
+        let account = account;
         for stream in listener.incoming().flatten() {
             let shared = shared.clone();
             let deleted = deleted_server.clone();
             let hold_after_delete = hold_server.clone();
+            let account = account.clone();
             thread::spawn(move || {
                 let Some((method, path, body)) = read_request(&stream) else {
                     return;
@@ -443,7 +462,15 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
                     .unwrap()
                     .push((method.clone(), path.clone(), body.clone()));
                 let managed = r#"{"managed-by":"thegn","tg-host":"h1"}"#;
-                let resp = if path == "/graphql" {
+                let controller = thegn_svc::vps::controller::controller_id().unwrap();
+                let resp = if method == "GET" && path.contains("/machines") {
+                    Some(format!(
+                        r#"[{{"id":"90810","name":"tg-fly-1","state":"started","config":{{"metadata":{{"managed-by":"thegn","tg-host":"h1","{}":"{}","tg-account":"{}"}}}}}}]"#,
+                        thegn_svc::vps::CONTROLLER_KEY,
+                        controller,
+                        account
+                    ))
+                } else if path == "/graphql" {
                     Some(if body.contains("allocateIpAddress") {
                         r#"{"data":{"allocateIpAddress":{"ipAddress":{"id":"ip_x","address":"137.0.0.99","type":"v4"}}}}"#.to_string()
                     } else {
@@ -474,11 +501,7 @@ fn fly_fake() -> (String, Requests, Arc<Mutex<bool>>) {
             });
         }
     });
-    (
-        format!("http://127.0.0.1:{port}"),
-        requests,
-        hold_after_delete,
-    )
+    (base, requests, hold_after_delete)
 }
 
 #[tokio::test]
@@ -507,6 +530,17 @@ async fn fly_passes_the_conformance_suite() {
     let p = Provider::Fly(fly);
     // The suite's sandbox must exist (and be in the ledger) up front.
     p.create().await.expect("fly create");
+    let authority = thegn_svc::provider::authority_key(&format!("{base}/v1")).unwrap();
+    let account = registry::account_fingerprint("fly", &authority, "mock-token");
+    let controller = thegn_svc::vps::controller::controller_id().unwrap();
+    let scoped_key = registry::ScopedKey::new(
+        "fly",
+        &authority,
+        &account,
+        &controller,
+        &thegn_svc::fly::app_name("tg-fly-1"),
+    )
+    .unwrap();
     let fx = Fixture {
         created: "tg-fly-1".into(),
         missing: "tgconf-missing".into(),
@@ -523,14 +557,27 @@ async fn fly_passes_the_conformance_suite() {
         hold_after_delete: Some(Box::new(move |_name, held| {
             *hold_after_delete.lock().unwrap() = held;
         })),
-        recorded: Some(Box::new(|name| {
-            thegn_svc::vps::registry::read(name).is_some()
+        recorded: Some(Box::new(move |name| {
+            name == "tg-fly-1"
+                && thegn_svc::vps::registry::read_scoped_at(
+                    &thegn_svc::vps::registry::dir(),
+                    &scoped_key,
+                )
+                .is_ok_and(|record| record.is_some())
         })),
         drop_exit: None,
         refuse_runs_stopped: None,
         runs: None,
         unfinished_listing: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -538,7 +585,12 @@ async fn fly_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -663,6 +715,14 @@ async fn vps_passes_the_conformance_suite() {
         refuse_runs_stopped: None,
         runs: None,
         egress_allows_all: None,
+        create_refusal: None,
+        create_refusal_fired: None,
+        partial_create: None,
+        partial_create_fired: None,
+        partial_create_materialized: None,
+        missing_delete: None,
+        paginated_list: None,
+        expired_auth: None,
     };
     let report = suite(&p, &fx).await;
     report.assert_green();
@@ -670,7 +730,12 @@ async fn vps_passes_the_conformance_suite() {
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -701,6 +766,8 @@ struct Machine0FakeState {
     vms: HashMap<String, serde_json::Value>,
     requests: Vec<(String, serde_json::Value)>,
     scripted: HashMap<String, VecDeque<ScriptedMcpResponse>>,
+    hold_custody_lock_on_vm_create: bool,
+    held_custody_lock: Option<std::fs::File>,
 }
 
 struct Machine0Fake {
@@ -811,6 +878,17 @@ fn machine0_fake_tool(
                 "id": format!("id-{name}"), "name": name, "status": "RUNNING",
                 "ipAddress": "192.0.2.10"
             });
+            if state.hold_custody_lock_on_vm_create {
+                state.hold_custody_lock_on_vm_create = false;
+                let lock_path = thegn_core::managed_ssh::dir().join(".custody.lock");
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(lock_path)
+                    .map_err(|error| error.to_string())?;
+                lock.try_lock().map_err(|error| error.to_string())?;
+                state.held_custody_lock = Some(lock);
+            }
             state.vms.insert(name.to_string(), vm.clone());
             Ok(vm)
         }
@@ -822,9 +900,9 @@ fn machine0_fake_tool(
             match state.vms.get(name).cloned() {
                 Some(vm) => Ok(vm),
                 None => Ok(serde_json::json!({
-                        "error": "not_found",
-                        "message": "VM not found"
-                    })),
+                    "error": "not_found",
+                    "message": "VM not found"
+                })),
             }
         }
         "vm_list" => {
@@ -850,6 +928,7 @@ fn machine0_provider(fake: &Machine0Fake, key_path: PathBuf, name: &str) -> Prov
         Machine0Provider::new(Machine0Spec {
             endpoint: fake.endpoint.clone(),
             api_key: "local-fake-key".into(),
+            account_identity: "local-fake-account".into(),
             name: name.into(),
             image: "fixture-image".into(),
             size: "fixture-size".into(),
@@ -895,20 +974,20 @@ async fn machine0_passes_the_conformance_suite() {
         missing: MISSING.into(),
         ..Fixture::default()
     };
-    fake.script(
-        "vm_get_by_name",
-        ScriptedMcpResponse::Result(serde_json::json!({
-            "error": "not_found",
-            "message": "VM not found"
-        })),
-    );
+    // The fake answers not_found itself once the VM is destroyed; a scripted
+    // not_found here would be consumed by the first destroy's lookup.
     let report = suite(&p, &fx).await;
     report.assert_green();
     assert_eq!(
         report.skipped,
         vec![
             "create_records_before_request",
+            "conformance_delete_missing_is_ok",
             "destroy_unrecorded_refused",
+            "conformance_create_refusal_leaves_no_inventory",
+            "conformance_create_partial_leaves_no_inventory",
+            "conformance_list_paginates_all",
+            "conformance_auth_expired_surfaces_typed_error",
             "run_captures_exit_and_output",
             "exec_without_exit_fails",
             "stopped_run_is_retried_once",
@@ -940,6 +1019,7 @@ async fn machine0_passes_the_conformance_suite() {
 
 #[tokio::test]
 async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
+    use thegn_svc::provider::RemoteProvider;
     let _state = thegn_core::testenv::IsolatedState::new();
     let tmp = tempfile::tempdir().unwrap();
     let fake = machine0_fake();
@@ -960,13 +1040,19 @@ async fn machine0_failed_readiness_keeps_the_created_vm_visible() {
         provider.list().await.unwrap(),
         vec!["tg-machine0-failed".to_string()]
     );
-    let pending = registry::dir()
-        .join(registry::MACHINE0_PENDING_DIR)
-        .join("tg-machine0-failed.json");
-    assert!(
-        pending.is_file(),
-        "ambiguous create must retain its reservation"
-    );
+    // Reservations are scoped by provider account: `<scope>--<name>.json`.
+    let pending_dir = registry::dir().join(registry::MACHINE0_PENDING_DIR);
+    let retained = std::fs::read_dir(&pending_dir)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with("--tg-machine0-failed.json")
+            })
+        })
+        .unwrap_or(false);
+    assert!(retained, "ambiguous create must retain its reservation");
 }
 
 #[tokio::test]
@@ -989,4 +1075,193 @@ async fn machine0_surfaces_scripted_mcp_errors() {
         "create must report the injected MCP error, got: {error:#}"
     );
     assert!(fake.state.lock().unwrap().vms.is_empty());
+}
+
+#[tokio::test]
+async fn machine0_checkpoint_refuses_a_running_vm_without_an_id() {
+    // THE-3328: a RUNNING vm_get_by_name result without id/uuid skipped the
+    // stop-to-STOPPED step, so image_create imaged a running disk.
+    use thegn_svc::machine0::Machine0Provider;
+    use thegn_svc::provider::ProviderCheckpoints;
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "name": "tg-machine0-noid", "status": "RUNNING", "ipAddress": "192.0.2.10"
+        })),
+    );
+    let provider: Machine0Provider =
+        match machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-noid") {
+            Provider::Machine0(provider) => provider,
+            _ => unreachable!(),
+        };
+
+    let error = provider
+        .checkpoint("tg-machine0-noid", Some("snap"))
+        .await
+        .expect_err("a running VM with no id must not be imaged");
+    assert!(
+        format!("{error:#}").contains("no id"),
+        "checkpoint must say why it refused, got: {error:#}"
+    );
+    let tools: Vec<String> = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(tool, _)| tool.clone())
+        .collect();
+    assert!(
+        !tools.iter().any(|tool| tool == "image_create"),
+        "image_create must not run: {tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn machine0_checkpoint_refuses_id_lost_while_settling_vm() {
+    // THE-3328: a transitioning VM had an id initially, but the settled RUNNING
+    // lookup lost it. Checkpoint must refuse instead of sending image_create.
+    use thegn_svc::machine0::Machine0Provider;
+    use thegn_svc::provider::ProviderCheckpoints;
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = machine0_fake();
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "id": "id-tg-machine0-settling", "name": "tg-machine0-settling",
+            "status": "STARTING"
+        })),
+    );
+    fake.script(
+        "vm_get_by_name",
+        ScriptedMcpResponse::Result(serde_json::json!({
+            "name": "tg-machine0-settling", "status": "RUNNING",
+            "ipAddress": "192.0.2.10"
+        })),
+    );
+    let provider: Machine0Provider =
+        match machine0_provider(&fake, tmp.path().join("id_ed25519"), "tg-machine0-settling") {
+            Provider::Machine0(provider) => provider,
+            _ => unreachable!(),
+        };
+
+    let error = provider
+        .checkpoint("tg-machine0-settling", Some("snap"))
+        .await
+        .expect_err("a transitioning VM that loses its id must not be imaged");
+    assert!(
+        format!("{error:#}").contains("no id"),
+        "checkpoint must explain the missing id, got: {error:#}"
+    );
+    let tools: Vec<String> = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .map(|(tool, _)| tool.clone())
+        .collect();
+    assert!(
+        !tools.iter().any(|tool| tool == "image_create"),
+        "image_create must not run: {tools:?}"
+    );
+}
+
+#[tokio::test]
+async fn machine0_restore_records_ssh_custody_for_the_recreated_vm() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("id_ed25519");
+    let name = "tg-machine0-restore";
+    let fake = machine0_fake();
+    let p = machine0_provider(&fake, key_path.clone(), name);
+    p.create().await.expect("machine0 fake create");
+    let account = thegn_core::managed_ssh::account_label(&key_path);
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some()
+    );
+    fake.script(
+        "image_list",
+        ScriptedMcpResponse::Result(serde_json::json!({"images": [{"name": "snap-1"}]})),
+    );
+
+    p.restore(name, "snap-1")
+        .await
+        .expect("machine0 fake restore");
+
+    assert!(fake.state.lock().unwrap().vms.contains_key(name));
+    // Destroy retired the old VM's custody row; the recreated VM carries the
+    // same managed key, so it must be recorded again (rotation and destroy
+    // read this ledger).
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some(),
+        "the restored VM's managed SSH key must be recorded in custody"
+    );
+}
+
+#[tokio::test]
+async fn machine0_restore_keeps_reservation_when_custody_lock_times_out() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let key_path = tmp.path().join("id_ed25519");
+    let name = "tg-machine0-restore-lock";
+    let fake = machine0_fake();
+    let p = machine0_provider(&fake, key_path.clone(), name);
+    p.create().await.expect("initial machine0 create");
+    fake.script(
+        "image_list",
+        ScriptedMcpResponse::Result(serde_json::json!({"images": [{"name": "snap-1"}]})),
+    );
+    fake.state.lock().unwrap().hold_custody_lock_on_vm_create = true;
+
+    let restore_error = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        p.restore(name, "snap-1"),
+    )
+    .await
+    .expect("bounded custody lock wait must not stall restore")
+    .expect_err("custody publication must report lock contention");
+    assert!(
+        format!("{restore_error:#}")
+            .contains("timed out waiting for managed SSH custody ledger lock")
+    );
+    assert!(fake.state.lock().unwrap().vms.contains_key(name));
+
+    let create_count_before_adoption = fake
+        .state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter(|(tool, _)| tool == "vm_create")
+        .count();
+    drop(fake.state.lock().unwrap().held_custody_lock.take());
+    p.create()
+        .await
+        .expect("pending restore reservation must allow VM adoption and custody repair");
+
+    let state = fake.state.lock().unwrap();
+    assert_eq!(
+        state
+            .requests
+            .iter()
+            .filter(|(tool, _)| tool == "vm_create")
+            .count(),
+        create_count_before_adoption,
+        "adoption must not issue a second vm_create"
+    );
+    let account = thegn_core::managed_ssh::account_label(&key_path);
+    assert!(
+        thegn_core::managed_ssh::read("machine0", &account, name)
+            .unwrap()
+            .is_some()
+    );
 }

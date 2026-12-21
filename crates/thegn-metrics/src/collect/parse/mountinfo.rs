@@ -1,5 +1,5 @@
 //! Borrowed parser and mount grouping helpers for `/proc/*/mountinfo`.
-use super::{fields, parse_u64};
+use super::parse_u64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountLine<'a> {
@@ -19,14 +19,21 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
     let sep = line.windows(3).position(|w| w == b" - ")?;
     let (left, right_with_sep) = line.split_at(sep);
     let right = &right_with_sep[3..];
-    let mut left = fields(left);
+    let mut left = left.split(|byte| *byte == b' ');
     let mount_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let parent_id = u32::try_from(parse_u64(left.next()?)?).ok()?;
     let (major, minor) = super::cgroup::maj_min(left.next()?)?;
     let root = left.next()?;
     let mount_point = left.next()?;
     let options = left.next()?;
-    let mut right = fields(right);
+    // The kernel writes `fstype SP source SP super_options` with every field
+    // mangled, so single spaces are exact separators. `source` is the mount's
+    // device name verbatim and may be empty (`mount -t tmpfs "" /mnt`); a
+    // whitespace-run split would shift the super options into `source`.
+    let mut right = right.trim_ascii_end().splitn(3, |byte| *byte == b' ');
+    let fstype = right.next().filter(|value| !value.is_empty())?;
+    let source = right.next()?;
+    let super_options = right.next().filter(|value| !value.is_empty())?;
     Some(MountLine {
         mount_id,
         parent_id,
@@ -35,9 +42,9 @@ pub fn parse_line(line: &[u8]) -> Option<MountLine<'_>> {
         root,
         mount_point,
         options,
-        fstype: right.next()?,
-        source: right.next()?,
-        super_options: right.next()?,
+        fstype,
+        source,
+        super_options,
     })
 }
 
@@ -116,7 +123,7 @@ pub fn hidden(fstype: &str, mount: &str, source: &str) -> bool {
         || ((mount.starts_with("/run/") || mount == "/run") && !mount.starts_with("/run/media")))
         || source.starts_with("sunrpc")
 }
-pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(MountRow, u32)> {
+pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(Vec<MountRow>, u32)> {
     let mut groups: Vec<(String, Vec<MountRow>)> = Vec::new();
     for row in rows
         .into_iter()
@@ -135,8 +142,8 @@ pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(MountRow, u32)> {
         .into_iter()
         .filter_map(|(_, mut group)| {
             group.sort_by_key(|r| r.mount.len());
-            let first = group.first()?.clone();
-            Some((first, group.len().saturating_sub(1) as u32))
+            let extra_mounts = group.len().saturating_sub(1) as u32;
+            (!group.is_empty()).then_some((group, extra_mounts))
         })
         .collect()
 }
@@ -144,6 +151,18 @@ pub fn group_mounts(rows: Vec<MountRow>) -> Vec<(MountRow, u32)> {
 #[cfg(test)]
 mod tests {
     use super::{group_mounts, parse_line, parse_mountinfo, unescape_into};
+    #[test]
+    fn left_fields_preserve_carriage_returns_and_form_feeds() {
+        let parsed =
+            parse_line(b"1 0 8:1 / /mnt/a\rb rw - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(parsed.mount_point, b"/mnt/a\rb");
+        assert_eq!(parsed.options, b"rw");
+        let form_feed =
+            parse_line(b"2 0 8:1 / /mnt/a\x0cb rw,ro - ext4 /dev/sda1 rw").unwrap();
+        assert_eq!(form_feed.mount_point, b"/mnt/a\x0cb");
+        assert_eq!(form_feed.options, b"rw,ro");
+    }
+
     #[test]
     fn borrowed_parser_handles_optional_fields_escape_and_bad_prefixes() {
         let line = b"1 0 0:35 /@home /mnt/a\\040b rw - overlay overlay rw";
@@ -159,6 +178,12 @@ mod tests {
             let _parsed = parse_line(&line[..end]);
         }
         assert!(parse_line(b"1 0 8:1 / / rw ext4 /dev/sda1 rw").is_none());
+        let empty_source =
+            parse_line(b"4 1 0:50 / /mnt/scratch rw - tmpfs  rw,size=1024k\n").unwrap();
+        assert_eq!(empty_source.fstype, b"tmpfs");
+        assert_eq!(empty_source.source, b"");
+        assert_eq!(empty_source.super_options, b"rw,size=1024k");
+        assert!(parse_line(b"1 0 8:1 / / rw - ext4 /dev/sda1").is_none());
         let mut output = Vec::new();
         unescape_into(b"a\\040b\\011c\\012d\\134e\\999", &mut output);
         assert_eq!(output, b"a b\tc\nd\\e\\999");
@@ -167,6 +192,7 @@ mod tests {
         let rows = group_mounts(rows);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, 1);
+        assert_eq!(rows[0].0.len(), 2);
         let escaped =
             parse_mountinfo("3 0 8:1 / /mnt/a\\040(deleted) rw - ext4 /dev/disk\\040name rw");
         assert_eq!(escaped[0].mount, "/mnt/a (deleted)");

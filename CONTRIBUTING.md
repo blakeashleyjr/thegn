@@ -76,15 +76,43 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
-allow` to auto-enter per-cd). The pre-commit / pre-push git hooks are generated
-and installed by the dev shell — a bare clone that never enters it silently has
-no local gates, so formatting and the heavy gates won't run until you push into
-CI. The dev shell does not install a `post-checkout` hook: checkout and
+allow` to auto-enter per-cd). The dev shell exposes the generated prek config
+as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`. Keep a durable
+checkout copy and install the hooks explicitly:
+
+```sh
+cp "$THEGN_PRE_COMMIT_CONFIG" .pre-commit-config.yaml
+test ! -e .git/hooks/pre-push || { echo "review existing pre-push hook first" >&2; exit 1; }
+test ! -e .git/hooks/pre-push.legacy || { echo "review existing pre-push.legacy first" >&2; exit 1; }
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+# thegn THE-3201 pre-push guard
+exec python3 nix/pre-push-merge-base-guard.py
+EOF
+chmod +x .git/hooks/pre-push
+prek install -c "$PWD/.pre-commit-config.yaml" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push
+```
+
+The guard is installed first so `prek install` migrates it to
+`.git/hooks/pre-push.legacy`; it receives Git's complete ref-update stream
+before prek selects refs for configured gates. Before setup, inspect existing
+`.git/hooks/pre-push` and `.git/hooks/pre-push.legacy` entries. If the legacy
+entry is the known Thegn guard from a prior setup (its contents are exactly the
+three lines above), remove only that file with
+`rm -- .git/hooks/pre-push.legacy` before reinstalling. Preserve every other
+legacy hook; stop and review it before retrying setup. Do not overwrite an
+existing direct pre-push hook: review and compose it with the guard first.
+A bare clone without that step has no local gates, so checks run when you push
+into CI. The dev shell does not install a `post-checkout` hook: checkout and
 worktree creation never execute scripts from the selected branch. Linked
 worktrees may not have the generated, gitignored prek config; review the
 worktree first and seed/configure it explicitly if you want optional local
 prek hooks there. These developer hooks are convenience gates only; CI and
 explicit merge gates remain authoritative.
+
+The pre-push hook refuses branch refs with no merge base with `origin/main`.
+Set `THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate unrelated-history push;
+tags and branch deletions are exempt.
 
 If upgrading a checkout that already has the old Thegn `post-checkout` hook,
 retire it explicitly after reviewing the path and its digest. The shell reports
@@ -102,8 +130,9 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
 
-> There is one dev shell — the flake's — and `.envrc` is a plain `use flake`, so
-> `nix develop` and `direnv allow` land you in the same place CI runs every gate
+> The flake's default dev shell is used for development and CI, and `.envrc` is a
+> plain `use flake`, so `nix develop` and `direnv allow` land you in the same
+> place CI runs every gate
 > (`nix develop --command just <gate>`). If a gate behaves differently for you,
 > check you aren't nested inside another Nix shell that shadowed the toolchain.
 
@@ -164,7 +193,7 @@ Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 
 ### Early integration of dependent branches
 
-When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
+When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. It runs the shared `just release-gate`, which builds a candidate from that combined checkout before reporting success. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
 
 ## Programme conventions (sandbox + remote, 2026-11)
 
@@ -260,9 +289,9 @@ fails the run.
   `[sandbox] enabled = false`, `backend = "none"`, or `isolation_floor = "off"`.
 - **Cross-checks are partial — mind the gap.** `just check-cross` type-checks
   every crate that builds without a darwin cross C toolchain
-  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`, `gtui-core`, `gtui-render`,
-  `gtui-app`) against `aarch64-apple-darwin`. It stops at `thegn-core`,
-  `thegn-svc`, `thegn-host` and `gtui-query`, whose build scripts (`ring`,
+  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`) against
+  `aarch64-apple-darwin`. It stops at `thegn-core`, `thegn-svc` and
+  `thegn-host`, whose build scripts (`ring`,
   bundled sqlite) compile C for the target — those **cannot** be
   checked from Linux, so a darwin break in the host crate is invisible to the
   routine gate. Cover it with the on-device checklist below, or the full macOS
@@ -413,7 +442,7 @@ How it is wired:
   Linux, is a bug to fix, not a skip.
 
 What it covers: pure logic, the `cfg(windows)` code paths in the leaf crates
-(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`, `gtui-*`), process
+(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`), process
 spawning through Win32 `CreateProcess`, and Windows path handling. What it does
 NOT cover, so a green run here proves nothing about these: ConPTY behaviour
 (Wine's is incomplete), Job Object kill-on-close and nested jobs, named-pipe
@@ -470,6 +499,8 @@ the output, and exits with the remote gate's status. Afterwards it deletes
   Absolute paths, drive-letter paths, and `.` or `..` path segments are
   refused. `THEGN_REMOTE_CMD` replaces the gate (a sh snippet on unix,
   PowerShell on Windows), and `THEGN_REMOTE_SSH_CONFIG` passes `ssh -F`.
+  `THEGN_REMOTE_FETCH` copies one relative remote path back after a successful
+  unix gate; `THEGN_REMOTE_FETCH_DIR` sets its local destination.
   Each is described at the top of the script.
 - `just test-remote-selftest` checks the runner itself against a local ssh
   shim. It needs no network and compiles nothing.
@@ -581,6 +612,13 @@ product bugs:
   from a literal `/home/...`.
 - A user namespace has no root-owned sticky `/tmp`, so tests that assert on
   sticky-bit or ownership behaviour of `/tmp` cannot pass inside one.
+- Verified gate state checks every directory ancestor. Ancestors must be owned
+  by the current user or root and must not be group- or world-writable, except
+  for a root-owned sticky directory such as a conventional `/tmp`. The private
+  gate directory must be owned by the current user and not group- or
+  world-writable. Keep build VM homes at mode `0755` or stricter, and ensure
+  `TMPDIR` points to a directory tree that meets these checks. A refusal names
+  the offending path, owner UID and mode so the host setup can be corrected.
 - If stdin is an interactive terminal, the PTY smoke test can hang until its
   timeout. `pty-smoke.sh` runs `script` under `timeout` in its own process
   group, and that group cannot use the terminal. `just smoke < /dev/null`

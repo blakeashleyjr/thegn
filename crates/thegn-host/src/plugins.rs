@@ -5,7 +5,7 @@
 //! of it may touch the event loop. Producers send [`PluginMsg`] on the loop's
 //! tokio channel **and pulse the [`TerminalWaker`]**, exactly like the metrics
 //! supervisor; the loop-side state machine lives in
-//! [`crate::handlers::plugins`] and applies the messages at drain time.
+//! `crate::handlers::plugins` and applies the messages at drain time.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -389,10 +389,17 @@ impl<P> RespawnTimers<P> {
     }
 }
 
+/// Recheck cadence for a plugin whose previous process is still closing. The
+/// shared worker never blocks on one plugin's release (THE-3497).
+const RESPAWN_RELEASE_RECHECK: Duration = Duration::from_millis(50);
+
+/// `fire` may hand the payload back with a new deadline to defer it; a newer
+/// restart already queued for the same plugin wins over the deferral.
 fn run_respawn_worker<P>(
     timers: &RespawnTimers<P>,
     stop: &StopSignal,
-    mut fire: impl FnMut(String, P),
+    mut enabled: impl FnMut(&str) -> bool,
+    mut fire: impl FnMut(&str, P) -> Option<(Instant, P)>,
 ) {
     let mut state = lock(&timers.state);
     loop {
@@ -403,8 +410,15 @@ fn run_respawn_worker<P>(
         }
         if let Some((id, payload)) = state.queue.pop_due(Instant::now()) {
             drop(state);
-            fire(id, payload);
+            let deferred = fire(&id, payload);
             state = lock(&timers.state);
+            if let Some((at, payload)) = deferred
+                && !state.closed
+                && !stop.is_stopped()
+                && enabled(&id)
+            {
+                state.queue.schedule_if_absent(id, at, payload);
+            }
             continue;
         }
         let wait = state
@@ -429,44 +443,17 @@ struct RespawnCtx {
     state_anchor: PathBuf,
 }
 
-fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
+/// Respawn `plugin`, retrying on the shared worker when its previous process
+/// is still releasing so other plugins' restarts are not held behind its close
+/// budget.
+fn respawn_or_defer(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, LoadedPlugin)> {
+    respawn_now(plugin, ctx)
+}
+
+fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) -> Option<(Instant, LoadedPlugin)> {
     let id = plugin.spec.manifest.id.as_str().to_string();
-    let mut session_gen = None;
-    let writer = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
-        Ok(launch) => match spawn_session(&ctx.supervisor, &plugin, &launch, &ctx.tx, &ctx.waker) {
-            Ok((session, generation)) => {
-                let writer = session.writer();
-                let replaced = match admit_session(
-                    &ctx.sessions,
-                    &ctx.stop.flag,
-                    id.clone(),
-                    generation,
-                    session,
-                ) {
-                    Ok(replaced) => replaced,
-                    Err(session) => {
-                        session.kill();
-                        return;
-                    }
-                };
-                if let Some(replaced) = replaced {
-                    replaced.session.kill();
-                }
-                let disabled = lock(&ctx.disabled).contains(&id);
-                if disabled {
-                    if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
-                        session.kill();
-                    }
-                    return;
-                }
-                session_gen = Some(generation);
-                Some(writer)
-            }
-            Err(error) => {
-                tracing::warn!(target: "thegn::plugin", plugin = %id, error = %error, "respawn failed");
-                None
-            }
-        },
+    let launch = match thegn_svc::plugin::resolve_launch(&plugin, &ctx.state_anchor) {
+        Ok(launch) => launch,
         Err(problem) => {
             if let Err(error) = ctx.tx.send(PluginMsg::Refused(vec![problem])) {
                 tracing::debug!(target: "thegn::plugin", %error, "refusal message consumer is gone");
@@ -474,14 +461,69 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
             if let Err(error) = ctx.waker.wake() {
                 tracing::debug!(target: "thegn::plugin", %error, "refusal message waker pulse failed");
             }
-            None
+            return None;
         }
     };
-    let admitted = writer.is_some();
+    let (session, generation) = match try_spawn_respawn_session(
+        &ctx.supervisor,
+        &plugin,
+        &launch,
+        &ctx.tx,
+        &ctx.waker,
+    ) {
+        Ok(session) => session,
+        Err(RespawnAdmissionError::Pending(deadline)) => {
+            tracing::debug!(target: "thegn::plugin", plugin = %id, "previous session still closing; deferring respawn");
+            return Some((
+                (Instant::now() + RESPAWN_RELEASE_RECHECK).min(deadline),
+                plugin,
+            ));
+        }
+        Err(RespawnAdmissionError::Plugin(error)) => {
+            tracing::warn!(target: "thegn::plugin", plugin = %id, error = %error, "respawn failed");
+            let session_gen = None;
+            if let Err(error) = ctx.tx.send(PluginMsg::Respawned {
+                plugin: id.clone(),
+                session: session_gen,
+                writer: None,
+            }) {
+                tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish");
+            }
+            if let Err(error) = ctx.waker.wake() {
+                tracing::debug!(target: "thegn::plugin", %error, "respawn message waker pulse failed");
+            }
+            return None;
+        }
+    };
+    let writer = session.writer();
+    let replaced = match admit_session(
+        &ctx.sessions,
+        &ctx.stop.flag,
+        id.clone(),
+        generation,
+        session,
+    ) {
+        Ok(replaced) => replaced,
+        Err(session) => {
+            session.kill();
+            return None;
+        }
+    };
+    if let Some(replaced) = replaced {
+        replaced.session.kill();
+    }
+    if lock(&ctx.disabled).contains(&id) {
+        if let Some(session) = remove_session(&ctx.sessions, &id, generation) {
+            session.kill();
+        }
+        return None;
+    }
+    let session_gen = Some(generation);
+    let admitted = true;
     if let Err(error) = ctx.tx.send(PluginMsg::Respawned {
         plugin: id.clone(),
         session: session_gen,
-        writer,
+        writer: Some(writer),
     }) {
         tracing::debug!(target: "thegn::plugin", plugin = %id, %error, "plugin loop is gone before respawn publish; closing the respawned session");
         if admitted
@@ -490,12 +532,13 @@ fn respawn_now(plugin: LoadedPlugin, ctx: &RespawnCtx) {
         {
             session.kill();
         }
-        return;
+        return None;
     }
     // best-effort: the loop may be shutting down.
     if let Err(error) = ctx.waker.wake() {
         tracing::debug!(target: "thegn::plugin", %error, "respawn message waker pulse failed");
     }
+    None
 }
 
 fn fire_if_enabled(disabled: &Disabled, id: &str, fire: impl FnOnce()) {
@@ -819,6 +862,7 @@ impl PluginsHost {
         let timers = self.respawns.clone();
         let stop = self.stop.clone();
         let disabled = self.disabled.clone();
+        let reinsert_disabled = disabled.clone();
         let ctx = RespawnCtx {
             stop: self.stop.clone(),
             sessions: self.sessions.clone(),
@@ -830,9 +874,18 @@ impl PluginsHost {
         };
         if let Err(error) = thegn_core::thread_name::try_spawn_named("thegn-plug-resp", move || {
             crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
-            run_respawn_worker(&timers, &stop, move |id, plugin| {
-                fire_if_enabled(&disabled, &id, || respawn_now(plugin, &ctx));
-            });
+            run_respawn_worker(
+                &timers,
+                &stop,
+                move |id| !lock(&reinsert_disabled).contains(id),
+                move |id, plugin| {
+                    let mut deferred = None;
+                    fire_if_enabled(&disabled, id, || {
+                        deferred = respawn_or_defer(plugin, &ctx);
+                    });
+                    deferred
+                },
+            );
         }) {
             tracing::warn!(target: "thegn::plugin", error = %error, "respawn worker failed to start");
             self.respawn_worker_failed(&id, &error);
@@ -883,6 +936,9 @@ impl PluginsHost {
                     return;
                 }
             };
+            if run.as_ref().is_err_and(permanent_missing_executable) {
+                lock(&late.disabled).insert(id.clone());
+            }
             drop(ticket);
             if late.drops(&id) {
                 tracing::debug!(target: "thegn::plugin", plugin = %id, "one-shot result dropped: plugin disabled or host stopped while it ran");
@@ -972,12 +1028,54 @@ fn spawn_session(
 ) -> Result<(ResidentSession, SessionGen), PluginError> {
     let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let id = plugin.spec.manifest.id.as_str().to_string();
+    supervisor.wait_for_release(&id)?;
+    spawn_session_after_release(supervisor, &id, launch, tx, waker, generation)
+}
+
+enum RespawnAdmissionError {
+    Pending(Instant),
+    Plugin(PluginError),
+}
+
+/// Worker-thread admission never waits for a closing identity. The result is
+/// tied to the registry entry present at this admission check; the subsequent
+/// `ResidentSession::spawn` still arbitrates ownership under the registry lock.
+fn try_spawn_respawn_session(
+    supervisor: &ResidentSupervisor,
+    plugin: &LoadedPlugin,
+    launch: &thegn_svc::plugin::PluginLaunch,
+    tx: &PluginTx,
+    waker: &TerminalWaker,
+) -> Result<(ResidentSession, SessionGen), RespawnAdmissionError> {
+    let id = plugin.spec.manifest.id.as_str().to_string();
+    if let Ok(Some(deadline)) = supervisor.try_wait_for_release(&id) {
+        return Err(RespawnAdmissionError::Pending(deadline));
+    }
+    let generation = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
+    match spawn_session_after_release(supervisor, &id, launch, tx, waker, generation) {
+        Ok(session) => Ok(session),
+        Err(error) => match supervisor.try_wait_for_release(&id) {
+            Ok(Some(deadline)) => Err(RespawnAdmissionError::Pending(deadline)),
+            Ok(None) | Err(_) => Err(RespawnAdmissionError::Plugin(error)),
+        },
+    }
+}
+
+fn spawn_session_after_release(
+    supervisor: &ResidentSupervisor,
+    id: &str,
+    launch: &thegn_svc::plugin::PluginLaunch,
+    tx: &PluginTx,
+    waker: &TerminalWaker,
+    generation: SessionGen,
+) -> Result<(ResidentSession, SessionGen), PluginError> {
+    let id = id.to_string();
+    let event_id = id.clone();
     let tx = tx.clone();
     let waker = waker.clone();
-    supervisor.wait_for_release(&id)?;
     ResidentSession::spawn(
         supervisor,
-        &id.clone(),
+        &event_id,
         &launch.argv,
         &launch.env,
         launch.cwd.as_deref(),
@@ -993,6 +1091,7 @@ fn spawn_session(
 }
 
 /// One one-shot run to start on a poll worker: an initial run or a due scheduled poll.
+#[derive(Clone)]
 struct PollJob {
     plugin: String,
     command: Vec<String>,
@@ -1173,7 +1272,7 @@ fn admit_initial_runs(
     pending: &mut Vec<PollJob>,
     disabled: &Disabled,
     gate: &OneShotGate,
-    start: &mut dyn FnMut(OneShotTicket, PollJob),
+    start: &mut dyn FnMut(OneShotTicket, PollJob) -> bool,
 ) {
     let mut kept = Vec::new();
     for job in std::mem::take(pending) {
@@ -1182,7 +1281,13 @@ fn admit_initial_runs(
             continue;
         }
         match gate.try_begin(&job.plugin) {
-            Ok(ticket) => start(ticket, job),
+            Ok(ticket) => {
+                // A worker that failed to start leaves the run pending: the
+                // plugin's only run must not be lost to a transient failure.
+                if !start(ticket, job.clone()) {
+                    kept.push(job);
+                }
+            }
             Err(refusal @ (GateRefusal::Busy | GateRefusal::Overloaded)) => {
                 tracing::debug!(target: "thegn::plugin", plugin = %job.plugin, ?refusal, "initial one-shot run deferred by admission gate");
                 kept.push(job);
@@ -1199,7 +1304,7 @@ fn start_poll_worker(
     waker: Option<&TerminalWaker>,
     failed_poll_starts: &mut BTreeSet<String>,
     late: &LateResultGuard,
-) {
+) -> bool {
     let plugin = job.plugin.clone();
     let command = job.command;
     let env = job.env;
@@ -1218,6 +1323,9 @@ fn start_poll_worker(
             timeout,
             &cancel,
         );
+        if run.as_ref().is_err_and(permanent_missing_executable) {
+            lock(&worker_late.disabled).insert(plugin.clone());
+        }
         drop(ticket);
         if worker_late.drops(&plugin) {
             tracing::debug!(target: "thegn::plugin", plugin = %plugin, "one-shot result dropped: plugin disabled or host stopped while it ran");
@@ -1235,11 +1343,25 @@ fn start_poll_worker(
     }) {
         Ok(_handle) => {
             failed_poll_starts.remove(&job.plugin);
+            true
         }
         Err(error) => {
             tracing::warn!(target: "thegn::plugin", plugin = %job.plugin, error = %error, "one-shot poll thread failed to start");
             report_poll_start_failure(failed_poll_starts, &job.plugin, &error, tx, waker);
+            false
         }
+    }
+}
+
+fn permanent_missing_executable(error: &thegn_svc::plugin::PluginError) -> bool {
+    match error {
+        thegn_svc::plugin::PluginError::Exit {
+            code: Some(127), ..
+        } => true,
+        thegn_svc::plugin::PluginError::Spawn(message) => {
+            message.starts_with(thegn_svc::plugin::proc::MISSING_EXECUTABLE_PREFIX)
+        }
+        _ => false,
     }
 }
 
@@ -1295,12 +1417,17 @@ fn setup_and_schedule_with_waker(
     let discovered = match admitted.startable() {
         Ok(discovered) => discovered,
         Err(problems) => {
-            for problem in problems {
+            for problem in &problems {
                 tracing::warn!(target: "thegn::plugin", error = %problem, "plugin set rejected before startup");
             }
             // Publish an empty set for this failed admission. Crucially, this
             // return precedes the resident and one-shot process spawn paths.
             let _ = tx.send(PluginMsg::Loaded(Vec::new()));
+            // Surface why nothing runs: a log-only rejection leaves every
+            // plugin silently absent.
+            if let Err(error) = tx.send(PluginMsg::Refused(problems)) {
+                tracing::debug!(target: "thegn::plugin", %error, "refusal message consumer is gone");
+            }
             if let Some(waker) = &waker {
                 let _ = waker.wake(); // best-effort: an input nudge must never fail this path
             }
@@ -1452,19 +1579,6 @@ fn setup_and_schedule_with_waker(
     if sched.is_empty() && pending.is_empty() {
         return;
     }
-    const SCHED_MIN_WAIT: Duration = Duration::from_secs(1);
-    // Sleep granularity: the smallest interval, floored at 1s so a plugin
-    // asking for a 50ms cadence cannot spin this thread.
-    let granularity = if sched.is_empty() {
-        SCHED_MIN_WAIT
-    } else {
-        sched
-            .iter()
-            .map(|e| e.interval)
-            .min()
-            .unwrap_or(SCHED_MIN_WAIT)
-            .max(SCHED_MIN_WAIT)
-    };
     let mut failed_poll_starts = BTreeSet::new();
     let late = LateResultGuard {
         disabled: disabled.clone(),
@@ -1482,7 +1596,7 @@ fn setup_and_schedule_with_waker(
                 waker.as_ref(),
                 &mut failed_poll_starts,
                 &late,
-            );
+            )
         });
         run_due(
             &mut sched,
@@ -1510,15 +1624,43 @@ fn setup_and_schedule_with_waker(
         if sched.is_empty() && pending.is_empty() {
             return;
         }
-        let wait = if pending.is_empty() {
-            granularity
-        } else {
-            granularity.min(SCHED_MIN_WAIT)
-        };
+        let wait = scheduler_wait(&sched, Instant::now(), &disabled, !pending.is_empty());
         if stop.wait_timeout(wait) {
             return;
         }
     }
+}
+
+/// Retry cadence for refused initial runs.
+const SCHED_PENDING_WAIT: Duration = Duration::from_secs(1);
+/// Lower bound on one scheduler sleep so a deadline at `now` cannot spin.
+const SCHED_MIN_SLEEP: Duration = Duration::from_millis(10);
+/// Sleep when no enabled entry has a deadline (every entry disabled).
+const SCHED_IDLE_WAIT: Duration = Duration::from_secs(60);
+
+/// How long the scheduler sleeps: until the earliest enabled entry is due, so
+/// entries whose intervals are not multiples of the smallest one keep their
+/// own cadence. Disabled entries never fire, so their stale deadlines are
+/// ignored. Pending initial runs are retried at least every second.
+fn scheduler_wait(
+    sched: &[SchedEntry],
+    now: Instant,
+    disabled: &Disabled,
+    pending: bool,
+) -> Duration {
+    let disabled = lock(disabled);
+    let until_due = sched
+        .iter()
+        .filter(|entry| !disabled.contains(&entry.plugin))
+        .map(|entry| entry.next.saturating_duration_since(now))
+        .min()
+        .unwrap_or(SCHED_IDLE_WAIT);
+    let wait = if pending {
+        until_due.min(SCHED_PENDING_WAIT)
+    } else {
+        until_due
+    };
+    wait.max(SCHED_MIN_SLEEP)
 }
 
 fn initial_run_ids(loaded: &[LoadedState], sched: &[SchedEntry]) -> BTreeSet<String> {
@@ -1649,6 +1791,7 @@ mod tests {
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |ticket, job| {
             started.push(job.plugin);
             tickets.push(ticket);
+            true
         });
 
         assert_eq!(started, vec!["a".to_string(), "b".to_string()]);
@@ -1667,6 +1810,7 @@ mod tests {
 
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert!(started.is_empty());
         assert_eq!(
@@ -1680,6 +1824,7 @@ mod tests {
         drop(held);
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert_eq!(started, vec!["a".to_string()]);
         assert!(pending.is_empty());
@@ -1697,6 +1842,7 @@ mod tests {
 
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert!(started.is_empty());
         assert_eq!(
@@ -1710,6 +1856,7 @@ mod tests {
         drop(held.pop());
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
             started.push(job.plugin);
+            true
         });
         assert_eq!(started, vec!["a".to_string()]);
         assert!(pending.is_empty());
@@ -1726,6 +1873,7 @@ mod tests {
         admit_initial_runs(&mut pending, &disabled, &gate, &mut |ticket, job| {
             started.push(job.plugin);
             tickets.push(ticket);
+            true
         });
 
         assert_eq!(started, vec!["b".to_string()]);
@@ -1733,6 +1881,34 @@ mod tests {
         let ticket = gate.try_begin("a").unwrap();
         drop(ticket);
         drop(tickets);
+    }
+
+    #[test]
+    fn initial_run_whose_worker_fails_to_start_stays_pending() {
+        // Regression: a poll worker that failed to start consumed the job, so
+        // a one-shot plugin without an interval never got its single run.
+        let disabled: Disabled = Arc::new(Mutex::new(BTreeSet::new()));
+        let gate = OneShotGate::default();
+        let mut pending = vec![poll_job("a")];
+
+        admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, _| false);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|job| job.plugin.as_str())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        // The failed start released its gate slot.
+        drop(gate.try_begin("a").unwrap());
+
+        let mut started = Vec::new();
+        admit_initial_runs(&mut pending, &disabled, &gate, &mut |_, job| {
+            started.push(job.plugin);
+            true
+        });
+        assert_eq!(started, vec!["a".to_string()]);
+        assert!(pending.is_empty());
     }
 
     #[test]
@@ -2141,9 +2317,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
             done_tx.send(()).unwrap();
         });
 
@@ -2174,9 +2356,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
         });
 
         assert_eq!(
@@ -2213,9 +2401,15 @@ mod tests {
         let worker_timers = timers.clone();
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_respawn_worker(&worker_timers, &worker_stop, move |id, payload| {
-                fired_tx.send((id, payload)).unwrap();
-            });
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                |_| true,
+                move |id, payload| {
+                    fired_tx.send((id.to_string(), payload)).unwrap();
+                    None
+                },
+            );
         });
 
         assert_eq!(
@@ -2226,6 +2420,51 @@ mod tests {
         timers.close();
         stop.stop();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn respawn_worker_does_not_reinsert_when_disabled_during_deferral() {
+        let timers = Arc::new(RespawnTimers::<u32>::default());
+        {
+            let mut state = lock(&timers.state);
+            state.queue.schedule("plugin".into(), Instant::now(), 1);
+        }
+        let stop = Arc::new(StopSignal::default());
+        let disabled: Disabled = Arc::new(Mutex::new(Default::default()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+        let (again_tx, again_rx) = std::sync::mpsc::channel();
+        let worker_timers = timers.clone();
+        let worker_stop = stop.clone();
+        let worker_disabled = disabled.clone();
+        let worker = std::thread::spawn(move || {
+            let mut first = true;
+            run_respawn_worker(
+                &worker_timers,
+                &worker_stop,
+                move |id| !lock(&worker_disabled).contains(id),
+                move |id, payload| {
+                    if first {
+                        first = false;
+                        entered_tx.send(()).unwrap();
+                        continue_rx.recv().unwrap();
+                        Some((Instant::now(), payload))
+                    } else {
+                        again_tx.send(id.to_string()).unwrap();
+                        None
+                    }
+                },
+            );
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        lock(&disabled).insert("plugin".into());
+        continue_tx.send(()).unwrap();
+        assert!(again_rx.recv_timeout(Duration::from_millis(200)).is_err());
+        timers.close();
+        stop.stop();
+        worker.join().unwrap();
+        assert!(lock(&timers.state).queue.is_empty());
     }
 
     #[test]
@@ -2275,6 +2514,121 @@ mod tests {
         slow.join().unwrap();
         setter.join().unwrap();
         assert!(disabled_promptly, "set_disabled waited for respawn work");
+    }
+
+    /// THE-3497: one plugin's still-closing process must not hold every other
+    /// plugin's restart behind its close budget on the shared respawn worker.
+    #[test]
+    fn respawn_worker_serves_other_plugins_while_one_release_is_pending() {
+        if !crate::platform::sound_process::test_support::UNIX {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let slow_pidfile = tmp.path().join("slow.pid");
+        let pidfile = tmp.path().join("plugin.pid");
+        let mut slow = resident_pidfile_spec(&slow_pidfile);
+        slow.manifest.id = PluginId::new("slow");
+        let plugins = admitted_plugins(
+            &thegn_core::config::Config {
+                plugins: vec![slow, resident_pidfile_spec(&pidfile)],
+                ..Default::default()
+            },
+            tmp.path(),
+        )
+        .unwrap();
+        let slow = plugins
+            .iter()
+            .find(|plugin| plugin.spec.manifest.id.as_str() == "slow")
+            .unwrap()
+            .clone();
+        let other = plugins
+            .iter()
+            .find(|plugin| plugin.spec.manifest.id.as_str() == "hello")
+            .unwrap()
+            .clone();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let supervisor = ResidentSupervisor::new(runtime.handle().clone());
+        let sessions: Sessions = Arc::new(Mutex::new(BTreeMap::new()));
+        let (waker, _fixture) = crate::platform::sound_process::test_support::test_waker();
+        let (tx, _rx) = plugin_channel();
+        let host = PluginsHost {
+            generation: 0,
+            stop: Arc::new(StopSignal::default()),
+            supervisor: supervisor.clone(),
+            sessions: sessions.clone(),
+            disabled: Arc::new(Mutex::new(Default::default())),
+            tx,
+            waker,
+            one_shot_gate: OneShotGate::default(),
+            state_anchor: tmp.path().join("state"),
+            respawns: Arc::new(RespawnTimers::default()),
+            retry_timers: Arc::new(RetryTimers::default()),
+            retry_runtime: runtime.handle().clone(),
+        };
+        let wait_until = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        // The previous `slow` process's owner is parked inside its event
+        // callback, so after the kill its release stays pending for the whole
+        // close budget (CLOSE_BUDGET, 2 s) until the test lets it go.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        let old = ResidentSession::spawn(
+            &supervisor,
+            "slow",
+            &[
+                "sh".into(),
+                "-c".into(),
+                "echo parked; exec sleep 30".into(),
+            ],
+            &BTreeMap::new(),
+            None,
+            move |_| {
+                let _ = entered_tx.send(());
+                let _ = lock(&release_rx).recv();
+            },
+        )
+        .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        old.kill();
+        assert!(supervisor.release_pending("slow").is_some());
+
+        let start = Instant::now();
+        host.respawn(slow, Duration::ZERO);
+        host.respawn(other, Duration::from_millis(20));
+        wait_until("other plugin respawn", &|| {
+            lock(&sessions).contains_key("hello")
+        });
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "other plugin's restart waited {elapsed:?} behind a pending release"
+        );
+
+        drop(release_tx);
+        wait_until("deferred slow respawn", &|| {
+            lock(&sessions).contains_key("slow")
+        });
+        host.shutdown();
+        let report = runtime.block_on(
+            supervisor.shutdown_until(tokio::time::Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(
+            report.is_settled(),
+            "supervisor teardown left unsettled sessions: {report:?}"
+        );
+        wait_for_pidfile_and_exit(&pidfile);
+        wait_for_pidfile_and_exit(&slow_pidfile);
     }
 
     #[test]
@@ -2765,6 +3119,14 @@ mod tests {
         );
 
         assert!(matches!(rx.try_recv().unwrap(), PluginMsg::Loaded(loaded) if loaded.is_empty()));
+        // Regression: the set-wide rejection reached only the log, so the
+        // user saw no plugin run and no reason why.
+        match rx.try_recv() {
+            Ok(PluginMsg::Refused(problems)) => assert!(problems.iter().any(|problem| {
+                problem.plugin == "duplicate" && problem.problem == "duplicate plugin id"
+            })),
+            _ => panic!("expected the set rejection to be surfaced"),
+        }
         assert!(lock(&sessions).is_empty());
         assert!(!marker.exists());
         assert!(rx.try_recv().is_err());
@@ -2810,6 +3172,16 @@ mod tests {
         );
 
         assert!(matches!(rx.try_recv().unwrap(), PluginMsg::Loaded(loaded) if loaded.is_empty()));
+        match rx.try_recv() {
+            Ok(PluginMsg::Refused(problems)) => {
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem.plugin == "incompatible-api")
+                );
+            }
+            _ => panic!("expected the set rejection to be surfaced"),
+        }
         assert!(lock(&sessions).is_empty());
         assert!(!marker.exists());
         assert!(rx.try_recv().is_err());
@@ -2898,7 +3270,7 @@ mod tests {
             state_anchor: tmp.path().join("state"),
         };
 
-        respawn_now(plugin, &ctx);
+        assert!(respawn_now(plugin, &ctx).is_none());
 
         assert!(lock(&sessions).is_empty());
         assert!(probe.wait_for_release("hello").is_ok());

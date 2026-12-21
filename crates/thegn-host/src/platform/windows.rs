@@ -13,7 +13,58 @@
 use std::io;
 use std::process::{Child, Command};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+static INTERRUPT_SEEN: AtomicBool = AtomicBool::new(false);
+static INTERRUPT_COUNT: AtomicU32 = AtomicU32::new(0);
+
+unsafe extern "system" fn note_console_interrupt(event: u32) -> windows_sys::core::BOOL {
+    if event == windows_sys::Win32::System::Console::CTRL_C_EVENT {
+        INTERRUPT_SEEN.store(true, Ordering::SeqCst);
+        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// While alive, Ctrl-C sets a cancellation flag instead of terminating the
+/// process. Dropping the guard unregisters this temporary console handler.
+pub struct InterruptGuard {
+    registered: bool,
+}
+
+impl InterruptGuard {
+    pub fn install() -> Self {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+
+        INTERRUPT_SEEN.store(false, Ordering::SeqCst);
+        INTERRUPT_COUNT.store(0, Ordering::SeqCst);
+        let registered = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 1) } != 0;
+        Self { registered }
+    }
+
+    pub fn fired(&self) -> bool {
+        INTERRUPT_SEEN.load(Ordering::SeqCst)
+    }
+
+    pub fn count(&self) -> u32 {
+        INTERRUPT_COUNT.load(Ordering::SeqCst)
+    }
+
+    pub fn flag(&self) -> &'static AtomicBool {
+        &INTERRUPT_SEEN
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            let _ = unsafe { SetConsoleCtrlHandler(Some(note_console_interrupt), 0) };
+        }
+    }
+}
 
 /// Stable account identity for local audit records, read from the process token.
 pub(crate) fn current_actor_identity() -> Option<String> {
@@ -184,13 +235,18 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
 
 /// Is a process with this pid alive?
 pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
+    // An out-of-range pid (e.g. a corrupt pidfile) names no process; never
+    // truncate it onto an unrelated live one.
+    let Ok(pid) = u32::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
         return false;
     }
     // SAFETY: probing a foreign pid with the narrowest access right; the
     // handle is closed on every path.
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return false;
         }
@@ -1223,6 +1279,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a termination failure
+    /// on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine and
     /// never attempts a PID or Job Object signal after ownership is uncertain.
     #[expect(
@@ -1317,6 +1380,51 @@ mod tests {
     use std::sync::{Mutex, PoisonError};
 
     static SPAWN_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn console_signal_registration_keeps_successful_events_after_a_failure() {
+        let (ctrl_c, close, shutdown) = keep_console_events(
+            Ok("ctrl-c"),
+            Err::<&str, _>(io::Error::other("registration failed")),
+            Ok("shutdown"),
+        );
+
+        assert_eq!(ctrl_c, Some("ctrl-c"));
+        assert_eq!(close, None);
+        assert_eq!(shutdown, Some("shutdown"));
+    }
+
+    #[test]
+    fn shared_console_registration_failure_warns_for_each_event() {
+        let mut warnings = Vec::new();
+        let (ctrl_c, close, shutdown) = keep_console_events_with(
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            Err::<&str, _>(io::Error::other("shared registration failure")),
+            |event, error| warnings.push((event, error.to_string())),
+        );
+
+        assert_eq!((ctrl_c, close, shutdown), (None, None, None));
+        assert_eq!(
+            warnings,
+            [
+                ("ctrl_c", "shared registration failure".to_string()),
+                ("ctrl_close", "shared registration failure".to_string()),
+                ("ctrl_shutdown", "shared registration failure".to_string()),
+            ]
+        );
+    }
+
+    /// A pid past `u32::MAX` must not wrap onto a live process: our own pid
+    /// plus 2^32 used to truncate back to this process and report alive.
+    #[test]
+    fn out_of_range_pid_is_not_alive() {
+        let own = i64::from(std::process::id());
+        assert!(pid_alive(own));
+        assert!(!pid_alive(own + (1_i64 << 32)));
+        assert!(!pid_alive(i64::MAX));
+        assert!(!pid_alive(-1));
+    }
 
     /// The whole tree dies on `terminate()`: spawn `cmd /C ping -n 30 …`
     /// (cmd.exe parent + ping child), terminate the job, and verify the
@@ -1460,17 +1568,24 @@ mod tests {
 pub fn install_shutdown_signal(flag: Arc<AtomicBool>, waker: termwiz::terminal::TerminalWaker) {
     tokio::spawn(async move {
         use tokio::signal::windows;
-        let (Ok(mut ctrl_c), Ok(mut close), Ok(mut shut)) = (
+        let (mut ctrl_c, mut close, mut shut) = keep_console_events(
             windows::ctrl_c(),
             windows::ctrl_close(),
             windows::ctrl_shutdown(),
-        ) else {
-            return;
-        };
+        );
         tokio::select! {
-            _ = ctrl_c.recv() => {}
-            _ = close.recv() => {}
-            _ = shut.recv() => {}
+            _ = async { match ctrl_c.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match close.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
+            _ = async { match shut.as_mut() {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            } } => {}
         }
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = waker.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
@@ -1495,6 +1610,43 @@ pub fn register_shutdown_signal() -> impl std::future::Future<Output = ()> + Sen
             std::future::pending::<()>().await;
         }
     }
+}
+
+fn keep_console_events<C, F, S>(
+    ctrl_c: io::Result<C>,
+    close: io::Result<F>,
+    shutdown: io::Result<S>,
+) -> (Option<C>, Option<F>, Option<S>) {
+    keep_console_events_with(ctrl_c, close, shutdown, |event, error| {
+        tracing::warn!(event, %error, "failed to register Windows shutdown signal");
+    })
+}
+
+fn keep_console_events_with<C, F, S>(
+    ctrl_c: io::Result<C>,
+    close: io::Result<F>,
+    shutdown: io::Result<S>,
+    mut warn: impl FnMut(&'static str, &io::Error),
+) -> (Option<C>, Option<F>, Option<S>) {
+    fn keep<T>(
+        event: &'static str,
+        result: io::Result<T>,
+        warn: &mut impl FnMut(&'static str, &io::Error),
+    ) -> Option<T> {
+        match result {
+            Ok(receiver) => Some(receiver),
+            Err(error) => {
+                warn(event, &error);
+                None
+            }
+        }
+    }
+
+    (
+        keep("ctrl_c", ctrl_c, &mut warn),
+        keep("ctrl_close", close, &mut warn),
+        keep("ctrl_shutdown", shutdown, &mut warn),
+    )
 }
 
 /// Forward a registered console-control event to the daemon shutdown token.

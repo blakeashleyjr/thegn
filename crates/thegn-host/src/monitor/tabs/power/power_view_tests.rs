@@ -200,6 +200,73 @@ fn absorb_frame_derives_battery_sign_rails_and_profile_from_fixture() {
 }
 
 #[test]
+fn battery_eta_smoothing_resets_when_charging_direction_changes() {
+    let mut model = PowerModel::default();
+    let mut frame = fixture();
+    model.absorb_frame(&frame);
+    assert_eq!(model.ewma.watts(), Some(-14.0));
+
+    frame.at_ms += 1_000;
+    frame.parts.power_supply.supplies[0].status = Some(SupplyStatus::Charging);
+    frame.parts.power_supply.supplies[0].power_now_uw = Some(30_000_000);
+    model.absorb_frame(&frame);
+
+    assert_eq!(model.ewma.watts(), Some(30.0));
+    assert!(
+        model
+            .eta_hours
+            .is_some_and(|eta| (eta - 14.6 / 30.0).abs() < 0.0001)
+    );
+}
+
+#[test]
+fn battery_eta_is_cleared_when_the_current_power_reading_disappears() {
+    let mut model = PowerModel::default();
+    let mut frame = fixture();
+    model.absorb_frame(&frame);
+    assert!(model.eta_hours.is_some());
+
+    frame.at_ms += 1_000;
+    frame.parts.power_supply.supplies[0].power_now_uw = None;
+    frame.parts.power_supply.supplies[0].current_now_ua = None;
+    model.absorb_frame(&frame);
+
+    assert_eq!(model.battery_w, None);
+    assert_eq!(model.ewma.watts(), None);
+    assert_eq!(model.eta_hours, None);
+}
+
+#[test]
+fn short_battery_panel_keeps_draw_and_adapter_rows_visible() {
+    let mut frame = fixture();
+    let mut second_battery = frame.parts.power_supply.supplies[0].clone();
+    second_battery.name = Arc::from("BAT2");
+    frame.parts.power_supply.supplies.push(second_battery);
+    let mut model = PowerModel::default();
+    model.absorb_frame(&frame);
+    let mut grid = crate::monitor::kit::grid::CellGrid::new(60, 5);
+
+    super::paint::paint_battery(&mut grid, Rect::full(60, 5), &model);
+
+    let draw_row = (0..60)
+        .map(|col| grid.get(col, 4).map_or(' ', |cell| cell.ch))
+        .collect::<String>();
+    assert!(draw_row.contains("draw direction"));
+    assert!(!draw_row.contains("charge history"));
+
+    frame.parts.power_supply.supplies.pop();
+    let mut adapter_model = PowerModel::default();
+    adapter_model.absorb_frame(&frame);
+    let mut adapter_grid = crate::monitor::kit::grid::CellGrid::new(60, 4);
+    super::paint::paint_battery(&mut adapter_grid, Rect::full(60, 4), &adapter_model);
+    let adapter_row = (0..60)
+        .map(|col| adapter_grid.get(col, 3).map_or(' ', |cell| cell.ch))
+        .collect::<String>();
+    assert!(adapter_row.contains("ACAD offline"));
+    assert!(!adapter_row.contains("charge history"));
+}
+
+#[test]
 fn snapshot_sizes_capabilities_demand_and_absent_marks() {
     let mut model = PowerModel::default();
     let mut frame = fixture();

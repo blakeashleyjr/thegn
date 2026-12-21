@@ -90,9 +90,27 @@ pub fn highlight_diff(diff_text: &str, file_path: &str) -> String {
 
     let mut highlighter = HighlightLines::new(syntax, theme);
     let mut out = String::new();
+    // Body lines the current hunk header still promises on each side. Inside a
+    // hunk, a removed SQL/Lua/Haskell comment (`-- note`) arrives as
+    // `--- note` and an added `++i` line as `+++i`: they are code, not the
+    // `--- a/x` / `+++ b/x` file headers that only appear between hunks.
+    let (mut old_left, mut new_left) = (0u32, 0u32);
 
     for line in diff_text.lines() {
+        if line.starts_with("diff --git ") {
+            old_left = 0;
+            new_left = 0;
+        }
+        if line.starts_with("@@") {
+            (old_left, new_left) = crate::diff_sbs::parse_hunk_header(line)
+                .map_or((0, 0), |header| (header.old_count, header.new_count));
+        }
+        let in_hunk = old_left > 0 || new_left > 0;
         if line.is_empty() {
+            if in_hunk {
+                old_left = old_left.saturating_sub(1);
+                new_left = new_left.saturating_sub(1);
+            }
             out.push('\n');
             continue;
         }
@@ -104,8 +122,21 @@ pub fn highlight_diff(diff_text: &str, file_path: &str) -> String {
         let split = line.chars().next().map_or(0, char::len_utf8);
         let (prefix, content) = line.split_at(split);
 
-        // Treat `--- a/...` and `+++ b/...` as headers, not code lines.
-        if (line.starts_with("--- ") || line.starts_with("+++ ")) && line.len() > 4 {
+        if in_hunk {
+            match prefix {
+                " " => {
+                    old_left = old_left.saturating_sub(1);
+                    new_left = new_left.saturating_sub(1);
+                }
+                "-" => old_left = old_left.saturating_sub(1),
+                "+" => new_left = new_left.saturating_sub(1),
+                _ => {}
+            }
+        }
+
+        // Treat `--- a/...` and `+++ b/...` as headers, not code lines — but
+        // only between hunks, where file headers live.
+        if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) && line.len() > 4 {
             out.push_str(line);
             out.push('\n');
             continue;
@@ -331,6 +362,63 @@ diff --git a/x.rs b/x.rs
         let out = highlight_diff(diff, "x.txt");
         assert!(out.contains("not a real diff prefix"));
         assert!(out.contains("café line"));
+    }
+
+    #[test]
+    fn triple_dash_and_plus_lines_inside_a_hunk_are_code_not_headers() {
+        // A removed SQL comment `-- old` is `--- old` in the diff, and an added
+        // `++ new` is `+++ new`: both must keep their removed/added gutter.
+        let diff = "\
+diff --git a/q.sql b/q.sql
+--- a/q.sql
++++ b/q.sql
+@@ -1,2 +1,2 @@
+--- old comment
++++ new line
+ select 1;
+diff --git a/r.sql b/r.sql
+--- a/r.sql
++++ b/r.sql
+@@ -1 +1 @@
+-a
++b
+";
+        let out = highlight_diff(diff, "q.sql");
+        assert!(
+            !out.contains("\n--- old comment\n"),
+            "removed comment passed through as a header: {out:?}"
+        );
+        assert!(
+            !out.contains("\n+++ new line\n"),
+            "added line passed through as a header: {out:?}"
+        );
+        assert!(out.contains(&format!("{FG_PREFIX_REMOVE}-\x1b[0m")));
+        // Real file headers between hunks still pass through verbatim.
+        assert!(out.contains("\n--- a/q.sql\n+++ b/q.sql\n"));
+        assert!(out.contains("\n--- a/r.sql\n+++ b/r.sql\n"));
+    }
+
+    #[test]
+    fn prefixless_blank_context_ends_hunk_before_next_file_headers() {
+        let diff = "\
+diff --git a/one.txt b/one.txt
+--- a/one.txt
++++ b/one.txt
+@@ -1,2 +1,2 @@
+-old
++new
+
+diff --git a/two.txt b/two.txt
+--- a/two.txt
++++ b/two.txt
+@@ -4 +4 @@
+-before
++after
+";
+        let out = highlight_diff(diff, "one.txt");
+
+        assert!(out.contains("\n--- a/one.txt\n+++ b/one.txt\n"));
+        assert!(out.contains("\n--- a/two.txt\n+++ b/two.txt\n"));
     }
 
     #[test]

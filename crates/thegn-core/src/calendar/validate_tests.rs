@@ -84,6 +84,36 @@ fn rejects_recurrence_when_the_nominal_span_has_no_shared_frame() {
 }
 
 #[test]
+fn accepts_command_provider_recurrence_with_case_variant_zone_endpoints() {
+    let date = NaiveDate::from_ymd_opt(2026, 10, 12).unwrap();
+    let mut event = CalEvent::new(
+        "standup",
+        "standup",
+        EventTime::Zoned {
+            local: date.and_hms_opt(9, 0, 0).unwrap(),
+            zone: TzRef::new("America/New_York"),
+        },
+        EventTime::Zoned {
+            local: date.and_hms_opt(9, 30, 0).unwrap(),
+            zone: TzRef::new("america/new_york"),
+        },
+    );
+    event.recurrence = Some(Recurrence {
+        rdates: vec![EventTime::Zoned {
+            local: date.succ_opt().unwrap().and_hms_opt(9, 0, 0).unwrap(),
+            zone: TzRef::new("America/New_York"),
+        }],
+        ..Recurrence::default()
+    });
+
+    assert_eq!(validate_event(&event), Ok(()));
+    assert_eq!(
+        crate::calendar::nominal_span(&event),
+        Some(chrono::Duration::minutes(30))
+    );
+}
+
+#[test]
 fn accepts_recurrence_members_compatible_with_start_shape() {
     let start = NaiveDate::from_ymd_opt(2026, 10, 12).unwrap();
     let next = start.succ_opt().unwrap();

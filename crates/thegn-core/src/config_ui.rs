@@ -9,6 +9,42 @@ use crate::config::{config_enum, config_warn};
 use serde::{Deserialize, Serialize};
 
 config_enum! {
+    /// Placement of detected harness-owned worktrees in the sidebar.
+    pub enum HarnessWorktrees: "harness worktrees" {
+        Group = "group", Hide = "hide", Show = "show",
+    } default = Group;
+}
+
+/// Settings for the top-level `[sidebar]` section.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct SidebarConfig {
+    /// Whether inactive workspaces show every worktree (`all`) or only their
+    /// main `home` row (`main`).
+    pub inactive_workspaces: InactiveWorkspaces,
+    /// Group detected harness worktrees, hide them, or show them inline.
+    pub harness_worktrees: HarnessWorktrees,
+    /// What unread worktree-name bolding represents.
+    pub emphasize: SidebarEmphasis,
+}
+
+config_enum! {
+    /// How much of each inactive workspace to show in the sidebar.
+    pub enum InactiveWorkspaces: "inactive workspaces" {
+        All = "all", Main = "main",
+    } default = All;
+}
+
+config_enum! {
+    /// When worktree names are bold in the sidebar. `ready` marks unread
+    /// finished turns and requests for input; `attention` preserves the prior
+    /// blocked/failure behavior; `activity` marks any unread work; `off` disables it.
+    pub enum SidebarEmphasis: "sidebar emphasis" {
+        Ready = "ready", Attention = "attention", Activity = "activity", Off = "off",
+    } default = Ready;
+}
+
+config_enum! {
     /// How workspaces (repos) order in the sidebar. "manual" preserves the
     /// user's persisted order (`workspaces.position`, Ctrl+Alt+↑/↓);
     /// "attention" bubbles the workspace whose worktrees are most urgent to
@@ -260,7 +296,8 @@ impl DetailField {
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct UiConfig {
-    /// Language code (e.g. "en-US", "ja-JP"). "auto" to detect from system.
+    /// Language code (e.g. "en-US", "ja-JP"). "auto" detects from the system;
+    /// this is resolved at startup, so changing it takes effect after restart.
     pub language: String,
     /// Ask before destructive project worktree actions (deleting a worktree from disk via the sidebar).
     #[serde(rename = "confirm_delete_project", alias = "confirm_delete_workspace")]
@@ -376,6 +413,10 @@ pub struct UiConfig {
     /// Whether the "Other" group starts collapsed. Expanding or collapsing it
     /// is remembered per project.
     pub sidebar_other_group_collapsed: bool,
+    /// Additional harness-owned worktree globs. Each entry is `path:<glob>` or
+    /// `branch:<glob>`; Claude Code's `.claude/worktrees/agent-*` path and
+    /// `worktree-agent-*` branch are always recognized.
+    pub sidebar_harness_worktree_patterns: Vec<String>,
     /// Rows a sidebar group shows before a "show more" affordance (default
     /// 7); `0` = no limit.
     pub sidebar_group_row_limit: usize,
@@ -435,6 +476,7 @@ impl Default for UiConfig {
             sidebar_external_worktrees: ExternalWorktrees::default(),
             sidebar_other_group_label: "Other".to_string(),
             sidebar_other_group_collapsed: true,
+            sidebar_harness_worktree_patterns: Vec::new(),
             sidebar_group_row_limit: 7,
             sidebar_group_row_limits: std::collections::BTreeMap::new(),
             sidebar_batch_group_min: 2,
@@ -454,6 +496,11 @@ impl UiConfig {
                 DetailEntry::Plugin { .. } => None,
             })
             .collect()
+    }
+
+    /// Whether an empty resolved detail list means the user left the list empty.
+    pub fn detail_fields_use_branch_fallback(&self) -> bool {
+        self.sidebar_detail_fields.is_empty()
     }
 
     /// Resolve the ordered detail list, retaining valid plugin entries even
@@ -571,6 +618,23 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_emphasis_config_defaults_and_parses_all_modes() {
+        use crate::config::Config;
+
+        assert_eq!(Config::default().sidebar.emphasize, SidebarEmphasis::Ready);
+        for (value, expected) in [
+            ("ready", SidebarEmphasis::Ready),
+            ("attention", SidebarEmphasis::Attention),
+            ("activity", SidebarEmphasis::Activity),
+            ("off", SidebarEmphasis::Off),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[sidebar]\nemphasize = \"{value}\"")).unwrap();
+            assert_eq!(config.sidebar.emphasize, expected, "{value}");
+        }
+    }
+
+    #[test]
     fn ui_config_toml_roundtrip_with_new_key() {
         let cfg: UiConfig = toml::from_str("sidebar_workspace_sort = \"attention\"").unwrap();
         assert_eq!(cfg.sidebar_workspace_sort, WorkspaceSort::Attention);
@@ -636,6 +700,13 @@ mod tests {
         );
         let cfg: UiConfig = toml::from_str("sidebar_detail_fields = []").unwrap();
         assert!(cfg.detail_fields_resolved().is_empty());
+        assert!(cfg.detail_fields_use_branch_fallback());
+        let cfg: UiConfig = toml::from_str(
+            "sidebar_detail_fields = [\"branch_stat\"]\nsidebar_detail_branch_stat = false",
+        )
+        .unwrap();
+        assert!(cfg.detail_fields_resolved().is_empty());
+        assert!(!cfg.detail_fields_use_branch_fallback());
     }
 
     #[test]
@@ -810,6 +881,7 @@ mod tests {
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
         assert_eq!(cfg.sidebar_other_group_label, "Other");
         assert!(cfg.sidebar_other_group_collapsed);
+        assert!(cfg.sidebar_harness_worktree_patterns.is_empty());
         assert_eq!(cfg.sidebar_group_row_limit, 7);
         assert!(cfg.sidebar_group_row_limits.is_empty());
         // Defaults survive an empty table.
@@ -834,6 +906,7 @@ mod tests {
 sidebar_external_worktrees = "hide"
 sidebar_other_group_label = "Elsewhere"
 sidebar_other_group_collapsed = false
+sidebar_harness_worktree_patterns = ["path:**/.codex/lanes/worker-*", "branch:agent/pi-*"]
 sidebar_group_row_limit = 0
 
 [sidebar_group_row_limits]
@@ -843,6 +916,7 @@ Other = 5
         let minified = r#"sidebar_external_worktrees="hide"
 sidebar_other_group_label="Elsewhere"
 sidebar_other_group_collapsed=false
+sidebar_harness_worktree_patterns=["path:**/.codex/lanes/worker-*","branch:agent/pi-*"]
 sidebar_group_row_limit=0
 sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         for src in [pretty, minified] {
@@ -850,6 +924,7 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
             assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Hide);
             assert_eq!(cfg.sidebar_other_group_label, "Elsewhere");
             assert!(!cfg.sidebar_other_group_collapsed);
+            assert_eq!(cfg.sidebar_harness_worktree_patterns.len(), 2);
             assert_eq!(cfg.sidebar_group_row_limit, 0);
             assert_eq!(cfg.sidebar_group_row_limits.get("Other"), Some(&5));
             assert_eq!(cfg.sidebar_group_row_limits.get("agents wip"), Some(&0));
@@ -857,6 +932,43 @@ sidebar_group_row_limits={Other=5,"agents wip"=0}"#;
         // Unknown enum value degrades to the default with a warning.
         let cfg: UiConfig = toml::from_str("sidebar_external_worktrees = \"zzz\"").unwrap();
         assert_eq!(cfg.sidebar_external_worktrees, ExternalWorktrees::Group);
+    }
+
+    #[test]
+    fn sidebar_harness_worktrees_defaults_and_loads_each_mode() {
+        use crate::config::{Config, HarnessWorktrees};
+
+        assert_eq!(
+            Config::default().sidebar.harness_worktrees,
+            HarnessWorktrees::Group
+        );
+        for (raw, expected) in [
+            ("group", HarnessWorktrees::Group),
+            ("hide", HarnessWorktrees::Hide),
+            ("show", HarnessWorktrees::Show),
+        ] {
+            let source = format!("[sidebar]\nharness_worktrees = {raw:?}\n");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(cfg.sidebar.harness_worktrees, expected);
+        }
+    }
+
+    #[test]
+    fn inactive_workspaces_defaults_to_all_and_loads_each_mode() {
+        use crate::config::{Config, InactiveWorkspaces};
+
+        assert_eq!(
+            Config::default().sidebar.inactive_workspaces,
+            InactiveWorkspaces::All
+        );
+        for (raw, expected) in [
+            ("all", InactiveWorkspaces::All),
+            ("main", InactiveWorkspaces::Main),
+        ] {
+            let source = format!("[sidebar]\ninactive_workspaces = {raw:?}\n");
+            let cfg: Config = toml::from_str(&source).unwrap();
+            assert_eq!(cfg.sidebar.inactive_workspaces, expected);
+        }
     }
 
     /// An `[ui]` table serialized before `sidebar_batch_group_min` existed keeps

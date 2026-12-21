@@ -27,13 +27,8 @@ enum Start {
     SpawnFailed,
     WaitFailed,
     Refused,
-    TimedOut(
-        #[cfg_attr(
-            not(test),
-            expect(dead_code, reason = "the public caller detaches the reaper handle")
-        )]
-        Option<JoinHandle<std::io::Result<ExitStatus>>>,
-    ),
+    /// `Some` while the reaper owns the start's pending slot.
+    TimedOut(Option<JoinHandle<std::io::Result<ExitStatus>>>),
 }
 
 /// Run a start command, returning whether it succeeded. Output is swallowed
@@ -60,10 +55,32 @@ fn run_with(
     poll: Duration,
     pending: &'static AtomicUsize,
 ) -> Start {
-    if !admit(pending.load(Ordering::SeqCst)) {
+    // Reserve a slot atomically for the whole start, not only after a timeout:
+    // parallel launches that all find the runtime dormant must not each spawn
+    // their own VM boot, and a load-then-add check would let them race past it.
+    if pending
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+            admit(current).then(|| current + 1)
+        })
+        .is_err()
+    {
         tracing::warn!(target: "thegn::sandbox", "a previous runtime start is still running; not starting another");
         return Start::Refused;
     }
+    let result = run_reserved(argv, timeout, poll, pending);
+    if !matches!(result, Start::TimedOut(Some(_))) {
+        // A timed-out start hands its slot to the reaper, which releases it.
+        pending.fetch_sub(1, Ordering::SeqCst);
+    }
+    result
+}
+
+fn run_reserved(
+    argv: &[String],
+    timeout: Duration,
+    poll: Duration,
+    pending: &'static AtomicUsize,
+) -> Start {
     let Some((exe, args)) = argv.split_first() else {
         return Start::SpawnFailed;
     };
@@ -95,7 +112,6 @@ fn run_with(
                     // Leave it running — a half-booted VM that finishes on its
                     // own is fine, and killing it would be worse than waiting.
                     tracing::warn!(target: "thegn::sandbox", cmd = %argv.join(" "), "runtime start timed out; leaving it to finish");
-                    pending.fetch_add(1, Ordering::SeqCst);
                     let reaper = thegn_core::thread_name::try_spawn_named(
                         "thegn-sbx-reap",
                         move || {
@@ -120,7 +136,6 @@ fn run_with(
                     return match reaper {
                         Ok(handle) => Start::TimedOut(Some(handle)),
                         Err(error) => {
-                            pending.fetch_sub(1, Ordering::SeqCst);
                             tracing::warn!(target: "thegn::sandbox", error = %error, "timed-out runtime start child cannot be reaped");
                             Start::TimedOut(None)
                         }
@@ -145,6 +160,27 @@ mod tests {
 
     fn counter() -> &'static AtomicUsize {
         Box::leak(Box::new(AtomicUsize::new(0)))
+    }
+
+    fn wait_for(path: &std::path::Path, deadline: Instant) {
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "start fixture did not signal entry"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn fixture_argv(entered: &std::path::Path, release: &std::path::Path) -> Vec<String> {
+        vec![
+            "sh".into(),
+            "-c".into(),
+            "touch \"$1\"; while [ ! -e \"$2\" ]; do sleep 0.01; done".into(),
+            "start-fixture".into(),
+            entered.to_string_lossy().into_owned(),
+            release.to_string_lossy().into_owned(),
+        ]
     }
 
     #[test]
@@ -199,6 +235,74 @@ mod tests {
         assert!(matches!(result, Start::Refused));
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_STARTS);
+    }
+
+    #[test]
+    fn an_in_flight_start_holds_a_slot_until_it_exits() {
+        if !thegn_core::util::have("sh") || !thegn_core::util::have("sleep") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let entered = dir.path().join("entered");
+        let release = dir.path().join("release");
+        let argv = fixture_argv(&entered, &release);
+        let pending = counter();
+        let worker = thread::spawn(move || {
+            run_with(
+                &argv,
+                Duration::from_secs(30),
+                Duration::from_millis(10),
+                pending,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        wait_for(&entered, deadline);
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
+        std::fs::write(&release, "release").unwrap();
+        let result = worker.join().expect("start thread panicked");
+        assert!(matches!(result, Start::Exited(true)));
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn concurrent_starts_beyond_the_cap_are_refused() {
+        if !thegn_core::util::have("sh") || !thegn_core::util::have("sleep") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("release");
+        let pending = counter();
+        let workers = (0..MAX_PENDING_STARTS)
+            .map(|index| {
+                let entered = dir.path().join(format!("entered-{index}"));
+                let argv = fixture_argv(&entered, &release);
+                thread::spawn(move || {
+                    run_with(
+                        &argv,
+                        Duration::from_secs(30),
+                        Duration::from_millis(10),
+                        pending,
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for index in 0..MAX_PENDING_STARTS {
+            wait_for(&dir.path().join(format!("entered-{index}")), deadline);
+        }
+        assert_eq!(pending.load(Ordering::SeqCst), MAX_PENDING_STARTS);
+        let refused = run_with(
+            &["true".to_owned()],
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            pending,
+        );
+        assert!(matches!(refused, Start::Refused));
+        std::fs::write(&release, "release").unwrap();
+        for worker in workers {
+            assert!(matches!(worker.join().unwrap(), Start::Exited(true)));
+        }
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
     }
 
     #[test]

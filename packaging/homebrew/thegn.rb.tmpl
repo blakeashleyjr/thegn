@@ -23,11 +23,14 @@ class Thegn < Formula
 
   def install
     bin.install "thegn"
-    # Linux musl bridge pushed into Sprites/Vercel sandboxes; the host finds it
-    # next to its own executable.
+    # Linux musl resident bridge for supported remote Linux sandboxes such as
+    # Sprites. It is not a macOS executable.
     bin.install "thegn-musl"
+    (bin / "thegn-musl").chmod 0755
     bin.install_symlink "thegn" => "tg"
   end
+
+  skip_clean "bin/thegn-musl"
 
   def caveats
     <<~EOS
@@ -50,5 +53,6 @@ class Thegn < Formula
 
   test do
     assert_match "thegn", shell_output("#{bin}/thegn --version")
+    assert_predicate (bin / "thegn-musl"), :executable?
   end
 end

@@ -155,30 +155,39 @@ impl SecretScrub {
         scrubbed
     }
 
-    /// [`scrub`](Self::scrub) for a stderr tail `proc` may have cut mid-secret:
-    /// a trailing prefix of a secret is redacted too.
+    /// `scrub` for a stderr tail `proc` may have cut mid-secret:
+    /// a leading suffix of a secret is redacted too.
     fn scrub_capped_stderr(&self, text: &str) -> String {
-        let scrubbed = self.scrub(text);
         if text.len() < proc::MAX_STDERR - 4 {
-            return scrubbed;
+            return self.scrub(text);
         }
 
-        let checked = scrubbed.strip_suffix('\u{fffd}').unwrap_or(&scrubbed);
+        // `proc` keeps the last `MAX_STDERR` bytes, so a capped tail can begin
+        // part-way through a secret: compare the original bytes before any
+        // overlapping secret can be replaced, then redact the longest suffix.
+        let checked = text.strip_prefix('\u{fffd}').unwrap_or(text);
+        let checked_bytes = checked.as_bytes();
+        let mut longest_suffix = 0;
         for value in &self.values {
             let value_bytes = value.as_bytes();
-            let checked_bytes = checked.as_bytes();
-            let max_prefix = value_bytes.len().min(checked_bytes.len());
-            for prefix_len in (1..=max_prefix).rev() {
-                if prefix_len < value_bytes.len()
-                    && value.is_char_boundary(prefix_len)
-                    && checked_bytes.ends_with(&value_bytes[..prefix_len])
-                    && let Some(prefix) = checked.get(..checked.len() - prefix_len)
+            let max_suffix = value_bytes.len().min(checked_bytes.len());
+            for suffix_len in (1..=max_suffix).rev() {
+                let start = value_bytes.len() - suffix_len;
+                if suffix_len < value_bytes.len()
+                    && value.is_char_boundary(start)
+                    && checked_bytes.starts_with(&value_bytes[start..])
+                    && suffix_len > longest_suffix
                 {
-                    return format!("{prefix}<redacted>");
+                    longest_suffix = suffix_len;
+                    break;
                 }
             }
         }
-        scrubbed
+        if longest_suffix == 0 {
+            return self.scrub(text);
+        }
+        let rest = &checked[longest_suffix..];
+        format!("<redacted>{}", self.scrub(rest))
     }
 
     fn scrub_error(&self, error: InboxError) -> InboxError {
@@ -352,8 +361,15 @@ impl ItemSink {
                 proc::MAX_RUN_BYTES
             )));
         }
-        self.items
-            .extend(params.items.into_iter().map(InboxItem::from));
+        // A missing or empty id is dropped; a non-string id already failed
+        // the message at deserialization.
+        self.items.extend(
+            params
+                .items
+                .into_iter()
+                .filter(|item| !item.id.is_empty())
+                .map(InboxItem::from),
+        );
         self.removed.extend(params.removed);
         Ok(())
     }
@@ -459,9 +475,16 @@ pub struct CommandBackend {
 
 impl CommandBackend {
     pub fn new(acct: &InboxAccount) -> Self {
+        // The program gets the same `~/` expansion `availability` checks, so a
+        // probe that reports Ready runs the same file. Arguments stay verbatim
+        // (no shell).
+        let mut argv = acct.command.clone();
+        if let Some(program) = argv.first_mut() {
+            *program = normalize_program_path(program);
+        }
         CommandBackend {
             account: acct.name.clone(),
-            argv: acct.command.clone(),
+            argv,
             cwd: thegn_core::util::expand_tilde(&acct.cwd),
             env: acct.env.clone(),
             timeout: Duration::from_secs(acct.timeout_secs.clamp(1, MAX_TIMEOUT_SECS)),
@@ -544,6 +567,29 @@ impl CommandBackend {
         let run = run.map_err(|e| map_run_error(&scrub, e))?;
         finish(run, !cursor.is_empty())
     }
+}
+
+/// Expand `~/` for a program path only when the home directory can be
+/// represented without loss in the command's UTF-8 argv configuration.
+fn normalize_program_path(program: &str) -> String {
+    normalize_program_path_in(program, &thegn_core::util::home())
+}
+
+fn normalize_program_path_in(program: &str, home: &Path) -> String {
+    let Some(rest) = program.strip_prefix("~/") else {
+        return program.to_string();
+    };
+    let Some(home) = home.to_str() else {
+        return program.to_string();
+    };
+    if rest.is_empty() {
+        return home.to_string();
+    }
+    let expanded = std::path::Path::new(home).join(rest);
+    expanded
+        .to_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| program.to_string())
 }
 
 /// A `proc` failure as an [`InboxError`], every text scrubbed once.
@@ -649,16 +695,22 @@ impl InboxBackend for CommandBackend {
     }
 }
 
-/// Whether the account's program can be started: an absolute path must
-/// exist, a relative path with a `/` is checked against `cwd`, and a bare name
-/// is looked up on `PATH`.
+/// Whether the account's program can be started: a configured `cwd` must be
+/// a directory, an absolute path must exist, a relative path with a `/` is
+/// checked against `cwd`, and a bare name is looked up on `PATH`.
 pub fn availability(acct: &InboxAccount) -> Availability {
     let bin = acct.command.first().map(String::as_str).unwrap_or_default();
     if bin.trim().is_empty() {
         return Availability::Unavailable("no command configured".into());
     }
+    if !acct.cwd.trim().is_empty() {
+        let cwd = thegn_core::util::expand_tilde(&acct.cwd);
+        if !Path::new(&cwd).is_dir() {
+            return Availability::Unavailable(format!("cwd not found: {}", acct.cwd));
+        }
+    }
     if bin.contains('/') {
-        let expanded = thegn_core::util::expand_tilde(bin);
+        let expanded = normalize_program_path(bin);
         let path = Path::new(&expanded);
         let path = if path.is_absolute() || acct.cwd.trim().is_empty() {
             path.to_path_buf()

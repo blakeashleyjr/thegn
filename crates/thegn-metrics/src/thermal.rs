@@ -21,9 +21,9 @@
 //! would produce a binary that will not launch at all. A private symbol is worth
 //! using only if its absence is survivable.
 //!
-//! Structure mirrors [`crate::gpu_monitor::GpuMonitor`]'s ioreg discovery: probe once, verify the backend
-//! actually yields a value before selecting it, and charge sampling to the slow
-//! tier.
+//! Structure mirrors `crate::gpu_monitor::GpuMonitor`'s ioreg discovery: probe
+//! once, verify the backend actually yields a value before selecting it, and
+//! charge sampling to the slow tier.
 
 /// How temperatures are read (probed once at startup).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,15 @@ pub(crate) enum ThermalProbe {
 }
 
 impl ThermalProbe {
+    /// Pick the backend, verifying it with one real read.
+    ///
+    /// **Call this on the thread that will sample.** On macOS the probe read
+    /// performs sensor discovery (client create plus one property copy per
+    /// service, ~77 on an M-series) and caches the result in a *thread-local*,
+    /// because CoreFoundation refs are not `Send`. Probing on one thread and
+    /// reading on another repeats discovery on the reading thread and leaves
+    /// the probe thread's copy alive until that thread exits. Every caller
+    /// today builds `StatsSampler` (which probes) on its sampling thread.
     pub(crate) fn probe() -> ThermalProbe {
         // Only select the HID backend if it actually produced a reading — a Mac
         // (or a future macOS) where the symbols or the sensors are gone must
@@ -79,13 +88,137 @@ pub(crate) fn plausible_celsius(v: f32) -> bool {
     v.is_finite() && v > 1.0 && v < 150.0
 }
 
+/// Reference-count ownership for the raw CoreFoundation refs the HID bridge
+/// keeps.
+///
+/// Platform-independent and generic over the handle so the ownership rules —
+/// every kept service holds its own retain, services are released before the
+/// client, a property ref is released whatever its type — compile and are
+/// tested on Linux CI with a counting fake. On macOS the only implementor is
+/// the HID bridge's `CfRef`.
+#[cfg(any(test, target_os = "macos"))]
+mod cf_owned {
+    /// Retain/release on a raw handle, plus the one type check the bridge needs.
+    pub(crate) trait RefCounted {
+        /// Add one reference.
+        ///
+        /// # Safety
+        /// `self` must refer to a live object.
+        unsafe fn retain(&self);
+        /// Drop one reference.
+        ///
+        /// # Safety
+        /// `self` must refer to a live object the caller holds a reference on.
+        unsafe fn release(&self);
+        /// The runtime CoreFoundation-compatible type identifier.
+        ///
+        /// # Safety
+        /// `self` must refer to a live object.
+        unsafe fn type_id(&self) -> u64;
+        /// The type identifier for strings.
+        fn string_type_id(&self) -> u64;
+        /// The object's string value.
+        ///
+        /// # Safety
+        /// `self` must refer to a live string object.
+        unsafe fn string_value(&self) -> Option<String>;
+    }
+
+    /// One reference on `H`, released exactly once on drop.
+    pub(crate) struct Owned<H: RefCounted>(H);
+
+    impl<H: RefCounted> Owned<H> {
+        /// Take ownership of a reference the caller already holds (a
+        /// Create/Copy-rule result).
+        ///
+        /// # Safety
+        /// `h` must be live and carry a reference nobody else will release.
+        pub(crate) unsafe fn adopt(h: H) -> Self {
+            Owned(h)
+        }
+
+        /// Add a reference of our own to an object someone else owns.
+        ///
+        /// # Safety
+        /// `h` must be live at the time of the call.
+        pub(crate) unsafe fn retain(h: H) -> Self {
+            // SAFETY: the caller guarantees `h` is live.
+            unsafe { h.retain() };
+            Owned(h)
+        }
+
+        pub(crate) fn get(&self) -> &H {
+            &self.0
+        }
+    }
+
+    impl<H: RefCounted> Drop for Owned<H> {
+        fn drop(&mut self) {
+            // SAFETY: an `Owned` is only built by `adopt`/`retain`, both of
+            // which leave it holding exactly one reference, released here once.
+            unsafe { self.0.release() }
+        }
+    }
+
+    /// A sensor's display label: its "Product" property when that is a
+    /// string, else `sensor {i}`. The property ref is released either way.
+    ///
+    /// "Product" is a `CFTypeRef`; nothing guarantees it is a `CFString`, and
+    /// treating a `CFData`/`CFNumber` as one is undefined behaviour.
+    pub(crate) fn sensor_label<H: RefCounted>(i: usize, product: Option<Owned<H>>) -> String {
+        product
+            .and_then(|p| {
+                // SAFETY: an `Owned` handle is live for as long as it exists.
+                (unsafe { p.get().type_id() } == p.get().string_type_id()).then(|| {
+                    // SAFETY: the preceding type check establishes this is a string.
+                    unsafe { p.get().string_value() }
+                })
+                .flatten()
+            })
+            .unwrap_or_else(|| format!("sensor {i}"))
+    }
+
+    /// The HID client and the services kept from it, each holding its own
+    /// reference.
+    ///
+    /// The services are retained individually rather than trusting the client
+    /// to keep them alive: the array that returned them is released at the end
+    /// of discovery, and whether the private client retains the same objects is
+    /// undocumented. **Field order is load-bearing** — Rust drops fields in
+    /// declaration order, so every service is released before the client.
+    pub(crate) struct SensorSet<H: RefCounted> {
+        pub(crate) services: Vec<(Owned<H>, String)>,
+        /// Never read: held only so it is released after `services`.
+        pub(crate) _client: Owned<H>,
+    }
+
+    impl<H: RefCounted> SensorSet<H> {
+        /// Keep `kept` (already curated) alongside `client`, retaining each.
+        ///
+        /// # Safety
+        /// Every handle in `kept` must be live at the time of the call.
+        pub(crate) unsafe fn new(client: Owned<H>, kept: Vec<(H, String)>) -> Self {
+            let services = kept
+                .into_iter()
+                // SAFETY: the caller guarantees each kept handle is live.
+                .map(|(h, label)| (unsafe { Owned::retain(h) }, label))
+                .collect();
+            SensorSet {
+                services,
+                _client: client,
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod apple_hid {
     //! The `IOHIDEventSystemClient` bridge. Every symbol is `dlsym`'d; see the
     //! module doc for why.
 
+    use super::cf_owned::{Owned, RefCounted, SensorSet, sensor_label};
     use core_foundation::array::{CFArray, CFArrayRef};
-    use core_foundation::base::{CFRelease, CFTypeRef, TCFType};
+    use core_foundation::base::{CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType};
     use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
     use core_foundation::number::CFNumber;
     use core_foundation::string::{CFString, CFStringRef};
@@ -169,29 +302,46 @@ mod apple_hid {
         .as_ref()
     }
 
+    /// A raw CoreFoundation ref, non-null by construction at every use site.
+    #[derive(Clone, Copy)]
+    pub(super) struct CfRef(CFTypeRef);
+
+    impl RefCounted for CfRef {
+        unsafe fn retain(&self) {
+            // SAFETY: the caller guarantees `self.0` is live.
+            unsafe { CFRetain(self.0) };
+        }
+        unsafe fn release(&self) {
+            // SAFETY: the caller guarantees it holds a reference on `self.0`.
+            unsafe { CFRelease(self.0) }
+        }
+        unsafe fn type_id(&self) -> u64 {
+            // SAFETY: the caller guarantees `self.0` is live.
+            unsafe { CFGetTypeID(self.0) as u64 }
+        }
+        fn string_type_id(&self) -> u64 {
+            CFString::type_id() as u64
+        }
+        unsafe fn string_value(&self) -> Option<String> {
+            // SAFETY: the caller guarantees `self.0` is live; the type is
+            // checked in `sensor_label` before it is reinterpreted as a
+            // `CFString`, which is then wrapped under the get rule (retain +
+            // release, net zero).
+            unsafe {
+                Some(CFString::wrap_under_get_rule(self.0 as CFStringRef).to_string())
+            }
+        }
+    }
+
     /// The client + matched services + their names, built once per thread.
     ///
     /// Creating the client, installing the matching dictionary and copying the
     /// service list never has to be repeated — the sensor set is fixed hardware.
     /// Thread-local rather than a global because CoreFoundation refs are not
-    /// `Send`; the sampler is single-threaded, so in practice this is built once.
-    struct Sensors {
-        client: CFTypeRef,
-        services: Vec<(CFTypeRef, String)>,
-    }
-
-    impl Drop for Sensors {
-        fn drop(&mut self) {
-            // SAFETY: `client` came from a Create-rule call and is released
-            // exactly once here. The service refs are owned by the set the
-            // client holds, so they are not released individually.
-            unsafe {
-                if !self.client.is_null() {
-                    CFRelease(self.client);
-                }
-            }
-        }
-    }
+    /// `Send`, which is why `ThermalProbe::probe` must run on the sampling
+    /// thread (see its doc). Each kept service holds its own retain and is
+    /// released before the client (see `SensorSet`).
+    type Sensors = SensorSet<CfRef>;
 
     thread_local! {
         static SENSORS: Option<Sensors> = build_sensors();
@@ -200,10 +350,11 @@ mod apple_hid {
     /// One-time discovery: client, matching, services, and each sensor's name.
     fn build_sensors() -> Option<Sensors> {
         let s = syms()?;
-        // SAFETY: CoreFoundation Copy-rule calls; every ref is null-checked, and
-        // the client is retained in `Sensors` (released in its `Drop`). The
-        // service array is kept alive by the client, which is why the raw
-        // service refs stay valid for as long as `Sensors` lives.
+        // SAFETY: CoreFoundation Copy-rule calls; every ref is null-checked.
+        // The client's Create-rule ref is adopted by `Sensors`. Each kept
+        // service is retained by `SensorSet::new` while the copied array still
+        // holds it, so the service refs outlive the array's release at the end
+        // of this block.
         unsafe {
             let client = (s.create)(std::ptr::null());
             if client.is_null() {
@@ -226,6 +377,7 @@ mod apple_hid {
                 CFRelease(client);
                 return None;
             }
+            let client = Owned::adopt(CfRef(client));
             let list: CFArray<*const c_void> = CFArray::wrap_under_create_rule(services);
             let mut out = Vec::with_capacity(list.len() as usize);
             for i in 0..list.len() {
@@ -239,17 +391,10 @@ mod apple_hid {
                 // on every sample.
                 let name_ref =
                     (s.copy_property)(svc, CFString::new("Product").as_concrete_TypeRef());
-                let label = if name_ref.is_null() {
-                    format!("sensor {i}")
-                } else {
-                    CFString::wrap_under_create_rule(name_ref as CFStringRef).to_string()
-                };
-                out.push((svc, label));
+                let product = (!name_ref.is_null()).then(|| Owned::adopt(CfRef(name_ref)));
+                out.push((CfRef(svc), sensor_label(i as usize, product)));
             }
-            Some(Sensors {
-                client,
-                services: curate(out),
-            })
+            Some(SensorSet::new(client, curate(out)))
         }
     }
 
@@ -271,7 +416,7 @@ mod apple_hid {
     /// If the filter matches nothing — a Mac whose sensors are named
     /// differently — everything is kept (capped), so an unfamiliar machine
     /// degrades to "noisy but present" rather than "no thermals".
-    fn curate(all: Vec<(CFTypeRef, String)>) -> Vec<(CFTypeRef, String)> {
+    fn curate(all: Vec<(CfRef, String)>) -> Vec<(CfRef, String)> {
         /// Enough for every die on an M-series plus the storage/battery
         /// sensors, and a hard bound on the per-sample cost.
         const MAX_SENSORS: usize = 24;
@@ -280,7 +425,7 @@ mod apple_hid {
             n.contains("tdie") || n.ends_with("temp") || n.contains("battery")
         };
         let mut seen = std::collections::HashSet::new();
-        let mut keep: Vec<(CFTypeRef, String)> = all
+        let mut keep: Vec<(CfRef, String)> = all
             .iter()
             .filter(|(_, n)| useful(n))
             .filter(|(_, n)| seen.insert(n.clone()))
@@ -308,11 +453,11 @@ mod apple_hid {
             };
             let mut out = Vec::with_capacity(sensors.services.len());
             for (svc, label) in &sensors.services {
-                // SAFETY: `svc` is a service ref owned by the live client in
-                // `sensors`; the event is a Copy-rule ref released right after
-                // its value is read.
+                // SAFETY: `svc` holds its own retain for as long as `sensors`
+                // lives; the event is a Copy-rule ref released right after its
+                // value is read.
                 let celsius = unsafe {
-                    let event = (s.copy_event)(*svc, EVENT_TYPE_TEMPERATURE, 0, 0);
+                    let event = (s.copy_event)(svc.get().0, EVENT_TYPE_TEMPERATURE, 0, 0);
                     if event.is_null() {
                         continue;
                     }
@@ -350,6 +495,107 @@ mod tests {
         for v in [20.0, 35.5, 55.0, 95.0, 105.0] {
             assert!(plausible_celsius(v), "{v}");
         }
+    }
+
+    /// A counting stand-in for a CoreFoundation ref: logs every retain and
+    /// release so ownership can be checked without macOS.
+    #[derive(Clone)]
+    struct FakeRef {
+        id: &'static str,
+        type_id: u64,
+        string: Option<&'static str>,
+        log: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl cf_owned::RefCounted for FakeRef {
+        unsafe fn retain(&self) {
+            self.log.borrow_mut().push(format!("retain {}", self.id));
+        }
+        unsafe fn release(&self) {
+            self.log.borrow_mut().push(format!("release {}", self.id));
+        }
+        unsafe fn type_id(&self) -> u64 {
+            self.type_id
+        }
+        fn string_type_id(&self) -> u64 {
+            1
+        }
+        unsafe fn string_value(&self) -> Option<String> {
+            assert!(self.string.is_some(), "attempted to convert non-string {}", self.id);
+            self.string.map(str::to_string)
+        }
+    }
+
+    fn fake(
+        log: &std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        id: &'static str,
+        string: Option<&'static str>,
+    ) -> FakeRef {
+        FakeRef {
+            id,
+            type_id: if string.is_some() { 1 } else { 2 },
+            string,
+            log: log.clone(),
+        }
+    }
+
+    #[test]
+    fn kept_services_hold_their_own_retain_and_are_released_before_the_client() {
+        // THE-3304: the services array is released at the end of discovery, so
+        // each kept service must carry its own retain rather than rely on the
+        // private client keeping it alive — and must be released before the
+        // client that vended it.
+        let log = std::rc::Rc::default();
+        // SAFETY: fakes are always "live".
+        let set = unsafe {
+            cf_owned::SensorSet::new(
+                cf_owned::Owned::adopt(fake(&log, "client", None)),
+                vec![
+                    (fake(&log, "tdie1", None), "PMU tdie1".to_string()),
+                    (fake(&log, "nand", None), "NAND CH0 temp".to_string()),
+                ],
+            )
+        };
+        assert_eq!(*log.borrow(), ["retain tdie1", "retain nand"]);
+        assert_eq!(set.services.len(), 2);
+        drop(set);
+        assert_eq!(
+            *log.borrow(),
+            [
+                "retain tdie1",
+                "retain nand",
+                "release tdie1",
+                "release nand",
+                "release client"
+            ],
+            "every service released once, all before the client"
+        );
+    }
+
+    #[test]
+    fn non_string_product_falls_back_to_index_label_and_is_released() {
+        // THE-3304: "Product" is a CFTypeRef; a CFNumber/CFData must not be read
+        // as a CFString. It falls back to `sensor {i}` and the copied ref is
+        // still released exactly once.
+        let log = std::rc::Rc::default();
+        // SAFETY: fakes are always "live".
+        let product = unsafe { cf_owned::Owned::adopt(fake(&log, "number", None)) };
+        assert_eq!(cf_owned::sensor_label(3, Some(product)), "sensor 3");
+        assert_eq!(*log.borrow(), ["release number"]);
+    }
+
+    #[test]
+    fn string_product_is_the_label_and_is_released() {
+        let log = std::rc::Rc::default();
+        // SAFETY: fakes are always "live".
+        let product = unsafe { cf_owned::Owned::adopt(fake(&log, "name", Some("PMU tdie1"))) };
+        assert_eq!(cf_owned::sensor_label(0, Some(product)), "PMU tdie1");
+        assert_eq!(*log.borrow(), ["release name"]);
+        assert_eq!(
+            cf_owned::sensor_label::<FakeRef>(7, None),
+            "sensor 7",
+            "a missing Product falls back to the index"
+        );
     }
 
     #[test]

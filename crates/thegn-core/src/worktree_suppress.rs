@@ -27,11 +27,57 @@ pub fn keys_for(path: &Path) -> anyhow::Result<SuppressionKeys> {
     let exact = ExactPath::from_path(&canonical)?;
     let admin = crate::repo::main_worktree(&canonical)
         .and_then(|root| crate::worktree::inspect_registered(&root, &canonical).ok())
-        .map(|identity| format!("admin:{}", hex_bytes(identity.admin_id())));
+        .map(|identity| admin_key(&identity));
     Ok(SuppressionKeys {
         admin,
-        path: format!("path:{}", hex_bytes(exact.as_bytes())),
+        path: path_key(&exact),
     })
+}
+
+/// [`keys_for`] for many paths, inspecting each repository once
+/// ([`crate::worktree::inspect_registered_many`]) instead of once per path:
+/// the git cost is per repository, not per worktree. Results are in `paths`
+/// order and equal what [`keys_for`] returns for each path.
+pub fn keys_for_many(paths: &[&Path]) -> Vec<anyhow::Result<SuppressionKeys>> {
+    let canonical: Vec<std::path::PathBuf> = paths
+        .iter()
+        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+        .collect();
+    let mut admins: Vec<Option<String>> = vec![None; paths.len()];
+    let mut by_root: std::collections::HashMap<std::path::PathBuf, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (index, path) in canonical.iter().enumerate() {
+        if let Some(root) = crate::repo::main_worktree(path) {
+            by_root.entry(root).or_default().push(index);
+        }
+    }
+    for (root, indices) in by_root {
+        let group: Vec<&Path> = indices.iter().map(|&i| canonical[i].as_path()).collect();
+        let Ok(identities) = crate::worktree::inspect_registered_many(&root, &group) else {
+            continue;
+        };
+        for (index, identity) in indices.into_iter().zip(identities) {
+            admins[index] = identity.ok().map(|identity| admin_key(&identity));
+        }
+    }
+    canonical
+        .iter()
+        .zip(admins)
+        .map(|(canonical, admin)| {
+            Ok(SuppressionKeys {
+                admin,
+                path: path_key(&ExactPath::from_path(canonical)?),
+            })
+        })
+        .collect()
+}
+
+fn admin_key(identity: &crate::worktree::GitWorktreeIdentity) -> String {
+    format!("admin:{}", hex_bytes(identity.admin_id()))
+}
+
+fn path_key(exact: &ExactPath) -> String {
+    format!("path:{}", hex_bytes(exact.as_bytes()))
 }
 
 pub fn record_json(path: &str, group: &str) -> String {
@@ -168,6 +214,55 @@ mod tests {
         let after = keys_for(&moved).unwrap();
         assert_eq!(before.admin, after.admin);
         assert_ne!(before.path, after.path);
+    }
+
+    #[test]
+    fn keys_for_many_matches_keys_for_with_one_inspection_per_repository() {
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.invalid"],
+            &["config", "user.name", "test"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(git_ok(&root, args));
+        }
+        let linked: Vec<_> = (0..4)
+            .map(|i| {
+                let path = scratch.path().join(format!("wt{i}"));
+                let branch = format!("b{i}");
+                assert!(git_ok(
+                    &root,
+                    &["worktree", "add", "-q", "-b", &branch, path.to_str().unwrap()]
+                ));
+                path
+            })
+            .collect();
+        let unregistered = scratch.path().join("plain");
+        std::fs::create_dir(&unregistered).unwrap();
+        let mut paths: Vec<&Path> = linked.iter().map(|p| p.as_path()).collect();
+        paths.push(unregistered.as_path());
+        paths.push(Path::new("relative/worktree"));
+
+        let before = crate::util::core_git_spawn_count();
+        let many = keys_for_many(&paths);
+        let spawned = crate::util::core_git_spawn_count() - before;
+        // Four for the repository (two common-dir probes, two listings) and
+        // one root probe for the plain directory, which has no `.git` to read.
+        assert!(spawned <= 5, "{spawned} git spawns for one repository");
+
+        assert_eq!(many.len(), paths.len());
+        for (path, keys) in paths.iter().zip(&many) {
+            match keys_for(path) {
+                Ok(single) => assert_eq!(keys.as_ref().unwrap(), &single, "{}", path.display()),
+                Err(_) => assert!(keys.is_err(), "{}", path.display()),
+            }
+        }
+        assert!(many[0].as_ref().unwrap().admin.is_some());
+        assert!(many[4].as_ref().unwrap().admin.is_none());
     }
 
     #[test]

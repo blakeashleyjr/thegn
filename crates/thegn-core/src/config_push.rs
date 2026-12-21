@@ -308,12 +308,16 @@ impl Default for PushInboxConfig {
 }
 
 impl PushInboxConfig {
-    /// Whether `inbox_secret` is a SecretRef (`env:` / `file:`) rather than a
-    /// raw literal. Raw tokens in config are rejected — the whole point of the
-    /// MAC is a key the config file never contains.
+    /// Whether `inbox_secret` is a SecretRef (`env:VAR` / `file:PATH` with a
+    /// non-empty operand) rather than a raw literal. Raw tokens in config are
+    /// rejected — the whole point of the MAC is a key the config file never
+    /// contains. A bare `env:` / `file:` names nothing and is not a ref.
     pub fn secret_is_ref(&self) -> bool {
         let s = self.inbox_secret.trim();
-        s.starts_with("env:") || s.starts_with("file:")
+        ["env:", "file:"].iter().any(|prefix| {
+            s.strip_prefix(prefix)
+                .is_some_and(|operand| !operand.trim().is_empty())
+        })
     }
 
     /// The resolved HMAC secret (SecretRef expanded), or `None` when unset /
@@ -325,9 +329,15 @@ impl PushInboxConfig {
         expand_env_ref(&self.inbox_secret)
     }
 
-    /// The scope ceiling as a [`crate::control::ScopeSet`].
+    /// The scope ceiling as a [`crate::control::ScopeSet`]. Scope words are
+    /// case-insensitive, matching [`Self::validate_errors`].
     pub fn ceiling(&self) -> crate::control::ScopeSet {
-        crate::control::ScopeSet::parse(&self.scopes.join(","))
+        let words: Vec<String> = self
+            .scopes
+            .iter()
+            .map(|word| word.trim().to_ascii_lowercase())
+            .collect();
+        crate::control::ScopeSet::parse(&words.join(","))
     }
 
     /// The allow list as a set of capability ids.
@@ -359,11 +369,20 @@ impl PushInboxConfig {
                     .into(),
             );
         } else if !self.secret_is_ref() {
-            errs.push(
-                "[notifications.push.inbox] inbox_secret must be a secret ref \
-                 (env:VAR or file:PATH), never a raw token in config"
-                    .into(),
-            );
+            let s = self.inbox_secret.trim();
+            if s.starts_with("env:") || s.starts_with("file:") {
+                errs.push(
+                    "[notifications.push.inbox] inbox_secret secret ref names no variable \
+                     or path (use env:VAR or file:PATH)"
+                        .into(),
+                );
+            } else {
+                errs.push(
+                    "[notifications.push.inbox] inbox_secret must be a secret ref \
+                     (env:VAR or file:PATH), never a raw token in config"
+                        .into(),
+                );
+            }
         }
         if self.allow_set().is_empty() {
             errs.push(
@@ -436,6 +455,32 @@ mod tests {
         assert!(!PushKind::Discord.is_reserved());
         assert!(!PushKind::Slack.is_reserved());
         assert!(PushKind::from_str_validated("matrix").is_err());
+    }
+
+    #[test]
+    fn reserved_sink_kind_survives_deserialization_and_is_diagnosed() {
+        // `kind = "telegram"` used to deserialize to the default `ntfy`, so the
+        // sink silently acted as ntfy and `is_reserved()` guards never fired.
+        let c: PushConfig = toml::from_str(
+            r#"
+            [[sinks]]
+            name = "phone"
+            kind = "telegram"
+            topic = "t"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(c.sinks[0].kind, PushKind::Telegram);
+        assert!(!c.is_configured(), "a reserved sink must stay inert");
+        let errs = c.validate_errors();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("phone") && e.contains("reserved kind telegram")),
+            "{errs:?}"
+        );
+        // An unknown kind still falls back to the default.
+        let c: PushConfig = toml::from_str(r#"kind = "matrix""#).unwrap();
+        assert_eq!(c.kind, PushKind::default());
     }
 
     #[test]
@@ -615,6 +660,26 @@ mod tests {
     }
 
     #[test]
+    fn inbox_secret_ref_with_empty_operand_is_a_shape_error() {
+        for secret in ["env:", "file:", "  env:   ", "file:  "] {
+            let inbox = PushInboxConfig {
+                enabled: true,
+                topic: "cmd".into(),
+                inbox_secret: secret.into(),
+                allow: vec!["worktrees.list".into()],
+                ..Default::default()
+            };
+            assert!(!inbox.secret_is_ref(), "{secret:?}");
+            let errs = inbox.validate_errors();
+            assert!(
+                errs.iter()
+                    .any(|e| e.contains("inbox_secret") && e.contains("names no variable")),
+                "{secret:?}: {errs:?}"
+            );
+        }
+    }
+
+    #[test]
     fn ceiling_and_allow_set() {
         let inbox = PushInboxConfig {
             scopes: vec!["read".into(), "git".into()],
@@ -626,6 +691,29 @@ mod tests {
         assert!(!c.allows(Scope::Write));
         let set = inbox.allow_set();
         assert_eq!(set.len(), 2, "blank entry dropped: {set:?}");
+    }
+
+    #[test]
+    fn ceiling_honours_scope_words_that_validation_accepts() {
+        // Validation lower-cases scope words, so `"Read"`/`"GIT"` pass `thegn
+        // config validate`; the ceiling must grant the same scopes rather than
+        // silently refusing every inbox command.
+        let inbox = PushInboxConfig {
+            enabled: true,
+            topic: "cmd".into(),
+            inbox_secret: "env:X".into(),
+            allow: vec!["git.status".into()],
+            scopes: vec!["Read".into(), " GIT ".into()],
+            ..Default::default()
+        };
+        assert!(
+            inbox.validate_errors().is_empty(),
+            "{:?}",
+            inbox.validate_errors()
+        );
+        let c = inbox.ceiling();
+        assert!(c.contains(Scope::Read) && c.contains(Scope::Git));
+        assert!(!c.allows(Scope::Write));
     }
 
     #[test]

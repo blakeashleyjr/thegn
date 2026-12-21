@@ -170,7 +170,7 @@ impl<F: GpuAmdFs> GpuAmdCollector<F> {
         match self.fs.pread(handle, &mut bytes) {
             Ok(length) => *output = parse_u64(&bytes[..length.min(bytes.len())]),
             Err(error) if is_gone(&error) => return true,
-            Err(_) => {}
+            Err(_) => *output = None,
         }
         false
     }
@@ -185,7 +185,7 @@ impl<F: GpuAmdFs> GpuAmdCollector<F> {
                     .filter(|value| *value <= 100);
             }
             Err(error) if is_gone(&error) => return true,
-            Err(_) => {}
+            Err(_) => *output = None,
         }
         false
     }

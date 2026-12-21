@@ -95,6 +95,14 @@ pub struct StagingUi {
     /// The current diff was synthesized from an untracked worktree file.
     /// Its first stage must establish intent-to-add inside the mutation.
     pub untracked: bool,
+    /// A `/` search scoped to the active staged or unstaged diff.
+    pub search: Option<StageSearch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageSearch {
+    pub query: String,
+    pub editing: bool,
 }
 
 impl StagingUi {
@@ -106,6 +114,7 @@ impl StagingUi {
             anchor: None,
             scroll: 0,
             untracked: false,
+            search: None,
         }
     }
 
@@ -453,6 +462,12 @@ pub struct GitUi {
     pub commit_show_key: Option<CommitDetailKey>,
     /// Selection used solely to reset the cursor-follow detail scroll.
     pub commit_scroll_key: Option<CommitDetailKey>,
+    /// Tip identifying the history currently being paged in the Commits list.
+    pub commit_page_tip: Option<String>,
+    pub commit_page_selection: Option<String>,
+    pub commit_page_loading: bool,
+    /// Whether the current tip's last requested older page was short.
+    pub commit_pages_exhausted: bool,
     /// Acceptance cutoff for arriving git-op results (same idiom as
     /// `hunks_gen`).
     pub op_gen: u64,
@@ -480,6 +495,128 @@ pub struct GitUi {
     )>,
 }
 
+/// A commit page is valid only while both its starting tip and append position
+/// still describe the visible cache.
+pub(crate) fn commit_page_is_current(
+    requested_tip: &str,
+    cache_tip: Option<&str>,
+    requested_selection: &str,
+    current_selection: &str,
+    requested_offset: usize,
+    cache_len: usize,
+) -> bool {
+    cache_tip == Some(requested_tip)
+        && requested_selection == current_selection
+        && requested_offset == cache_len
+}
+
+impl GitUi {
+    /// Move the staging cursor to a matching line in the active pane's document.
+    pub fn step_stage_search(&mut self, forward: bool, include_current: bool) {
+        let Some((query, cursor, pane, path)) = self.staging.as_ref().and_then(|st| {
+            st.search
+                .as_ref()
+                .map(|search| (search.query.clone(), st.cursor, st.pane, st.path.clone()))
+        }) else {
+            return;
+        };
+        let matches = self
+            .stage_doc
+            .as_ref()
+            .filter(|state| state.pane == pane && state.path == path)
+            .map(|state| stage_search_matches(&state.doc, &query));
+        let target = matches.as_deref().and_then(|matches| {
+            crate::diff_view::search_target(matches, cursor, forward, include_current)
+        });
+        if let (Some(target), Some(staging)) = (target, self.staging.as_mut()) {
+            staging.cursor = target;
+        }
+    }
+
+    /// Consume keys while the staging search editor owns input.
+    pub fn edit_stage_search(&mut self, key: &KeyCode, mods: Modifiers) -> bool {
+        if !self
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.search.as_ref())
+            .is_some_and(|search| search.editing)
+        {
+            return false;
+        }
+        match key {
+            KeyCode::Enter => {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                {
+                    search.editing = false;
+                }
+                self.step_stage_search(true, true);
+            }
+            key if crate::input::is_escape_key(key) => {
+                if let Some(staging) = self.staging.as_mut() {
+                    staging.search = None;
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                {
+                    search.query.pop();
+                }
+            }
+            KeyCode::Char(c)
+                if !mods.intersects(Modifiers::CTRL | Modifiers::ALT) && !c.is_control() =>
+            {
+                if let Some(search) = self
+                    .staging
+                    .as_mut()
+                    .and_then(|staging| staging.search.as_mut())
+                    && search.query.chars().count() < 128
+                {
+                    search.query.push(*c);
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Accept a fetched staging document and apply a committed search's initial jump.
+    pub fn accept_stage_doc(&mut self, state: StageDocState) -> bool {
+        let Some(staging) = self.staging.as_mut() else {
+            return false;
+        };
+        if staging.path != state.path || staging.pane != state.pane {
+            return false;
+        }
+        staging.cursor = staging::clamp_cursor(&state.doc, staging.cursor);
+        if let Some(search) = staging
+            .search
+            .as_ref()
+            .filter(|search| !search.editing && !search.query.is_empty())
+        {
+            let matches = stage_search_matches(&state.doc, &search.query);
+            if let Some(target) =
+                crate::diff_view::search_target(&matches, staging.cursor, true, true)
+            {
+                staging.cursor = target;
+            }
+        }
+        if staging
+            .anchor
+            .is_some_and(|anchor| anchor >= state.doc.lines.len())
+        {
+            staging.anchor = None;
+        }
+        self.stage_doc = Some(state);
+        true
+    }
+}
+
 /// Select the operation for the branch-panel pull shortcut. A missing row is
 /// either a detached HEAD or a list with no selection, so it has no safe
 /// branch operation.
@@ -487,6 +624,9 @@ pub(crate) fn branch_pull_op(
     row: Option<&crate::panel::BranchRow>,
 ) -> Option<crate::gitmut::GitOp> {
     let row = row?;
+    if row.kind != thegn_svc::git::BranchRefKind::Local {
+        return None;
+    }
     Some(if row.is_head {
         crate::gitmut::GitOp::Pull
     } else {
@@ -505,6 +645,9 @@ pub(crate) fn branch_push_op(
     force: thegn_svc::git::ForceMode,
 ) -> Option<crate::gitmut::GitOp> {
     let row = row?;
+    if row.kind != thegn_svc::git::BranchRefKind::Local {
+        return None;
+    }
     if !row.is_head && force != thegn_svc::git::ForceMode::None {
         return None;
     }
@@ -551,7 +694,12 @@ impl GitUi {
         self.drilled_commit = None;
         self.commit_files.clear();
         self.commit_files_load = DocLoad::Pending;
-        self.patch_docs.clear();
+        // A custom patch with marks outlives the drill (callers keep the
+        // flow), and rendering it needs the diff of EVERY marked file: drop
+        // the docs only when no marked patch still depends on them.
+        if !matches!(&self.flow, GitFlow::Patch(p) if p.marked() > 0) {
+            self.patch_docs.clear();
+        }
         self.patch_failed.clear();
         self.patch_selected_path = None;
         self.patch_doc = None;
@@ -724,6 +872,10 @@ impl GitUi {
         if self.drilled_commit.as_deref() != Some(sha) {
             return false;
         }
+        // A result for a file the user has since moved off (fetches for
+        // different files of one commit race) is cached per path, but must not
+        // touch the on-screen document or its load state.
+        let on_screen = self.staging.as_ref().is_some_and(|s| s.path == path);
         let state = match result {
             Ok(state) => {
                 if state.path != path {
@@ -731,22 +883,53 @@ impl GitUi {
                 }
                 self.patch_failed
                     .remove(&(sha.to_string(), path.to_string()));
-                self.patch_load = DocLoad::Ready;
+                if on_screen {
+                    self.patch_load = DocLoad::Ready;
+                }
                 state
             }
             Err(error) => {
+                if on_screen && let Some(cached) = self.patch_docs.get(path).cloned() {
+                    self.patch_failed
+                        .remove(&(sha.to_string(), path.to_string()));
+                    self.patch_doc = Some(cached);
+                    self.patch_load = DocLoad::Ready;
+                    return true;
+                }
                 self.patch_failed
                     .insert((sha.to_string(), path.to_string()), error.clone());
-                self.patch_doc = None;
-                self.patch_load = DocLoad::Failed(error);
+                if on_screen {
+                    self.patch_doc = None;
+                    self.patch_load = DocLoad::Failed(error);
+                }
                 return true;
             }
         };
         self.patch_docs.insert(state.path.clone(), state.clone());
-        if self.staging.as_ref().is_some_and(|s| s.path == state.path) {
+        if on_screen {
             self.patch_doc = Some(state);
         }
         true
+    }
+
+    /// Prepare to open a blame row's commit while preserving any marked patch.
+    pub fn prepare_blame_commit(&mut self, sha: &str) -> Result<(), usize> {
+        if let Some(marked) = self.patch_conflicts_with(sha) {
+            if marked > 0 {
+                return Err(marked);
+            }
+            self.flow = GitFlow::None;
+            self.patch_docs.clear();
+            self.patch_failed.clear();
+            self.patch_selected_path = None;
+            self.patch_doc = None;
+        } else if !matches!(&self.flow, GitFlow::Patch(patch) if patch.commit == sha) {
+            self.patch_docs.clear();
+            self.patch_failed.clear();
+            self.patch_selected_path = None;
+            self.patch_doc = None;
+        }
+        Ok(())
     }
 
     pub fn accept_blame(
@@ -1060,11 +1243,14 @@ pub enum GitMsg {
     Drop,
     Edit,
     Reword,
+    AmendAuthorDate,
     Revert,
     MoveUp,
     MoveDown,
     AmendStaged,
     CopyCommits,
+    /// Load the next bounded page of commits from the current history tip.
+    LoadMoreCommits,
     /// Copy the selected commit sha(s) to the system clipboard (OSC 52).
     CopySha,
     /// Copy the selected commit subject(s) to the system clipboard (OSC 52).
@@ -1074,6 +1260,8 @@ pub enum GitMsg {
     MarkBase,
     ToggleDiffMark,
     CheckoutSel,
+    /// Open the read-only working-tree diff against the selected branch ref.
+    CompareWorktree,
     ResetMenu,
     // branches
     Pull,
@@ -1088,6 +1276,8 @@ pub enum GitMsg {
     StashPush,
     /// Stash only the staged changes (`git stash push --staged`).
     StashStaged,
+    /// Stash staged and unstaged changes while leaving staged changes applied.
+    StashKeepIndex,
     /// Stash only the unstaged + untracked changes; the index survives.
     StashUnstaged,
     StashApply,
@@ -1102,6 +1292,10 @@ pub enum GitMsg {
     Undo,
     Redo,
     FilterStart,
+    SearchStart,
+    SearchNext,
+    SearchPrev,
+    SearchCancel,
     Cheatsheet,
     /// Open the blame view for the selected file (Files / CommitFiles).
     BlameFile,
@@ -1147,11 +1341,13 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // After `Z` so the help bar's visible prefix is unchanged.
             k("S", "stash staged", GitMsg::StashStaged),
             k("U", "stash unstaged", GitMsg::StashUnstaged),
+            k("I", "stash keep-index", GitMsg::StashKeepIndex),
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Branches => vec![
             k("space", "checkout", GitMsg::CheckoutSel),
             k("enter", "log", GitMsg::Drill),
+            k("W", "compare worktree", GitMsg::CompareWorktree),
             k("n", "new branch", GitMsg::NewBranch),
             k("d", "delete", GitMsg::DeleteSel),
             k("r", "rebase onto", GitMsg::RebaseOntoSel),
@@ -1168,6 +1364,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("?", "keys", GitMsg::Cheatsheet),
         ],
         GitView::Commits => vec![
+            k("L", "older commits", GitMsg::LoadMoreCommits),
             k("enter", "diff", GitMsg::Drill),
             k("s", "squash", GitMsg::Squash),
             k("f", "fixup", GitMsg::Fixup),
@@ -1178,6 +1375,7 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             // — a documented navigation key rewriting history.
             k("E", "edit (rebase)", GitMsg::Edit),
             k("r", "reword", GitMsg::Reword),
+            k("u", "author/date", GitMsg::AmendAuthorDate),
             k("t", "revert", GitMsg::Revert),
             k("i", "interactive", GitMsg::EnterInteractive),
             k("m", "rebase menu", GitMsg::OpenMenu(MenuKind::Rebase)),
@@ -1221,6 +1419,9 @@ pub fn context_keys(view: GitView) -> Vec<CtxKey> {
             k("space", "stage line", GitMsg::StageLines),
             k("a", "hunk", GitMsg::SelectHunk),
             k("v", "range", GitMsg::ToggleRangeMode),
+            k("/", "search", GitMsg::SearchStart),
+            k("n", "next match", GitMsg::SearchNext),
+            k("N", "prev match", GitMsg::SearchPrev),
             k("d", "discard", GitMsg::DiscardLines),
             k("R", "revert hunk", GitMsg::RevertHunk),
             k("tab", "staged/unstaged", GitMsg::TogglePane),
@@ -1312,7 +1513,12 @@ pub fn list_labels(view: GitView, data: &crate::panel::PanelData) -> Option<Vec<
                 .map(|c| format!("{} {}", c.short, c.subject))
                 .collect(),
         ),
-        GitView::Branches => Some(data.branches.iter().map(|b| b.name.clone()).collect()),
+        GitView::Branches => Some(
+            data.branches
+                .iter()
+                .map(|b| format!("{} {}", b.kind.label(), b.name))
+                .collect(),
+        ),
         GitView::Stash => Some(data.stashes.iter().map(|s| s.message.clone()).collect()),
         _ => None,
     }
@@ -1480,13 +1686,11 @@ pub fn todo_toggle_at(todos: &mut [TodoEntry], cursor: usize) {
 
 /// Reorder the cursor todo one step (via core's structural-safety rules);
 /// returns the cursor's new position (unchanged when the move is refused).
+/// Moves by row, not sha, so a commit listed twice moves the copy under the
+/// cursor.
 pub fn todo_move(todos: &mut Vec<TodoEntry>, cursor: usize, up: bool) -> usize {
-    let Some(sha) = todos.get(cursor).map(|t| t.sha.clone()) else {
-        return cursor;
-    };
-    match thegn_core::rebase_todo::move_entry(todos, &sha, up) {
-        Ok(moved) => {
-            let at = moved.iter().position(|t| t.sha == sha).unwrap_or(cursor);
+    match thegn_core::rebase_todo::move_entry_at(todos, cursor, up) {
+        Ok((moved, at)) => {
             *todos = moved;
             at
         }
@@ -1657,8 +1861,28 @@ fn is_navigation(msg: &GitMsg) -> bool {
             | GitMsg::PrevHunk
             | GitMsg::TogglePane
             | GitMsg::FilterStart
+            | GitMsg::SearchStart
+            | GitMsg::SearchNext
+            | GitMsg::SearchPrev
+            | GitMsg::SearchCancel
             | GitMsg::Cheatsheet
     )
+}
+
+/// Cursorable staging-diff rows whose text contains `query`, case-insensitively.
+pub fn stage_search_matches(doc: &StageDoc, query: &str) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let query = query.to_lowercase();
+    doc.lines
+        .iter()
+        .enumerate()
+        .filter(|(index, line)| {
+            staging::cursorable(doc, *index) && line.text.to_lowercase().contains(&query)
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 /// Messages that need the Full layout (modal flows + marks).
@@ -1667,6 +1891,7 @@ fn needs_full(msg: &GitMsg) -> bool {
         msg,
         GitMsg::EnterInteractive
             | GitMsg::MarkBase
+            | GitMsg::CompareWorktree
             | GitMsg::ToggleDiffMark
             | GitMsg::OpenMenu(MenuKind::Bisect)
             | GitMsg::OpenMenu(MenuKind::Patch)
@@ -1717,7 +1942,16 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     // Esc handling is the accordion's (LeaveRows) — except when there is a
     // peelable layer (filter / anchor / drill), which the loop resolves via
     // Back.
-    if matches!(key, KeyCode::Escape) {
+    if crate::input::is_escape_key(key) {
+        if view == GitView::Staging
+            && ui
+                .git
+                .staging
+                .as_ref()
+                .is_some_and(|staging| staging.search.is_some())
+        {
+            return Some(GitMsg::SearchCancel);
+        }
         let peelable = ui.git.filter.is_some()
             || ui.git.sel_anchor.is_some()
             || ui
@@ -1751,6 +1985,16 @@ pub fn git_key(key: &KeyCode, mods: Modifiers, ui: &crate::panel::PanelUi) -> Op
     let table = context_keys(view);
     let hit = table.iter().find(|ck| chord_matches(ck.chord, key, mods))?;
     let msg = hit.msg.clone();
+    if matches!(&msg, GitMsg::SearchNext | GitMsg::SearchPrev)
+        && !ui
+            .git
+            .staging
+            .as_ref()
+            .and_then(|staging| staging.search.as_ref())
+            .is_some_and(|search| !search.editing)
+    {
+        return None;
+    }
     if ui.git.pending.is_some() && !is_navigation(&msg) {
         return None;
     }
@@ -1811,6 +2055,7 @@ pub(crate) fn stash_preflight(
     use crate::panel::Stage;
     match mode {
         StashMode::All => None,
+        StashMode::KeepIndex => None,
         StashMode::Staged => changes
             .iter()
             .all(|c| c.stage == Stage::Untracked)
@@ -1829,6 +2074,7 @@ pub(crate) fn stash_prompt(mode: crate::gitmut::StashMode) -> &'static str {
     match mode {
         StashMode::All => "stash message",
         StashMode::Staged => "stash staged changes: message",
+        StashMode::KeepIndex => "stash with index kept: message",
         StashMode::Unstaged => "stash unstaged changes: message",
     }
 }
@@ -1843,17 +2089,20 @@ impl GitMsg {
             GitMsg::Drop => "drop",
             GitMsg::Edit => "edit (rebase)",
             GitMsg::Reword => "reword",
+            GitMsg::AmendAuthorDate => "author/date",
             GitMsg::Revert => "revert",
             GitMsg::EnterInteractive => "interactive rebase",
             GitMsg::AmendStaged => "amend",
             GitMsg::CopySha => "copy sha",
             GitMsg::CopySubject => "copy subject",
             GitMsg::CopyCommits => "copy (pick)",
+            GitMsg::LoadMoreCommits => "older commits",
             GitMsg::PasteCommits => "paste (pick)",
             GitMsg::MarkBase => "mark base",
             GitMsg::ToggleDiffMark => "diff mark",
             GitMsg::ResetMenu => "reset menu",
             GitMsg::CheckoutSel => "checkout",
+            GitMsg::CompareWorktree => "compare worktree",
             GitMsg::DeleteSel => "delete",
             GitMsg::RebaseOntoSel => "rebase onto",
             GitMsg::FastForward => "fast-forward",
@@ -1863,6 +2112,7 @@ impl GitMsg {
             GitMsg::CreateWorktree => "worktree",
             GitMsg::StashPush => "stash",
             GitMsg::StashStaged => "stash staged",
+            GitMsg::StashKeepIndex => "stash keep-index",
             GitMsg::StashUnstaged => "stash unstaged",
             GitMsg::StashApply => "apply stash",
             GitMsg::StashPop => "pop stash",
@@ -1895,24 +2145,40 @@ pub fn git_key_chg(
     ui: &crate::panel::PanelUi,
     model: &crate::chrome::FrameModel,
 ) -> Option<GitMsg> {
-    if matches!(key, KeyCode::Enter)
-        && ui.open == crate::panel::Section::Changes
-        && model
-            .panel
-            .changes
-            .get(ui.cursor)
-            .is_some_and(|row| row.submodule.is_some())
-        && ui.cursor
-            < crate::panel::visible_change_files(&model.panel, ui.width != PanelWidth::Normal)
-    {
-        return None;
+    if matches!(key, KeyCode::Enter) && ui.open == crate::panel::Section::Changes {
+        let filtering = ui
+            .git
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.view == GitView::Files && !filter.query.is_empty());
+        let (source, file_count) = if filtering {
+            let map = display_map(&ui.git, GitView::Files, &model.panel);
+            (map.get(ui.cursor).copied(), map.len())
+        } else {
+            (
+                Some(ui.cursor),
+                crate::panel::visible_change_files(&model.panel, ui.width != PanelWidth::Normal),
+            )
+        };
+        if ui.cursor < file_count
+            && source
+                .and_then(|src| model.panel.changes.get(src))
+                .is_some_and(|row| row.submodule.is_some())
+        {
+            return None;
+        }
     }
     // Suppress ONLY when footer/entity rows can actually exist (the renderer
     // emits them solely when `entities` is populated). The bare row-count
     // check also fired on a CLEAN tree (`0 >= 0`) and on a stale cursor,
     // silently killing every git key in Changes — `?`, `c` commit, `s` stash,
     // `z` undo all dead with no message.
-    if ui.open == crate::panel::Section::Changes && model.panel.entities.is_some() {
+    let filtering = ui
+        .git
+        .filter
+        .as_ref()
+        .is_some_and(|filter| filter.view == GitView::Files && !filter.query.is_empty());
+    if ui.open == crate::panel::Section::Changes && !filtering && model.panel.entities.is_some() {
         let deep = ui.width != PanelWidth::Normal;
         if ui.cursor >= crate::panel::visible_change_files(&model.panel, deep) {
             return None;
@@ -1977,6 +2243,29 @@ mod tests {
     }
 
     #[test]
+    fn keep_index_chord_dispatches_and_shift_k_reaches_the_accordion() {
+        let mut ui = ui_at(GitView::Files, PanelWidth::Half);
+        ui.open = Section::Changes;
+        let model = crate::chrome::FrameModel::default();
+
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('I'), Modifiers::SHIFT, &ui, &model),
+            Some(GitMsg::StashKeepIndex)
+        );
+
+        let shift = Modifiers::SHIFT;
+        assert_eq!(
+            git_key_chg(&KeyCode::Char('K'), shift, &ui, &model),
+            None,
+            "Shift+K must not be claimed by git dispatch"
+        );
+        assert_eq!(
+            crate::panel::accordion_key(&KeyCode::Char('K'), shift, &ui),
+            Some(crate::panel::PanelMsg::PrevSection)
+        );
+    }
+
+    #[test]
     fn submodule_row_releases_enter() {
         let mut model = crate::chrome::FrameModel::default();
         model.panel.changes.push(crate::panel::ChangeRow {
@@ -2002,6 +2291,123 @@ mod tests {
         assert_eq!(
             git_key_chg(&KeyCode::Char(' '), Modifiers::NONE, &ui, &model),
             Some(GitMsg::StageToggleFile)
+        );
+    }
+
+    #[test]
+    fn filtered_changes_enter_tests_the_highlighted_row_for_submodules() {
+        // Source 0 is a submodule, source 1 a plain file. Filtering to the
+        // plain file puts it at display 0: Enter must drill it, not release
+        // to the accordion because SOURCE row 0 is a submodule.
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.changes.push(crate::panel::ChangeRow {
+            path: "vendor/sub".into(),
+            submodule: Some(crate::panel::SubmoduleChange {
+                diff: thegn_core::submodule::SubmoduleDiff {
+                    path: "vendor/sub".into(),
+                    old_sha: "old".into(),
+                    new_sha: "new".into(),
+                    kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+                },
+                state: None,
+                summary: None,
+            }),
+            ..Default::default()
+        });
+        model
+            .panel
+            .changes
+            .push(change("src/main.rs", crate::panel::Stage::Unstaged));
+        let mut ui = ui_at(GitView::Files, PanelWidth::Half);
+        ui.open = crate::panel::Section::Changes;
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "main.rs".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(
+            display_map(&ui.git, GitView::Files, &model.panel),
+            vec![1],
+            "fixture: the filter shows only the plain file"
+        );
+        ui.cursor = 0;
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            Some(GitMsg::Drill)
+        );
+        // The reverse: a plain file at source 0, the submodule at source 1,
+        // filtered to the submodule — Enter must release to the accordion.
+        model.panel.changes.swap(0, 1);
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "vendor/sub".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(display_map(&ui.git, GitView::Files, &model.panel), vec![1]);
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            None
+        );
+    }
+
+    #[test]
+    fn normal_width_filtered_incoming_rows_keep_their_file_semantics() {
+        let mut model = crate::chrome::FrameModel::default();
+        let mut incoming_submodule = crate::panel::ChangeRow {
+            path: "vendor/sub".into(),
+            incoming: true,
+            ..Default::default()
+        };
+        incoming_submodule.submodule = Some(crate::panel::SubmoduleChange {
+            diff: thegn_core::submodule::SubmoduleDiff {
+                path: "vendor/sub".into(),
+                old_sha: "old".into(),
+                new_sha: "new".into(),
+                kind: thegn_core::submodule::SubmoduleDiffKind::Changed,
+            },
+            state: None,
+            summary: None,
+        });
+        model.panel.changes.push(incoming_submodule);
+        let mut ui = ui_at(GitView::Files, PanelWidth::Normal);
+        ui.open = crate::panel::Section::Changes;
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "vendor/sub".into(),
+            editing: false,
+            map: vec![0],
+        });
+        assert_eq!(crate::panel::visible_change_files(&model.panel, false), 0);
+        assert_eq!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            None,
+            "filtered incoming submodule releases Enter to its summary"
+        );
+        ui.git.filter = None;
+        assert!(matches!(
+            git_key_chg(&KeyCode::Enter, Modifiers::NONE, &ui, &model),
+            Some(GitMsg::Drill | GitMsg::WidthBlocked(_, _))
+        ));
+
+        let mut local = change("src/local.rs", crate::panel::Stage::Unstaged);
+        local.incoming = false;
+        let mut incoming = change("src/incoming.rs", crate::panel::Stage::Unstaged);
+        incoming.incoming = true;
+        model.panel.changes = vec![local, incoming];
+        model.panel.entities = Some(Default::default());
+        ui.git.filter = Some(ListFilter {
+            view: GitView::Files,
+            query: "incoming.rs".into(),
+            editing: false,
+            map: vec![1],
+        });
+        assert_eq!(display_map(&ui.git, GitView::Files, &model.panel), vec![1]);
+        assert_eq!(
+            git_key_chg(&KeyCode::Char(' '), Modifiers::NONE, &ui, &model),
+            Some(GitMsg::StageToggleFile),
+            "a filtered incoming file remains actionable with semantic data present"
         );
     }
 
@@ -2097,6 +2503,220 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn repeated_search_doc(path: &str) -> StageDoc {
+        staging::build(
+            path,
+            concat!(
+                "diff --git a/file b/file\n",
+                "index 1111111..2222222 100644\n",
+                "--- a/file\n",
+                "+++ b/file\n",
+                "@@ -1,2 +1,3 @@\n",
+                " repeat\n",
+                "+repeat one\n",
+                " repeat two\n",
+            ),
+        )
+    }
+
+    #[test]
+    fn staging_search_dispatches_on_both_panes_and_escape_is_first() {
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut ui = ui_at(GitView::Staging, PanelWidth::Full);
+            let mut staging = StagingUi::new("file");
+            staging.pane = pane;
+            staging.anchor = Some(1);
+            ui.git.staging = Some(staging);
+            ui.git.filter = Some(ListFilter {
+                view: GitView::Files,
+                query: "file".into(),
+                editing: false,
+                map: vec![],
+            });
+            assert_eq!(
+                git_key(&KeyCode::Char('/'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchStart)
+            );
+            assert_eq!(git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui), None);
+            ui.git.staging.as_mut().unwrap().search = Some(StageSearch {
+                query: String::new(),
+                editing: true,
+            });
+            for escape in [KeyCode::Escape, KeyCode::Char('\x1b')] {
+                assert!(ui.git.edit_stage_search(&escape, Modifiers::NONE));
+                assert!(ui.git.staging.as_ref().unwrap().search.is_none());
+                ui.git.staging.as_mut().unwrap().search = Some(StageSearch {
+                    query: String::new(),
+                    editing: true,
+                });
+            }
+            for key in [
+                KeyCode::Char('d'),
+                KeyCode::Char('R'),
+                KeyCode::Char('a'),
+                KeyCode::Char(' '),
+            ] {
+                assert!(ui.git.edit_stage_search(&key, Modifiers::NONE));
+            }
+            assert_eq!(
+                ui.git
+                    .staging
+                    .as_ref()
+                    .unwrap()
+                    .search
+                    .as_ref()
+                    .unwrap()
+                    .query,
+                "dRa "
+            );
+            let enter = KeyCode::Enter;
+            assert!(ui.git.edit_stage_search(&enter, Modifiers::NONE));
+            assert!(
+                !ui.git
+                    .staging
+                    .as_ref()
+                    .unwrap()
+                    .search
+                    .as_ref()
+                    .unwrap()
+                    .editing
+            );
+            assert_eq!(
+                git_key(&KeyCode::Char('n'), Modifiers::NONE, &ui),
+                Some(GitMsg::SearchNext)
+            );
+            assert_eq!(
+                git_key(&KeyCode::Char('N'), Modifiers::SHIFT, &ui),
+                Some(GitMsg::SearchPrev)
+            );
+            for escape in [KeyCode::Escape, KeyCode::Char('\x1b')] {
+                assert_eq!(
+                    git_key(&escape, Modifiers::NONE, &ui),
+                    Some(GitMsg::SearchCancel)
+                );
+            }
+            ui.git.staging.as_mut().unwrap().search = None;
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+            ui.git.filter = None;
+            assert_eq!(
+                git_key(&KeyCode::Char('\x1b'), Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+            ui.git.staging.as_mut().unwrap().anchor = None;
+            assert_eq!(
+                git_key(&KeyCode::Escape, Modifiers::NONE, &ui),
+                Some(GitMsg::Back)
+            );
+        }
+    }
+
+    #[test]
+    fn staging_search_wraps_repeated_matches_and_leaves_cursor_on_no_match() {
+        let doc = repeated_search_doc("file");
+        let matches = stage_search_matches(&doc, "RePeAt");
+        assert_eq!(matches.len(), 3);
+        for pane in [StagePane::Unstaged, StagePane::Staged] {
+            let mut git = GitUi {
+                focus: GitView::Staging,
+                staging: Some(StagingUi {
+                    path: "file".into(),
+                    pane,
+                    cursor: matches[0],
+                    search: Some(StageSearch {
+                        query: "repeat".into(),
+                        editing: false,
+                    }),
+                    ..StagingUi::new("file")
+                }),
+                stage_doc: Some(StageDocState {
+                    path: "file".into(),
+                    pane,
+                    doc: doc.clone(),
+                    diff: String::new(),
+                }),
+                ..GitUi::default()
+            };
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[0]));
+            git.step_stage_search(false, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[2]));
+
+            if let Some(staging) = git.staging.as_mut() {
+                if let Some(search) = staging.search.as_mut() {
+                    search.query = "missing".into();
+                }
+                staging.cursor = matches[1];
+            }
+            git.step_stage_search(true, false);
+            assert_eq!(git.staging.as_ref().map(|st| st.cursor), Some(matches[1]));
+        }
+    }
+
+    #[test]
+    fn staging_search_jumps_when_the_focused_pane_document_arrives() {
+        let mut git = GitUi {
+            focus: GitView::Staging,
+            staging: Some(StagingUi {
+                path: "file".into(),
+                pane: StagePane::Staged,
+                cursor: 0,
+                search: Some(StageSearch {
+                    query: "needle".into(),
+                    editing: false,
+                }),
+                ..StagingUi::new("file")
+            }),
+            stage_doc: Some(StageDocState {
+                path: "file".into(),
+                pane: StagePane::Unstaged,
+                doc: staging::build(
+                    "file",
+                    concat!(
+                        "diff --git a/file b/file\n",
+                        "index 1111111..2222222 100644\n",
+                        "--- a/file\n",
+                        "+++ b/file\n",
+                        "@@ -1,1 +1,2 @@\n",
+                        "+needle on unstaged first\n",
+                        "+more text\n",
+                    ),
+                ),
+                diff: String::new(),
+            }),
+            ..GitUi::default()
+        };
+        git.step_stage_search(true, true);
+        assert_eq!(git.staging.as_ref().unwrap().cursor, 0);
+
+        let state = StageDocState {
+            path: "file".into(),
+            pane: StagePane::Staged,
+            doc: staging::build(
+                "file",
+                concat!(
+                    "diff --git a/file b/file\n",
+                    "index 1111111..2222222 100644\n",
+                    "--- a/file\n",
+                    "+++ b/file\n",
+                    "@@ -1,1 +1,2 @@\n",
+                    "+first staged line\n",
+                    "+needle on staged second\n",
+                ),
+            ),
+            diff: String::new(),
+        };
+        let hit = stage_search_matches(&state.doc, "needle")[0];
+        assert!(git.accept_stage_doc(state));
+        assert_eq!(git.staging.as_ref().unwrap().cursor, hit);
     }
 
     #[test]
@@ -2249,6 +2869,7 @@ mod tests {
             deleted: 0,
             count: thegn_svc::git::DiffCount::Exact(1),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         };
         // Footer/entity rows exist only when the semantic summary is
@@ -2468,6 +3089,10 @@ mod tests {
             Some(GitMsg::Squash)
         );
         assert_eq!(git_key(&KeyCode::Char('S'), shift, &ui), None);
+        assert_eq!(
+            git_key(&KeyCode::Char('u'), none, &ui),
+            Some(GitMsg::AmendAuthorDate)
+        );
     }
 
     #[test]
@@ -2830,6 +3455,25 @@ mod tests {
         assert_eq!(todo_move(&mut todos, 0, true), 0);
     }
 
+    /// THE-3529: with the same commit listed twice, the move acts on the row
+    /// under the cursor, not on the first row with that sha.
+    #[test]
+    fn todo_move_moves_the_duplicate_under_the_cursor() {
+        let row = |sha: &str, subject: &str| TodoEntry {
+            action: TodoAction::Pick,
+            sha: sha.into(),
+            subject: subject.into(),
+        };
+        let mut todos = vec![
+            row("aaa1", "first copy"),
+            row("bbb2", "two"),
+            row("aaa1", "second copy"),
+        ];
+        assert_eq!(todo_move(&mut todos, 2, true), 1);
+        let subjects: Vec<&str> = todos.iter().map(|t| t.subject.as_str()).collect();
+        assert_eq!(subjects, ["first copy", "second copy", "two"]);
+    }
+
     #[test]
     fn sync_rebase_flow_adopts_and_clears_external_rebases() {
         let mut git = GitUi::default();
@@ -3096,6 +3740,99 @@ mod tests {
     }
 
     #[test]
+    fn late_patch_failure_for_another_file_keeps_the_on_screen_doc() {
+        // Patch-building b.rs with its doc loaded; a late failure for a.rs
+        // (fetched before the cursor moved) must not blank b.rs's doc — the
+        // refetch gate sees b.rs cached in `patch_docs` and never reloads it.
+        let b = StageDocState {
+            path: "b.rs".into(),
+            diff: "diff b".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("A".into()),
+            staging: Some(StagingUi::new("b.rs")),
+            patch_doc: Some(b.clone()),
+            patch_load: DocLoad::Ready,
+            ..Default::default()
+        };
+        git.patch_docs.insert("b.rs".into(), b);
+        assert!(git.accept_patch_doc("A", "a.rs", Err("boom".into())));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|d| d.path.as_str()),
+            Some("b.rs")
+        );
+        assert_eq!(git.patch_load, DocLoad::Ready);
+        assert!(git.patch_failed.contains_key(&("A".into(), "a.rs".into())));
+        // A late success for a.rs is cached but leaves b.rs on screen.
+        let a = StageDocState {
+            path: "a.rs".into(),
+            ..Default::default()
+        };
+        assert!(git.accept_patch_doc("A", "a.rs", Ok(a)));
+        assert!(git.patch_docs.contains_key("a.rs"));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|d| d.path.as_str()),
+            Some("b.rs")
+        );
+    }
+
+    #[test]
+    fn late_duplicate_patch_failure_preserves_cached_success() {
+        let success = StageDocState {
+            path: "a.rs".into(),
+            diff: "diff for A".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("A".into()),
+            staging: Some(StagingUi::new("a.rs")),
+            ..Default::default()
+        };
+        assert!(git.accept_patch_doc("A", "a.rs", Ok(success.clone())));
+        assert!(git.accept_patch_doc("A", "a.rs", Err("late duplicate failure".into())));
+        assert_eq!(
+            git.patch_doc.as_ref().map(|doc| doc.diff.as_str()),
+            Some("diff for A")
+        );
+        assert_eq!(git.patch_load, DocLoad::Ready);
+        assert!(!git.patch_failed.contains_key(&("A".into(), "a.rs".into())));
+    }
+
+    #[test]
+    fn blame_commit_conflict_keeps_marked_patch_documents_owned_by_original_commit() {
+        let state = StageDocState {
+            path: "src/lib.rs".into(),
+            diff: "diff from commit A".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            drilled_commit: Some("A".into()),
+            flow: GitFlow::Patch(PatchUi {
+                commit: "A".into(),
+                path: "src/lib.rs".into(),
+                marks: std::collections::HashMap::from([(
+                    "src/lib.rs".into(),
+                    std::collections::BTreeSet::from([1]),
+                )]),
+            }),
+            patch_docs: std::collections::HashMap::from([("src/lib.rs".into(), state)]),
+            ..Default::default()
+        };
+        assert_eq!(git.prepare_blame_commit("B"), Err(1));
+        assert_eq!(git.patch_conflicts_with("B"), Some(1));
+        assert_eq!(git.patch_docs["src/lib.rs"].diff, "diff from commit A");
+        git.open_commit_file("A", "src/lib.rs").unwrap();
+        assert_eq!(
+            git.patch_doc.as_ref().map(|doc| doc.diff.as_str()),
+            Some("diff from commit A")
+        );
+        assert_eq!(git.patch_conflicts_with("B"), Some(1));
+    }
+
+    #[test]
     fn stale_blame_is_dropped() {
         let mut git = GitUi {
             blame_path: Some("current.rs".into()),
@@ -3103,6 +3840,42 @@ mod tests {
         };
         assert!(!git.accept_blame("old.rs", Ok(Vec::new())));
         assert!(git.blame_rows.is_empty());
+    }
+
+    #[test]
+    fn commit_page_from_old_ref_is_dropped_while_loading() {
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("new-tip"),
+            "main",
+            "main",
+            80,
+            80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "topic",
+            80,
+            80
+        ));
+        assert!(!commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "main",
+            80,
+            81
+        ));
+        assert!(commit_page_is_current(
+            "old-tip",
+            Some("old-tip"),
+            "main",
+            "main",
+            80,
+            80
+        ));
     }
 
     #[test]
@@ -3213,6 +3986,50 @@ mod tests {
     }
 
     #[test]
+    fn retarget_keeps_the_docs_a_marked_patch_still_needs() {
+        // Marks in a.rs survive a retarget (width cycle to Normal, section
+        // switch); the a.rs doc must survive too, or applying the patch later
+        // silently drops a.rs's marked lines.
+        let a = StageDocState {
+            path: "a.rs".into(),
+            diff: "diff a".into(),
+            ..Default::default()
+        };
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            drilled_commit: Some("abc".into()),
+            staging: Some(StagingUi::new("a.rs")),
+            patch_doc: Some(a.clone()),
+            flow: GitFlow::Patch(PatchUi {
+                commit: "abc".into(),
+                path: "a.rs".into(),
+                marks: std::collections::HashMap::from([(
+                    "a.rs".into(),
+                    std::collections::BTreeSet::from([3]),
+                )]),
+            }),
+            ..GitUi::default()
+        };
+        git.patch_docs.insert("a.rs".into(), a);
+        assert!(git.normalize(Some(GitView::Commits), PanelWidth::Normal));
+        assert!(matches!(&git.flow, GitFlow::Patch(p) if p.marked() == 1));
+        assert!(git.patch_docs.contains_key("a.rs"));
+        assert!(git.patch_doc.is_none());
+
+        // With no marks, the docs go with the flow.
+        let mut git = GitUi {
+            focus: GitView::PatchBuilding,
+            flow: GitFlow::Patch(PatchUi::default()),
+            ..GitUi::default()
+        };
+        git.patch_docs
+            .insert("a.rs".into(), StageDocState::default());
+        git.retarget(GitView::Commits);
+        assert_eq!(git.flow, GitFlow::None);
+        assert!(git.patch_docs.is_empty());
+    }
+
+    #[test]
     fn external_rebase_replaces_an_unmarked_patch_flow() {
         let mut git = GitUi {
             flow: GitFlow::Patch(PatchUi::default()),
@@ -3291,6 +4108,8 @@ mod tests {
 
     fn branch_row(name: &str, is_head: bool) -> crate::panel::BranchRow {
         crate::panel::BranchRow {
+            kind: thegn_svc::git::BranchRefKind::Local,
+            full_ref: format!("refs/heads/{name}"),
             name: name.into(),
             is_head,
             held_by: Vec::new(),
@@ -3351,6 +4170,26 @@ mod tests {
     }
 
     #[test]
+    fn branch_shortcuts_reject_remote_and_tag_rows() {
+        for kind in [
+            thegn_svc::git::BranchRefKind::RemoteTracking,
+            thegn_svc::git::BranchRefKind::Tag,
+        ] {
+            let mut row = branch_row("same-name", false);
+            row.kind = kind;
+            row.full_ref = match kind {
+                thegn_svc::git::BranchRefKind::RemoteTracking => {
+                    "refs/remotes/origin/same-name".into()
+                }
+                thegn_svc::git::BranchRefKind::Tag => "refs/tags/same-name".into(),
+                thegn_svc::git::BranchRefKind::Local => unreachable!(),
+            };
+            assert!(branch_pull_op(Some(&row)).is_none());
+            assert!(branch_push_op(Some(&row), thegn_svc::git::ForceMode::None).is_none());
+        }
+    }
+
+    #[test]
     fn detached_head_has_no_branch_shortcut_operation() {
         // Detached HEADs are omitted from the local branch rows, so both
         // shortcuts take the same safe no-op path as an absent row.
@@ -3361,6 +4200,10 @@ mod tests {
     #[test]
     fn branch_keys_name_head_operations_and_open_new_branch_input() {
         let keys = context_keys(GitView::Branches);
+        assert!(
+            keys.iter()
+                .any(|key| { key.chord == "W" && key.msg == GitMsg::CompareWorktree })
+        );
         assert!(
             keys.iter()
                 .any(|key| key.chord == "n" && key.msg == GitMsg::NewBranch)
@@ -3568,6 +4411,7 @@ mod tests {
                 deleted: 0,
                 count: thegn_svc::git::DiffCount::Exact(0),
                 submodule: None,
+                added_in_index: false,
                 incoming: false,
             }],
             ..Default::default()
@@ -3588,17 +4432,27 @@ mod tests {
     fn files_keys_offer_partial_stashes_after_redo() {
         let keys = context_keys(GitView::Files);
         let pos = |chord: &str| keys.iter().position(|c| c.chord == chord);
-        let (z, s, u, q) = (pos("Z"), pos("S"), pos("U"), pos("?"));
-        assert!(z.is_some() && s.is_some() && u.is_some() && q.is_some());
+        let (z, s, u, keep_index, q) = (pos("Z"), pos("S"), pos("U"), pos("I"), pos("?"));
+        assert!(z.is_some() && s.is_some() && u.is_some() && keep_index.is_some() && q.is_some());
         assert_eq!(s, z.map(|z| z + 1), "S sits right after Z");
         assert_eq!(u, s.map(|s| s + 1), "U follows S");
-        assert_eq!(q, u.map(|u| u + 1), "? stays last");
+        assert_eq!(keep_index, u.map(|u| u + 1), "I follows U");
+        assert_eq!(
+            q,
+            keep_index.map(|keep_index| keep_index + 1),
+            "? stays last"
+        );
         let s = &keys[s.unwrap_or_default()];
         assert_eq!((s.label, &s.msg), ("stash staged", &GitMsg::StashStaged));
         let u = &keys[u.unwrap_or_default()];
         assert_eq!(
             (u.label, &u.msg),
             ("stash unstaged", &GitMsg::StashUnstaged)
+        );
+        let keep_index = &keys[keep_index.unwrap_or_default()];
+        assert_eq!(
+            (keep_index.label, &keep_index.msg),
+            ("stash keep-index", &GitMsg::StashKeepIndex)
         );
         // The visible hint prefix keeps its leading keys.
         let chords: Vec<&str> = keys.iter().map(|c| c.chord).collect();
@@ -3608,6 +4462,7 @@ mod tests {
     #[test]
     fn partial_stash_labels() {
         assert_eq!(GitMsg::StashStaged.dwim_label(), "stash staged");
+        assert_eq!(GitMsg::StashKeepIndex.dwim_label(), "stash keep-index");
         assert_eq!(GitMsg::StashUnstaged.dwim_label(), "stash unstaged");
     }
 
@@ -3641,6 +4496,7 @@ mod tests {
                 Some("no unstaged changes to stash"),
             ),
             (StashMode::All, &[], None),
+            (StashMode::KeepIndex, &[], None),
         ];
         for (mode, changes, want) in cases {
             assert_eq!(stash_preflight(*mode, changes), *want, "{mode:?}");
@@ -3652,6 +4508,7 @@ mod tests {
         use crate::gitmut::StashMode;
         assert_eq!(stash_prompt(StashMode::All), "stash message");
         assert!(stash_prompt(StashMode::Staged).starts_with("stash staged changes"));
+        assert!(stash_prompt(StashMode::KeepIndex).starts_with("stash with index kept"));
         assert!(stash_prompt(StashMode::Unstaged).starts_with("stash unstaged changes"));
     }
 }

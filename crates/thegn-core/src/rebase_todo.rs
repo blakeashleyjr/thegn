@@ -90,6 +90,10 @@ pub struct TodoEntry {
 pub enum TodoError {
     /// No commit entry matched the given sha (by mutual prefix).
     ShaNotFound(String),
+    /// The sha matched more than one entry it could mean: distinct commits
+    /// sharing the prefix, or (for positional mutators) the same commit
+    /// listed twice. Callers that know the row should use [`move_entry_at`].
+    Ambiguous(String),
     /// The requested move/placement would corrupt the todo.
     CannotMove(&'static str),
 }
@@ -98,6 +102,7 @@ impl std::fmt::Display for TodoError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TodoError::ShaNotFound(sha) => write!(f, "no todo entry matches sha {sha}"),
+            TodoError::Ambiguous(sha) => write!(f, "sha {sha} matches more than one todo entry"),
             TodoError::CannotMove(why) => write!(f, "cannot move entry: {why}"),
         }
     }
@@ -273,16 +278,32 @@ pub fn todo_from_log(log_out: &str) -> anyhow::Result<Vec<TodoEntry>> {
     Ok(entries)
 }
 
-/// Index of the first commit entry matching `sha` by mutual prefix.
-fn find_commit(entries: &[TodoEntry], sha: &str) -> Result<usize, TodoError> {
+/// Indices of every commit entry matching `sha` by mutual prefix.
+fn matching_commits(entries: &[TodoEntry], sha: &str) -> Vec<usize> {
     entries
         .iter()
-        .position(|e| e.action.is_commit() && sha_matches(&e.sha, sha))
-        .ok_or_else(|| TodoError::ShaNotFound(sha.to_string()))
+        .enumerate()
+        .filter(|(_, e)| e.action.is_commit() && sha_matches(&e.sha, sha))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Index of the one commit entry matching `sha` by mutual prefix. A sha that
+/// matches several rows is [`TodoError::Ambiguous`] — even when they are the
+/// same commit listed twice, since the positional mutators would otherwise
+/// silently act on whichever came first.
+fn find_commit(entries: &[TodoEntry], sha: &str) -> Result<usize, TodoError> {
+    match matching_commits(entries, sha).as_slice() {
+        [] => Err(TodoError::ShaNotFound(sha.to_string())),
+        [one] => Ok(*one),
+        _ => Err(TodoError::Ambiguous(sha.to_string())),
+    }
 }
 
 /// Set the action of every commit entry whose sha matches one of `targets`
-/// (mutual-prefix matching). Errors if any target matches nothing.
+/// (mutual-prefix matching). Errors if any target matches nothing, or matches
+/// entries for distinct commits (two shas sharing the given prefix); the same
+/// commit listed twice is retagged everywhere.
 pub fn retag(
     entries: &[TodoEntry],
     targets: &[&str],
@@ -290,15 +311,20 @@ pub fn retag(
 ) -> Result<Vec<TodoEntry>, TodoError> {
     let mut out = entries.to_vec();
     for target in targets {
-        let mut hit = false;
-        for e in &mut out {
-            if e.action.is_commit() && sha_matches(&e.sha, target) {
-                e.action = action.clone();
-                hit = true;
-            }
-        }
-        if !hit {
+        let hits = matching_commits(&out, target);
+        let Some(&first) = hits.first() else {
             return Err(TodoError::ShaNotFound((*target).to_string()));
+        };
+        let longest = hits
+            .iter()
+            .max_by_key(|&&i| out[i].sha.len())
+            .map(|&i| out[i].sha.as_str())
+            .unwrap_or(&out[first].sha);
+        if hits.iter().any(|&i| !sha_matches(&out[i].sha, longest)) {
+            return Err(TodoError::Ambiguous((*target).to_string()));
+        }
+        for i in hits {
+            out[i].action = action.clone();
         }
     }
     Ok(out)
@@ -309,9 +335,24 @@ pub fn retag(
 /// *commit* entry, jumping over inert lines (`exec`/`break`/`noop`) but
 /// refusing to cross structural ones (`label`/`reset`/`merge`/`update-ref`/
 /// unknown) whose order encodes rebase-merges topology. Errors at the
-/// boundaries (no commit beyond the target in that direction).
+/// boundaries (no commit beyond the target in that direction), and when
+/// `sha` matches more than one entry ([`TodoError::Ambiguous`]).
 pub fn move_entry(entries: &[TodoEntry], sha: &str, up: bool) -> Result<Vec<TodoEntry>, TodoError> {
     let from = find_commit(entries, sha)?;
+    move_entry_at(entries, from, up).map(|(out, _)| out)
+}
+
+/// [`move_entry`] for the commit entry at index `from` — for callers that
+/// know the row (an editor cursor), so a commit listed twice moves the row
+/// asked for. Returns the reordered todo and the entry's new index.
+pub fn move_entry_at(
+    entries: &[TodoEntry],
+    from: usize,
+    up: bool,
+) -> Result<(Vec<TodoEntry>, usize), TodoError> {
+    if !entries.get(from).is_some_and(|e| e.action.is_commit()) {
+        return Err(TodoError::CannotMove("not a commit entry"));
+    }
     let mut to = from;
     loop {
         to = if up {
@@ -337,7 +378,7 @@ pub fn move_entry(entries: &[TodoEntry], sha: &str, up: bool) -> Result<Vec<Todo
     }
     let mut out = entries.to_vec();
     out.swap(from, to);
-    Ok(out)
+    Ok((out, to))
 }
 
 /// Place a fixup commit directly after its target with action `Fixup` — the
@@ -789,6 +830,93 @@ mod tests {
     }
 
     #[test]
+    fn move_refuses_an_ambiguous_sha() {
+        // THE-3529: two commits sharing the given prefix, and one commit
+        // listed twice, must not silently move the first match.
+        let shared = vec![
+            commit(TodoAction::Pick, "aaa1", "one"),
+            commit(TodoAction::Pick, "abc1", "two"),
+            commit(TodoAction::Pick, "abc2", "three"),
+        ];
+        assert_eq!(
+            move_entry(&shared, "abc", true).unwrap_err(),
+            TodoError::Ambiguous("abc".into())
+        );
+        let twice = picks(&["aaa1", "bbb2", "aaa1"]);
+        assert_eq!(
+            move_entry(&twice, "aaa1", true).unwrap_err(),
+            TodoError::Ambiguous("aaa1".into())
+        );
+        assert_eq!(
+            place_fixup(&shared, "aaa1", "abc").unwrap_err(),
+            TodoError::Ambiguous("abc".into())
+        );
+    }
+
+    #[test]
+    fn move_entry_at_moves_the_row_asked_for() {
+        let twice = vec![
+            commit(TodoAction::Pick, "aaa1", "first copy"),
+            commit(TodoAction::Pick, "bbb2", "two"),
+            commit(TodoAction::Pick, "aaa1", "second copy"),
+        ];
+        let (got, at) = move_entry_at(&twice, 2, true).unwrap();
+        assert_eq!(at, 1);
+        let subjects: Vec<&str> = got.iter().map(|e| e.subject.as_str()).collect();
+        assert_eq!(subjects, ["first copy", "second copy", "two"]);
+        assert_eq!(
+            move_entry_at(&twice, 0, true).unwrap_err(),
+            TodoError::CannotMove("already first")
+        );
+        let with_exec = vec![
+            commit(TodoAction::Pick, "aaa1", "one"),
+            bare(TodoAction::Exec("true".into())),
+        ];
+        for at in [1, 2] {
+            assert_eq!(
+                move_entry_at(&with_exec, at, true).unwrap_err(),
+                TodoError::CannotMove("not a commit entry")
+            );
+        }
+    }
+
+    #[test]
+    fn retag_refuses_a_prefix_shared_by_distinct_commits() {
+        let shared = vec![
+            commit(TodoAction::Pick, "abc1", "one"),
+            commit(TodoAction::Pick, "abc2", "two"),
+        ];
+        assert_eq!(
+            retag(&shared, &["abc"], TodoAction::Drop).unwrap_err(),
+            TodoError::Ambiguous("abc".into())
+        );
+        // The same commit listed twice (full and abbreviated) is one commit:
+        // every copy is retagged.
+        let twice = vec![
+            commit(TodoAction::Pick, "abc1ffff", "one"),
+            commit(TodoAction::Pick, "bbb2", "two"),
+            commit(TodoAction::Pick, "abc1", "one again"),
+        ];
+        let got = retag(&twice, &["abc1"], TodoAction::Drop).unwrap();
+        assert_eq!(got[0].action, TodoAction::Drop);
+        assert_eq!(got[1].action, TodoAction::Pick);
+        assert_eq!(got[2].action, TodoAction::Drop);
+    }
+
+    #[test]
+    fn retag_checks_every_match_against_the_longest_sha() {
+        let shared_prefix = vec![
+            commit(TodoAction::Pick, "abcd", "abbreviated"),
+            commit(TodoAction::Pick, "abcd1", "one"),
+            commit(TodoAction::Pick, "abcd2", "two"),
+        ];
+        assert_eq!(
+            retag(&shared_prefix, &["abcd"], TodoAction::Drop).unwrap_err(),
+            TodoError::Ambiguous("abcd".into())
+        );
+    }
+
+    #[test]
     fn move_missing_sha_errors() {
         assert_eq!(
             move_entry(&picks(&["aaa1"]), "zzz9", true).unwrap_err(),
@@ -868,6 +996,10 @@ mod tests {
         assert_eq!(
             TodoError::CannotMove("already first").to_string(),
             "cannot move entry: already first"
+        );
+        assert_eq!(
+            TodoError::Ambiguous("abc".into()).to_string(),
+            "sha abc matches more than one todo entry"
         );
     }
 

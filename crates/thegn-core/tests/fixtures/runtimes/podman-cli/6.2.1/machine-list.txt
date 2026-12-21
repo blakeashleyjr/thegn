@@ -1,0 +1,3 @@
+$ podman machine list --format json
+[]
+[rc=0]

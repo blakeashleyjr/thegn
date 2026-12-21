@@ -130,6 +130,9 @@ pub enum RejectReason {
     Stale,
     /// `id` was already seen within the window.
     Replay,
+    /// The replay cache is full of still-fresh ids, so a new id cannot be
+    /// recorded; refused rather than evicting a fresh id (fail closed).
+    ReplayCacheFull,
     /// `cap` is not a catalog capability.
     UnknownCap,
     /// `cap` is not in the configured allow list.
@@ -148,6 +151,7 @@ impl RejectReason {
             RejectReason::BadMac => "bad_mac",
             RejectReason::Stale => "stale",
             RejectReason::Replay => "replay",
+            RejectReason::ReplayCacheFull => "replay_cache_full",
             RejectReason::UnknownCap => "unknown_cap",
             RejectReason::NotAllowed => "not_allowed",
             RejectReason::AdminDenied => "admin_denied",
@@ -162,6 +166,7 @@ impl RejectReason {
         RejectReason::BadMac,
         RejectReason::Stale,
         RejectReason::Replay,
+        RejectReason::ReplayCacheFull,
         RejectReason::UnknownCap,
         RejectReason::NotAllowed,
         RejectReason::AdminDenied,
@@ -220,7 +225,7 @@ pub enum Outcome {
 pub struct ReplayGuard {
     window_secs: i64,
     capacity: usize,
-    /// (id, ts) in insertion order, pruned by age and capacity.
+    /// (id, ts) in insertion order, pruned by age; never evicted while fresh.
     seen: std::collections::VecDeque<(String, i64)>,
     ids: std::collections::HashSet<String>,
 }
@@ -231,6 +236,9 @@ pub enum Freshness {
     Fresh,
     Stale,
     Replay,
+    /// The cache is full of still-fresh ids; the message cannot be recorded
+    /// without forgetting one, so it is refused.
+    Saturated,
 }
 
 impl ReplayGuard {
@@ -244,7 +252,8 @@ impl ReplayGuard {
     }
 
     /// The default guard: [`FRESHNESS_SECS`] window, sized to hold a busy
-    /// minute's worth of ids comfortably.
+    /// minute's worth of ids comfortably. A full cache of fresh ids refuses
+    /// new messages rather than forgetting one.
     pub fn default_guard() -> Self {
         ReplayGuard::new(FRESHNESS_SECS, 4096)
     }
@@ -260,19 +269,28 @@ impl ReplayGuard {
                 break;
             }
         }
-        while self.seen.len() >= self.capacity {
-            if let Some((id, _)) = self.seen.pop_front() {
-                self.ids.remove(&id);
-            } else {
-                break;
-            }
+        if self.seen.len() >= self.capacity {
+            // Insertion order is not ts order (ts is client-supplied), so a
+            // stale entry can sit behind a fresh front. Sweep the whole cache
+            // before declaring it full.
+            let ids = &mut self.ids;
+            self.seen.retain(|(id, ts)| {
+                let keep = *ts >= cutoff;
+                if !keep {
+                    ids.remove(id);
+                }
+                keep
+            });
         }
     }
 
     /// Admit an id observed at `ts`, evaluated at `now`. A fresh, unseen id is
     /// recorded and returns [`Freshness::Fresh`]; a stale ts is rejected
     /// **without** recording (so an old id can't consume a cache slot); a seen
-    /// id returns [`Freshness::Replay`].
+    /// id returns [`Freshness::Replay`]. When the cache is full of ids that are
+    /// all still inside the window, a new id returns [`Freshness::Saturated`]
+    /// **without** evicting anything: evicting a fresh id would let a captured
+    /// envelope be replayed before its ts goes stale, so the guard fails closed.
     pub fn admit(&mut self, id: &str, ts: i64, now: i64) -> Freshness {
         // `ts` is attacker-controlled (it comes off the envelope), so a plain
         // `now - ts` could overflow. Saturate, then take the unsigned distance.
@@ -282,6 +300,9 @@ impl ReplayGuard {
         self.prune(now);
         if self.ids.contains(id) {
             return Freshness::Replay;
+        }
+        if self.seen.len() >= self.capacity {
+            return Freshness::Saturated;
         }
         self.ids.insert(id.to_string());
         self.seen.push_back((id.to_string(), ts));
@@ -316,6 +337,7 @@ pub fn evaluate(
     match replay.admit(&env.id, env.ts, now) {
         Freshness::Stale => return Outcome::Rejected(RejectReason::Stale),
         Freshness::Replay => return Outcome::Rejected(RejectReason::Replay),
+        Freshness::Saturated => return Outcome::Rejected(RejectReason::ReplayCacheFull),
         Freshness::Fresh => {}
     }
     match admit(&env.cap, allow, ceiling) {
@@ -736,19 +758,61 @@ mod tests {
     }
 
     #[test]
-    fn replay_guard_prunes_by_window_and_capacity() {
+    fn replay_guard_prunes_by_window_and_fails_closed_at_capacity() {
         let mut g = ReplayGuard::new(100, 2);
         assert_eq!(g.admit("a", 0, 0), Freshness::Fresh);
         assert_eq!(g.admit("b", 0, 0), Freshness::Fresh);
-        // Capacity 2: adding "c" evicts "a"; "a" is admittable again (fresh ts).
-        assert_eq!(g.admit("c", 10, 10), Freshness::Fresh);
-        assert_eq!(
-            g.admit("a", 10, 10),
-            Freshness::Fresh,
-            "a was evicted by capacity"
-        );
-        // Age-based prune: far-future now drops old entries.
+        // Capacity 2, both still fresh: "c" is refused rather than evicting "a".
+        assert_eq!(g.admit("c", 10, 10), Freshness::Saturated);
+        // A replay of the oldest id is still caught (regression: it used to be
+        // evicted by capacity and re-admitted as fresh).
+        assert_eq!(g.admit("a", 10, 10), Freshness::Replay);
+        // Age-based prune: once "a"/"b" leave the window there is room again.
         assert_eq!(g.admit("d", 1000, 1000), Freshness::Fresh);
+        assert_eq!(g.admit("c", 1000, 1000), Freshness::Fresh);
+    }
+
+    #[test]
+    fn replay_guard_sweeps_out_of_order_stale_entries_before_saturating() {
+        let mut g = ReplayGuard::new(100, 2);
+        // Inserted first with a newer ts, then one with an older ts.
+        assert_eq!(g.admit("new", 150, 100), Freshness::Fresh);
+        assert_eq!(g.admit("old", 0, 100), Freshness::Fresh);
+        // At now=200 "old" (ts 0) is stale but sits behind the fresh front.
+        assert_eq!(g.admit("x", 200, 200), Freshness::Fresh);
+        assert_eq!(g.admit("new", 200, 200), Freshness::Replay);
+    }
+
+    #[test]
+    fn evaluate_refuses_when_replay_cache_is_full_of_fresh_ids() {
+        let mut g = ReplayGuard::new(FRESHNESS_SECS, 1);
+        let first = signed("id-1", 1000, "worktrees.list", json!({}));
+        let second = signed("id-2", 1000, "worktrees.list", json!({}));
+        let allow = allow(&["worktrees.list"]);
+        let ceiling = ScopeSet::parse("read");
+        assert!(matches!(
+            evaluate(&first, SECRET, &allow, ceiling, 1000, &mut g),
+            Outcome::Accepted(_)
+        ));
+        assert_eq!(
+            evaluate(&second, SECRET, &allow, ceiling, 1000, &mut g),
+            Outcome::Rejected(RejectReason::ReplayCacheFull)
+        );
+        assert_eq!(
+            evaluate(&first, SECRET, &allow, ceiling, 1001, &mut g),
+            Outcome::Rejected(RejectReason::Replay)
+        );
+    }
+
+    #[test]
+    fn replay_of_oldest_id_is_rejected_when_cache_is_full() {
+        // A full cache must not evict an id before checking whether the
+        // incoming message replays it: the oldest fresh id stays protected.
+        let mut g = ReplayGuard::new(100, 2);
+        assert_eq!(g.admit("a", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("b", 0, 0), Freshness::Fresh);
+        assert_eq!(g.admit("a", 0, 1), Freshness::Replay);
+        assert_eq!(g.admit("b", 0, 1), Freshness::Replay);
     }
 
     #[test]

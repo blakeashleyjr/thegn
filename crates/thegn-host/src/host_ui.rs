@@ -61,6 +61,8 @@ pub struct HostSnapshot {
     pub inventory: Vec<String>,
     /// Recent event lines (newest first, capped at 5): "step — detail".
     pub events: Vec<String>,
+    /// The event history read failed; other host snapshot data remains usable.
+    pub events_unavailable: bool,
     /// Live (loop-merged) provisioning flag — see [`merge_live`].
     pub provisioning: bool,
     /// Live one-line status while provisioning; `""` otherwise.
@@ -81,9 +83,13 @@ pub struct HostSnapshot {
 pub fn headroom_line(h: &Headroom) -> String {
     const GIB: f64 = (1024 * 1024 * 1024) as f64;
     format!(
-        "{} cpu · load {:.1} · mem {:.1}/{:.1} GiB · disk {:.0} GiB free · {} running",
+        "{} cpu · load {} · mem {:.1}/{:.1} GiB · disk {:.0} GiB free · {} running",
         h.cpus,
-        f64::from(h.load1_milli) / 1000.0,
+        if h.load1_available {
+            format!("{:.1}", f64::from(h.load1_milli) / 1000.0)
+        } else {
+            "unavailable".to_string()
+        },
         h.mem_available_kb as f64 * 1024.0 / GIB,
         h.mem_total_kb as f64 * 1024.0 / GIB,
         h.disk_free_bytes as f64 / GIB,
@@ -233,7 +239,7 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                 } else if hc.ssh.port == 0 || hc.ssh.port == 22 {
                     hc.ssh.host.clone()
                 } else {
-                    format!("{}:{}", hc.ssh.host, hc.ssh.port)
+                    format_ssh_target(&hc.ssh.host, hc.ssh.port)
                 },
                 state: row
                     .and_then(|r| r.state.durable_tag())
@@ -267,7 +273,7 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                     .collect(),
                 ..HostSnapshot::default()
             };
-            snap.job_runner = snap.envs.contains(&cfg.jobs.runner);
+            snap.job_runner = snap.envs.iter().any(|e| e == cfg.jobs.runner.trim());
             if let Some(HostState::Failed(f)) = row.map(|r| &r.state) {
                 snap.error = crate::host_flow::failure_reason(f);
                 snap.retryable = f.retryable;
@@ -285,21 +291,40 @@ pub fn host_snapshots(cfg: &Config, db: &Db) -> Vec<HostSnapshot> {
                     )
                 })
                 .collect();
-            snap.events = db
-                .host_events_recent(&id, 5)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(_, step, detail)| {
-                    if detail.is_empty() {
-                        step
-                    } else {
-                        format!("{step} — {detail}")
-                    }
-                })
-                .collect();
+            match db.host_events_recent(&id, 5) {
+                Ok(events) => {
+                    snap.events = events
+                        .into_iter()
+                        .map(|(_, step, detail)| {
+                            if detail.is_empty() {
+                                step
+                            } else {
+                                format!("{step} — {detail}")
+                            }
+                        })
+                        .collect();
+                }
+                Err(_) => snap.events_unavailable = true,
+            }
             snap
         })
         .collect()
+}
+
+fn format_ssh_target(host: &str, port: u16) -> String {
+    let (user, address) = host
+        .rsplit_once('@')
+        .map_or((None, host), |(user, address)| (Some(user), address));
+    let address = if address.contains(':') && !(address.starts_with('[') && address.ends_with(']'))
+    {
+        format!("[{address}]")
+    } else {
+        address.to_string()
+    };
+    match user {
+        Some(user) => format!("{user}@{address}:{port}"),
+        None => format!("{address}:{port}"),
+    }
 }
 
 /// Merge the loop's live per-host view onto the DB-built snapshots. Called on
@@ -428,6 +453,24 @@ pub(crate) fn drive_host(
     status
 }
 
+/// Why `c` cannot record a useful install grant for this host: a config
+/// `install_runtime = "never"` beats any persisted answer
+/// (`host_flow::consent_answer`), so offering the grant would promise an
+/// install that provisioning then refuses.
+pub(crate) fn grant_refusal(cfg: &Config, host: &str) -> Option<String> {
+    let name = host.strip_prefix("host:").unwrap_or(host);
+    cfg.host
+        .get(name)
+        .is_some_and(|host| host.install_runtime == InstallConsent::Never)
+        .then(|| {
+            format!(
+                "host {}: [host.{}] sets install_runtime = \"never\"; c cannot override it \
+                 (install a runtime yourself or set it to \"ask\")",
+                name, name
+            )
+        })
+}
+
 /// A `Section::Hosts` action key: `p` provision, `r` re-probe (reset the
 /// probe TTL, then provision), `c` grant install consent (confirmed), `x`
 /// forget the cached host state (confirmed). Returns whether the key was
@@ -439,7 +482,7 @@ pub(crate) fn panel_key(
     cursor: usize,
     model: &mut crate::chrome::FrameModel,
     cfg: &Config,
-    host_ui: &crate::host_flow::HostUiTx,
+    host_ui: Option<&crate::host_flow::HostUiTx>,
     active_menu: &mut Option<crate::menu::MenuOverlay>,
 ) -> bool {
     use termwiz::input::KeyCode::Char;
@@ -449,10 +492,16 @@ pub(crate) fn panel_key(
     let (name, id) = (h.name.clone(), h.id.clone());
     match key {
         Char(c @ ('p' | 'r')) => {
-            model.status = drive_host(&name, c == 'r', cfg, host_ui);
+            if let Some(host_ui) = host_ui {
+                model.status = drive_host(&name, c == 'r', cfg, host_ui);
+            }
             true
         }
         Char('c') => {
+            if let Some(refusal) = grant_refusal(cfg, &id) {
+                model.status = refusal;
+                return true;
+            }
             *active_menu = Some(crate::menu::confirm_menu(
                 format!("⚙ grant install on {name}?"),
                 format!(
@@ -532,6 +581,25 @@ mod tests {
     }
 
     #[test]
+    fn job_runner_indicator_trims_the_configured_runner() {
+        // `[jobs] runner = " sp "` passes validation and resolves (both
+        // trim), so the host UI indicator must trim too.
+        let mut cfg = cfg_with_host("box");
+        cfg.env.insert(
+            "sp".into(),
+            thegn_core::config::EnvConfig {
+                host: "box".into(),
+                ..Default::default()
+            },
+        );
+        cfg.jobs.runner = " sp ".into();
+        let db = Db::open_memory().unwrap();
+        let s = &host_snapshots(&cfg, &db)[0];
+        assert_eq!(s.envs, vec!["sp".to_string()]);
+        assert!(s.job_runner, "trimmed runner should mark the host");
+    }
+
+    #[test]
     fn snapshots_include_the_configured_ssh_reach_target() {
         let mut cfg = cfg_with_host("box");
         let host = cfg.host.get_mut("box").unwrap();
@@ -540,6 +608,17 @@ mod tests {
         host.ssh.port = 2222;
         let db = Db::open_memory().unwrap();
         assert_eq!(host_snapshots(&cfg, &db)[0].target, "builder.example:2222");
+    }
+
+    #[test]
+    fn snapshots_bracket_ipv6_ssh_targets_when_adding_a_port() {
+        let mut cfg = cfg_with_host("box");
+        let host = cfg.host.get_mut("box").unwrap();
+        host.reach = HostReach::Ssh;
+        host.ssh.host = "::1".into();
+        host.ssh.port = 2222;
+        let db = Db::open_memory().unwrap();
+        assert_eq!(host_snapshots(&cfg, &db)[0].target, "[::1]:2222");
     }
 
     #[test]
@@ -808,6 +887,41 @@ mod tests {
     }
 
     #[test]
+    fn hosts_panel_grant_key_refuses_never_without_opening_confirmation() {
+        let mut cfg = Config::default();
+        cfg.host.insert(
+            "ws".into(),
+            thegn_core::host_config::HostConfig {
+                install_runtime: InstallConsent::Never,
+                ..Default::default()
+            },
+        );
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.hosts.push(HostSnapshot {
+            name: "ws".into(),
+            id: "host:ws".into(),
+            consent: consent_label(InstallConsent::Never, None),
+            ..Default::default()
+        });
+        let mut menu = None;
+
+        assert!(panel_key(
+            termwiz::input::KeyCode::Char('c'),
+            0,
+            &mut model,
+            &cfg,
+            None,
+            &mut menu,
+        ));
+        let refusal = model.status.as_str();
+        assert!(
+            refusal.contains("[host.ws]") && refusal.contains("cannot override"),
+            "{refusal}"
+        );
+        assert!(menu.is_none(), "never policy must not open a confirmation");
+    }
+
+    #[test]
     fn headroom_line_formats_capacity_and_load() {
         let sample = Headroom {
             cpus: 8,
@@ -822,5 +936,22 @@ mod tests {
             headroom_line(&sample),
             "8 cpu · load 2.5 · mem 16.0/32.0 GiB · disk 40 GiB free · 3 running"
         );
+    }
+
+    #[test]
+    fn headroom_line_keeps_missing_load_distinct_from_measured_zero() {
+        let mut sample = Headroom {
+            cpus: 4,
+            mem_total_kb: 8 * 1024 * 1024,
+            mem_available_kb: 4 * 1024 * 1024,
+            load1_milli: 0,
+            load1_available: false,
+            disk_free_bytes: 0,
+            containers_running: 0,
+        };
+        assert!(headroom_line(&sample).contains("load unavailable"));
+
+        sample.load1_available = true;
+        assert!(headroom_line(&sample).contains("load 0.0"));
     }
 }

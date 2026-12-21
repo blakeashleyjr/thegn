@@ -1,0 +1,39 @@
+# iroh-relay 1.6.0 config (rendered by packaging/iroh-relay/render.py; do not edit by hand)
+#
+# Schema: `struct Config` in iroh-relay's src/main.rs at the version above.
+# Optional deployment; thegn ships with iroh's default relays.
+
+enable_relay = true
+
+# Plain HTTP: captive portal. Certificate issuance and renewal use TLS-ALPN-01
+# on the TLS listener at public TCP 443.
+http_bind_addr = "[::]:80"
+
+# QUIC address discovery listens on UDP 7842 (DEFAULT_RELAY_QUIC_PORT).
+enable_quic_addr_discovery = true
+
+# Prometheus metrics stay on loopback; never expose them publicly.
+enable_metrics = true
+metrics_bind_addr = "127.0.0.1:9090"
+
+relay_urls = ["https://@@HOSTNAME@@/"]
+
+# Access defaults to everyone. To lock the relay down to clients holding a
+# shared bearer token, uncomment the empty list and set IROH_RELAY_ACCESS_TOKEN
+# in /etc/iroh-relay/env. Upstream applies the environment override before
+# validating it and refuses to start if the secret is missing.
+#
+# access.shared_token = []
+
+# Per-client receive cap for this open relay: 1 MiB/s with a 5 MiB burst.
+[limits.client.rx]
+bytes_per_second = 1048576
+max_burst_bytes = 5242880
+
+[tls]
+cert_mode = "LetsEncrypt"
+hostname = "@@HOSTNAME@@"
+contact = "@@CONTACT@@"
+prod_tls = true
+cert_dir = "/var/lib/iroh-relay/certs"
+https_bind_addr = "[::]:443"

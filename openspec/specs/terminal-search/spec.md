@@ -8,6 +8,32 @@ explains empty or capped result sets.
 
 ## Requirements
 
+### Requirement: Capture command boundaries from OSC 133
+
+The host SHALL recognize fragmented OSC 133 prompt and command marks in pane
+output. A completed command span between prompt-end and command-start marks
+SHALL produce one bounded command record with its pane-history position;
+ordinary output outside that span SHALL NOT produce command records. Command
+capture SHALL be reported unavailable until an OSC 133 `B` input-boundary mark
+is seen,
+and records whose history positions have been evicted SHALL be removed.
+
+#### Scenario: Capture completed commands only
+
+- **WHEN** a pane receives OSC 133 prompt-end and command-start marks around an echoed command
+- **THEN** one record is kept for that command at its starting history position
+- **AND** matching text printed outside the marked span does not create another record
+
+#### Scenario: Capture is unavailable without integration
+
+- **WHEN** a pane has received no OSC 133 `B` input-boundary mark
+- **THEN** command capture reports unavailable
+
+#### Scenario: Evicted history removes its command records
+
+- **WHEN** the bounded pane history evicts the line position associated with a command
+- **THEN** the corresponding command record is removed
+
 ### Requirement: Search daemon session history through operator surfaces
 
 The capability `sessions.search` SHALL search retained terminal output in the
@@ -34,10 +60,37 @@ replaced, live or other-daemon identities SHALL resolve as not found. These
 operations SHALL reuse the existing graveyard limits and SHALL NOT add
 persisted history.
 
+For worktree-scoped CLI search, the scope SHALL resolve to the Git root
+containing the caller's current directory, including when invoked from a
+subdirectory. A distinct nested Git checkout SHALL take precedence over an
+ancestor `$THEGN_WORKTREE`; failure to read the current directory SHALL be
+reported instead of issuing an empty relative scope. Human-readable search
+output SHALL escape terminal control and Unicode format characters in hit
+fields; JSON output SHALL remain valid terminal-safe JSON and preserve values.
+
 #### Scenario: Worktree search excludes other sessions
 
 - **WHEN** a search is scoped to one worktree
 - **THEN** sessions associated with other worktrees are not searched
+
+#### Scenario: Worktree search from a nested checkout stays in that checkout
+
+- **WHEN** `THEGN_WORKTREE` names an enclosing checkout and the caller runs
+  worktree-scoped search inside a distinct nested Git checkout
+- **THEN** the nested checkout's root is sent as the scope and enclosing
+  checkout sessions are excluded
+
+#### Scenario: Worktree search reports an unavailable current directory
+
+- **WHEN** worktree-scoped search cannot read the caller's current directory
+  and no usable worktree environment value is available
+- **THEN** the command returns an I/O error instead of a successful empty result
+
+#### Scenario: Human output is terminal safe
+
+- **WHEN** a matching history line contains terminal control or Unicode format
+  characters
+- **THEN** human-readable output escapes them before writing to the terminal
 
 #### Scenario: Search output is bounded
 
@@ -64,6 +117,19 @@ persisted history.
 - **THEN** search in the active profile returns no other-profile content and
   replay-tail lookup reports not found
 
+### Requirement: Past scope is available after workspace
+
+The in-app terminal search SHALL expose a `past` scope after `workspace`.
+Selecting `past` SHALL search retained closed-pane history in the active daemon
+profile, show the closed pane and close time, and open retained replay at the
+matched line. Collection SHALL run off the UI loop, and responses from a prior
+scope or profile SHALL not repopulate the current view.
+
+#### Scenario: Scope cycling includes past
+
+- **WHEN** the user presses `Tab` repeatedly
+- **THEN** the scope cycles pane, tab, worktree, workspace, past, then pane
+
 ### Requirement: Query controls and session history
 
 Terminal history search SHALL expose literal, regex and fuzzy matching plus
@@ -74,7 +140,9 @@ or `~` chip beside the scope. Exact-case and whole-word SHALL apply to literal
 and regex matching and be ignored by fuzzy matching. An invalid regular
 expression SHALL show an inline error instead of an empty result list. Recent
 non-empty queries SHALL remain available in memory for the current session and
-be recallable with `Ctrl+r`.
+be recallable with `Ctrl+r`. Search SHALL default to literal matching with
+smart-case behavior; `Alt+f` SHALL switch to fuzzy matching and back to literal
+matching.
 
 #### Scenario: Regex matches only matching history lines
 
@@ -103,10 +171,12 @@ be recallable with `Ctrl+r`.
 - **WHEN** the overlay opens over a pane that has printed output
 - **THEN** its most recent lines are listed before the user types anything
 
-#### Scenario: Scope cycle has no profile step
+#### Scenario: Output after a progress redraw returns to the live line
 
-- **WHEN** the user presses `Tab` repeatedly
-- **THEN** the scope cycles pane, tab, worktree, workspace, then back to pane, with no `profile` scope
+- **WHEN** output moves the cursor up to redraw history lines and then moves
+  down to the live line before completing another line
+- **THEN** each completed output line is appended to history once, without
+  replacing an earlier line or losing partial text when cursor-down is clamped
 
 #### Scenario: Recent query is recalled
 
@@ -118,8 +188,27 @@ be recallable with `Ctrl+r`.
 The history overlay SHALL provide `all`, `errors`, `agents` and `commands`
 category chips. `Alt+e` SHALL toggle error lines, including common build error
 prefixes and the existing agent error signatures; `Alt+a` SHALL toggle output
-from panes whose configured program is an agent CLI. Commands SHALL be shown as
-unavailable with the reason `OSC 133` until prompt-mark capture is supported.
+from panes whose configured program is an agent CLI. `Alt+d` SHALL toggle
+captured command runs when any pane in the current scope has reported OSC 133
+prompt marks. The command category SHALL return one result per captured run,
+including the originating pane and stable run identity. Ordinary output that
+mentions the same text SHALL NOT create a command result. When no pane in scope
+has reported OSC 133 prompt marks, the commands chip SHALL remain visibly
+unavailable and name `OSC 133` as the missing capability.
+Pressing Enter on a command result SHALL offer copy and rerun choices. The
+confirmation SHALL show the pinned command and its originating pane; `v` SHALL
+open a command view that uses arrow keys to inspect multiline and horizontally
+clipped text. Copy SHALL send the exact captured command to the
+existing clipboard action. Rerun SHALL require a separate Enter confirmation
+and SHALL write the command only to the originating pane when that pane still
+exists, still holds the same complete run and pane incarnation, and OSC 133
+reports that its shell is at an untouched prompt. A prompt is not eligible after
+user input, command start, a foreground command, or a fresh-session fallback.
+The rerun SHALL use literal paste encoding in one queued write; if the command
+cannot be pasted literally by that terminal, only copy SHALL be offered. Closing
+the overlay or losing or replacing that pane or run SHALL cancel the rerun
+without writing input. A fresh-session fallback SHALL invalidate old command
+results and discard rerun input queued for the previous shell.
 
 #### Scenario: Error filter finds failed build lines
 
@@ -136,6 +225,31 @@ unavailable with the reason `OSC 133` until prompt-mark capture is supported.
 - **WHEN** shell prompt marks are unavailable
 - **THEN** the commands chip is visibly unavailable and names `OSC 133` as the
   missing capability
+
+#### Scenario: Commands find each captured run
+
+- **WHEN** the query matches a command captured from a pane with OSC 133 marks
+- **THEN** one result is listed for each captured run with the pane and run
+  identity
+- **AND** matching text in ordinary output does not create a command result
+
+#### Scenario: Commands enable only when shell integration is reported
+
+- **WHEN** at least one pane in the current scope has reported the OSC 133 `B` input-boundary mark
+- **THEN** the commands chip is enabled
+
+#### Scenario: Command result can be copied or deliberately rerun
+
+- **WHEN** the user presses Enter on a captured command result
+- **THEN** the overlay offers copy and rerun choices without sending pane input
+- **WHEN** the user chooses copy
+- **THEN** the exact captured command is sent to the clipboard
+- **WHEN** the user chooses rerun and confirms with Enter
+- **THEN** the command is sent only to its originating eligible pane
+- **AND** a closed overlay, removed or replaced pane, changed run, or unavailable capture
+  cancels the rerun without writing input
+- **AND** a busy shell or a prompt with user input rejects the rerun
+- **AND** a multiline command is replayed as one literal paste or remains copy-only
 
 ### Requirement: Search feedback explains empty and capped results
 

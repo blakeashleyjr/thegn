@@ -4,3 +4,9 @@
 # state isolation (owner request 2026-10-16, cross-platform test layer piece 3).
 
 forge/native_global_connectivity_tests.rs
+# dint-2 integration (THE-2909-S1): fake-ssh runner fixture sets HOME through EnvGuard;
+# migrate to testenv::IsolatedState.
+host/mod.rs
+# fint-3 integration (HUNT-svc-34): plugin/env.rs feeds a fake HOME value to
+# `allowlisted_from` through a closure; it never mutates the process env.
+plugin/env.rs

@@ -107,6 +107,68 @@ filesystem.
 - **THEN** that row is still attributed to its repo by its recorded `repo_path`
   and included in the repo's queue, instead of being silently dropped
 
+### Requirement: Queue read failures hold integration during preparation
+
+When enqueue is required, integration SHALL read queue membership successfully
+before folding candidates. A database open or queue read failure SHALL hold the
+integration during preparation and report the failure; it MUST NOT be treated as
+an empty queue or reported as candidates that were not enqueued.
+
+#### Scenario: The queue database cannot be read
+
+- **WHEN** integration requires enqueue and opening the database or reading
+  queue membership fails
+- **THEN** integration holds during preparation and reports the database error
+  without folding candidates
+
+### Requirement: Worktree removal retires merge-queue state
+
+When a worktree is closed by tab or removed from a workspace, thegn SHALL
+remove its unclaimed merge-queue row and the row's audit events. A claimed row
+MUST remain until the active drain releases its claim, and a recognized
+`BranchRetained` cleanup hold MUST remain as retained history. Bulk workspace
+removal applies this rule even when the user keeps the worktree files on disk.
+Offline `thegn repo forget` SHALL retain the audit event it records when it
+removes a queue row, even though the worktree registry is also removed.
+
+#### Scenario: Closing a tab retires its unclaimed queue row
+
+- **WHEN** a user closes a tab whose worktree has an unclaimed merge-queue row
+- **THEN** the worktree registration, queue row, and that row's audit events
+  are removed
+
+#### Scenario: Worktree removal preserves claimed and retained rows
+
+- **WHEN** a tab or workspace is removed while its queue row is claimed by an
+  active drain or marked as a recognized cleanup hold
+- **THEN** the claimed row remains for the drain to release and the cleanup
+  hold remains as retained history
+
+#### Scenario: Keep-files workspace removal retires queue rows
+
+- **WHEN** a user removes a workspace while keeping its worktree files
+- **THEN** unclaimed queue rows and their audit events are removed with the
+  workspace registrations, while the worktree files remain on disk
+
+#### Scenario: Offline forget keeps its removal history
+
+- **WHEN** `thegn repo forget --apply` removes a workspace queue row
+- **THEN** the queue row is removed and its forget audit event remains in
+  merge-queue history
+
+### Requirement: Re-enqueue atomically reaps expired landed claims
+
+When an enqueue reaps an expired claim from a landed row before inserting or
+updating that row, the reap and enqueue SHALL run in one write transaction when
+the caller does not already own a transaction. If enqueue fails, the claim
+release SHALL roll back with it.
+
+#### Scenario: Failed re-enqueue preserves the expired landed claim
+
+- **WHEN** enqueue reaps an expired landed claim and its upsert fails
+- **THEN** the row remains landed with its claim intact, and no transaction is
+  left open
+
 ### Requirement: The queue drains branches one at a time and auto-lands the clean ones
 
 thegn SHALL drain the queue serially, one branch at a time, oldest-queued
@@ -131,6 +193,12 @@ clobbering uncommitted work.
 - **THEN** the target ref is not advanced and the row is marked `ready` for a
   later explicit land
 
+#### Scenario: A missing queued branch ref is treated as absent
+
+- **WHEN** the drain looks up a queued branch ref that no longer exists
+- **THEN** it records no expected OID and does not warn that the OID is
+  unreadable, even if the checkout contains a file whose path matches the ref
+
 ### Requirement: Queue views prioritize actionable rows
 
 Thegn SHALL order merge-queue view rows by status priority, then by enqueue
@@ -144,6 +212,26 @@ processing order.
 - **WHEN** a queue view contains a newer blocked row and an older ready row
 - **THEN** the blocked row is shown first, with rows of the same priority ordered
   oldest enqueue time first
+
+### Requirement: Expired merge claims recover at their lease boundary
+
+A claim whose lease deadline is at or before the drain's current time SHALL be
+treated as expired for recovery and admission. A live-owner check SHALL require
+the deadline to be strictly later than the current time. Recovery of an expired
+`folding` or `verifying` row SHALL preserve its queue status for the new drain;
+an expired `agent_running` row SHALL remain held because a fixer may still be
+writing the worktree.
+
+#### Scenario: A claim expiring exactly now is recoverable
+
+- **WHEN** a recoverable claim's lease deadline equals the admission clock
+- **THEN** the new drain may acquire the claim without asking the user to remove
+  and re-add the queued row
+
+#### Scenario: An expired agent row is not recovered
+
+- **WHEN** a claim expires while its row is `agent_running`
+- **THEN** the drain leaves the row held because the fixer may still be active
 
 ### Requirement: Host-run merge gate results are labeled untrusted
 
@@ -183,6 +271,17 @@ by default and run host gates only when the user explicitly sets
 - **WHEN** a merge gate runs in the sealed runner and reaches a user-facing result
 - **THEN** no untrusted label is shown
 
+#### Scenario: A retained mount that can expose a host socket holds the gate
+
+- **WHEN** a sealed gate has a retained configured directory mount containing a
+  host socket, or its bounded socket scan cannot inspect the full tree
+- **THEN** resolution refuses the gate as an infrastructure hold before any
+  command runs, never falls back to the host, and does not blame the branch
+- **AND** a socket inside the main checkout does not cause a refusal because
+  that mount is discarded before the gate starts
+- **AND** mounts reaching `/run`, `/var/run`, `/dev`, `/tmp/.X11-unix`,
+  `/tmp/.ICE-unix` or `/tmp/ssh-*` remain unconditionally refused
+
 ### Requirement: Gate output, deadlines, and cancellation preserve infrastructure holds
 
 The merge gate SHALL stream stdout and stderr into independent fixed-capacity
@@ -192,16 +291,26 @@ to 1800 seconds and `gate_timeout_secs` to 3600 seconds; zero SHALL explicitly
 disable that deadline. Setup failure, timeout, capture or
 reader failure, and child reap failure SHALL be infrastructure holds, never a
 red verdict or a pass. The configured shell command and argv semantics SHALL
-remain unchanged. Cancellation SHALL retain child/group ownership through
+remain unchanged. On Windows, host gate commands SHALL use the resolved local
+shell dialect so commands such as `npm test` and shell builtins resolve. A
+PowerShell command-not-found failure SHALL remain a spawn infrastructure hold,
+while a command that starts and exits unsuccessfully SHALL remain a red gate
+verdict. Cancellation SHALL retain child/group ownership through
 termination and direct-child reap, and retain the workspace lease until output
 readers settle. If a descendant keeps a pipe open past a configured deadline,
 the readers SHALL be stopped and joined, the reused workspace SHALL be marked
 quarantined, and future gates SHALL allocate a fresh workspace; `thegn doctor`
-SHALL report quarantined workspaces. The gate runner SHALL NOT signal a reaped
-or reused process identity. Filesystem calls that the OS cannot interrupt and
-processes stuck in uninterruptible I/O can delay completion past the command
-deadline; their workspace lease remains quarantined while ownership is
-unresolved.
+SHALL report quarantined workspaces. A process group containing only exited
+zombie members SHALL count as drained for workspace-lease purposes when the
+host can establish that condition conclusively. On Linux, this requires a
+trustworthy procfs view in the caller's PID namespace and inspection of every
+visible thread; an inaccessible, incomplete, or ambiguous procfs observation
+SHALL remain inconclusive and the workspace lease SHALL stay quarantined.
+Other platforms retain their kernel process-group presence result. The gate
+runner SHALL NOT signal a reaped or reused process identity. Filesystem calls
+that the OS cannot interrupt and processes stuck in uninterruptible I/O can
+delay completion past the command deadline; their workspace lease remains
+quarantined while ownership is unresolved.
 
 #### Scenario: Zero explicitly disables the command deadlines
 
@@ -214,11 +323,37 @@ unresolved.
 - **THEN** the result is `gate_error`, the target does not advance, and the
   command is never classified as a red candidate gate
 
+#### Scenario: A Windows shell cannot resolve the configured command
+
+- **WHEN** a PowerShell host gate cannot resolve a configured command
+- **THEN** the gate records a spawn infrastructure error and does not classify
+  the candidate as red
+
+#### Scenario: A resolved Windows command exits unsuccessfully
+
+- **WHEN** a PowerShell host gate resolves and runs a command that exits with a
+  nonzero status
+- **THEN** the gate records a red verdict
+
 #### Scenario: Cancellation records an active gate error and leaves later rows queued
 
 - **WHEN** cancellation stops a gate already running for a queued row
 - **THEN** the active row is recorded as `gate_error` with class `cancelled`,
   later rows remain queued, and no candidate is blamed
+
+#### Scenario: Cancellation after a failed fold does not start a fixing agent
+
+- **WHEN** cancellation arrives while a row's fold or gate is running and that
+  attempt still reports a conflict or a red gate, agent handoff is enabled, and
+  an agent attempt remains
+- **THEN** no fixing agent is started, the row is held `agent_blocked` without
+  spending an agent attempt, and later rows remain queued
+
+- **WHEN** cancellation arrives for a conflict with notify handoff, or for a
+  red gate after one or more fixer attempts exhaust the budget
+- **THEN** the existing outcome is recorded (`deferred` for a conflict with
+  notify handoff, `needs_human` for an exhausted red-gate handoff), without
+  entering the cancellation hold
 
 #### Scenario: A descendant retains a reused gate pipe
 
@@ -226,6 +361,12 @@ unresolved.
   stderr past the configured deadline
 - **THEN** the result is `gate_error`, the gate workspace is quarantined and
   reported by `thegn doctor`, and a later gate does not reuse or delete it
+
+#### Scenario: Native gate verification failure is reported by doctor
+
+- **WHEN** a native gate retains its workspace after snapshot or workspace-input
+  verification fails
+- **THEN** the retained workspace is quarantined and reported by `thegn doctor`
 
 #### Scenario: An already-merged branch is a no-op
 
@@ -254,6 +395,10 @@ thegn performs the land itself, so the object-DB coherence guarantee and the
 merge guard hold. Each agent invocation SHALL be bounded by
 `agent_timeout_secs`.
 
+Cancellation of the owning drain SHALL be forwarded to an active fixer so the
+fixer's process group is stopped and reaped without waiting for the agent
+timeout.
+
 #### Scenario: The agent resolves a conflict and the branch lands
 
 - **WHEN** a queued branch conflicts with the target and the agent resolves it in
@@ -269,6 +414,14 @@ merge guard hold. Each agent invocation SHALL be bounded by
 - **THEN** the built-in task contains the target branch, target base commit OID,
   and bounded gate-log tail, and the fold and enabled gate run again after the
   agent finishes
+
+#### Scenario: Unsupported headless platforms hold merge agent handoffs
+
+- **WHEN** a conflict or gate failure needs a headless agent on an unsupported
+  platform
+- **THEN** the row remains eligible for a supported runner, spends no agent
+  attempt, retains a human-readable reason, and exposes the typed
+  `unsupported_headless_platform` hold in the merge queue read model
 
 #### Scenario: Sandbox admission refuses an agent task
 
@@ -294,6 +447,13 @@ merge guard hold. Each agent invocation SHALL be bounded by
 
 - **WHEN** the agent fails to make the branch landable within `agent_max_attempts`
 - **THEN** the branch is marked `needs_human` and the target is left unchanged
+
+#### Scenario: Drain cancellation stops an active fixer
+
+- **WHEN** shutdown or user cancellation reaches a drain while its fixer is
+  running
+- **THEN** the fixer is interrupted and reaped without waiting for
+  `agent_timeout_secs`
 
 #### Scenario: Agent handoff disabled defers instead
 
@@ -321,11 +481,21 @@ thegn SHALL expose a `merge` command namespace (`add`, `list`, `rm`, `clear`,
 `--json` output convention. The batch fold-everything path SHALL remain available
 as the `integrate` command.
 
+`merge conflicts --decision KEY=TEXT` SHALL match `KEY` against the longest
+valid conflicted item key followed by `=`, so paths containing `=` and file
+paths that prefix another item's hunk key are reconciled without shadowing.
+
 #### Scenario: Draining from the CLI reports outcomes
 
 - **WHEN** a user runs `merge drain`
 - **THEN** each branch's outcome (landed / ready / deferred / needs a human) is
   reported, and `--json` emits a machine-readable summary
+
+#### Scenario: Decision keys use the longest valid item prefix
+
+- **WHEN** a conflict path contains `=` or prefixes another item's hunk key
+- **THEN** the decision text is assigned to the longest valid `path[:line]`
+  key followed by `=`, and `merge drain --json` emits one document on errors
 
 #### Scenario: Landing a ready branch
 
@@ -367,28 +537,42 @@ NOT be sent through text conflict drivers or automatic rerere resolution.
 - **THEN** the disposition reports `submodule pointer conflict` with both SHAs
   and requires an explicit resolution
 
-### Requirement: Cross-host branch tips are fetched into the target store before folding
+### Requirement: Admitted cross-host branch tips are fetched into the target store before folding
 
-The merge queue folds each branch into the target repo's object store. When a
-queued branch's worktree lives on a different host from the target repo, its tip
-commit exists only in that branch host's own object store and is therefore absent
-from the target. thegn SHALL make the tip present in the target store before
-folding, by creating a git bundle of the branch on its own host, transferring it
-to the target host, and fetching it under a synthetic ref
-(`refs/thegn/mq/<branch>`) that the fold then merges. A branch that already
-shares the target store (local, or the same host as the target) SHALL be folded
-directly from `refs/heads/<branch>` with no transfer. If the branch host is
-unreachable or the transfer fails, the branch SHALL be deferred with the reason
-recorded and MUST NOT be silently dropped, so a transient failure is retried on
-the next drain.
+The merge queue folds each admitted branch into the target repo's object store.
+Canonical-history admission SHALL happen before any transport is contacted. A
+remote or provider source that canonical-history admission does not support
+SHALL be held as `gate_error` before bundle ingestion. If an admitted queued
+branch's worktree lives on a different host from the target repo, its tip commit
+exists only in that branch host's own object store and is therefore absent from
+the target. thegn SHALL make the tip present in the target store before folding,
+by creating a git bundle of the branch on its own host, transferring it to the
+target host, and fetching it under a synthetic ref
+(`refs/thegn/mq/<row-key>/<generation>`, unique per source row, claim
+generation and nonce) that the fold then merges. The ref is fetched into a
+transient `<generation>-staging` ref and published create-only; the orphan
+sweep and the pre-ingest prune SHALL treat a staging ref like its ingest ref,
+so neither removes another drain's in-flight fetch for a live row or a newer
+claim generation. A branch that already shares the target store SHALL be folded
+directly from `refs/heads/<branch>` with no transfer. If the admitted branch
+host is unreachable or the transfer fails, the branch SHALL be deferred with
+the reason recorded and MUST NOT be silently dropped, so a transient failure is
+retried on the next drain.
 
-#### Scenario: An off-host branch lands via a fetched tip
+#### Scenario: An admitted off-host branch lands via a fetched tip
 
-- **WHEN** the driver drains a queued branch whose worktree is on another host and
-  the host is reachable
+- **WHEN** canonical-history admission accepts a queued branch whose worktree is
+  on another host and its host is reachable
 - **THEN** the branch's tip is bundle-fetched into the target store under
-  `refs/thegn/mq/<branch>`, folded onto the target, and landed like a same-host
+  `refs/thegn/mq/<row-key>/<generation>`, folded onto the target, and landed like a same-host
   branch
+
+#### Scenario: An unsupported remote source is held before transport
+
+- **WHEN** canonical-history admission does not support a queued SSH or provider
+  source
+- **THEN** the row is held as `gate_error` before bundle ingestion contacts its
+  transport
 
 #### Scenario: A same-host branch needs no transfer
 
@@ -417,6 +601,13 @@ partial fold or failing obscurely.
   repo whose target branch lives on another host
 - **THEN** thegn declines to fold locally and reports the host on which the drain
   must be run (where off-host branch tips are fetched in automatically)
+
+#### Scenario: A malformed target location fails closed
+
+- **WHEN** the target repo has a non-empty, non-local location descriptor that
+  cannot be parsed
+- **THEN** drain, land, and integrate fail with an invalid-location error rather
+  than treating the target as local
 
 ### Requirement: The ambient queue signal lives on the project row, not the bottom bar
 
@@ -534,6 +725,13 @@ become an expiry-sweep candidate.
   ungrouped repo root — and the worktree directory and branch are left in
   place
 
+#### Scenario: Integration tracking canonicalizes whitespace worktree names
+
+- **WHEN** `thegn land` or `thegn integrate` records an outcome from a
+  worktree named `fix login:`
+- **THEN** the roster records the outcome under canonical issue id
+  `local:fix-login-` and does not report tracking as unavailable
+
 #### Scenario: Destructive on_landed degrades to filing for a land-in-place
 
 - **WHEN** `thegn land` lands a branch with `on_landed = "remove"`
@@ -546,6 +744,13 @@ become an expiry-sweep candidate.
   `merged_ttl_secs` in age
 - **THEN** the expiry sweep does not collect it, because only queue-recorded
   `landed` rows are sweep candidates
+
+#### Scenario: A main-checkout alias creates no landed queue row
+
+- **WHEN** `thegn land` succeeds from the main checkout through a relative,
+  symlinked, or otherwise non-canonical path
+- **THEN** the main checkout remains unregistered, is not filed, and creates no
+  landed queue row
 
 ### Requirement: Push mode lands locally and pushes origin
 
@@ -596,7 +801,27 @@ it before owner metadata disappears. The secret MUST NOT appear in argv, logs,
 DB audit text, transcripts, or generated artifacts, and the endpoint MUST
 satisfy the remote control confidentiality policy. A serving-daemon registry
 row is live only when its heartbeat is not in the future and is within the
-heartbeat freshness window.
+heartbeat freshness window. Rotation progress SHALL persist secret-free
+pending, verified, active, and retiring states. On restart, a pending successor
+that is authenticated by remote read-back SHALL resume through the normal
+retirement lifecycle. A remote credential generation SHALL be staged and
+verified before a fenced activation can replace the active generation. The
+predecessor SHALL remain reachable until the successor is verified, and an
+ambiguous activation SHALL retain enough durable state to finish or roll back
+without revoking the only known-good grant. Recovery SHALL bind read-back to
+the expected origin, exact `MergeAdd` scope, owner, worktree, and remote
+generation, and SHALL preserve storage errors as retryable failures rather than
+treating them as invalid credentials.
+
+Cleanup SHALL name the exact remote generation being retired. A stale cleanup
+MUST NOT remove a newer generation, and its ledger record and target identity
+SHALL remain until fenced removal confirms that generation is gone or provider
+teardown confirms the resource is gone. Lifecycle entry points SHALL return
+secret-free, generation-scoped status and typed refresh and cleanup outcomes
+that distinguish reuse, rotation, recovery, deferral, completed cleanup, and
+cleanup requiring retry. SSH credential installation SHALL complete or
+fail within 60 seconds. A failed or timed out installation SHALL preserve any
+previous grant and revoke the newly minted grant.
 
 #### Scenario: Destroy revokes the sprite token
 
@@ -610,6 +835,41 @@ heartbeat freshness window.
   still valid for the same origin, account/host, and worktree
 - **THEN** the credential is reused without exposing it in argv or revoking the
   token already exported by a live pane
+
+#### Scenario: SSH credential reads skip non-UTF-8 login output
+
+- **WHEN** SSH login output contains non-UTF-8 bytes before the credential
+  protocol marker and a valid credential payload after it
+- **THEN** the credential is parsed and reused, while malformed or non-UTF-8
+  credential payloads are rejected
+
+#### Scenario: Restart recovers a published successor
+
+- **WHEN** a process restarts after remote publication but before recording the
+  active state
+- **THEN** authenticated read-back promotes that successor and the old grant is
+  retired only after the successor is verified
+
+#### Scenario: Restart discards an unpublished successor
+
+- **WHEN** a process restarts with a pending successor that is absent from the
+  remote credential file
+- **THEN** only the successor grant is revoked and the predecessor remains
+  usable
+
+#### Scenario: Stale cleanup preserves a successor generation
+
+- **WHEN** cleanup for a retiring generation races with activation of a newer
+  generation
+- **THEN** the cleanup removes only the retiring generation and retains the
+  successor credential and its active status
+
+#### Scenario: SSH credential installation stalls
+
+- **WHEN** the SSH connection or remote filesystem stalls while installing a
+  replacement credential
+- **THEN** installation fails within 60 seconds, the previous grant remains
+  live, and the newly minted grant is revoked
 
 ### Requirement: Host enqueue resolves registered remote metadata
 
@@ -632,6 +892,43 @@ serving host, observe the row only in the host DB, ingest the remote tip during
 drain, and verify final disposition. Documentation SHALL cover configuration,
 serving/TLS prerequisites, token boundary/recovery, explicit failures, and the
 push alternative.
+
+Route credential storage SHALL bind each operation to canonical controller,
+remote target, repository and worktree generations. The host lock root and
+remote credential root SHALL be private, and publication or deletion SHALL be
+conditional on the operation generation. Credential reads and lifecycle locks
+SHALL have explicit resource bounds; interrupted locks SHALL be recoverable.
+
+#### Scenario: Identity replacement retires the old slot
+
+- **WHEN** a controller alias resolves to an already-bound controller and
+  repository, or a target instance or registered worktree is replaced at the
+  same display ID or path
+- **THEN** aliases select the same credential slot and replacement generations
+  select a new slot
+- **AND** the old generation cannot be reused by the replacement
+
+#### Scenario: Stale publication and cleanup are rejected
+
+- **WHEN** a delayed publisher or cleanup reaches the remote root after a
+  successor generation has been published
+- **THEN** the remote root compares and mutates under one serialized operation
+  using the captured generation
+- **AND** the stale operation leaves the successor's credential and lock intact
+
+#### Scenario: Interrupted lifecycle operation recovers
+
+- **WHEN** an operation exits or expires while holding a lifecycle lock
+- **THEN** a later operation can recover within the configured bound
+- **AND** live lock contention remains serialized without deleting or replacing
+  the live owner's lock inode
+
+#### Scenario: Credential reads reject substituted entries and overflow
+
+- **WHEN** a credential directory or leaf is replaced by a symlink, FIFO, or
+  non-owner-only file, or the credential exceeds its byte limit
+- **THEN** both provider and SSH transports reject the entry without following
+  it, blocking on it, or capturing output beyond the configured limit
 
 #### Scenario: Full route-to-host lifecycle
 
@@ -713,6 +1010,27 @@ Cleanup SHALL compare retained parent and leaf identities before removing an ent
 - **WHEN** a failure occurs after exclusive creation
 - **THEN** the retained descriptor is closed and cleanup checks ownership without recursive removal or pathname-only fallback
 
+### Requirement: Remove verified scratch trees with inaccessible owned directories
+
+Descriptor-relative removal of an owned scratch tree SHALL repair owner access
+to an owned child directory before opening or enumerating it. Permission repair
+SHALL use the retained parent descriptor without following symlinks, and the
+opened child SHALL match the observed device, inode and owner before recursion.
+Symlinks SHALL remain leaves, and identity mismatches SHALL refuse removal.
+
+#### Scenario: An owned child directory has no read or search permission
+
+- **WHEN** a verified scratch tree contains a populated owned child directory
+  with mode `0444`, `0000` or `0300`
+- **THEN** removal repairs access and removes the tree while leaving symlink
+  targets outside the tree unchanged
+
+#### Scenario: A child directory changes identity during permission repair
+
+- **WHEN** a child directory no longer matches its observed identity after
+  access repair or reopen
+- **THEN** removal refuses to recurse into it
+
 ### Requirement: Publish only observed final queue outcomes
 
 The system MUST capture queue and registry observations before folding and MUST
@@ -759,6 +1077,21 @@ admission and MUST refuse unknown dirty state or changed local Git identity.
 
 - **WHEN** a selected worktree changes branch, HEAD, repository or placement
 - **THEN** snapshot admission refuses instead of resolving a new mutation target.
+
+#### Scenario: An operation is in progress in the worktree
+
+- **WHEN** a selected worktree has `MERGE_HEAD`, `CHERRY_PICK_HEAD` or
+  `REVERT_HEAD`, including a clean worktree left by `merge --no-commit -s ours`
+  or an operation whose conflicts are resolved and staged
+- **THEN** the snapshot refuses and leaves HEAD, the index and the in-progress
+  operation untouched rather than committing (and so concluding) it.
+
+#### Scenario: Relative Git backlink identifies the same checkout
+
+- **WHEN** strict snapshot admission reads a relative Git backlink from a
+  worktree's administrative directory
+- **THEN** it resolves that backlink against the administrative directory and
+  accepts it only when it identifies the same checkout.
 
 ### Requirement: Preserve exact drain outcome metadata
 
@@ -820,6 +1153,19 @@ editing the user's replacement refs or configuration.
 
 - **WHEN** physical identity or a retained Git association cannot be verified
 - **THEN** the request holds and preserves unknown content for explicit inspection.
+
+#### Scenario: Gate-owned worktree adds retain absolute registration paths
+
+- **WHEN** Git is configured with `worktree.useRelativePaths = true` and the
+  merge gate creates a private worktree
+- **THEN** the gate-owned add writes absolute `.git` and admin `gitdir`
+  registrations so strict checkout admission can verify the association.
+
+#### Scenario: Failed native preparation remains discoverable
+
+- **WHEN** native gate preparation fails after Git has registered its worktree
+- **THEN** the registered path is quarantined and appears in `thegn doctor` so
+  the operator can inspect and repair the leftover worktree.
 
 #### Scenario: Setup or gate changes the commit
 
@@ -886,6 +1232,12 @@ so a stale operator request cannot act on a replacement row.
 - **THEN** it removes every known unclaimed row and retains claimed and unknown rows
 - **AND** it reports the removed count and each retained worktree with its conflict
 
+#### Scenario: Clear reports progress when a later dequeue fails
+
+- **WHEN** a repo clear removes or retains rows and a later dequeue fails
+- **THEN** it reports the removed count, retained claimed rows, and the dequeue
+  cause while preserving the cause for control-API error classification
+
 ### Requirement: The merge queue is manageable from the panel section
 
 thegn SHALL let a user manage the merge queue from the Work ▸ Merge queue
@@ -896,6 +1248,9 @@ and drain the queue. Every mutation MUST run off the event loop and report its
 outcome to the user (toast or status line). The section MUST be reachable via a
 default keybinding and the command palette, and its rows MUST be cursor-
 addressable so per-row actions target the selected entry.
+When a landed row has a nonzero merged-worktree grace period, the section MUST
+show its remaining expiry time (or `due`) in compact widths and in the selected
+row's Full detail.
 
 #### Scenario: Enqueueing from the section
 
@@ -906,10 +1261,20 @@ addressable so per-row actions target the selected entry.
 
 #### Scenario: Retrying a blocked row
 
-- **WHEN** the user presses `r` on a row whose status is `deferred`,
-  `gate_failed`, or `needs_human`
+- **WHEN** the user presses `r` on a saved row with a non-empty target branch
+  and status `deferred`, `gate_failed`, or `needs_human`
 - **THEN** the entry is re-queued (status reset to `queued`, failure details
   cleared) for the next drain
+
+#### Scenario: Retry refuses a projected or incomplete held row
+
+- **WHEN** the displayed held row is only a live projection and has not been
+  saved, or its saved target branch is empty
+- **THEN** the panel does not create or overwrite a queue row
+- **AND** a projected row reports that it is still loading or was removed and
+  asks the user to refresh
+- **AND** a saved row with no target branch explains that its queue record must
+  be repaired or removed before retrying
 
 #### Scenario: Landing a ready row
 
@@ -917,6 +1282,12 @@ addressable so per-row actions target the selected entry.
 - **THEN** the branch is landed through the same fold/gate/CAS core as
   `merge land` and the row records the outcome; on any other status the key
   explains itself instead of acting
+
+#### Scenario: Clear confirmation accounts for repo-specific sweep policy
+
+- **WHEN** the user starts clearing landed rows in the panel
+- **THEN** the prompt states that repo policy controls worktree sweeping,
+  regardless of whether the global or repo-specific policy enables expiry
 
 ### Requirement: An in-app drain streams live status transitions
 
@@ -944,6 +1315,13 @@ second dispatch while one is running MUST be refused with an explanation.
 - **THEN** the dispatch is refused with an "already integrating" notice and no
   second driver starts
 
+#### Scenario: Worker panic releases the in-app drain lock
+
+- **WHEN** an in-app land or drain worker ends unexpectedly before reporting
+  its result
+- **THEN** it reports a worker failure so a later land, drain, or batch fold
+  can run
+
 ### Requirement: Queue state is visible outside the section
 
 thegn SHALL surface merge-queue state ambiently: a statusbar chip that is
@@ -969,7 +1347,20 @@ configuration.
 - **WHEN** a drain marks a branch `needs_human`
 - **THEN** the statusbar chip turns red, the branch's sidebar row shows the ✋
   chip, and a `queue_needs_human` alert notification is recorded (toast/sound
-  per routing rules)
+  per routing rules) with a bounded, single-line diagnostic. A host-run gate
+  result in the notice retains the `untrusted: ran on host, not isolated` label.
+
+#### Scenario: A persistence notice can be raised again after it is read
+
+- **WHEN** a CLI or TUI drain reports the same persistence failure after its
+  earlier inbox notice was read
+- **THEN** the failure is recorded as a new unread inbox notice
+
+#### Scenario: Distinct unread persistence messages remain distinct
+
+- **WHEN** two persistence failures have messages where one is a prefix of the other
+- **THEN** each exact message is recorded once while unread, and reading one allows
+  that exact message to be recorded again
 
 ### Requirement: Only target advancement authorizes a landed outcome
 
@@ -1024,9 +1415,13 @@ labelled in user-visible output and retained in the audit record.
 
 ### Requirement: Queued local branch identity is fenced through drain and lifecycle
 
-When a local branch is enqueued, the queue SHALL atomically retain the canonical
-repository common directory, linked-worktree administrative directory, full
-branch ref, and candidate commit OID alongside the row. Under the row's active
+When a local branch is enqueued, the queue SHALL atomically retain the
+worktree-root, repository common-directory, and linked-worktree administrative
+directory physical identities, their canonical paths, the full branch ref, and
+candidate commit OID alongside the row. Enqueue SHALL refuse an unregistered,
+aliased, detached, or internally inconsistent checkout, and SHALL recheck the
+ref and physical identities across capture so concurrent changes write no row.
+Under the row's active
 claim generation, the drain SHALL re-read and compare this identity before each
 fold and immediately before each fixer dispatch. A local path MUST be the
 registered linked worktree captured at enqueue, currently on the queued full
@@ -1036,9 +1431,12 @@ branch deletion, or an unexpected ref update SHALL create a typed identity hold
 without dispatching an agent or consuming an attempt. The fixer SHALL never
 switch or repair worktree identity. After the fixer exits, the drain SHALL
 validate the same repository/worktree registration and branch before adopting
-its resulting candidate. Re-enqueue is the explicit operation that captures a
-new identity and candidate. Cross-host routing SHALL continue to use registered
-location metadata without probing remote paths on the local host.
+its resulting candidate, and SHALL write that candidate only if the active claim
+generation and previous candidate pair still match. A branch fast-forward or
+rewrite outside the claimed fixer SHALL remain held until explicit re-enqueue,
+including on a retry of a held row; retry alone SHALL preserve the candidate
+pin. Cross-host routing SHALL continue to use registered location metadata
+without probing remote paths on the local host.
 
 #### Scenario: A queued worktree changes identity before fixer dispatch
 
@@ -1054,6 +1452,20 @@ location metadata without probing remote paths on the local host.
 - **THEN** the drain records an identity hold and does not fold the changed
   checkout
 
+#### Scenario: A fixer result is recorded against the active claim and old candidate
+
+- **WHEN** the fixer produces a verified commit on the captured checkout and
+  the same claim generation still owns the previous candidate
+- **THEN** the candidate advances to that commit before the next fold, while a
+  stale claim or changed candidate cannot adopt it
+
+#### Scenario: Retry preserves the candidate pin and the next drain holds moved tips
+
+- **WHEN** an operator retries a held row after its branch fast-forwards or is
+  rewritten outside the fixer
+- **THEN** retry re-arms the row with its saved candidate pin, and the next drain
+  holds it without spending an attempt until `merge add` captures the intended tip
+
 #### Scenario: Lifecycle action uses an aliased or changed checkout path
 
 - **WHEN** an automatic lifecycle action is about to file, unfile, detach, or
@@ -1065,9 +1477,13 @@ location metadata without probing remote paths on the local host.
 The system MUST NOT create or modify a repository's `pre-merge-commit` hook
 without an owner "yes" recorded for that repository. Startup MUST NOT ask for
 consent on the raw terminal; without recorded consent, hooks remain untouched
-until the owner explicitly records a choice in the repository's git dir. A
+until the owner explicitly records a choice in the repository's common git dir. A
 non-interactive start with no recorded answer MUST leave the hooks untouched.
 A guard hook of ours already installed MAY keep being refreshed.
+When a foreign hook occupies the installation slot and `.thegn-orig` already
+preserves a different foreign hook, startup MUST preserve both files and skip
+installation. `thegn doctor` MUST report this collision and explain that the
+owner can combine both hooks' behavior into one executable before restarting.
 
 #### Scenario: First interactive start in a repo
 
@@ -1079,3 +1495,11 @@ A guard hook of ours already installed MAY keep being refreshed.
 
 - **WHEN** the recorded answer is no, or the start is non-interactive without an answer
 - **THEN** the hooks directory is not modified
+
+#### Scenario: Two distinct foreign hooks need preserving
+
+- **WHEN** different foreign hooks occupy `pre-merge-commit` and
+  `pre-merge-commit.thegn-orig`
+- **THEN** startup leaves both hooks untouched and skips guard installation
+- **AND** `thegn doctor` reports the collision and explains how to preserve
+  both hooks' behavior before restarting

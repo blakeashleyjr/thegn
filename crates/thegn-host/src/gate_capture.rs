@@ -29,6 +29,7 @@ pub(super) enum CaptureResult {
     Completed { status: ExitStatus, log: String },
     Timeout { log: String },
     Cancelled { log: String },
+    CancelledPoisoned { reason: String, log: String },
     SpawnFailed { reason: String, log: String },
     Infrastructure { reason: String, log: String },
     Poisoned { reason: String, log: String },
@@ -79,6 +80,12 @@ struct StreamResult {
     stderr: TailResult,
     out_result: io::Result<()>,
     err_result: io::Result<()>,
+}
+
+#[derive(Clone, Copy)]
+enum StreamStop {
+    Deadline,
+    Cancelled,
 }
 
 struct Reader {
@@ -164,10 +171,12 @@ fn collect_streams(
     err: Reader,
     stop: &AtomicBool,
     deadline: Option<Instant>,
+    watch_cancel: bool,
     mut out_ready: Option<io::Result<TailResult>>,
     mut err_ready: Option<io::Result<TailResult>>,
-) -> Result<StreamResult, (TailResult, TailResult)> {
-    let receive = |rx: &mpsc::Receiver<io::Result<TailResult>>,
+) -> Result<StreamResult, (TailResult, TailResult, StreamStop)> {
+    let mut stop_cause = StreamStop::Deadline;
+    let mut receive = |rx: &mpsc::Receiver<io::Result<TailResult>>,
                    ready: &mut Option<io::Result<TailResult>>| {
         if ready.is_some() {
             return ready.take();
@@ -181,6 +190,11 @@ fn collect_streams(
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             if deadline.is_some_and(|end| Instant::now() >= end) {
+                stop_cause = StreamStop::Deadline;
+                return None;
+            }
+            if watch_cancel && crate::fold_cancel::requested() {
+                stop_cause = StreamStop::Cancelled;
                 return None;
             }
             std::thread::sleep(POLL);
@@ -201,6 +215,7 @@ fn collect_streams(
         return Err((
             out_result.and_then(Result::ok).unwrap_or_default(),
             err_result.and_then(Result::ok).unwrap_or_default(),
+            stop_cause,
         ));
     }
     let out_result = out_result.expect("checked stdout result");
@@ -244,7 +259,27 @@ fn empty_tail() -> TailResult {
 /// The caller retains the `Workspace` lease through this return. A `Poisoned`
 /// result means a descendant may still be using the worktree and the caller
 /// must quarantine the lease rather than clean it up or reuse it.
-pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
+pub(super) fn run(command: Command, timeout: Duration) -> CaptureResult {
+    run_with_group_observer(command, timeout, |group| {
+        #[cfg(target_os = "linux")]
+        {
+            group.gate_group_is_drained()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            group.is_empty()
+        }
+    })
+}
+
+fn run_with_group_observer<F>(
+    mut command: Command,
+    timeout: Duration,
+    group_is_drained: F,
+) -> CaptureResult
+where
+    F: Fn(&crate::platform::GroupHandle) -> bool,
+{
     let deadline = if timeout.is_zero() {
         None
     } else {
@@ -333,12 +368,17 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
         }
         std::thread::sleep(POLL);
     }
-    if !cancelled && crate::fold_cancel::requested() {
+    if !cancelled
+        && !timed_out
+        && !deadline.is_some_and(|end| Instant::now() >= end)
+        && crate::fold_cancel::requested()
+    {
         cancelled = true;
     }
     let reader_failed = out_ready.as_ref().is_some_and(|result| result.is_err())
         || err_ready.as_ref().is_some_and(|result| result.is_err());
-    if timed_out || cancelled || reader_failed || wait_error.is_some() {
+    let force_killed = timed_out || cancelled || reader_failed || wait_error.is_some();
+    if force_killed {
         group.terminate();
         // Keep the direct child unreaped during the grace window. That pins
         // its identity while we may still force-kill its process group.
@@ -376,6 +416,7 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
                 err_rx,
                 &stop,
                 Some(Instant::now() + TERM_GRACE),
+                false,
                 out_ready,
                 err_ready,
             )
@@ -401,11 +442,14 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
         err_rx,
         &stop,
         streams_deadline,
+        // An unbounded gate (timeout 0) must still stop on cancellation when
+        // a descendant keeps an output pipe open after the leader exits.
+        !cancelled,
         out_ready,
         err_ready,
     ) {
         Ok(streams) => streams,
-        Err((stdout, stderr)) => {
+        Err((stdout, stderr, stop_reason)) => {
             let mut log = merge(&stdout, &stderr);
             log.push_str("\noutput truncated: a descendant retained a pipe");
             // On Unix the leader remains waitable (WNOWAIT), pinning the process
@@ -417,22 +461,32 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
                 reason = "the owned group was force-killed before the observed leader was reaped"
             )]
             if let Err(error) = child.wait() {
+                let reason = format!(
+                    "gate child reap failed after output timeout: {error}; ownership retained"
+                );
                 if !queue_reaper((child, group)) {
-                    return CaptureResult::Poisoned {
-                        reason: format!(
-                            "gate child reap failed after output timeout: {error}; ownership retained"
-                        ),
-                        log,
+                    return if matches!(stop_reason, StreamStop::Cancelled) {
+                        CaptureResult::CancelledPoisoned { reason, log }
+                    } else {
+                        CaptureResult::Poisoned { reason, log }
                     };
                 }
-                return CaptureResult::Poisoned {
-                    reason: format!("gate child reap failed after output timeout: {error}"),
-                    log,
+                let reason = format!("gate child reap failed after output timeout: {error}");
+                return if matches!(stop_reason, StreamStop::Cancelled) {
+                    CaptureResult::CancelledPoisoned { reason, log }
+                } else {
+                    CaptureResult::Poisoned { reason, log }
                 };
             }
-            return CaptureResult::Poisoned {
-                reason: "gate descendant retained an output pipe after the deadline; the gate workspace lease is quarantined".into(),
-                log,
+            let reason = if matches!(stop_reason, StreamStop::Cancelled) {
+                "gate was cancelled while a descendant retained an output pipe; the gate workspace lease is quarantined"
+            } else {
+                "gate descendant retained an output pipe after the deadline; the gate workspace lease is quarantined"
+            };
+            return if matches!(stop_reason, StreamStop::Cancelled) {
+                CaptureResult::CancelledPoisoned { reason: reason.into(), log }
+            } else {
+                CaptureResult::Poisoned { reason: reason.into(), log }
             };
         }
     };
@@ -456,9 +510,23 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
             };
         }
     };
+    if !cancelled && crate::fold_cancel::requested() {
+        cancelled = true;
+    }
+    // A force-killed or cancelled group gets its own short settle bound; an
+    // otherwise healthy one waits out the gate deadline.
+    let settle_deadline = (force_killed || cancelled).then(|| Instant::now() + TERM_GRACE);
     let mut group_deadline_expired = false;
-    while !group.is_empty() {
-        if deadline.is_some_and(|end| Instant::now() >= end) {
+    while !group_is_drained(&group) {
+        if settle_deadline
+            .or(deadline)
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            group_deadline_expired = true;
+            break;
+        }
+        if !cancelled && crate::fold_cancel::requested() {
+            cancelled = true;
             group_deadline_expired = true;
             break;
         }
@@ -469,9 +537,11 @@ pub(super) fn run(mut command: Command, timeout: Duration) -> CaptureResult {
         // used as a signal target here. Quarantine prevents cache/worktree reuse.
         let mut log = merge(&streams.stdout, &streams.stderr);
         log.push_str("\noutput truncated: gate process group outlived its leader");
-        return CaptureResult::Poisoned {
-            reason: "gate process group remained active after its direct child exited; the workspace lease is quarantined".into(),
-            log,
+        let reason = "gate process group remained active after its direct child exited; the workspace lease is quarantined".into();
+        return if cancelled {
+            CaptureResult::CancelledPoisoned { reason, log }
+        } else {
+            CaptureResult::Poisoned { reason, log }
         };
     }
     let log = merge(&streams.stdout, &streams.stderr);
@@ -714,23 +784,79 @@ mod tests {
     }
 
     #[test]
-    fn cancel_probe_stops_an_unbounded_gate_and_reaps_it() {
+    fn timeout_with_killed_orphan_zombie_is_still_timeout() {
+        let command = shell!("trap '' TERM; (trap '' TERM; exec sleep 30) & wait");
+        let output = run_with_group_observer(command, Duration::from_millis(120), |_| true);
+        assert!(
+            matches!(output, CaptureResult::Timeout { .. }),
+            "force-killed orphan zombies must not quarantine the workspace: {output:?}"
+        );
+    }
+
+    #[test]
+    fn cancelled_gate_with_zombie_only_observation_is_cancelled() {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&cancelled);
         let signal_thread = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(120));
             signal.store(true, Ordering::Release);
         });
         let probe = Arc::clone(&cancelled);
         let _scope = crate::fold_cancel::scope(move || probe.load(Ordering::Acquire));
-        let started = Instant::now();
-        let output = run(shell!("exec sleep 30"), Duration::ZERO);
+        let output = run_with_group_observer(shell!("exec sleep 30"), Duration::ZERO, |_| true);
         assert!(
             matches!(output, CaptureResult::Cancelled { .. }),
+            "zombie-only group after cancellation must not quarantine: {output:?}"
+        );
+        signal_thread.join().expect("cancellation signal thread");
+    }
+
+    #[test]
+    fn force_killed_group_still_active_after_settle_is_poisoned() {
+        let started = Instant::now();
+        let output = run_with_group_observer(
+            shell!("trap '' TERM; while :; do :; done"),
+            Duration::from_millis(120),
+            |_| false,
+        );
+        assert!(
+            matches!(output, CaptureResult::Poisoned { .. }),
+            "an active group after the settle window must quarantine: {output:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cancel_probe_stops_an_unbounded_gate_and_reaps_it() {
+        let marker = std::env::temp_dir().join(format!(
+            "thegn-gate-cancel-live-{}",
+            std::process::id()
+        ));
+        if marker.exists() {
+            std::fs::remove_file(&marker).expect("remove stale cancellation marker");
+        }
+        let script = format!(
+            "printf x > {}; (trap '' TERM; exec sleep 30) & wait",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let Some(command) = crate::platform::gate_test_shell(&script) else {
+            return;
+        };
+        let (_scope, signal_thread) = cancel_on_marker(marker.clone());
+        let started = Instant::now();
+        let output = run(command, Duration::ZERO);
+        assert!(
+            matches!(
+                &output,
+                CaptureResult::Cancelled { .. } | CaptureResult::CancelledPoisoned { .. }
+            ),
             "got {output:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-        signal_thread.join().expect("cancellation signal thread");
+        assert!(signal_thread.join().expect("cancellation signal thread"));
+        if marker.exists() {
+            std::fs::remove_file(marker).expect("remove cancellation marker");
+        }
     }
 
     #[test]
@@ -754,6 +880,99 @@ mod tests {
             matches!(output, CaptureResult::Poisoned { reason, .. } if reason.contains("process group remained active"))
         );
         std::thread::sleep(Duration::from_millis(500));
+    }
+
+    fn cancel_on_marker(
+        marker: std::path::PathBuf,
+    ) -> (crate::fold_cancel::CancelScope, std::thread::JoinHandle<bool>) {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let signal_thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if marker.exists() {
+                    // Give the runner time to observe the fixture's target phase.
+                    std::thread::sleep(Duration::from_millis(100));
+                    signal.store(true, Ordering::Release);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            signal.store(true, Ordering::Release);
+            false
+        });
+        let scope = crate::fold_cancel::scope(move || cancelled.load(Ordering::Acquire));
+        (scope, signal_thread)
+    }
+
+    #[test]
+    fn cancel_stops_an_unbounded_gate_whose_descendant_retains_a_pipe() {
+        let marker = std::env::temp_dir().join(format!(
+            "thegn-gate-cancel-pipe-{}",
+            std::process::id()
+        ));
+        if marker.exists() {
+            std::fs::remove_file(&marker).expect("remove stale cancellation marker");
+        }
+        let script = format!(
+            "printf x > {}; (sleep 2) & exit 0",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let Some(command) = crate::platform::gate_test_shell(&script) else {
+            return;
+        };
+        let (_scope, signal_thread) = cancel_on_marker(marker.clone());
+        let started = Instant::now();
+        let output = run(command, Duration::ZERO);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "cancellation waited for the descendant: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&output, CaptureResult::CancelledPoisoned { reason, .. } if reason.contains("cancelled")),
+            "got {output:?}"
+        );
+        assert!(signal_thread.join().expect("cancellation signal thread"));
+        if marker.exists() {
+            std::fs::remove_file(marker).expect("remove cancellation marker");
+        }
+    }
+
+    #[test]
+    fn cancel_stops_an_unbounded_gate_whose_group_outlives_its_leader() {
+        let marker = std::env::temp_dir().join(format!(
+            "thegn-gate-cancel-group-{}",
+            std::process::id()
+        ));
+        if marker.exists() {
+            std::fs::remove_file(&marker).expect("remove stale cancellation marker");
+        }
+        let script = format!(
+            "printf x > {}; (sleep 2 >/dev/null 2>&1) & exit 0",
+            thegn_core::util::sh_quote(&marker.to_string_lossy())
+        );
+        let Some(command) = crate::platform::gate_test_shell(&script) else {
+            return;
+        };
+        let (_scope, signal_thread) = cancel_on_marker(marker.clone());
+        let started = Instant::now();
+        let output = run(command, Duration::ZERO);
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "cancellation waited for the process group: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&output, CaptureResult::CancelledPoisoned { reason, .. } if reason.contains("process group remained active")),
+            "got {output:?}"
+        );
+        assert!(signal_thread.join().expect("cancellation signal thread"));
+        if marker.exists() {
+            std::fs::remove_file(marker).expect("remove cancellation marker");
+        }
+        // The escaped sleeper cannot be signalled after its leader was reaped.
+        std::thread::sleep(Duration::from_millis(1900));
     }
 
     #[test]

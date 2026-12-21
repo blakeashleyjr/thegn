@@ -6,10 +6,9 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use termwiz::terminal::TerminalWaker;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::task;
-
-use termwiz::terminal::TerminalWaker;
 
 use crate::chrome::{FrameModel, LoadStep, StateDbAvailability, ZoneCatalog};
 use crate::glyph_types::GlyphRow;
@@ -51,12 +50,57 @@ pub(crate) fn glyph_cache()
     CACHE.get_or_init(|| std::sync::Mutex::new(crate::warmcache::load_glyphs()))
 }
 
+fn lock_recover<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Last resolved environment badges by worktree. Resolving a dormant row can
+/// probe its Git branch when `[sandbox] main_env` is configured, so only rows
+/// with live activity are refreshed; dormant rows keep their last values.
+type SidebarEnvironmentStatus = (
+    Option<crate::sidebar::RemoteDeletePlacement>,
+    Option<String>,
+);
+
+fn sidebar_environment_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, SidebarEnvironmentStatus>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_active_or_live_agent(
+    path: &str,
+    active: Option<&str>,
+    live_agents: &std::collections::HashSet<String>,
+) -> bool {
+    active == Some(path) || live_agents.contains(path)
+}
+
+#[derive(Clone, Copy)]
+struct StaleGitMembership {
+    listed: Option<bool>,
+    registry_stamp: u64,
+    checked_at: Instant,
+}
+
+const STALE_GIT_MEMBERSHIP_TTL: Duration = Duration::from_secs(10);
+
+fn stale_row_git_listing_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<(String, String), StaleGitMembership>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, String), StaleGitMembership>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// THE-999: the diff-watch print at which the active glyph row last completed a clean scan.
 static GLYPHS_SEEN: crate::diff_watch::Seen = crate::diff_watch::Seen::new();
 
 /// Drop the cached glyph rows for `paths`, so the next hydration rescans them
 /// instead of serving a row that is merely younger than its configured glyph
-/// window from [`crate::hydrate_tuning::glyph_ttls`].
+/// window from `crate::hydrate_tuning::glyph_ttls`.
 ///
 /// Background worktrees are TTL-cached (a rescan is a `git status` fan-out per
 /// row), which is right for ambient staleness but wrong right after an event
@@ -68,7 +112,7 @@ pub(crate) fn invalidate_glyphs(paths: &[String]) {
     if paths.is_empty() {
         return;
     }
-    let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_recover(glyph_cache());
     for p in paths {
         cache.remove(p);
     }
@@ -93,7 +137,7 @@ pub(crate) fn patch_glyph_ahead_behind(
     behind: usize,
     read_at: Instant,
 ) -> GlyphPatch {
-    let mut cache = glyph_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = lock_recover(glyph_cache());
     let Some((row, scanned_at)) = cache.get_mut(path) else {
         return GlyphPatch::Missing;
     };
@@ -138,7 +182,7 @@ pub(crate) fn glyph_keep_set(
 /// staleness. It used to be (`if is_active { return true }`), justified by its
 /// diff fs-watcher already forcing immediate refreshes; that is circular, since
 /// the watcher is what fires, and each rescan is a git fan-out including a
-/// `<base>...HEAD` three-dot diff. See [`crate::hydrate_tuning::active_glyph_floor`].
+/// `<base>...HEAD` three-dot diff. See `crate::hydrate_tuning::active_glyph_floor`.
 /// A cached active row with an unchanged diff-watch print (`GLYPHS_SEEN`) is
 /// reused instead of rescanning at that floor (THE-999).
 ///
@@ -380,8 +424,9 @@ pub(crate) enum RefreshKind {
     UpdateNotice,
     Pr,
     /// Status-line text from an off-loop producer: a completed PR merge action,
-    /// a launch-gate warning (`launch_notice`), or durable worktree bookkeeping
-    /// failure, applied to the event-loop-owned status line.
+    /// a launch-gate warning (`launch_notice`), durable worktree bookkeeping
+    /// failure, or the env wizard's `create_env` result, applied to the
+    /// event-loop-owned status line.
     PrActionStatus(String),
     /// The wall clock crossed a display boundary, so the `date`/`clock` bar
     /// widgets now render different text.
@@ -454,32 +499,14 @@ pub(crate) enum RefreshKind {
     /// [`crate::detail::apply_calendar`]. Boxed so a page of events doesn't
     /// bloat every `RefreshKind`.
     CalendarMonth(Box<crate::detail::CalendarPayload>),
-    /// Time to re-gather AI-account usage. Emitted by the ticker on `[usage]
-    /// poll_interval_secs` (and once shortly after launch). When usage is off,
-    /// the same slot may remain armed for enabled model-proxy budget alerts;
-    /// the event loop then starts only the budget worker.
-    UsagePoll,
-    /// The result of a usage gather (per-account rate-limit windows). Lands in
-    /// the model — feeding the statusbar badge and the panel section — and is
-    /// also delivered into the usage overlay if it happens to be open.
-    Usage(Box<crate::detail::UsagePayload>),
     /// The Info screen's report, built off the loop when it opens (applied iff
     /// that screen is still open).
     Info(Box<crate::detail::info::InfoPayload>),
     /// A read-only placement plan or recorded decision, built off-loop and
     /// applied only while the same worktree detail remains open.
     Placement(Box<crate::detail::placement::PlacementPayload>),
-    /// Time to consider a weather refresh: read the cache, and fetch if stale.
-    /// Emitted by the ticker on `[weather] refresh_interval_secs` (floored at
-    /// 600) plus a one-shot slot shortly after launch. No slot at all when
-    /// disabled.
-    WeatherPoll,
-    /// A weather reading — from the cache (immediately, at launch) or from a
-    /// successful fetch. Boxed to keep `RefreshKind` small.
-    /// The `String` is the cache key the poll ran for; the loop drops a reading
-    /// whose key no longer matches the live `[weather]` config (a poll in flight
-    /// across a reload, THE-2006).
-    Weather(Box<thegn_core::weather::WeatherSnapshot>, String),
+    /// A setting explanation resolved off-loop for the selected repository.
+    ConfigExplain(Box<crate::detail::info::ConfigExplainPayload>),
     /// Time to consider a fleet read (the masthead `fleet` burn badge).
     /// Emitted by the ticker at [`FLEET_FIRST_SLOT`] and then every five
     /// minutes, only while `fleet` is placed in a bar AND a provider
@@ -489,11 +516,6 @@ pub(crate) enum RefreshKind {
     /// A priced fleet read (`fleet_read::read`), errors folded into
     /// `view.partial`. Boxed to keep `RefreshKind` small.
     Fleet(Box<crate::fleet_read::FleetSnapshot>),
-    /// The host-wide transcript token rollup. A separate slot from [`Self::Usage`]
-    /// because the scan behind it reads thousands of files: sending them
-    /// together meant the windows waited on the rollup, which is the whole
-    /// feature waiting on a footnote.
-    UsageTokens(Box<crate::detail::TokenRollupView>),
     /// A fresh agent-dispatch roster sample for the monitor's Pipeline board,
     /// read off-loop (the roster is a DB table; `Db` is not `Send`, so the read
     /// happens on its own thread and the result is sent here).
@@ -509,31 +531,27 @@ pub(crate) enum RefreshKind {
     /// outside the host. The loop only prunes the already-identified groups;
     /// probing and cache/session persistence stay off-loop.
     VanishedTabs(Box<crate::merge_lifecycle::VanishedTabs>),
-    /// The pane daemon's live session list, fetched over the control socket when
-    /// the status modal opens (`crate::handlers::status::probe_sessions`) and
-    /// delivered into it by `detail::status_modal::refresh_open`.
-    DaemonSessions(Box<crate::detail::DaemonSessions>),
     /// A finished Lead-setup background job (the Lead checks, or the daemon's
     /// live-session count before a restart): the loop reopens the flow's menu.
     LeadSetup(Box<crate::lead::setup::Async>),
     /// An onboarding-wizard probe answer (gh auth / sandbox backends / ssh
     /// host), delivered into the live wizard by
-    /// [`crate::handlers::onboarding::apply_probe`].
+    /// `crate::handlers::onboarding::apply_probe`.
     Onboarding(Box<crate::onboarding::ProbeResult>),
     /// The repo's branch ref (e.g. `refs/heads/main`) moved out from under a
     /// checkout — an external `git update-ref` or a fold-actor CAS land in
     /// another process. Drives an off-loop, guarded fast-forward of the canonical
-    /// main checkout's working tree ([`crate::git_watch::spawn_main_checkout_heal`])
+    /// main checkout's working tree (`crate::git_watch::spawn_main_checkout_heal`)
     /// so a running
     /// instance whose live checkout is on that branch syncs itself instead of
     /// showing the advance as pending "changes".
     MainRefMoved,
-    /// Background host-heal tick ([`crate::handlers::host_heal`]): the handler
+    /// Background host-heal tick (`crate::handlers::host_heal`): the handler
     /// no-ops from hydrated model state unless a Failed(retryable) host exists.
     HostHeal,
     /// Poll the remote for new upstream commits (`[git] auto_fetch`) so the
     /// sidebar's `↓behind` markers and the "updates available" notification are
-    /// honest without a manual fetch — see [`crate::remote_poll`]. `sweep` is set
+    /// honest without a manual fetch — see `crate::remote_poll`. `sweep` is set
     /// by the periodic ticker (which also rotates through the background
     /// worktrees) and clear for the event-driven triggers (startup, worktree
     /// switch), which poll only the active repo.
@@ -544,13 +562,13 @@ pub(crate) enum RefreshKind {
     /// `connectivity::should_probe`), so an online machine pays nothing. The
     /// handler spawns one bounded PR fetch whose success flips the holder online.
     ConnRecover,
-    /// A splash-scoped animation tick ([`crate::loading::ticker::SplashTicker`]):
+    /// A splash-scoped animation tick (`crate::loading::ticker::SplashTicker`):
     /// repaint the visible loading splash (spinner frame / elapsed / hints).
     /// The ticker thread exists ONLY while a splash is visible — the 0%-idle
     /// contract — and a straggler tick after the splash cleared leaves damage
     /// empty, so `render_plan` still Skips.
     SplashTick,
-    /// A spawn-progress tick ([`crate::spawn_progress::SpawnTicker`]): merge
+    /// A spawn-progress tick (`crate::spawn_progress::SpawnTicker`): merge
     /// the sampler's latest `/proc` payload into the per-pane trackers and
     /// repaint the cards while any pane waits for its first shell prompt
     /// (THE-213). The ticker thread exists ONLY while a pane is waiting —
@@ -567,6 +585,14 @@ pub(crate) enum RefreshKind {
     Toast {
         message: String,
         priority: thegn_core::notification::Priority,
+    },
+    /// Canonical repository root resolved for `b` on a blocking worker.
+    IssueBranchRootResolved {
+        issue_id: String,
+        number: String,
+        title: String,
+        hint: Option<String>,
+        result: Result<std::path::PathBuf, String>,
     },
 }
 
@@ -670,42 +696,10 @@ pub(crate) const DISK_PUMP_FLOOR_SECS: u64 = 600;
 /// LOC round-shape cadence. The ticker does not schedule periodic LOC pumps.
 pub(crate) const LOC_PUMP_FLOOR_SECS: u64 = 60;
 
-/// Ticker slot of the one-shot first usage poll — 4s in. Same reasoning as
-/// [`STARTUP_FETCH_SLOT`]: the statusbar badge should fill promptly rather than
-/// after a whole `[usage] poll_interval_secs`, but a live HTTP request must
-/// never sit on the launch→first-frame path.
-const USAGE_FIRST_SLOT: u64 = 8;
-
-/// Ticker slot of the one-shot first weather poll — 5s in. Same reasoning as
-/// [`USAGE_FIRST_SLOT`], with more at stake: the weather cadence is floored at
-/// ten minutes and defaults to thirty, so without a startup slot the widget
-/// would stay empty for half an hour after launch even though the cache could
-/// have filled it instantly. Deliberately **not** tick 0 — nothing
-/// network-shaped is ever on the launch→first-frame path.
-const WEATHER_FIRST_SLOT: u64 = 10;
-
-/// Ticker slot of the one-shot first fleet poll — 15s in. Later than weather:
-/// the read is a provider API round trip per env (20 s budget each), and
+/// Ticker slot of the one-shot first fleet poll — 15s in. A provider API round
+/// trip per env (20 s budget each) rides it: the read is a provider API round trip per env (20 s budget each), and
 /// nothing about a VM bill is urgent in the first seconds of a session.
 const FLEET_FIRST_SLOT: u64 = 30;
-
-/// Ticker slots between weather polls, or `None` when `[weather]` is inert — in
-/// which case no weather slot is emitted at all, which is the 0%-idle contract
-/// for this feature.
-///
-/// `WeatherConfig::refresh_secs` already floors the interval; the `.max()` here
-/// is the same belt-and-braces as [`spawn_refresh_ticker`]'s calendar slot, so
-/// the one place that loops cannot be made to spin from config.
-// Test-only since the scheduler refactor: production now calls the
-// generation-aware form directly, and this wrapper keeps the existing
-// unfenced regressions meaningful.
-#[cfg(test)]
-fn weather_every_slots(poll_secs: Option<u64>) -> Option<u64> {
-    poll_secs.map(|s| {
-        thegn_core::time_policy::cadence_slots(s, thegn_core::config_weather::MIN_REFRESH_SECS, 500)
-            .get()
-    })
-}
 
 /// Background ticker: emits a `Model` refresh every [`model_refresh_interval`]
 /// and a `Pr` refresh every `[watch] pr_interval_secs`, pulsing the waker so an idle loop
@@ -772,7 +766,17 @@ pub(crate) fn prune_stale_worktree_groups(
     let mut git_cache = std::collections::HashMap::new();
     // One read, two views: the remote exemption set and the `path → repo_root`
     // map the git probe needs (`WorktreeGroup` carries no repo root of its own).
-    let rows = db.worktrees().unwrap_or_default();
+    let rows = match db.worktrees() {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::warn!(
+                target: "thegn::hydrate",
+                %error,
+                "worktree registry read failed; skipping stale-session pruning"
+            );
+            return 0;
+        }
+    };
     let remote: std::collections::HashSet<String> = rows
         .iter()
         .filter(|w| {
@@ -1390,7 +1394,7 @@ pub(crate) fn row_is_remote(
 
 /// [`row_is_remote`], but a row with no persisted `env_name` is treated as
 /// inheriting the repo's ambient env (the same precedence
-/// [`crate::wizard::ambient_env_name`] / `effective_env` walk at launch). A
+/// `crate::wizard::ambient_env_name` / `effective_env` walk at launch). A
 /// clean-inherit worktree persists a NULL `env_name` (the wizard only pins a
 /// choice that DIFFERS from the ambient default), so when the ambient default
 /// is itself a remote (ssh/k8s/provider) env the raw column is empty and the
@@ -1433,7 +1437,7 @@ pub(crate) fn row_is_remote_effective(
 /// [`prune_stale_worktree_groups`] runs before the first frame, where a blocking
 /// subprocess is forbidden — the reap-branch-only property is load-bearing.
 ///
-/// `cache` memoises one `git worktree list --porcelain` per repo root for the
+/// `cache` memoises one `git worktree list --porcelain -z` per repo root for the
 /// pass, so N missing rows in one repo cost one subprocess, not N.
 ///
 /// Deliberately keys on git membership alone: there is no `worktrees_dir` and no
@@ -1459,9 +1463,17 @@ pub(crate) fn row_is_git_listed(
     worktree: &str,
     cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
 ) -> bool {
+    git_listing_probe(repo_root, worktree, cache).unwrap_or(true)
+}
+
+pub(crate) fn git_listing_probe(
+    repo_root: &str,
+    worktree: &str,
+    cache: &mut std::collections::HashMap<String, Option<Vec<String>>>,
+) -> Option<bool> {
     // Nothing to ask git about / nothing to match — cannot prove deletion.
     if repo_root.is_empty() || worktree.is_empty() {
-        return true;
+        return None;
     }
     let listed = cache.entry(repo_root.to_string()).or_insert_with(|| {
         // `None` is cached too, so a broken repo root is probed at most once
@@ -1469,13 +1481,9 @@ pub(crate) fn row_is_git_listed(
         thegn_core::util::worktree_branches(Path::new(repo_root))
             .map(|worktrees| worktrees.into_iter().map(|(path, _branch)| path).collect())
     });
-    match listed {
-        // git could not be asked (repo root gone, not a repo, git missing).
-        None => true,
-        // Structural comparison, not `starts_with`: component equality absorbs a
-        // trailing slash and a doubled separator without inventing a prefix rule.
-        Some(paths) => paths.iter().any(|p| Path::new(p) == Path::new(worktree)),
-    }
+    listed
+        .as_mut()
+        .map(|paths| paths.iter().any(|p| Path::new(p) == Path::new(worktree)))
 }
 
 /// One stat in the steady state. A linked worktree is alive only while its
@@ -1529,13 +1537,28 @@ pub(crate) fn db_worktree_list_with_snapshot(
     Vec<crate::sidebar::DbWorktree>,
     std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
 ) {
+    db_worktree_list_with_snapshot_scoped(db, cfg, None, &std::collections::HashSet::new(), true)
+}
+
+fn db_worktree_list_with_snapshot_scoped(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    active_worktree: Option<&str>,
+    live_agents: &std::collections::HashSet<String>,
+    refresh_all_stale_rows: bool,
+) -> (
+    Vec<crate::sidebar::DbWorktree>,
+    std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
+) {
     let mut out = Vec::new();
     let mut ambient_cache = std::collections::HashMap::new();
     let mut git_cache = std::collections::HashMap::new();
     // `[project.<slug>] worktree_roots`, tilde-expanded once per repo root.
     let mut roots_cache: std::collections::HashMap<String, Vec<std::path::PathBuf>> =
         std::collections::HashMap::new();
-    let rows = match db.worktrees() {
+    let rows_result = db.worktrees();
+    let rows_ok = rows_result.is_ok();
+    let rows = match rows_result {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(
@@ -1547,12 +1570,38 @@ pub(crate) fn db_worktree_list_with_snapshot(
             Vec::new()
         }
     };
+    let mut registration_paths: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        registration_paths
+            .entry(&row.repo_root)
+            .or_default()
+            .push(&row.worktree);
+    }
+    let registration_stamps: std::collections::HashMap<String, u64> = registration_paths
+        .into_iter()
+        .map(|(repo, mut paths)| {
+            paths.sort_unstable();
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            use std::hash::{Hash, Hasher};
+            paths.hash(&mut hasher);
+            (repo.to_string(), hasher.finish())
+        })
+        .collect();
+    if rows_ok {
+        let registered: std::collections::HashSet<(String, String)> = rows
+            .iter()
+            .map(|row| (row.repo_root.clone(), row.worktree.clone()))
+            .collect();
+        stale_row_git_listing_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|key, _| registered.contains(key));
+    }
     // Sidebar display may use cached observations, but only scoped glyph scans
     // below are allowed to perform fresh branch reads during model hydration.
     let cached_branches: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let cache = lock_recover(glyph_cache());
         rows.iter()
             .filter_map(|row| {
                 cache
@@ -1588,7 +1637,7 @@ pub(crate) fn db_worktree_list_with_snapshot(
     // best-effort: the stamp is a cache annotation for the report; the skip
     // below is what keeps the contested rows out of routing this pass. It is
     // reconciled every pass, so resolving the ambiguity clears it.
-    let _ = db.reconcile_legacy_tab_quarantine(&contested, QUARANTINE_AMBIGUOUS_TAB);
+    reconcile_tab_quarantine(db, &contested, QUARANTINE_AMBIGUOUS_TAB);
     for w in rows {
         if ambiguous.contains(&(w.repo_root.clone(), w.tab_name.clone())) {
             continue;
@@ -1612,9 +1661,48 @@ pub(crate) fn db_worktree_list_with_snapshot(
         );
         let has_checkout = is_remote || checkout_present(&w.worktree, &w.repo_root);
         let path_exists = is_remote || Path::new(&w.worktree).try_exists().unwrap_or(true);
-        let git_listed = is_remote
-            || has_checkout
-            || row_is_git_listed(&w.repo_root, &w.worktree, &mut git_cache);
+        let git_listed = if is_remote || has_checkout {
+            stale_row_git_listing_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&(w.repo_root.clone(), w.worktree.clone()));
+            true
+        } else {
+            let key = (w.repo_root.clone(), w.worktree.clone());
+            let registry_stamp = registration_stamps.get(&w.repo_root).copied().unwrap_or(0);
+            let refresh = refresh_all_stale_rows
+                || is_active_or_live_agent(&w.worktree, active_worktree, live_agents);
+            let now = Instant::now();
+            let cached = stale_row_git_listing_cache()
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&key)
+                .copied();
+            let reuse = !refresh
+                && cached.is_some_and(|entry| {
+                    entry.registry_stamp == registry_stamp
+                        && entry.listed.is_some()
+                        && now.saturating_duration_since(entry.checked_at)
+                            < STALE_GIT_MEMBERSHIP_TTL
+                });
+            if reuse {
+                cached.and_then(|entry| entry.listed).unwrap_or(true)
+            } else {
+                let listed = git_listing_probe(&w.repo_root, &w.worktree, &mut git_cache);
+                stale_row_git_listing_cache()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(
+                        key,
+                        StaleGitMembership {
+                            listed,
+                            registry_stamp,
+                            checked_at: now,
+                        },
+                    );
+                listed.unwrap_or(true)
+            }
+        };
         let folder_gone = is_folder_gone(is_remote, has_checkout, path_exists, git_listed);
         if !is_remote && !has_checkout && git_listed {
             // An unreadable dir is not proof of deletion (THE-73): a
@@ -1708,11 +1796,44 @@ pub(crate) fn is_folder_gone(
     !is_remote && !checkout_present && (path_exists || !git_listed)
 }
 
+/// Confirm absence for the destructive sidebar forget action. `None` means a
+/// filesystem or Git probe was inconclusive and must preserve the registry row.
+pub(crate) fn confirmed_gone_forget(
+    worktree: &str,
+    repo_root: &str,
+    git_listed: Option<bool>,
+) -> bool {
+    if git_listed.is_none() {
+        return false;
+    }
+    let worktree_path = Path::new(worktree);
+    let root_path = Path::new(repo_root);
+    let checkout_probe = if repo_root.is_empty() || worktree_path == root_path {
+        std::fs::metadata(worktree_path).map(|metadata| metadata.is_dir())
+    } else {
+        std::fs::symlink_metadata(worktree_path.join(".git")).map(|_| true)
+    };
+    match checkout_probe {
+        Ok(true) => false,
+        Ok(false) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::metadata(worktree_path) {
+                Ok(metadata) => metadata.is_dir(), // Git-listed directory remnant without `.git`.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    matches!(git_listed, Some(false))
+                }
+                Err(_) => false,
+            }
+        }
+        Err(_) => false,
+    }
+}
+
 /// Whether a LOCAL registry row is an external worktree (see
 /// [`crate::sidebar::is_external`]): string and path-component comparison
 /// only, with the repo's `worktree_roots` expanded once per root. A remote
 /// row (set `location`) is thegn's own by construction and never asks.
-fn row_is_external(
+pub(crate) fn row_is_external(
     repo_root: &str,
     worktree: &str,
     folder_id: Option<i64>,
@@ -1750,13 +1871,13 @@ fn row_is_external(
 /// Spawn-free branch observation for the ambient (hydration / sweep) paths:
 /// the glyph cache's last real read first, an in-process gix read for a local
 /// row with no entry, a live-bridge read only for a remote one. See
-/// [`crate::worktree_snapshot::observe_rows_cheap`]. The cache lock is held
+/// `crate::worktree_snapshot::observe_rows_cheap`. The cache lock is held
 /// only to copy the (few) branch names out.
 fn observe_rows_warm(
     rows: &[thegn_core::models::WorktreeRow],
 ) -> std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation> {
     let cached: std::collections::HashMap<String, String> = {
-        let cache = glyph_cache().lock().unwrap();
+        let cache = lock_recover(glyph_cache());
         rows.iter()
             .filter_map(|row| {
                 let branch = cache.get(&row.worktree)?.0.branch.clone()?;
@@ -1767,18 +1888,37 @@ fn observe_rows_warm(
     crate::worktree_snapshot::observe_rows_cheap(rows, |path| cached.get(path).cloned())
 }
 
+/// Best-effort legacy tab quarantine reconcile: a database error leaves stale
+/// stamps (or contested rows unstamped) for `thegn doctor`, so it is logged
+/// rather than dropped.
+fn reconcile_tab_quarantine(db: &thegn_core::db::Db, contested: &[String], reason: &str) {
+    if let Err(error) = db.reconcile_legacy_tab_quarantine(contested, reason) {
+        tracing::warn!(
+            target: "thegn::db",
+            error = %format!("{error:#}"),
+            contested = contested.len(),
+            "legacy tab quarantine reconcile failed; quarantine stamps may be stale"
+        );
+    }
+}
+
 /// The reason string stamped on registry rows whose legacy tab name is
 /// claimed by more than one worktree. Shared with the startup notice and
 /// `thegn doctor` so the report and the stamp cannot drift.
 pub(crate) const QUARANTINE_AMBIGUOUS_TAB: &str = "legacy tab name is claimed by several worktrees";
 
 /// `(repo_root, tab_name)` pairs claimed by more than one registry row. Pure.
+/// Rows with an empty repo root or tab name carry no legacy tab key, so they
+/// never make a pair ambiguous.
 pub(crate) fn ambiguous_registry_tabs(
     rows: &[thegn_core::models::WorktreeRow],
 ) -> std::collections::HashSet<(String, String)> {
     let mut seen = std::collections::HashSet::new();
     let mut dup = std::collections::HashSet::new();
     for w in rows {
+        if w.repo_root.is_empty() || w.tab_name.is_empty() {
+            continue;
+        }
         let key = (w.repo_root.clone(), w.tab_name.clone());
         if !seen.insert(key.clone()) {
             dup.insert(key);
@@ -1809,7 +1949,10 @@ fn collect_sidebar_status(
         crate::worktree_snapshot::BranchObservation,
     >,
 ) -> crate::sidebar::SidebarStatus {
-    let mut status = crate::sidebar::SidebarStatus::default();
+    let mut status = crate::sidebar::SidebarStatus {
+        observed_branches: git_observed_branches(branch_observations),
+        ..Default::default()
+    };
     let t0 = std::time::Instant::now();
     // Worktrees mid-hibernation: drives the sidebar ⏾ badge + render cache.
     status.hibernated = crate::hibernator::refresh_hibernated(db);
@@ -1828,9 +1971,39 @@ fn collect_sidebar_status(
     let db_worktrees_ok = db_worktrees_result.is_ok();
     let db_worktrees = db_worktrees_result.unwrap_or_default();
     let locations = thegn_core::remote::WorktreeLocations::from_rows(&db_worktrees);
+    let active_worktree = session.active_group().map(|group| group.path.clone());
+    let live_agent_worktrees: std::collections::HashSet<String> =
+        crate::agent_output::snapshot_live_agents()
+            .into_iter()
+            .collect();
+    let mut environment_cache = sidebar_environment_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for wt in &db_worktrees {
+        if let Some((placement, devcontainer)) = environment_cache.get(&wt.worktree) {
+            if let Some(placement) = placement {
+                status
+                    .delete_placements
+                    .insert(wt.worktree.clone(), placement.clone());
+            }
+            if let Some(devcontainer) = devcontainer {
+                status
+                    .devcontainer_status
+                    .insert(wt.worktree.clone(), devcontainer.clone());
+            }
+        }
+    }
     let mut devcontainer_probe = None;
     for wt in &db_worktrees {
         if wt.worktree.is_empty() || wt.repo_root.is_empty() {
+            continue;
+        }
+        if !is_active_or_live_agent(
+            &wt.worktree,
+            active_worktree.as_deref(),
+            &live_agent_worktrees,
+        ) {
             continue;
         }
         let approvals = crate::handlers::repo_trust::approvals_for(db, &wt.repo_root);
@@ -1853,6 +2026,8 @@ fn collect_sidebar_status(
                 continue;
             }
         };
+        status.delete_placements.remove(&wt.worktree);
+        status.devcontainer_status.remove(&wt.worktree);
         let git_loc = thegn_core::remote::GitLoc::from_db(
             &wt.worktree,
             (!wt.location.is_empty()).then_some(wt.location.as_str()),
@@ -1914,6 +2089,21 @@ fn collect_sidebar_status(
                 .devcontainer_status
                 .insert(wt.worktree.clone(), devcontainer.token());
         }
+        environment_cache.insert(
+            wt.worktree.clone(),
+            (
+                status.delete_placements.get(&wt.worktree).cloned(),
+                status.devcontainer_status.get(&wt.worktree).cloned(),
+            ),
+        );
+    }
+    if db_worktrees_ok {
+        let registered_worktrees: std::collections::HashSet<&str> =
+            db_worktrees.iter().map(|wt| wt.worktree.as_str()).collect();
+        environment_cache.retain(|worktree, _| registered_worktrees.contains(worktree.as_str()));
+        *sidebar_environment_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = environment_cache;
     }
     for wt in &db_worktrees {
         if !wt.worktree.is_empty() {
@@ -1978,7 +2168,7 @@ fn collect_sidebar_status(
     }
     // Determinism freeze: leave the activity FSM alone so dots never decay
     // and the derived needs-you chip never appears mid-spec.
-    if !crate::e2e_freeze::active() {
+    let activity_entries = if !crate::e2e_freeze::active() {
         thegn_core::activity::poll_and_save_inputs(
             &managed,
             &thegn_core::activity::PollInputs {
@@ -1987,9 +2177,10 @@ fn collect_sidebar_status(
                 agents: &activity_agents,
                 cfg: Some(&app_cfg.activity),
             },
-        );
-    }
-    let activity_entries = thegn_core::activity::read_entries();
+        )
+    } else {
+        thegn_core::activity::read_entries()
+    };
     let now_unix = now_secs() as f64;
     let mut since_active = std::collections::HashMap::new();
     status.activity = activity_entries
@@ -2015,9 +2206,13 @@ fn collect_sidebar_status(
     let gate_remote_scans = lifecycle.enabled && lifecycle.serve_cached_glyphs;
 
     // Badge counts (item 28): unread + alert notifications grouped by worktree.
-    status.unread_counts = db
-        .get_unread_counts_by_worktree(counted_kinds)
-        .unwrap_or_default();
+    status.unread_counts = match db.get_unread_counts_by_worktree(counted_kinds) {
+        Ok(counts) => counts,
+        Err(error) => {
+            tracing::warn!(%error, "unread notification badge query failed during hydration");
+            Default::default()
+        }
+    };
     status.alert_counts = db
         .get_alert_counts_by_worktree(alert_kinds)
         .unwrap_or_default();
@@ -2079,22 +2274,15 @@ fn collect_sidebar_status(
     // inserts (agent, PR counts) stay on this thread since `Db` isn't `Send`.
     let active_path: Option<String> = session.active_group().map(|g| g.path.clone());
     let live_agents = crate::agent_output::snapshot_live_agents();
-    let live_panes = crate::agent_output::snapshot_live_pane_worktrees();
-    // Session membership is not sidebar visibility: collapsed workspaces keep
-    // their groups in the session. The active row, recent activity, and live
-    // pane/agent signals below are the admission signals for fresh Git work.
+    // Session membership and idle panes are not evidence of live work. The
+    // active row, recent activity, and live agents admit fresh Git scans.
     let visible_paths: std::collections::HashSet<String> = active_path.iter().cloned().collect();
-    let live_paths: std::collections::HashSet<String> = live_agents
-        .iter()
-        .chain(live_panes.iter())
-        .cloned()
-        .collect();
+    let live_paths: std::collections::HashSet<String> = live_agents.iter().cloned().collect();
     let mut seen = std::collections::HashSet::new();
     let candidates: Vec<String> = db_worktrees
         .iter()
         .map(|wt| wt.worktree.clone())
         .chain(live_agents.iter().cloned())
-        .chain(live_panes.iter().cloned())
         .filter(|p| {
             crate::hydrate_tuning::include_glyph_candidate(
                 p,
@@ -2106,9 +2294,9 @@ fn collect_sidebar_status(
                 && std::path::Path::new(p).is_dir()
         })
         .collect();
-    // Visible session rows, recent activity, live panes (including parked
-    // workspaces), and real agents are the complete live scan scope. Other
-    // registered rows continue to render from the retained glyph cache.
+    // The active workspace, recent activity, and real agents are the complete
+    // live scan scope. Other registered rows continue to render from the
+    // retained glyph cache.
     let mut glyph_scope: std::collections::HashSet<String> = candidates
         .iter()
         .filter(|path| {
@@ -2116,21 +2304,7 @@ fn collect_sidebar_status(
         })
         .cloned()
         .collect();
-    glyph_scope.extend(
-        session
-            .worktrees
-            .iter()
-            .filter(|group| !group.path.is_empty())
-            .map(|group| group.path.clone()),
-    );
-    glyph_scope.extend(
-        activity_agents
-            .iter()
-            .filter(|(_, is_agent)| **is_agent)
-            .map(|(path, _)| path.clone()),
-    );
     glyph_scope.extend(live_agents);
-    glyph_scope.extend(live_panes);
     let paths = scoped_glyph_paths(&candidates, &glyph_scope);
     let busy_glyph_paths = glyph_scope;
     // All registered worktree paths (every workspace) PLUS every known repo
@@ -2209,7 +2383,7 @@ fn collect_sidebar_status(
     // Cache lock now protects only map lookups and cloning. Suspended remote
     // paths with no row remain absent instead of being fabricated clean.
     let (to_scan, reused, prior_for_scan) = {
-        let cache = glyph_cache().lock().unwrap();
+        let cache = lock_recover(glyph_cache());
         partition_glyph_paths(
             &paths,
             &cache,
@@ -2328,7 +2502,7 @@ fn collect_sidebar_status(
     // write contention — holding those writes under the lock would freeze the
     // event loop for the duration. Serialize outside the critical section too.
     let to_persist: Vec<(String, String)> = {
-        let mut cache = glyph_cache().lock().unwrap();
+        let mut cache = lock_recover(glyph_cache());
         let mut persist = Vec::new();
         let scan_completed_at = Instant::now();
         for (p, row, clean, _) in &scanned {
@@ -2410,7 +2584,16 @@ fn collect_sidebar_status(
         // The live HEAD branch drives the row's displayed branch — the tab name
         // is a creation-time identity and never tracks a `git checkout`.
         if let Some(branch) = &branch {
+            if branch == "HEAD" {
+                status.observed_branches.remove(&path);
+            } else {
+                status
+                    .observed_branches
+                    .insert(path.clone(), branch.clone());
+            }
             status.branches.insert(path.clone(), branch.clone());
+        } else {
+            status.observed_branches.remove(&path);
         }
         // PR badge: open PRs for this worktree's current branch, joined from the
         // repo-wide `pr_branch_cache` (keyed by repo root, so every worktree of
@@ -2494,6 +2677,22 @@ fn collect_sidebar_status(
         "sidebar status collected"
     );
     status
+}
+
+/// Keep the branch identity used by plugin values separate from sidebar
+/// display fallbacks and Git's detached `HEAD` marker.
+fn git_observed_branches(
+    observations: &std::collections::HashMap<String, crate::worktree_snapshot::BranchObservation>,
+) -> std::collections::BTreeMap<String, String> {
+    observations
+        .iter()
+        .filter_map(|(path, observation)| {
+            observation
+                .branch()
+                .filter(|branch| !branch.is_empty() && *branch != "HEAD")
+                .map(|branch| (path.clone(), branch.to_string()))
+        })
+        .collect()
 }
 
 /// Serialize one clean glyph row into the `(worktree, json)` pair persisted to
@@ -2621,10 +2820,11 @@ pub(crate) fn build_initial_model(
 
 /// What the open panel needs from this hydration pass — lets `build_model`
 /// skip work for closed sections (the git log, the file count).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct HydrateHints {
     pub open: crate::panel::Section,
     pub expanded: bool,
+    pub scope: crate::panel::scope::PanelScope,
     /// Active profile slug for per-profile container naming (empty = default).
     pub profile: String,
     /// Pre-warm the active worktree's `git log` commit cache on a switch even
@@ -2637,6 +2837,22 @@ pub(crate) struct HydrateHints {
     /// staleness), so the periodic ticker cost stays ~0. (Stash needs no list —
     /// its summary reads the always-fetched `stash_count`.)
     pub warm_git_summaries: bool,
+    /// Marks cache-seeding hydration that does not publish to the active panel.
+    pub background_prefetch: bool,
+}
+
+impl Default for HydrateHints {
+    fn default() -> Self {
+        Self {
+            open: crate::panel::Section::default(),
+            expanded: false,
+            scope: crate::panel::scope::PanelScope::current(String::new()),
+            profile: String::new(),
+            warm_commits: false,
+            warm_git_summaries: false,
+            background_prefetch: false,
+        }
+    }
 }
 
 impl HydrateHints {
@@ -2655,6 +2871,7 @@ impl HydrateHints {
             open: ui.open,
             expanded: ui.width.is_expanded(),
             profile: cfg.profile.clone(),
+            scope: crate::panel::scope::PanelScope::current(String::new()),
             ..Default::default()
         }
     }
@@ -2764,6 +2981,50 @@ fn clear_branch_failure(root: &Path) {
         .remove(root);
 }
 
+fn branch_refs_failure_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Instant>> {
+    static FAILURES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Instant>>,
+    > = std::sync::OnceLock::new();
+    FAILURES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn branch_refs_in_backoff(root: &Path, now: Instant) -> bool {
+    branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(root)
+        .is_some_and(|failed_at| {
+            now.saturating_duration_since(*failed_at) < crate::branch_cache::BRANCH_CACHE_TTL
+        })
+}
+
+fn record_branch_refs_failure(root: &Path, now: Instant) {
+    let mut failures = branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    failures.retain(|_, failed_at| {
+        now.saturating_duration_since(*failed_at) < crate::branch_cache::BRANCH_CACHE_TTL
+    });
+    if failures.len() >= BRANCH_FAILURE_CACHE_CAPACITY
+        && !failures.contains_key(root)
+        && let Some(oldest) = failures
+            .iter()
+            .min_by_key(|(_, failed_at)| **failed_at)
+            .map(|(path, _)| path.clone())
+    {
+        failures.remove(&oldest);
+    }
+    failures.insert(root.to_path_buf(), now);
+}
+
+fn clear_branch_refs_failure(root: &Path) {
+    branch_refs_failure_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .remove(root);
+}
+
 /// Resolve the visible load state for the demand-fetched branch list.
 pub(crate) fn branch_list_load(
     need_fetch: bool,
@@ -2790,11 +3051,24 @@ pub(crate) fn branch_list_load(
     }
 }
 
+pub(crate) fn branch_refs_load(failed: Option<&String>) -> Option<crate::panel::gitui::DocLoad> {
+    failed.map(|error| {
+        crate::panel::gitui::DocLoad::Failed(
+            error
+                .lines()
+                .next()
+                .unwrap_or("typed ref list failed")
+                .to_string(),
+        )
+    })
+}
+
 /// Apply a repo-wide branch refresh, preserving last-known-good shared cache
 /// contents on failure and throttling repeated failed subprocesses per repo.
 fn apply_branch_refresh(
     root: Option<&Path>,
     need_fetch: bool,
+    fetch_generation: Option<u64>,
     fetched: Option<std::result::Result<Vec<thegn_core::gitrefs::BranchInfo>, String>>,
     cached: Option<Vec<thegn_core::gitrefs::BranchInfo>>,
 ) -> Vec<thegn_core::gitrefs::BranchInfo> {
@@ -2802,7 +3076,11 @@ fn apply_branch_refresh(
         match fetched {
             Some(Ok(branches)) => {
                 if let Some(root) = root {
-                    crate::branch_cache::put(root, branches.clone());
+                    if let Some(generation) = fetch_generation {
+                        crate::branch_cache::put_if_current(root, branches.clone(), generation);
+                    } else {
+                        crate::branch_cache::put(root, branches.clone());
+                    }
                     clear_branch_failure(root);
                 }
                 branches
@@ -2866,7 +3144,7 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
             return false;
         }
     };
-    let rows: Vec<crate::panel::CommitRow> = rows
+    let mut rows: Vec<crate::panel::CommitRow> = rows
         .into_iter()
         .map(|c| crate::panel::CommitRow {
             sha: c.sha,
@@ -2878,6 +3156,19 @@ fn refresh_commit_cache_inner(db: &thegn_core::db::Db, session: &crate::session:
             parents: c.parents,
         })
         .collect();
+    if let Ok(Some((json, _))) = db.get_commit_cache(&GitLoc::worktree_cache_key(&cwd))
+        && let Ok(cached) = serde_json::from_str::<Vec<crate::panel::CommitRow>>(&json)
+        && cached.first().map(|row| &row.sha) == rows.first().map(|row| &row.sha)
+        && cached.len() > rows.len()
+    {
+        let mut known: std::collections::HashSet<String> =
+            rows.iter().map(|row| row.sha.clone()).collect();
+        rows.extend(
+            cached
+                .into_iter()
+                .filter(|row| known.insert(row.sha.clone())),
+        );
+    }
     serde_json::to_string(&rows)
         .ok()
         .and_then(|json| {
@@ -2931,6 +3222,75 @@ fn cached_pr_applies(
             }
             _ => true,
         }
+}
+
+#[cfg(test)]
+mod canonical_pr_hydration_tests {
+    use super::cached_pr_applies;
+    use thegn_core::forge::model::{PanelState, PrPanel, PrStatus};
+    use thegn_core::remote::GitLoc;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture git command")]
+    fn matching_pr_published_for_canonical_branch_passes_hydration_checks() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let status = thegn_core::util::git_cmd(root.path())
+                .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed: {status}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "hydrate-test"]);
+        git(&["config", "user.email", "hydrate@example.invalid"]);
+        std::fs::write(root.path().join("README"), "topic\n").unwrap();
+        git(&["add", "README"]);
+        git(&["commit", "-qm", "topic"]);
+        git(&["branch", "-M", "topic"]);
+        git(&["tag", "topic"]);
+        git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fork/widget.git",
+        ]);
+        git(&[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/org/widget.git",
+        ]);
+        git(&["config", "branch.topic.remote", "upstream"]);
+        git(&["config", "branch.topic.pushRemote", "origin"]);
+        let loc = GitLoc::Local(root.path().to_path_buf());
+        let scope = thegn_core::forge::checkout::checkout_scope(&loc).unwrap();
+        assert_eq!(scope.branch, "topic");
+        let panel = PrPanel {
+            state: PanelState::Pr(Box::new(PrStatus {
+                number: 7,
+                state: "OPEN".into(),
+                url: "https://github.com/org/widget/pull/7".into(),
+                head_ref_name: "topic".into(),
+                ..Default::default()
+            })),
+            worktree: GitLoc::worktree_cache_key(root.path()),
+            branch: scope.branch.clone(),
+            fetched_at: 0,
+            threads: Vec::new(),
+            issues: Vec::new(),
+            source_scope: Some(scope.clone()),
+        };
+
+        assert!(cached_pr_applies(
+            &panel,
+            &GitLoc::worktree_cache_key(root.path()),
+            &loc.path(),
+            &scope.branch,
+            Some(&scope),
+        ));
+    }
 }
 
 /// Map the typed PR cache into the panel's pr/checks/threads/issues fields.
@@ -3071,9 +3431,10 @@ pub(crate) fn build_model(
     let t0 = std::time::Instant::now();
     let cwd = active_tab_path(session);
     let loc = git_loc_from_hydration_db(db, &cwd);
-    // Record the active worktree's log tag so the Logs section can filter the
-    // shared thegn.log tail to this worktree's + host-global lines by default.
-    crate::panel::scope::set_active_wt_tag(&thegn_core::log_trace::wt_slug(&cwd));
+    // Keep the worktree tag with this model instead of publishing it through a
+    // process-wide value that another pane's hydration could overwrite.
+    let mut hints = hints;
+    hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
 
     // Single layered-config load reused for notification priority + tasks below
     // (CLI overrides + DB-defined hosts included — see `load_hydration_config`).
@@ -3095,7 +3456,18 @@ pub(crate) fn build_model(
 
     let sidebar_t0 = crate::perf::enabled().then(std::time::Instant::now);
     let mut sidebar_workspaces = workspace_list(session, Some(db));
-    let (sidebar_db_worktrees, branch_observations) = db_worktree_list_with_snapshot(db, &app_cfg);
+    let active_sidebar_worktree = session.active_group().map(|group| group.path.clone());
+    let live_sidebar_agents: std::collections::HashSet<String> =
+        crate::agent_output::snapshot_live_agents()
+            .into_iter()
+            .collect();
+    let (sidebar_db_worktrees, branch_observations) = db_worktree_list_with_snapshot_scoped(
+        db,
+        &app_cfg,
+        active_sidebar_worktree.as_deref(),
+        &live_sidebar_agents,
+        false,
+    );
     // Recover lost repo paths before querying folders: folder rows are keyed by
     // the same repo root and otherwise remain hidden for this pass.
     heal_workspace_paths(&mut sidebar_workspaces, &sidebar_db_worktrees, session);
@@ -3106,14 +3478,6 @@ pub(crate) fn build_model(
             .map(|(_, _, _, repo)| repo.as_str()),
     );
     let zone_catalog = ZoneCatalog::read(db);
-    // Folders for every workspace shown in the sidebar (not just the active
-    // tab's): the sidebar filters this list per-workspace by `repo_path`, so a
-    // worktree filed into a folder stays visible whichever tab is active.
-    let sidebar_db_folders: Vec<thegn_core::models::FolderRow> = sidebar_workspaces
-        .iter()
-        .filter(|(_, _, _, repo)| !repo.is_empty())
-        .flat_map(|(_, _, _, repo)| db.folders_for_workspace(repo).unwrap_or_default())
-        .collect();
     let sidebar_db_terminals = crate::hydrate_terminal::sidebar_terminals(db);
     // One-shot at process start: collapse any stale running/active activity dot
     // (a session killed mid-run) to a settled state before the sidebar first
@@ -3149,10 +3513,15 @@ pub(crate) fn build_model(
     let sidebar_us = sidebar_t0.map(|t| t.elapsed().as_micros() as u64);
     // Self-throttled housekeeping (network/DB on own threads): VPS leak reaper
     // + placement engine + hibernator (snapshot-then-destroy for idle VMs).
-    crate::vps_reaper::tick(&app_cfg);
-    crate::fly_reaper::tick(&app_cfg);
-    crate::vercel_reaper::tick(&app_cfg);
-    crate::sprites_reaper::tick(&app_cfg);
+    let daemon_owns_maintenance =
+        app_cfg.daemon.enabled && crate::daemon::daemon_socket_usable(&app_cfg.daemon);
+    if !daemon_owns_maintenance {
+        crate::vps_reaper::tick(&app_cfg);
+        crate::fly_reaper::tick(&app_cfg);
+        crate::vercel_reaper::tick(&app_cfg);
+        crate::sprites_reaper::tick(&app_cfg);
+        crate::worker_reaper::tick(&app_cfg);
+    }
     crate::remote_health_sampler::tick(&app_cfg);
     crate::placement_flow::maintain_tick(&app_cfg);
     crate::hibernator::tick(session, &app_cfg);
@@ -3203,7 +3572,13 @@ pub(crate) fn build_model(
         &selected,
     );
     if selection_error.is_none() {
-        crate::handlers::repo_trust::apply_zone(db, &app_cfg, &active_path, &mut active_env);
+        // Display only: an unreadable zone leaves the chips un-zoned, and the
+        // launch path refuses on the same read.
+        if let Err(error) =
+            crate::handlers::repo_trust::apply_zone(db, &app_cfg, &active_path, &mut active_env)
+        {
+            tracing::warn!(target: "thegn::config_trust", "{error:#}");
+        }
     }
     // A provider env whose CONTENT resolved local has degraded to the host
     // (provider unavailable + `failover`, or a stale remote location healed back
@@ -3218,6 +3593,10 @@ pub(crate) fn build_model(
     let show_placement = !active_env.placement.is_local() && !degraded_to_host;
     let active_placement_kind = show_placement.then(|| active_env.placement.kind());
     let active_placement_label = show_placement.then(|| active_env.placement.label());
+    let active_preview_ssh = match &active_env.placement {
+        thegn_core::placement::Placement::Ssh(ssh) if show_placement => Some(ssh.clone()),
+        _ => None,
+    };
 
     let panel_t0 = crate::perf::enabled().then(std::time::Instant::now);
     let panel = build_panel_with_loc(&cwd, &loc, db, &hints, &app_cfg);
@@ -3308,8 +3687,12 @@ pub(crate) fn build_model(
         sidebar_workspaces,
         workspace_envs,
         zone_catalog,
-        sidebar_db_worktrees,
-        sidebar_db_folders,
+        // The view feed owns the sidebar's registry rows and folders. Keep
+        // these tree inputs empty until its first complete daemon snapshot;
+        // the DB rows above remain local hydration inputs for status and
+        // workspace recovery only.
+        sidebar_db_worktrees: Vec::new(),
+        sidebar_db_folders: Vec::new(),
         sidebar_db_terminals,
         disk_warn_threshold_gb: app_cfg.disk.warn_threshold_gb,
         procs_disabled: !app_cfg.monitor.processes,
@@ -3336,6 +3719,11 @@ pub(crate) fn build_model(
             .map(|_| active_env.sandbox.profile),
         active_placement_kind,
         active_placement_label,
+        active_preview_ssh: active_preview_ssh.filter(|_| {
+            session
+                .active_group()
+                .is_some_and(|g| g.kind != crate::session::GroupKind::Terminal)
+        }),
         // containers is populated by the dedicated container refresh ticker
         // (run.rs) rather than inline here, to avoid blocking model hydration
         // on `podman ps` subprocess calls.
@@ -3474,16 +3862,6 @@ fn ls_files_spawn_error(error: &str) -> String {
     format!("git ls-files failed: {}", first_line_capped(error))
 }
 
-fn ls_files_exit_error(code: Option<i32>, stderr: &[u8]) -> String {
-    let code = code.map_or_else(|| "by signal".to_string(), |c| c.to_string());
-    let first = first_line_capped(&String::from_utf8_lossy(stderr));
-    if first.is_empty() {
-        format!("git ls-files exited {code}")
-    } else {
-        format!("git ls-files exited {code}: {first}")
-    }
-}
-
 /// Listing state from the fan-out result: `None` = not requested.
 fn files_load_from(result: Option<Result<(), &String>>) -> crate::panel::gitui::DocLoad {
     use crate::panel::gitui::DocLoad;
@@ -3544,6 +3922,27 @@ fn tracked_files_from_ls_files(stdout: &[u8]) -> anyhow::Result<Vec<String>> {
     Ok(paths)
 }
 
+/// Run `git ls-files` through the shared process supervisor. It bounds process
+/// lifetime and descendant pipe cleanup as well as captured stdout.
+fn bounded_ls_files_output(loc: &thegn_core::remote::GitLoc) -> anyhow::Result<Vec<u8>> {
+    let mut policy = thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE);
+    policy.stdout_cap = MAX_TRACKED_FILE_OUTPUT_BYTES + 1;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    match loc.git_run(ls_files_args(loc.is_remote()), &policy, &cancel) {
+        thegn_core::git_run::GitOutcome::Ok(bytes)
+            if bytes.len() <= MAX_TRACKED_FILE_OUTPUT_BYTES =>
+        {
+            Ok(bytes)
+        }
+        thegn_core::git_run::GitOutcome::Ok(_)
+        | thegn_core::git_run::GitOutcome::OutputLimit(_) => {
+            anyhow::bail!("git ls-files output exceeds the path-list byte limit")
+        }
+        thegn_core::git_run::GitOutcome::EmptyOk => Ok(Vec::new()),
+        outcome => Err(anyhow::anyhow!(outcome.to_string())),
+    }
+}
+
 /// Build just the right-side panel for a worktree directory. This is the
 /// path-keyed core of model hydration: it touches only `cwd`/`db`/`hints`,
 /// never the session, so a background task can warm a not-yet-focused
@@ -3575,6 +3974,8 @@ fn build_panel_with_loc(
     app_cfg: &thegn_core::config::Config,
 ) -> crate::panel::PanelData {
     use thegn_core::remote::GitLoc;
+
+    let panel_started = Instant::now();
 
     // A plain terminal has no Git metadata to read. Classify it once on the
     // blocking hydration worker so the many normal Git reads below do not turn
@@ -3610,10 +4011,11 @@ fn build_panel_with_loc(
     // heavy `branches_full` subprocess runs at most once per repo and is shared
     // across every tab via `branch_cache`. Only compute the repo root / consult
     // the cache when a section actually needs the list. The one per-worktree
-    // field, `is_head`, is recomputed below from this worktree's `branch`.
+    // field, `is_head`, is recomputed below from this worktree's canonical HEAD ref.
     let repo_root = want_branches
         .then(|| thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf()));
     let cached_branches = repo_root.as_deref().and_then(crate::branch_cache::get);
+    let cached_branch_refs = repo_root.as_deref().and_then(crate::branch_cache::get_refs);
     let failure_age = repo_root
         .as_deref()
         .and_then(|root| branch_failure_age(root, Instant::now()));
@@ -3624,6 +4026,15 @@ fn build_panel_with_loc(
         crate::branch_cache::BRANCH_CACHE_TTL,
         failure_age,
     );
+    let need_branch_refs_fetch = branches_open
+        && crate::branch_cache::should_refetch(
+            cached_branch_refs.as_ref().map(|(_, age)| *age),
+            crate::branch_cache::BRANCH_CACHE_TTL,
+        )
+        && repo_root
+            .as_deref()
+            .is_none_or(|root| !branch_refs_in_backoff(root, Instant::now()));
+    let branch_fetch_generation = need_branch_fetch.then(crate::branch_cache::generation);
 
     // THE-718: `status`, `diff HEAD` (+ its entity summary) and the stash count
     // are a pure function of the worktree and its git dir. While a live diff
@@ -3642,6 +4053,7 @@ fn build_panel_with_loc(
         .zip(thegn_core::git_memo::global_git_print(cwd));
     let cached_reads = watch_print.and_then(|k| crate::panel_git_cache::get(cwd, k));
     let reads_ok = std::sync::atomic::AtomicBool::new(true);
+    let diff_files_calls = std::sync::atomic::AtomicUsize::new(0);
 
     // Fan the independent, read-only git reads out across scoped threads: each
     // clones the shared read-engine handle, borrows `&loc` (read-only; `git -C` so
@@ -3653,6 +4065,7 @@ fn build_panel_with_loc(
     let t_git = std::time::Instant::now();
     let (
         branch,
+        head_ref,
         diff_entries,
         diff_ok,
         entities,
@@ -3662,6 +4075,7 @@ fn build_panel_with_loc(
         stash_count,
         log,
         fetched_branches,
+        fetched_branch_refs,
         stashes_raw,
         ls_files,
         incoming,
@@ -3669,7 +4083,13 @@ fn build_panel_with_loc(
         // Raw `Result`s (branch/ahead/merge) merged post-scope: `panel_header_cache`.
         let h_branch = s.spawn(|| {
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-            crate::git_handle::get().current_branch(loc).map_err(|_| ())
+            let git = crate::git_handle::get();
+            (
+                git.current_branch(loc).map_err(|_| ()),
+                want_branches
+                    .then(|| git.current_branch_ref(loc).ok().flatten())
+                    .flatten(),
+            )
         });
         // diff + the semantic entity summary share the diff result and need only
         // `loc`, so they ride one thread (entity parsing is CPU, kept off the rest).
@@ -3678,6 +4098,7 @@ fn build_panel_with_loc(
                 return (c.diff_entries.clone(), c.entities.clone(), true);
             }
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
+            diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let diff = crate::git_handle::get().diff_files(loc, "HEAD");
             if diff.is_err() {
                 reads_ok.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -3721,15 +4142,18 @@ fn build_panel_with_loc(
             let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
             let merge = crate::git_handle::get().merge_state(loc);
             let incoming = match &merge {
-                Ok(Some(mi)) => crate::git_handle::get()
-                    .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
-                    .map(|entries| {
-                        entries
-                            .into_iter()
-                            .map(|entry| entry.path)
-                            .collect::<std::collections::HashSet<String>>()
-                    })
-                    .map_err(|_| ()),
+                Ok(Some(mi)) => {
+                    diff_files_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    crate::git_handle::get()
+                        .diff_files(loc, &format!("HEAD...{}", mi.kind.head_ref()))
+                        .map(|entries| {
+                            entries
+                                .into_iter()
+                                .map(|entry| entry.path)
+                                .collect::<std::collections::HashSet<String>>()
+                        })
+                        .map_err(|_| ())
+                }
                 Ok(None) => Ok(std::collections::HashSet::new()),
                 Err(_) => Err(()),
             };
@@ -3763,6 +4187,14 @@ fn build_panel_with_loc(
                     .map_err(|error| error.to_string())
             })
         });
+        let h_branch_refs = need_branch_refs_fetch.then(|| {
+            s.spawn(|| {
+                let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
+                crate::git_handle::get()
+                    .branch_refs(loc)
+                    .map_err(|error| error.to_string())
+            })
+        });
         let h_stashes = want_stashes.then(|| {
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
@@ -3778,24 +4210,29 @@ fn build_panel_with_loc(
         });
         // off-loop: build_panel only runs on hydration workers
         // (spawn_model_hydration / spawn_panel_prefetch spawn_blocking).
-        #[expect(clippy::disallowed_methods)]
         let h_ls = want_lsfiles.then(|| {
             s.spawn(|| {
                 let _cpu = crate::perf::measure(crate::perf::Subsys::HydrateChild);
-                match loc.git_command(ls_files_args(loc.is_remote())).output() {
-                    Err(error) => Err(ls_files_spawn_error(&error.to_string())),
-                    Ok(out) if out.status.success() => {
-                        tracked_files_from_ls_files(&out.stdout).map_err(|error| error.to_string())
+                match bounded_ls_files_output(loc) {
+                    Err(error) => {
+                        let message = error.to_string();
+                        if message == "git ls-files output exceeds the path-list byte limit" {
+                            Err(message)
+                        } else {
+                            Err(ls_files_spawn_error(&message))
+                        }
                     }
-                    Ok(out) => Err(ls_files_exit_error(out.status.code(), &out.stderr)),
+                    Ok(out) => tracked_files_from_ls_files(&out).map_err(|error| error.to_string()),
                 }
             })
         });
 
         let (diff_entries, entities, diff_ok) = h_diff.join().unwrap();
         let (merge_res, incoming_set) = h_merge.join().unwrap();
+        let (branch, head_ref) = h_branch.join().unwrap();
         (
-            h_branch.join().unwrap(),
+            branch,
+            head_ref,
             diff_entries,
             diff_ok,
             entities,
@@ -3805,6 +4242,7 @@ fn build_panel_with_loc(
             h_stash_count.join().unwrap(),
             h_log.map(|h| h.join().unwrap()),
             h_branches.map(|h| h.join().unwrap()),
+            h_branch_refs.map(|h| h.join().unwrap()),
             h_stashes
                 .map(|h| h.join().unwrap())
                 .unwrap_or(Ok(Vec::new())),
@@ -3815,6 +4253,7 @@ fn build_panel_with_loc(
     tracing::debug!(
         target: "thegn::hydrate",
         panel_git_ms = t_git.elapsed().as_millis() as u64,
+        panel_git_cache_hit = cached_reads.is_some(),
         reused_snapshot = cached_reads.is_some(),
         "panel git fan-out done"
     );
@@ -3841,7 +4280,7 @@ fn build_panel_with_loc(
 
     // Resolve the branch list: a fresh fetch refreshes the shared repo cache;
     // otherwise reuse the warm entry populated by this (or a sibling) worktree.
-    let branches_load = branch_list_load(
+    let mut branches_load = branch_list_load(
         need_branch_fetch,
         fetched_branches.as_ref(),
         cached_branches.is_some(),
@@ -3850,9 +4289,39 @@ fn build_panel_with_loc(
     let branches_raw = apply_branch_refresh(
         repo_root.as_deref(),
         need_branch_fetch,
+        branch_fetch_generation,
         fetched_branches,
         cached_branches.map(|(branches, _)| branches),
     );
+    let branch_refs_raw = match fetched_branch_refs {
+        Some(Ok(refs)) => {
+            if let Some(root) = repo_root.as_deref() {
+                crate::branch_cache::put_refs(root, refs.clone());
+                clear_branch_refs_failure(root);
+            }
+            refs
+        }
+        Some(Err(error)) => {
+            if let Some(root) = repo_root.as_deref() {
+                record_branch_refs_failure(root, Instant::now());
+            }
+            branches_load = branch_refs_load(Some(&error)).unwrap_or(branches_load);
+            cached_branch_refs.map(|(refs, _)| refs).unwrap_or_default()
+        }
+        _ => cached_branch_refs.map(|(refs, _)| refs).unwrap_or_else(|| {
+            branches_raw
+                .iter()
+                .map(|branch| thegn_svc::git::BranchRef {
+                    kind: thegn_svc::git::BranchRefKind::Local,
+                    full_ref: format!("refs/heads/{}", branch.name),
+                    name: branch.name.clone(),
+                    sha: branch.sha.clone(),
+                    date: branch.date,
+                    subject: branch.subject.clone(),
+                })
+                .collect()
+        }),
+    };
 
     // Per-worktree cache key: the HOST path, never `loc.path()` (which
     // collides across sandboxed worktrees — see `worktree_cache_key`).
@@ -3874,6 +4343,7 @@ fn build_panel_with_loc(
     let lists = crate::panel_header_cache::merge_lists(&cache_key, status, log, incoming);
     let mut panel = crate::panel::PanelData {
         branch,
+        scope: hints.scope.clone(),
         ..Default::default()
     };
 
@@ -4153,7 +4623,6 @@ fn build_panel_with_loc(
     if want_branches {
         panel.branches_load = branches_load;
         let badges = panel.open_prs.clone();
-        let head_branch = panel.branch.clone();
         // Sibling holders feed only the OPEN branch list (merge/delete gating),
         // so the `git worktree list` runs only then, never on the ticker's warm
         // pass that merely wants the closed summary's count and PR badges.
@@ -4206,36 +4675,48 @@ fn build_panel_with_loc(
                     map
                 },
             );
-        panel.branches =
-            branches_raw
-                .into_iter()
-                .map(|b| {
-                    let pr = badges.iter().find(|p| p.head_ref == b.name).map(|p| {
-                        crate::panel::PrBadge {
-                            number: p.number,
-                            state: p.state.clone(),
-                            is_draft: p.is_draft,
-                            url: p.url.clone(),
-                        }
+        panel.branches = branch_refs_raw
+            .into_iter()
+            .map(|reference| {
+                let local = (reference.kind == thegn_svc::git::BranchRefKind::Local)
+                    .then(|| {
+                        branches_raw
+                            .iter()
+                            .find(|b| reference.full_ref == format!("refs/heads/{}", b.name))
+                    })
+                    .flatten();
+                let is_head = reference.kind == thegn_svc::git::BranchRefKind::Local
+                    && head_ref.as_deref() == Some(reference.full_ref.as_str());
+                let pr = (reference.kind == thegn_svc::git::BranchRefKind::Local)
+                    .then(|| badges.iter().find(|p| p.head_ref == reference.name))
+                    .flatten()
+                    .map(|p| crate::panel::PrBadge {
+                        number: p.number,
+                        state: p.state.clone(),
+                        is_draft: p.is_draft,
+                        url: p.url.clone(),
                     });
-                    crate::panel::BranchRow {
-                        // Recompute the HEAD marker for THIS worktree — the
-                        // cached list is repo-global and its `is_head` reflects
-                        // whichever worktree last fetched it.
-                        is_head: b.name == head_branch,
-                        held_by: holders.get(&b.name).cloned().unwrap_or_default(),
-                        name: b.name,
-                        upstream: b.upstream,
-                        ahead: b.ahead,
-                        behind: b.behind,
-                        upstream_gone: b.upstream_gone,
-                        sha: b.sha,
-                        date: b.date,
-                        subject: b.subject,
-                        pr,
-                    }
-                })
-                .collect();
+                crate::panel::BranchRow {
+                    kind: reference.kind,
+                    full_ref: reference.full_ref,
+                    name: reference.name.clone(),
+                    is_head,
+                    held_by: if reference.kind == thegn_svc::git::BranchRefKind::Local {
+                        holders.get(&reference.name).cloned().unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    },
+                    upstream: local.and_then(|b| b.upstream.clone()),
+                    ahead: local.map_or(0, |b| b.ahead),
+                    behind: local.map_or(0, |b| b.behind),
+                    upstream_gone: local.is_some_and(|b| b.upstream_gone),
+                    sha: local.map_or(reference.sha, |b| b.sha.clone()),
+                    date: local.map_or(reference.date, |b| b.date),
+                    subject: local.map_or(reference.subject, |b| b.subject.clone()),
+                    pr,
+                }
+            })
+            .collect();
     }
     if want_stashes {
         match stashes_raw {
@@ -4281,8 +4762,9 @@ fn build_panel_with_loc(
         panel.all_files = files;
     }
 
-    // Issue tracker caches — DB-only reads; the background refresh keeps them
-    // warm (see `hydrate_tracker.rs`). Shared across the active repo's
+    // Issue tracker caches come from the DB; configured state also reads this
+    // repo's overlay and the live plugin registry off-loop (see
+    // `hydrate_tracker.rs`). Caches are shared across the active repo's
     // worktrees, with links still loaded for this specific worktree.
     let issue_repo_root = thegn_core::repo::main_worktree(cwd).unwrap_or_else(|| cwd.to_path_buf());
     crate::hydrate_tracker::populate_tracker(
@@ -4298,7 +4780,8 @@ fn build_panel_with_loc(
     // Unified "My Work" feed. Default: the active repo's scoped cache row (keyed
     // by repo root); under the Mine "all repos" toggle: the cross-repo
     // `ALL_SCOPE` row.
-    let my_work_scope = if crate::panel::scope::mine_all() {
+    let mine_all = hints.scope.mine_all;
+    let my_work_scope = if mine_all {
         thegn_core::work::ALL_SCOPE.to_string()
     } else {
         repo_root.to_string_lossy().into_owned()
@@ -4306,11 +4789,11 @@ fn build_panel_with_loc(
     if let Ok(Some((json, _))) = db.get_my_work_cache(&my_work_scope)
         && let Some(feed) = thegn_core::work::MyWorkFeed::from_cache_json(&json)
     {
-        let feed = feed.for_scope(origin_repo.as_ref(), crate::panel::scope::mine_all());
+        let feed = feed.for_scope(origin_repo.as_ref(), mine_all);
         panel.my_work = feed.rows;
         panel.my_work_note = feed.note;
     }
-    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &mut panel);
+    crate::hydrate_feed::populate_notifications(db, &repo_root, app_cfg, &hints.scope, &mut panel);
     populate_review_tasks(db, &mut panel);
     // Tasks section: populate task specs from config + auto-discovery (reusing the
     // single layered-config load above). Configured tasks win by name; discovered
@@ -4339,9 +4822,10 @@ fn build_panel_with_loc(
         let cur_len = meta.len();
         // Incremental ERROR count: scan only the newly-appended suffix and fold
         // its error count into the process-global running total (reset on a
-        // shrink = log rotation). Kept correct for `maybe_emit_log_error`, which
+        // shrink or file identity change = log rotation). Kept correct for
+        // `maybe_emit_log_error`, which
         // fires only when the *total* grows.
-        let error_count = update_log_error_total(&log_path, cur_len);
+        let error_count = update_log_error_total(&log_path);
         crate::hydrate_feed::maybe_emit_log_error(
             db,
             &panel.notifications,
@@ -4362,30 +4846,65 @@ fn build_panel_with_loc(
         // tail window (errors older than ~256 KB back have long scrolled out).
         panel.log_tail = thegn_core::log_view::error_inclusive_tail(&tail_lines, 400, 200);
     }
+    tracing::debug!(
+        target: "thegn::hydrate",
+        panel_publish_ms = panel_started.elapsed().as_millis() as u64,
+        panel_diff_files_calls = diff_files_calls.load(std::sync::atomic::Ordering::Relaxed),
+        panel_git_cache_hit = cached_reads.is_some(),
+        git_backend = %crate::git_handle::get().probe().id,
+        panel_refresh_kind = if hints.background_prefetch {
+            "background-prefetch"
+        } else {
+            "active"
+        },
+        "panel refresh assembled"
+    );
     panel
 }
 
 /// Cached local repository-presence probe. Walking `.git` markers handles
 /// nested terminal directories and linked worktrees without launching Git.
 /// Negative results expire so `git init` in an already-open terminal is seen.
+const LOCAL_REPO_PRESENCE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+fn prune_local_repo_presence_cache(
+    cache: &mut std::collections::HashMap<std::path::PathBuf, (Instant, bool)>,
+    now: Instant,
+) {
+    cache.retain(|_, (checked, _)| {
+        now.saturating_duration_since(*checked) < LOCAL_REPO_PRESENCE_CACHE_TTL
+    });
+}
+
 fn local_repo_presence(cwd: &std::path::Path) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     static CACHE: OnceLock<Mutex<HashMap<std::path::PathBuf, (Instant, bool)>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(cache) = cache.lock()
-        && let Some((checked, found)) = cache.get(cwd)
-        && checked.elapsed() < Duration::from_secs(5)
+    if let Ok(mut cache) = cache.lock() {
+        return local_repo_presence_cached(cwd, Instant::now(), &mut cache, || {
+            local_repo_presence_from(cwd, None)
+        });
+    }
+    local_repo_presence_from(cwd, None)
+}
+
+fn local_repo_presence_cached(
+    cwd: &std::path::Path,
+    now: Instant,
+    cache: &mut std::collections::HashMap<std::path::PathBuf, (Instant, bool)>,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    prune_local_repo_presence_cache(cache, now);
+    if let Some((checked, found)) = cache.get(cwd)
+        && now.saturating_duration_since(*checked) < LOCAL_REPO_PRESENCE_CACHE_TTL
     {
         return *found;
     }
-
-    let found = local_repo_presence_from(cwd, None);
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(cwd.to_path_buf(), (Instant::now(), found));
-    }
+    let found = probe();
+    cache.insert(cwd.to_path_buf(), (now, found));
     found
 }
 
@@ -4427,12 +4946,14 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
         return;
     };
     for task in tasks {
-        let Some((forge, repository, pr_number)) = parse_review_issue_id(&task.issue_id) else {
+        let Some((forge, host, repository, pr_number)) = parse_review_issue_id(&task.issue_id)
+        else {
             continue;
         };
         let Some(queue_row) = panel.pr_queue.iter().find(|row| {
             row.number == pr_number
                 && row.forge == forge
+                && host.is_none_or(|host| row.forge_host.as_deref() == Some(host))
                 && (task.worktree_path.is_empty()
                     || row.worktree.as_deref() == Some(task.worktree_path.as_str())
                     || row.repo_root == task.worktree_path)
@@ -4451,7 +4972,7 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
             let context = thegn_core::pr_review_tasks::PrReviewTaskContext {
                 forge,
                 repository,
-                pr_url: "",
+                pr_url: queue_row.pr_url.as_deref().unwrap_or_default(),
                 pr_title: "",
                 base: queue_row.base_branch.as_str(),
                 worktree_path: task.worktree_path.as_str(),
@@ -4503,15 +5024,28 @@ fn populate_review_tasks(db: &thegn_core::db::Db, panel: &mut crate::panel::Pane
             status: task.status,
             source_revision: task.source_revision,
             worktree_path: task.worktree_path,
+            hold_detail: None,
         });
     }
 }
 
-fn parse_review_issue_id(issue_id: &str) -> Option<(&str, &str, u64)> {
+fn parse_review_issue_id(issue_id: &str) -> Option<(&str, Option<&str>, &str, u64)> {
     let rest = issue_id.strip_prefix("pr:")?;
-    let (forge, repo_pr) = rest.split_once(':')?;
+    let (forge, host, repo_pr) = match rest.split_once('|') {
+        Some((forge_host, repo_pr)) => {
+            let (forge, host) = forge_host.split_once('@')?;
+            if forge.is_empty() || host.is_empty() {
+                return None;
+            }
+            (forge, Some(host), repo_pr)
+        }
+        None => {
+            let (forge, repo_pr) = rest.split_once(':')?;
+            (forge, None, repo_pr)
+        }
+    };
     let (repository, number) = repo_pr.rsplit_once('#')?;
-    Some((forge, repository, number.parse().ok()?))
+    Some((forge, host, repository, number.parse().ok()?))
 }
 
 fn parse_review_task_notification(
@@ -4537,15 +5071,20 @@ fn parse_review_task_notification(
 /// file's (up to 5 MB) size.
 const LOG_TAIL_BYTES: u64 = 256 * 1024;
 
-/// Process-global incremental log-scan state: `(last_scanned_len, error_total)`.
+/// Process-global incremental log-scan state: `(last_scanned_len, error_total,
+/// file_identity)`. The identity detects replacement even when the new file is
+/// larger or begins with the same record; the scan length comes from that same
+/// open file handle.
 /// `error_total` is the running count of ERROR lines seen across the whole file;
 /// each pass folds in only the ERRORs from the bytes appended since
 /// `last_scanned_len`, so the O(file) full re-parse is gone. Reset when the file
-/// shrinks (rotation). Mirrors the `glyph_cache` global-state pattern so it needs
-/// no threading through `build_panel`'s many call sites.
-fn log_scan_state() -> &'static std::sync::Mutex<(u64, usize)> {
-    static STATE: std::sync::OnceLock<std::sync::Mutex<(u64, usize)>> = std::sync::OnceLock::new();
-    STATE.get_or_init(|| std::sync::Mutex::new((0, 0)))
+/// shrinks or its identity changes (rotation). Mirrors the `glyph_cache`
+/// global-state pattern so it needs no threading through `build_panel`'s many
+/// call sites.
+fn log_scan_state() -> &'static std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>> =
+        std::sync::OnceLock::new();
+    STATE.get_or_init(|| std::sync::Mutex::new((0, 0, None)))
 }
 
 /// What to (re)scan given the previously-scanned length and the current file
@@ -4557,13 +5096,13 @@ enum LogScanPlan {
     Unchanged,
     /// File grew — scan only the bytes in `[offset, cur_len)`.
     Append { offset: u64 },
-    /// File shrank/rotated (or first ever scan) — reset the total and scan all.
+    /// File shrank, changed identity, or is first scan — reset and scan all.
     FromStart,
 }
 
-fn plan_log_scan(prev_len: u64, cur_len: u64) -> LogScanPlan {
-    if cur_len < prev_len {
-        LogScanPlan::FromStart // rotation/truncation
+fn plan_log_scan(prev_len: u64, cur_len: u64, identity_changed: bool) -> LogScanPlan {
+    if identity_changed || cur_len < prev_len {
+        LogScanPlan::FromStart // rotation/truncation/replacement
     } else if cur_len == prev_len {
         LogScanPlan::Unchanged
     } else if prev_len == 0 {
@@ -4584,10 +5123,26 @@ fn count_error_lines(bytes: &[u8]) -> usize {
         .count()
 }
 
+/// Device and inode (or the Windows file index) of the scanned log, so a
+/// replaced log restarts the scan even when it is not shorter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LogFileIdentity {
+    device: u64,
+    inode: u64,
+}
+
+fn log_file_identity(file: &mut std::fs::File) -> std::io::Result<LogFileIdentity> {
+    let identity = crate::platform::cleanup_file_identity(file)?;
+    Ok(LogFileIdentity {
+        device: identity.device,
+        inode: identity.inode,
+    })
+}
+
 fn commit_log_scan(
-    state: &std::sync::Mutex<(u64, usize)>,
-    snapshot: (u64, usize),
-    updated: (u64, usize),
+    state: &std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>,
+    snapshot: (u64, usize, Option<LogFileIdentity>),
+    updated: (u64, usize, Option<LogFileIdentity>),
 ) -> bool {
     let mut current = state.lock().unwrap_or_else(|e| e.into_inner());
     if *current != snapshot {
@@ -4601,24 +5156,32 @@ fn commit_log_scan(
 /// protects snapshot/commit; file I/O and parsing run without it. A competing
 /// scan wins by changing the snapshot, in which case this result is discarded.
 fn update_log_error_total_in(
-    state: &std::sync::Mutex<(u64, usize)>,
+    state: &std::sync::Mutex<(u64, usize, Option<LogFileIdentity>)>,
     log_path: &std::path::Path,
-    cur_len: u64,
 ) -> usize {
     use std::io::{Read, Seek, SeekFrom};
     let snapshot = *state.lock().unwrap_or_else(|e| e.into_inner());
-    let (prev_len, total) = snapshot;
-    match plan_log_scan(prev_len, cur_len) {
+    let (prev_len, total, prev_identity) = snapshot;
+    let Ok(mut file) = std::fs::File::open(log_path) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let Ok(identity) = log_file_identity(&mut file) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let Ok(cur_len) = file.metadata().map(|metadata| metadata.len()) else {
+        return state.lock().unwrap_or_else(|e| e.into_inner()).1;
+    };
+    let identity_changed = prev_identity != Some(identity);
+    match plan_log_scan(prev_len, cur_len, identity_changed) {
         LogScanPlan::Unchanged => total,
         plan => {
             let (offset, base) = match plan {
                 LogScanPlan::Append { offset } => (offset, total),
                 _ => (0, 0), // FromStart: reset the running total
             };
-            let bytes = std::fs::File::open(log_path).and_then(|mut f| {
-                f.seek(SeekFrom::Start(offset))?;
+            let bytes = file.seek(SeekFrom::Start(offset)).and_then(|_| {
                 let mut buf = Vec::new();
-                f.take(cur_len.saturating_sub(offset))
+                file.take(cur_len.saturating_sub(offset))
                     .read_to_end(&mut buf)?;
                 Ok(buf)
             });
@@ -4632,7 +5195,7 @@ fn update_log_error_total_in(
             let complete = &bytes[..complete_len as usize];
             let new_total = base + count_error_lines(complete);
             let new_len = offset + complete_len;
-            if !commit_log_scan(state, snapshot, (new_len, new_total)) {
+            if !commit_log_scan(state, snapshot, (new_len, new_total, Some(identity))) {
                 return state.lock().unwrap_or_else(|e| e.into_inner()).1;
             }
             new_total
@@ -4643,8 +5206,8 @@ fn update_log_error_total_in(
 /// Fold ERROR lines appended since the last pass into the process-wide total.
 /// Only the small state snapshot/commit is mutex-protected; reading and parsing
 /// the file happens unlocked. Failed reads leave the stored offset untouched.
-fn update_log_error_total(log_path: &std::path::Path, cur_len: u64) -> usize {
-    update_log_error_total_in(log_scan_state(), log_path, cur_len)
+fn update_log_error_total(log_path: &std::path::Path) -> usize {
+    update_log_error_total_in(log_scan_state(), log_path)
 }
 
 /// Read the last `max_bytes` of the log and parse them into lines, snapping to
@@ -4657,16 +5220,23 @@ fn read_log_tail_lines(
 ) -> Vec<thegn_core::log_view::LogLine> {
     use std::io::{Read, Seek, SeekFrom};
     let start = cur_len.saturating_sub(max_bytes);
+    // Read one byte before the window when starting mid-file: if that byte is
+    // the newline ending the previous record, the window begins on a whole
+    // line, which must be kept rather than dropped as "partial".
+    let read_from = start.saturating_sub(1);
     let buf = std::fs::File::open(log_path)
         .and_then(|mut f| {
-            f.seek(SeekFrom::Start(start))?;
+            f.seek(SeekFrom::Start(read_from))?;
             let mut buf = Vec::new();
-            f.read_to_end(&mut buf)?;
+            f.take(cur_len.saturating_sub(read_from))
+                .read_to_end(&mut buf)?;
             Ok(buf)
         })
         .unwrap_or_default();
     let text = String::from_utf8_lossy(&buf);
-    // When we started mid-file, drop the (likely partial) first line.
+    // When we started mid-file, drop everything up to and including the first
+    // newline: the partial first line, or just the lead-in byte when the
+    // window already starts on a line boundary.
     let body = if start > 0 {
         text.find('\n').map(|i| &text[i + 1..]).unwrap_or("")
     } else {
@@ -4709,24 +5279,26 @@ fn classify_db_open_error(error: &anyhow::Error) -> StateDbAvailability {
 /// `gen` tags the result so the event loop can drop models that were spawned
 /// before a workspace/worktree switch but land after it (spawn_blocking tasks
 /// complete out of order; a stale model would resurrect the old sidebar).
-/// `heal_gate` is `Some` only for the STARTUP hydration — the first
-/// git-reading consumer — which waits (bounded) for the off-loop startup git
-/// heal to complete before its first git read (THE-78); runtime refreshes
-/// pass `None` (the gate has long since resolved by then).
+/// `heal_gate` is `Some` only for STARTUP hydration. Startup hydration waits
+/// off-loop until the first successful frame has admitted healing and the heal
+/// has completed; runtime refreshes pass `None`.
 pub(crate) fn spawn_model_hydration(
     tx: tokio_mpsc::UnboundedSender<(u64, FrameModel)>,
     generation: u64,
     session: crate::session::Session,
-    waker: Option<TerminalWaker>,
-    hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
+    mut hints: HydrateHints,
     heal_gate: Option<std::sync::Arc<crate::startup_heal::HealGate>>,
 ) {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&active_tab_path(&session));
+    }
     task::spawn_blocking(move || {
         // `Utility`, not `Background`: the user WILL notice this land (it is the
         // sidebar/panel content) but is never blocked on it — the first-frame
         // model is already on screen. Declared per-task rather than per-thread
         // because tokio's blocking pool reuses threads across both classes.
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+        let _qos = crate::platform::qos::scoped(crate::platform::qos::Qos::Utility);
         // The loop gates every subsequent ticker/watcher hydration on THIS task
         // sending a model tagged with `generation` (run.rs: `inflight_hydration_gen`
         // is cleared only by an arriving model with that exact generation). If the
@@ -4739,16 +5311,12 @@ pub(crate) fn spawn_model_hydration(
         // last-known/cached data instead of freezing.
         let mut db_failure = None;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // THE-78: the startup git heal runs concurrently on its own thread; a
-            // stray `core.worktree` in the shared `.git/config` makes every git
-            // call in the repo abort ("Invalid path"), so wait (bounded) for the
-            // heal before the first git read. Past the timeout (a pathological
-            // resync walk) proceed — the heal's own Model-refresh fixup corrects
-            // this pass when it lands.
+            // THE-78: startup hydration is held on its worker until the first
+            // successful frame admits the heal. A stray `core.worktree` in the
+            // shared `.git/config` makes every git call in the repo abort, so
+            // hydration must not time out and read Git before repair completes.
             if let Some(g) = heal_gate.as_deref() {
-                g.wait_bounded(std::time::Duration::from_millis(
-                    crate::startup_heal::BARRIER_TIMEOUT_MS,
-                ));
+                g.wait();
             }
             let db = match thegn_core::db::Db::open() {
                 Ok(db) => db,
@@ -4771,7 +5339,7 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, first)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
 
             // `git log` can be expensive; run it only after the cache-backed model
@@ -4789,7 +5357,7 @@ pub(crate) fn spawn_model_hydration(
                         .is_ok()
                     && let Some(w) = &waker
                 {
-                    let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                    w.wake();
                 }
             }
             Some(())
@@ -4813,10 +5381,51 @@ pub(crate) fn spawn_model_hydration(
             if tx.send((generation, fallback)).is_ok()
                 && let Some(w) = &waker
             {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     });
+}
+
+/// Most background panel prefetches that may hold a state-DB handle at once.
+/// Each holds a connection (a main-file, WAL and shm descriptor) for the whole
+/// of its git reads; with every one of the eight background slots prefetching
+/// on a large roster the descriptor count depended on scheduling (the
+/// `bench-idle` `db_fds` ceiling flaked on it). Prefetch only seeds the switch
+/// cache, so queueing behind three costs warm-up latency, never correctness.
+const PREFETCH_DB_SLOTS: usize = 3;
+
+static PREFETCH_SLOTS: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// A held prefetch slot; released on drop.
+struct PrefetchDbSlot;
+
+impl PrefetchDbSlot {
+    /// Wait for a free slot. Runs on a blocking worker, so parking is fine.
+    fn take() -> Self {
+        let (held, free) = &PREFETCH_SLOTS;
+        let mut held = held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *held >= PREFETCH_DB_SLOTS {
+            held = free
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *held += 1;
+        Self
+    }
+}
+
+impl Drop for PrefetchDbSlot {
+    fn drop(&mut self) {
+        let (held, free) = &PREFETCH_SLOTS;
+        *held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) -= 1;
+        free.notify_one();
+    }
 }
 
 /// Warm a not-yet-focused worktree's panel into the switch cache. Builds only
@@ -4830,9 +5439,12 @@ pub(crate) fn spawn_panel_prefetch(
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     cwd: std::path::PathBuf,
     generation: u64,
-    hints: HydrateHints,
-    waker: Option<TerminalWaker>,
+    mut hints: HydrateHints,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
 ) -> crate::sched::Admission {
+    if hints.scope.active_wt_tag.is_empty() {
+        hints.scope.active_wt_tag = thegn_core::log_trace::wt_slug(&cwd);
+    }
     // Prefetch is background warming — ride the background lane so it never
     // starves the active worktree's (ungated) interactive hydration.
     crate::sched::spawn_bg(move || {
@@ -4846,11 +5458,18 @@ pub(crate) fn spawn_panel_prefetch(
         if !cwd.is_dir() {
             return;
         }
+        // The prefetch holds its connection across the git reads `build_panel`
+        // does, so the number of prefetches holding one at once is bounded.
+        // Taken before the shared background slot: a prefetch queued here holds
+        // no background slot, so it cannot starve the other background workers.
+        let _slot = PrefetchDbSlot::take();
         let _db_slot = crate::sched::bg_db_slot();
         let Ok(db) = thegn_core::db::Db::open() else {
             return;
         };
         let app_cfg = load_hydration_config();
+        let mut hints = hints;
+        hints.background_prefetch = true;
         let panel = build_panel(&cwd, &db, &hints, &app_cfg);
         let (loc, disk) = crate::handlers::switch_cache::cached_measurements(&db, &cwd, &app_cfg);
         if tx
@@ -4867,7 +5486,7 @@ pub(crate) fn spawn_panel_prefetch(
         {
             completion.sent = true;
             if let Some(w) = &waker {
-                let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
+                w.wake();
             }
         }
     })
@@ -4879,7 +5498,7 @@ struct PanelPrefetchCompletion {
     tx: tokio_mpsc::UnboundedSender<crate::handlers::switch_cache::PrefetchResult>,
     path: std::path::PathBuf,
     generation: u64,
-    waker: Option<TerminalWaker>,
+    waker: Option<std::sync::Arc<dyn thegn_ui_core::Waker>>,
     sent: bool,
 }
 
@@ -4902,7 +5521,7 @@ impl Drop for PanelPrefetchCompletion {
             .is_ok()
             && let Some(waker) = &self.waker
         {
-            let _ = waker.wake(); // best-effort: the loop may already be shutting down
+            waker.wake();
         }
     }
 }
@@ -5160,12 +5779,24 @@ fn pr_refresh_blocking_fenced(
             && crate::hydrate_schedule::generation_is_current(generation)
         {
             let expected = old_row.as_ref().map(|(j, at)| (j.as_str(), *at));
-            let cas = db.put_pr_cache_if(&cache_key, &panel.branch, &json, expected);
-            if let Err(error) = &cas {
-                tracing::debug!(target: "thegn::pr", %error, "pr_cache CAS write failed; skipping emit");
-            }
-            if !pr_cas_should_emit(&cas) {
-                return PrRefreshOutcome::Skipped;
+            let worktree = cwd.to_string_lossy().into_owned();
+            match persist_pr_transition(
+                &db,
+                &cache_key,
+                &panel.branch,
+                &json,
+                expected,
+                old_pr_state.as_deref(),
+                &panel,
+                &worktree,
+                crate::automation_runtime::submit,
+            ) {
+                Ok(true) => {}
+                Ok(false) => return PrRefreshOutcome::Skipped,
+                Err(error) => {
+                    tracing::debug!(target: "thegn::pr", %error, "pr_cache CAS write failed; skipping emit");
+                    return PrRefreshOutcome::Skipped;
+                }
             }
         }
 
@@ -5259,44 +5890,12 @@ fn pr_refresh_blocking_fenced(
             }
         }
 
-        // Emit a notification when the PR transitions between states
-        // (e.g. OPEN → MERGED). Only fires when there was a prior known state
-        // to diff against — avoids spurious notifications on first fetch.
+        // Lifecycle automation runs only when this pass observed a PR state edge.
         if let thegn_core::forge::model::PanelState::Pr(ref pr) = panel.state
             && let Some(old) = &old_pr_state
             && old != &pr.state
         {
-            let pr_ref = format!("pr:{}", pr.number);
-            let msg = format!("PR #{} {} → {}", pr.number, old, pr.state);
             let wt = cwd.to_string_lossy();
-            let merged = pr.state == "MERGED";
-            let _ = crate::automation_events::emit_with_facts(
-                &db,
-                "pr_state_changed",
-                &pr_ref,
-                &msg,
-                &wt,
-                crate::automation_events::EventFacts {
-                    branch: Some(panel.branch.clone()),
-                    pr_merged: Some(merged),
-                    ..Default::default()
-                },
-            ); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-            if merged {
-                let origin = crate::automation_events::take_merge_origin(&db, &wt);
-                crate::automation_events::submit_fact(
-                    thegn_core::automation::AutomationEventKind::MergeLanded,
-                    format!("{pr_ref}:merged"),
-                    Some(wt.to_string()),
-                    Some(msg.clone()),
-                    crate::automation_events::EventFacts {
-                        branch: Some(panel.branch.clone()),
-                        pr_merged: Some(true),
-                        origin,
-                        ..Default::default()
-                    },
-                );
-            }
 
             // Lifecycle automation: on merge, move this worktree's linked
             // issue(s) to Done on their tracker (opt-in via `[issues].move_on_merge`).
@@ -5309,7 +5908,7 @@ fn pr_refresh_blocking_fenced(
                 let issues_cfg = crate::repo_issues::for_merge_refresh(cfg, local_cwd);
                 let mut router = thegn_svc::issue::IssueRouter::from_config(&issues_cfg);
                 // Provider-as-plugin: append live plugin issue providers.
-                crate::plugin_providers::extend_issue_router(&mut router);
+                crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
                 if router.is_configured() {
                     for (id, error) in
                         crate::handlers::tracker::move_linked_issues_done(&router, &linked)
@@ -5334,8 +5933,12 @@ fn pr_refresh_blocking_fenced(
     }
 }
 
+/// A stamp from the future (the wall clock stepped backwards since it was
+/// written) is stale, not fresh: otherwise the refresh would be skipped until
+/// the clock caught up again, however far back it jumped.
 fn cache_ttl_is_fresh(fetched_at: i64, now: i64, ttl_secs: u64) -> bool {
-    now.saturating_sub(fetched_at) < thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))
+    let age = now.saturating_sub(fetched_at);
+    (0..thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))).contains(&age)
 }
 
 #[cfg(test)]
@@ -5348,6 +5951,16 @@ mod cache_ttl_tests {
         assert!(!cache_ttl_is_fresh(100, 130, 30));
         assert!(!cache_ttl_is_fresh(100, 101, 0));
     }
+
+    /// After the wall clock steps backwards, a stamp written before the step
+    /// lies in the future; it must not keep the cache "fresh" until the clock
+    /// catches up.
+    #[test]
+    fn provider_cache_ttl_treats_a_future_stamp_as_stale() {
+        assert!(!cache_ttl_is_fresh(10_000, 100, 30));
+        assert!(!super::pr_branch_feed_fresh(10_000, 100, 30));
+        assert!(cache_ttl_is_fresh(100, 100, 30));
+    }
 }
 
 /// Whether a PR pass whose definitive `pr_cache` CAS write returned `cas`
@@ -5359,9 +5972,72 @@ pub(crate) fn pr_cas_should_emit(cas: &anyhow::Result<bool>) -> bool {
     matches!(cas, Ok(true))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the transition seam binds the cache observation, panel payload, and event subscriber"
+)]
+fn persist_pr_transition(
+    db: &thegn_core::db::Db,
+    cache_key: &str,
+    branch: &str,
+    json: &str,
+    expected: Option<(&str, i64)>,
+    old_state: Option<&str>,
+    panel: &thegn_core::forge::model::PrPanel,
+    worktree: &str,
+    mut submit: impl FnMut(thegn_core::automation::AutomationEvent),
+) -> anyhow::Result<bool> {
+    use thegn_core::store::CacheStore;
+
+    let cas = db.put_pr_cache_if(cache_key, branch, json, expected);
+    if !pr_cas_should_emit(&cas) {
+        return cas;
+    }
+
+    if let (Some(old), thegn_core::forge::model::PanelState::Pr(pr)) = (old_state, &panel.state)
+        && old != pr.state
+    {
+        let pr_ref = format!("pr:{}", pr.number);
+        let message = format!("PR #{} {} → {}", pr.number, old, pr.state);
+        let merged = pr.state == "MERGED";
+        if let Err(error) = crate::automation_events::emit_with_facts_using(
+            db,
+            "pr_state_changed",
+            &pr_ref,
+            &message,
+            worktree,
+            crate::automation_events::EventFacts {
+                branch: Some(panel.branch.clone()),
+                pr_merged: Some(merged),
+                ..Default::default()
+            },
+            &mut submit,
+        ) {
+            tracing::debug!(target: "thegn::pr", %error, "could not persist PR state notification");
+        }
+        if merged {
+            let origin = crate::automation_events::take_merge_origin(db, worktree);
+            crate::automation_events::submit_fact_using(
+                thegn_core::automation::AutomationEventKind::MergeLanded,
+                format!("{pr_ref}:merged"),
+                Some(worktree.to_string()),
+                Some(message),
+                crate::automation_events::EventFacts {
+                    branch: Some(panel.branch.clone()),
+                    pr_merged: Some(true),
+                    origin,
+                    ..Default::default()
+                },
+                submit,
+            );
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod pr_cas_tests {
-    use super::pr_cas_should_emit;
+    use super::{persist_pr_transition, pr_cas_should_emit};
     use thegn_core::store::CacheStore;
 
     #[test]
@@ -5389,10 +6065,161 @@ mod pr_cas_tests {
         assert_eq!(emits, 1);
     }
 
-    /// Source-order pin: in `pr_refresh_blocking_fenced` the CAS write and its
-    /// `Skipped` early return precede the review-cache write and every event
-    /// (`submit_fact`, `emit_with_facts`, `take_merge_origin`, move-on-merge),
-    /// and the unconditional `put_pr_cache` is gone from the body.
+    /// A UI/daemon handover may outlive one process and leave an old read in
+    /// flight. Only the pass that advances the persisted revision records the
+    /// transition; a later revision can still record its own transition.
+    #[test]
+    fn overlapping_pr_passes_persist_one_event_per_revision_across_restart() {
+        use thegn_core::automation::AutomationEventKind;
+        use thegn_core::forge::model::PrPanel;
+        use thegn_core::store::NotificationStore;
+
+        fn fixture(state: &str, revision: &str) -> (String, PrPanel) {
+            let json = serde_json::json!({
+                "kind": "pr",
+                "number": 42,
+                "title": "Sample PR",
+                "state": state,
+                "url": "https://example.com/acme/repo/pull/42",
+                "headRefName": "feature",
+                "headRefOid": revision,
+                "baseRefName": "main",
+                "worktree": "/wt/a",
+                "branch": "feature",
+                "fetched_at": 1,
+                "threads": [],
+                "issues": [],
+                "source_scope": null
+            })
+            .to_string();
+            let panel = serde_json::from_str::<PrPanel>(&json).unwrap();
+            (json, panel)
+        }
+
+        fn apply(
+            db: &thegn_core::db::Db,
+            panel: &PrPanel,
+            json: &str,
+            expected: Option<(&str, i64)>,
+            old_state: &str,
+            subscriber: &std::sync::mpsc::Sender<thegn_core::automation::AutomationEvent>,
+        ) -> anyhow::Result<bool> {
+            persist_pr_transition(
+                db,
+                "/wt/a",
+                "feature",
+                json,
+                expected,
+                Some(old_state),
+                panel,
+                "/wt/a",
+                {
+                    let subscriber = subscriber.clone();
+                    move |event| {
+                        subscriber
+                            .send(event)
+                            .expect("isolated subscriber receiver");
+                    }
+                },
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let (open_json, _) = fixture("OPEN", "r0");
+        let (merged_json, merged) = fixture("MERGED", "r0");
+        let (stale_json, stale) = fixture("CLOSED", "r0");
+        let (next_json, next) = fixture("CLOSED", "r1");
+        let initial = thegn_core::db::Db::open_at(&path).unwrap();
+        initial
+            .put_pr_cache("/wt/a", "feature", &open_json)
+            .unwrap();
+        let ui_observation = initial.get_pr_cache("/wt/a").unwrap().unwrap();
+        let daemon = thegn_core::db::Db::open_at(&path).unwrap();
+        let daemon_observation = daemon.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(ui_observation, daemon_observation);
+        let (subscriber, received) = std::sync::mpsc::channel();
+
+        let expected = Some((ui_observation.0.as_str(), ui_observation.1));
+        assert!(matches!(
+            apply(
+                &initial,
+                &merged,
+                &merged_json,
+                expected,
+                "OPEN",
+                &subscriber,
+            ),
+            Ok(true)
+        ));
+        drop(initial);
+        let restarted = thegn_core::db::Db::open_at(&path).unwrap();
+        let winner = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(winner.0, merged_json);
+        let persisted = restarted.get_all_notifications(10).unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].kind.as_str(), "pr_state_changed");
+        assert_eq!(persisted[0].source_ref, "pr:42");
+        assert_eq!(persisted[0].message, "PR #42 OPEN → MERGED");
+        let first_delivery: Vec<_> = received.try_iter().collect();
+        assert_eq!(first_delivery.len(), 2);
+        assert!(first_delivery.iter().any(|event| {
+            event.kind == AutomationEventKind::Notification
+                && event.source_ref.as_deref() == Some("pr:42")
+                && event.message.as_deref() == Some("PR #42 OPEN → MERGED")
+                && event.pr_merged == Some(true)
+        }));
+        assert!(first_delivery.iter().any(|event| {
+            event.kind == AutomationEventKind::MergeLanded && event.pr_merged == Some(true)
+        }));
+
+        // The daemon still holds its old observation after restart. Its CAS
+        // loses cleanly and cannot replace the winner or submit another event.
+        let stale_expected = Some((daemon_observation.0.as_str(), daemon_observation.1));
+        assert!(matches!(
+            apply(
+                &daemon,
+                &stale,
+                &stale_json,
+                stale_expected,
+                "OPEN",
+                &subscriber,
+            ),
+            Ok(false)
+        ));
+        let after_stale = restarted.get_pr_cache("/wt/a").unwrap().unwrap();
+        assert_eq!(after_stale.0, merged_json);
+        assert_eq!(restarted.get_all_notifications(10).unwrap().len(), 1);
+        assert_eq!(received.try_iter().count(), 0);
+
+        let next_expected = Some((winner.0.as_str(), winner.1));
+        assert!(matches!(
+            apply(
+                &restarted,
+                &next,
+                &next_json,
+                next_expected,
+                "MERGED",
+                &subscriber,
+            ),
+            Ok(true)
+        ));
+        let events = restarted.get_all_notifications(10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].id, events[1].id);
+        assert_ne!(events[0].message, events[1].message);
+        let second_delivery: Vec<_> = received.try_iter().collect();
+        assert_eq!(second_delivery.len(), 1);
+        assert_eq!(second_delivery[0].kind, AutomationEventKind::Notification);
+        assert_eq!(
+            second_delivery[0].message.as_deref(),
+            Some("PR #42 MERGED → CLOSED")
+        );
+    }
+
+    /// Source-order pin: the refresh calls the shared transition helper before
+    /// review-cache writes and later event producers; inside the helper the CAS
+    /// gate precedes both notification and merge-fact submission.
     #[test]
     fn pr_cas_precedes_every_emit_in_refresh_body() {
         let src = include_str!("hydrate.rs");
@@ -5401,46 +6228,60 @@ mod pr_cas_tests {
             .expect("refresh body");
         let end = start
             + src[start..]
-                .find("pub(crate) fn pr_cas_should_emit(")
+                .find("PrRefreshOutcome::Fetched")
                 .expect("body end");
         let body = &src[start..end];
-        let cas = body.find("put_pr_cache_if(").expect("CAS write in body");
         let gate = body
-            .find("if !pr_cas_should_emit(&cas)")
-            .expect("CAS gate in body");
-        assert!(cas < gate);
+            .find("match persist_pr_transition(")
+            .expect("transition gate in refresh body");
         assert!(
             !body.contains("db.put_pr_cache(&"),
             "the definitive write must be the CAS"
         );
-        for later in [
-            "put_pr_review_cache(",
-            "submit_fact(",
-            "emit_with_facts(",
-            "take_merge_origin(",
-            "move_linked_issues_done(",
-        ] {
+        assert!(
+            gate < body
+                .find("put_pr_review_cache(")
+                .expect("review cache write")
+        );
+        for later in ["submit_fact(", "move_linked_issues_done("] {
             let first = body
                 .find(later)
                 .unwrap_or_else(|| panic!("{later} in body"));
             assert!(gate < first, "{later} must follow the CAS gate");
         }
+        let helper_start = src
+            .find("fn persist_pr_transition(")
+            .expect("transition helper");
+        let helper_end = src[helper_start..]
+            .find("#[cfg(test)]\nmod pr_cas_tests")
+            .expect("helper end")
+            + helper_start;
+        let helper = &src[helper_start..helper_end];
+        let cas = helper.find("put_pr_cache_if(").expect("CAS write");
+        let cas_gate = helper
+            .find("pr_cas_should_emit(&cas)")
+            .expect("CAS result gate");
+        assert!(cas < cas_gate);
+        for later in ["emit_with_facts_using(", "submit_fact_using("] {
+            assert!(cas_gate < helper.find(later).expect("transition emission"));
+        }
     }
 }
 
-struct RepoPrBranchPolls(std::sync::Mutex<std::collections::BTreeMap<String, i64>>);
+struct RepoPrBranchPolls(std::sync::Mutex<std::collections::BTreeMap<String, Instant>>);
 
 impl RepoPrBranchPolls {
     const fn new() -> Self {
         Self(std::sync::Mutex::new(std::collections::BTreeMap::new()))
     }
 
-    fn claim(&self, repo_root: &str, now: i64, ttl_secs: u64) -> bool {
+    fn claim(&self, repo_root: &str, now: Instant, ttl_secs: u64) -> bool {
         let mut polls = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        polls.retain(|_, last| pr_branch_feed_fresh(*last, now, ttl_secs));
+        let ttl = Duration::from_secs(ttl_secs);
+        polls.retain(|_, last| now.saturating_duration_since(*last) < ttl);
         if polls
             .get(repo_root)
-            .is_some_and(|last| pr_branch_feed_fresh(*last, now, ttl_secs))
+            .is_some_and(|last| now.saturating_duration_since(*last) < ttl)
         {
             return false;
         }
@@ -5452,7 +6293,19 @@ impl RepoPrBranchPolls {
 static PR_BRANCH_FEED_POLLS: RepoPrBranchPolls = RepoPrBranchPolls::new();
 
 fn pr_branch_feed_fresh(fetched_at: i64, now: i64, ttl_secs: u64) -> bool {
-    now.saturating_sub(fetched_at) < thegn_core::time_policy::saturating_i64(u128::from(ttl_secs))
+    cache_ttl_is_fresh(fetched_at, now, ttl_secs)
+}
+
+fn claim_pr_branch_feed_poll(
+    polls: &RepoPrBranchPolls,
+    repo_root: &str,
+    cached_at: Option<i64>,
+    wall_now: i64,
+    monotonic_now: Instant,
+    ttl_secs: u64,
+) -> bool {
+    !cached_at.is_some_and(|fetched_at| pr_branch_feed_fresh(fetched_at, wall_now, ttl_secs))
+        && polls.claim(repo_root, monotonic_now, ttl_secs)
 }
 
 /// Sibling feed: repo-wide open-PR headers join onto branch rows as badges
@@ -5496,9 +6349,14 @@ fn spawn_pr_branch_feed(
             .ok()
             .flatten()
             .map(|(_, fetched_at)| fetched_at);
-        if cached_at.is_some_and(|fetched_at| pr_branch_feed_fresh(fetched_at, now, poll_ttl_secs))
-            || !PR_BRANCH_FEED_POLLS.claim(&repo_root, now, poll_ttl_secs)
-        {
+        if !claim_pr_branch_feed_poll(
+            &PR_BRANCH_FEED_POLLS,
+            &repo_root,
+            cached_at,
+            now,
+            Instant::now(),
+            poll_ttl_secs,
+        ) {
             mentions_poll(&db, &repo_root, &loc, forge, PrSite::Ui, || {
                 load_hydration_config().notifications.github_mentions
             });
@@ -5621,28 +6479,63 @@ fn spawn_pr_branch_feed(
 #[cfg(test)]
 mod pr_branch_feed_poll_tests {
     use super::RepoPrBranchPolls;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn worktrees_in_one_repo_share_the_repo_poll_ttl() {
         let polls = RepoPrBranchPolls::new();
         let repo_root = "/repo/root";
         let worktrees = ["/repo/root", "/repo/wt-a", "/repo/wt-b", "/repo/wt-c"];
+        let first_at = Instant::now();
         let first = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 100, 30))
+            .filter(|_| polls.claim(repo_root, first_at, 30))
             .count();
+        let within_at = first_at + Duration::from_secs(29);
         let within_ttl = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 129, 30))
+            .filter(|_| polls.claim(repo_root, within_at, 30))
             .count();
+        let after_at = first_at + Duration::from_secs(30);
         let after_ttl = worktrees
             .iter()
-            .filter(|_| polls.claim(repo_root, 130, 30))
+            .filter(|_| polls.claim(repo_root, after_at, 30))
             .count();
 
         assert_eq!(first, 1);
         assert_eq!(within_ttl, 0);
         assert_eq!(after_ttl, 1);
+    }
+
+    #[test]
+    fn future_persisted_stamp_does_not_bypass_recent_monotonic_claim() {
+        let polls = RepoPrBranchPolls::new();
+        let first_claim = Instant::now();
+
+        assert!(super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            None,
+            100,
+            first_claim,
+            30
+        ));
+        assert!(!super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            Some(100),
+            99,
+            first_claim + Duration::from_secs(1),
+            30
+        ));
+        assert!(super::claim_pr_branch_feed_poll(
+            &polls,
+            "/repo/root",
+            Some(100),
+            99,
+            first_claim + Duration::from_secs(30),
+            30
+        ));
     }
 }
 
@@ -6165,7 +7058,7 @@ pub(crate) fn spawn_my_work_refresh(
         // 1) Issues assigned to me, aggregated across configured providers.
         let mut router = thegn_svc::issue::IssueRouter::from_config_at(&issues_cfg, Some(&cwd));
         // Provider-as-plugin: append live plugin issue providers.
-        crate::plugin_providers::extend_issue_router(&mut router);
+        crate::plugin_providers::extend_issue_router(&mut router, &issues_cfg);
         if router.is_configured() {
             let mut filter = thegn_core::issue::IssueFilter::my_open(issues_cfg.max_issues.max(1));
             filter.repo = nwo.clone(); // GitHub repo scope; other providers ignore it.
@@ -6243,7 +7136,7 @@ pub(crate) fn spawn_my_work_refresh(
         if !all && !explicit_issue_selection && issue_scope.is_none() {
             note = append_feed_note(
                 &note,
-                "issues from all teams · set [issues.linear] team_id in .thegn.toml",
+                "issues from all accounts · set [issues] accounts in .thegn.toml",
             );
         }
 
@@ -6478,34 +7371,30 @@ fn inferred_issue_refs(
 }
 
 fn branch_names_issue(branch: &str, issue_number: &str) -> bool {
-    issue_key_prefix(branch).is_some_and(|prefix| {
-        let branch = branch.to_ascii_lowercase();
-        let issue_number = issue_number.to_ascii_lowercase();
-        issue_number
-            .get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(&prefix))
-            && issue_number.as_bytes().get(prefix.len()) == Some(&b'-')
-            && branch.find(&issue_number).is_some_and(|start| {
-                let end = start + issue_number.len();
-                branch
-                    .as_bytes()
-                    .get(end)
-                    .is_none_or(|next| matches!(next, b'-' | b'/'))
-            })
-    })
-}
-
-fn issue_key_prefix(value: &str) -> Option<String> {
-    value.split('/').find_map(|segment| {
-        let candidate = segment.trim();
-        let (prefix, suffix) = candidate.split_once('-')?;
-        if prefix.is_empty() || !suffix.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        prefix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric())
-            .then(|| prefix.to_ascii_uppercase())
+    let Some((prefix, digits)) = issue_number.split_once('-') else {
+        return false;
+    };
+    if prefix.is_empty()
+        || digits.is_empty()
+        || !prefix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return false;
+    }
+    let branch = branch.to_ascii_lowercase();
+    let issue_number = issue_number.to_ascii_lowercase();
+    branch.match_indices(&issue_number).any(|(start, _)| {
+        let end = start + issue_number.len();
+        let left_bounded = start == 0
+            || branch
+                .as_bytes()
+                .get(start - 1)
+                .is_some_and(|previous| matches!(previous, b'-' | b'/'));
+        let right_bounded = branch
+            .as_bytes()
+            .get(end)
+            .is_none_or(|next| matches!(next, b'-' | b'/'));
+        left_bounded && right_bounded
     })
 }
 
@@ -6560,7 +7449,7 @@ pub(crate) fn toggle_system_scope(
         tx.clone(),
         generation,
         session.clone_for_hydrate(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -6600,7 +7489,7 @@ pub(crate) fn toggle_across_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -6630,7 +7519,7 @@ pub(crate) fn toggle_merge_scope(
         tx.clone(),
         generation,
         session.clone(),
-        Some(waker.clone()),
+        Some(crate::ui_waker::shared(waker.clone())),
         HydrateHints {
             open,
             expanded,
@@ -6650,12 +7539,12 @@ pub(crate) fn toggle_merge_scope(
 /// worktree, pushes `RefreshKind::Model` and pulses the waker so the loop
 /// rehydrates the diff panel promptly. The previous watcher (if any) is dropped,
 /// which unregisters its watch. Event classification + the ref-move self-heal it
-/// drives live in [`crate::git_watch`].
+/// drives live in `crate::git_watch`.
 pub(crate) fn retarget_diff_watcher(
     session: &crate::session::Session,
     watched: &mut Option<std::path::PathBuf>,
     watcher: &mut Option<notify::RecommendedWatcher>,
-    watcher_tx: &tokio_mpsc::UnboundedSender<(std::path::PathBuf, notify::RecommendedWatcher)>,
+    watcher_tx: &tokio_mpsc::UnboundedSender<crate::diff_watch::WatcherDelivery>,
     refresh_tx: &tokio_mpsc::UnboundedSender<RefreshKind>,
     waker: &TerminalWaker,
 ) {
@@ -6705,14 +7594,14 @@ pub(crate) fn retarget_diff_watcher(
         };
         // Registration, event filtering and the change generation live in
         // `diff_watch` (moved out of this file, THE-718).
-        if let Some(nw) = crate::diff_watch::build_diff_watcher(
+        if let Some((registration, nw)) = crate::diff_watch::build_diff_watcher_ordered(
             &cwd,
             crate::diff_watch::RefreshSink {
                 tx,
                 wake,
                 revive: Some(revive),
             },
-        ) && wtx.send((cwd, nw)).is_ok()
+        ) && wtx.send((cwd, registration, nw)).is_ok()
         {
             let _ = w.wake(); // best-effort: waker pulse: an input nudge must never fail the calling path
         }
@@ -6805,3 +7694,36 @@ fn across_from_rows(
 #[cfg(test)]
 #[path = "hydrate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod prefetch_slot_tests {
+    use super::{PREFETCH_DB_SLOTS, PrefetchDbSlot};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn at_most_the_configured_number_of_prefetches_hold_a_slot() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        let workers: Vec<_> = (0..12)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let _slot = PrefetchDbSlot::take();
+                    let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+                    PEAK.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    NOW.fetch_sub(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker finished");
+        }
+        assert!(PEAK.load(Ordering::SeqCst) <= PREFETCH_DB_SLOTS);
+        assert!(PEAK.load(Ordering::SeqCst) >= 1);
+        // Every slot was released: a full set can be taken again at once.
+        let held: Vec<_> = (0..PREFETCH_DB_SLOTS)
+            .map(|_| PrefetchDbSlot::take())
+            .collect();
+        assert_eq!(held.len(), PREFETCH_DB_SLOTS);
+    }
+}

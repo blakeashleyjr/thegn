@@ -25,9 +25,13 @@ pub struct CiDetailPayload {
     /// Why the full run detail could not be fetched; the drill then shows the cached run.
     pub detail_error: Option<String>,
     pub log_tail: Vec<String>,
+    /// Coverage summary shown alongside structured log rows.
+    pub log_summary: Option<String>,
     /// Cache metadata for each displayed failed-job excerpt.  The text is
     /// already bounded and redacted by the producer.
     pub log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
+    /// Job IDs whose excerpts came from this drill's provider fetch.
+    pub fresh_log_jobs: Vec<String>,
 }
 
 /// The CI drill fetch in flight: which run, and the worktree it is fetched
@@ -142,7 +146,7 @@ impl DetailOverlay {
         });
         self.title = ci_drill_title(run);
         self.cols = 76;
-        self.rows = self.content_rows().clamp(3, 22);
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
         self.hint = None;
         self.scroll = 0;
         self.sel = 0;
@@ -155,6 +159,7 @@ impl DetailOverlay {
         });
         self.live_ci = None;
         self.ci_autofix = None;
+        self.refit_ci_drill();
     }
 
     /// Bind the outstanding drill fetch to the worktree its worker will read.
@@ -191,12 +196,15 @@ impl DetailOverlay {
     /// Replace the drilled CI view with the fully-fetched run: header + per-job
     /// headings, each job's steps as a table (first failure highlighted), and a
     /// failing-log tail. Clears `pending_ci` (the fetch is done).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_ci_detail(
         &mut self,
         run: &thegn_core::ci::CiRun,
         discarded_jobs: usize,
         log_tail: Vec<String>,
+        log_summary: Option<String>,
         log_entries: Vec<thegn_core::ci_log::CiLogEntry>,
+        fresh_log_jobs: Vec<String>,
         incomplete: Option<&str>,
         detail_error: Option<&str>,
     ) {
@@ -252,7 +260,11 @@ impl DetailOverlay {
                 }
             }
         }
-        if !log_tail.is_empty() || !log_entries.is_empty() {
+        if !log_tail.is_empty() || !log_entries.is_empty() || log_summary.is_some() {
+            let mut metadata = log_metadata(&log_entries, &fresh_log_jobs);
+            if log_summary.is_some() {
+                metadata.push_str(" · partial");
+            }
             secs.push(Section::Heading {
                 label: "log tail".into(),
                 note: Some(
@@ -260,16 +272,16 @@ impl DetailOverlay {
                         !entry.text.trim().is_empty() && !entry.head_sha.trim().is_empty()
                     }) && incomplete.is_none()
                     {
-                        format!("{} · f authorize fix", log_metadata(&log_entries))
+                        format!("{metadata} · f authorize fix")
                     } else {
-                        log_metadata(&log_entries)
+                        metadata
                     },
                 ),
             });
-            let lines: Vec<String> = if log_entries.is_empty() {
-                log_tail
+            let mut lines: Vec<String> = if log_entries.is_empty() {
+                log_tail.into_iter().map(glyph_decorated_log_line).collect()
             } else {
-                log_entries
+                let mut lines: Vec<String> = log_entries
                     .iter()
                     .flat_map(|entry| {
                         let hline = crate::caps::active_glyphs().box_h;
@@ -278,8 +290,23 @@ impl DetailOverlay {
                             .chain(entry.text.lines().map(str::to_string))
                             .collect::<Vec<_>>()
                     })
-                    .collect()
+                    .collect();
+                // The producer's `log_tail` is these same entries (heading +
+                // text lines each) followed by any trailer it could not express
+                // as an entry — the "log fetch stopped after N of M failed
+                // jobs" cut line. Keep that trailer, or a time-limited fetch
+                // reads as if every failed job's log were shown.
+                lines.extend(
+                    log_tail
+                        .into_iter()
+                        .skip(lines.len())
+                        .map(glyph_decorated_log_line),
+                );
+                lines
             };
+            if let Some(summary) = log_summary {
+                lines.push(glyph_decorated_log_line(summary));
+            }
             let rows: Vec<Vec<Cell>> = lines
                 .iter()
                 .map(|line| {
@@ -299,7 +326,6 @@ impl DetailOverlay {
         }
         self.title = ci_drill_title(run);
         self.content = DetailContent::Sections(SectionsDetail::plain(secs));
-        self.rows = self.content_rows().clamp(3, 22);
         // A live re-fill of the same in-flight run keeps the user's scroll
         // position; a fresh drill starts at the top.
         if self
@@ -309,6 +335,7 @@ impl DetailOverlay {
         {
             self.scroll = 0;
         }
+        self.refit_ci_drill();
         // A single `f` action authorizes the first available failed-job entry;
         // its complete candidate identity is carried into the blocking worker.
         // Entries without text or a head SHA fail closed and never become UI
@@ -339,15 +366,40 @@ impl DetailOverlay {
     }
 }
 
-fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry]) -> String {
+fn glyph_decorated_log_line(line: String) -> String {
+    // The drill's section markers (`collect_drill_logs`) are written with
+    // U+2500 pairs; draw them with the active glyph set.
+    const MARKER: &str = "\u{2500}\u{2500}";
+    if line.contains(MARKER) {
+        let hline = crate::caps::active_glyphs().box_h;
+        line.replace(MARKER, &format!("{hline}{hline}"))
+    } else {
+        line
+    }
+}
+
+fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry], fresh_jobs: &[String]) -> String {
     let truncated = entries.iter().filter(|e| e.truncated).count();
     let redacted = entries.iter().filter(|e| e.redacted).count();
-    let source = if entries.is_empty() {
-        "fallback"
+    let mut note = if entries.is_empty() {
+        "fallback".to_string()
     } else {
-        "cached"
+        entries
+            .iter()
+            .map(|entry| {
+                let source = if fresh_jobs.contains(&entry.job_id) {
+                    "fetched"
+                } else {
+                    "cached"
+                };
+                let age = thegn_core::util::now()
+                    .saturating_sub(entry.fetched_at)
+                    .max(0);
+                format!("{source} {} · {} ago", entry.job_name, ci_fmt_secs(age))
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
     };
-    let mut note = source.to_string();
     if truncated > 0 {
         note.push_str(" · tail/truncated");
     }
@@ -355,6 +407,61 @@ fn log_metadata(entries: &[thegn_core::ci_log::CiLogEntry]) -> String {
         note.push_str(" · redacted");
     }
     note
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn entry() -> thegn_core::ci_log::CiLogEntry {
+        thegn_core::ci_log::CiLogEntry {
+            worktree: "/wt/repo".into(),
+            run_id: "42".into(),
+            job_id: "j1".into(),
+            job_name: "build".into(),
+            text: "error: boom\n".into(),
+            truncated: false,
+            redacted: true,
+            policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+            fetched_at: thegn_core::util::now() - 5,
+            head_sha: "abc123".into(),
+            context: String::new(),
+            attempt: None,
+            redaction_changed: Some(false),
+        }
+    }
+
+    #[test]
+    fn log_metadata_distinguishes_cached_and_fresh_and_reports_age() {
+        let entry = entry();
+        let cached = log_metadata(std::slice::from_ref(&entry), &[]);
+        assert!(cached.starts_with("cached build · 5s ago"), "{cached}");
+        let fetched = log_metadata(std::slice::from_ref(&entry), &["j1".into()]);
+        assert!(fetched.starts_with("fetched build · 5s ago"), "{fetched}");
+    }
+
+    #[test]
+    fn cutoff_decoration_uses_ascii_glyphs_and_keeps_job_log_text() {
+        crate::caps::test_override::with_unicode(thegn_core::termcaps::UnicodeLevel::Ascii, || {
+            let lines = [
+                "\u{2500}\u{2500} build \u{2500}\u{2500}",
+                "error: boom",
+                "\u{2500}\u{2500} served logs for 1 of 3 failed jobs (time limit) \u{2500}\u{2500}",
+            ];
+            let rendered: Vec<String> = lines
+                .iter()
+                .map(|line| glyph_decorated_log_line((*line).to_string()))
+                .collect();
+            assert_eq!(rendered[0], "-- build --");
+            assert_eq!(rendered[1], "error: boom");
+            assert!(
+                rendered[2].starts_with("-- served logs for 1 of 3"),
+                "{}",
+                rendered[2]
+            );
+            assert!(rendered[2].ends_with("--"), "{}", rendered[2]);
+        });
+    }
 }
 
 /// Build an in-place CI detail overlay for a panel row.  The initial header is
@@ -384,7 +491,9 @@ pub fn apply_ci_detail(slot: &mut Option<DetailOverlay>, payload: CiDetailPayloa
             &payload.run,
             payload.discarded_jobs,
             payload.log_tail,
+            payload.log_summary,
             payload.log_entries,
+            payload.fresh_log_jobs,
             payload.incomplete.as_deref(),
             payload.detail_error.as_deref(),
         );
@@ -486,7 +595,9 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: vec![],
+                log_summary: None,
                 log_entries: vec![],
+                fresh_log_jobs: vec![],
             },
         );
         assert_eq!(
@@ -521,6 +632,7 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: vec!["error: boom".into()],
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),
@@ -536,6 +648,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: vec![],
             },
         );
         let mut ov = slot.expect("overlay retained after fill");
@@ -593,7 +706,8 @@ mod tests {
         // While the first fetch is in flight, no repoll piles on.
         assert!(ov.live_ci_repoll().is_none());
         // A fill that's still running arms the live repoll…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&running, 0, tail.clone(), None, vec![], vec![], None, None);
         ov.scroll = 3;
         let (again, origin) = ov.live_ci_repoll().expect("running run repolls");
         assert_eq!(again.id, "7");
@@ -606,17 +720,126 @@ mod tests {
             "pending re-armed"
         );
         // …a live re-fill of the same run preserves the scroll position…
-        ov.set_ci_detail(&running, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&running, 0, tail, None, vec![], vec![], None, None);
         assert_eq!(ov.scroll, 3);
         // …and a terminal fill stops the polling.
         let done = CiRun {
             state: CiState::Pass,
             ..running
         };
-        ov.set_ci_detail(&done, 0, vec![], vec![], None, None);
+        ov.set_ci_detail(&done, 0, vec![], None, vec![], vec![], None, None);
         assert!(
             ov.live_ci_repoll().is_none(),
             "terminal run stops repolling"
+        );
+    }
+
+    /// THE-3441: the drill's box height was clamped to 22 regardless of the
+    /// screen, so on a short terminal the layer shrank the box while
+    /// `scroll_max` still measured against 22 — the end of a long log tail
+    /// was clipped and unreachable.
+    #[test]
+    fn drill_on_a_short_screen_scrolls_to_the_last_log_line() {
+        let run = thegn_core::ci::CiRun {
+            id: "9".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 18,
+        };
+        let mut ov = overlay_for_run(&run);
+        // The loop records the screen every frame before the fill lands.
+        ov.note_screen(screen);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
+        let drawn = ov.inner_rect(screen).expect("box fits").rows;
+        assert_eq!(ov.rows, drawn, "rows must match what the layer draws");
+        for _ in 0..500 {
+            ov.handle_wheel(1, screen);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "scrolling must reach the final row"
+        );
+    }
+
+    #[test]
+    fn fill_before_first_paint_fits_the_recorded_short_screen() {
+        let run = thegn_core::ci::CiRun {
+            id: "10".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 18,
+        };
+        let mut ov = overlay_for_run(&run);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        // A panel fill can be applied before the event loop records its first
+        // screen for painting.
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
+        ov.note_screen(screen);
+
+        let drawn = ov.inner_rect(screen).expect("box fits").rows;
+        assert_eq!(ov.rows, drawn, "first recorded screen must size the drill");
+        for _ in 0..500 {
+            ov.handle_wheel(1, screen);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "the first short screen must allow scrolling to the final row"
+        );
+    }
+
+    #[test]
+    fn completed_drill_refits_and_clamps_scroll_after_resize() {
+        let run = thegn_core::ci::CiRun {
+            id: "11".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let tall_screen = Rect {
+            x: 0,
+            y: 0,
+            cols: 120,
+            rows: 40,
+        };
+        let short_screen = Rect {
+            rows: 18,
+            ..tall_screen
+        };
+        let mut ov = overlay_for_run(&run);
+        ov.note_screen(tall_screen);
+        let tail: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+        ov.set_ci_detail(&run, 0, tail, None, vec![], vec![], None, None);
+        for _ in 0..500 {
+            ov.handle_wheel(1, tall_screen);
+        }
+        assert_eq!(
+            ov.scroll,
+            ov.scroll_max(),
+            "the tall-screen drill is at its end"
+        );
+
+        ov.note_screen(short_screen);
+        let drawn = ov.inner_rect(short_screen).expect("box fits").rows;
+        assert_eq!(
+            ov.rows, drawn,
+            "resize must fit the drill to the new screen"
+        );
+        assert_eq!(
+            ov.scroll,
+            ov.content_rows() - drawn,
+            "resize must clamp scrolling to the final reachable row"
         );
     }
 
@@ -636,7 +859,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
 
         assert!(!apply_ci_detail(&mut slot, payload("/wt/a")));
@@ -648,6 +873,66 @@ mod tests {
             "foreign-origin detail leaves the drill pending"
         );
         assert!(apply_ci_detail(&mut slot, payload("/wt/b")));
+    }
+
+    #[test]
+    fn ci_detail_render_keeps_log_rows_and_coverage_summary() {
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let entry = thegn_core::ci_log::CiLogEntry {
+            worktree: "/wt/repo".into(),
+            run_id: "42".into(),
+            job_id: "j1".into(),
+            job_name: "build".into(),
+            text: "error: compile failed\n".into(),
+            truncated: false,
+            redacted: true,
+            policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+            fetched_at: 7,
+            head_sha: String::new(),
+            context: String::new(),
+            attempt: None,
+            redaction_changed: Some(false),
+        };
+        assert!(apply_ci_detail(
+            &mut slot,
+            CiDetailPayload {
+                run,
+                origin: "/wt/repo".into(),
+                discarded_jobs: 0,
+                incomplete: None,
+                detail_error: None,
+                log_tail: Vec::new(),
+                log_summary: Some("served logs for 1 of 2 failed jobs (time limit)".into()),
+                log_entries: vec![entry],
+                fresh_log_jobs: Vec::new(),
+            }
+        ));
+
+        let DetailContent::Sections(content) = &slot.as_ref().expect("overlay").content else {
+            panic!("CI drill should render sections");
+        };
+        let rows = content
+            .sections
+            .iter()
+            .filter_map(|section| match section {
+                Section::Table(table) => Some(&table.rows),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .filter_map(|cell| match cell {
+                Cell::Text(text, _) => Some(text.as_str()),
+                Cell::Bar(_, _, _) => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(rows.contains(&"error: compile failed"));
+        assert!(rows.contains(&"served logs for 1 of 2 failed jobs (time limit)"));
     }
 
     #[test]
@@ -673,7 +958,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_branch));
 
@@ -687,7 +974,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_head));
 
@@ -701,7 +990,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(!apply_ci_detail(&mut slot, other_attempt));
         assert_eq!(
@@ -724,7 +1015,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
         assert!(apply_ci_detail(&mut slot, matching));
     }
@@ -745,7 +1038,9 @@ mod tests {
             incomplete: None,
             detail_error: None,
             log_tail: Vec::new(),
+            log_summary: None,
             log_entries: Vec::new(),
+            fresh_log_jobs: Vec::new(),
         };
 
         assert!(!apply_ci_detail(&mut slot, payload));
@@ -776,7 +1071,9 @@ mod tests {
                 incomplete: None,
                 detail_error: None,
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: Vec::new(),
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let overlay = slot.as_mut().expect("overlay remains after fill");
@@ -838,6 +1135,7 @@ mod tests {
                 incomplete: Some("job list stopped after 50 pages (page budget)".into()),
                 detail_error: None,
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),
@@ -853,6 +1151,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let mut overlay = slot.expect("overlay remains");
@@ -922,6 +1221,7 @@ mod tests {
                 incomplete: None,
                 detail_error: Some("CI provider unreachable".into()),
                 log_tail: Vec::new(),
+                log_summary: None,
                 log_entries: vec![thegn_core::ci_log::CiLogEntry {
                     worktree: "/wt/repo".into(),
                     run_id: "42".into(),
@@ -937,6 +1237,7 @@ mod tests {
                     attempt: None,
                     redaction_changed: Some(false),
                 }],
+                fresh_log_jobs: Vec::new(),
             }
         ));
         let mut overlay = slot.expect("overlay remains");
@@ -954,6 +1255,78 @@ mod tests {
             overlay.handle_key(&KeyCode::Char('f'), Modifiers::NONE),
             DetailOutcome::Refused(crate::detail::DetailRefusal::IncompleteCiJobList)
         );
+    }
+
+    #[test]
+    fn a_time_limited_log_fetch_keeps_its_cut_line() {
+        // `collect_drill_logs` serves one job's log and then hits the wall: the
+        // entries carry the served job and `log_summary` carries the cut line.
+        // Rendering from the entries alone used to drop the cut line, hiding
+        // that the other failed jobs' logs were never fetched.
+        let run = thegn_core::ci::CiRun {
+            id: "42".into(),
+            state: thegn_core::ci::CiState::Fail,
+            ..Default::default()
+        };
+        let mut overlay = overlay_for_run(&run);
+        assert!(overlay.bind_ci_origin("42", Path::new("/wt/repo")));
+        let mut slot = Some(overlay);
+        let cut =
+            "\u{2500}\u{2500} served logs for 1 of 3 failed jobs (time limit) \u{2500}\u{2500}";
+        assert!(apply_ci_detail(
+            &mut slot,
+            CiDetailPayload {
+                run,
+                origin: "/wt/repo".into(),
+                discarded_jobs: 0,
+                incomplete: None,
+                detail_error: None,
+                log_tail: vec![
+                    "\u{2500}\u{2500} build \u{2500}\u{2500}".into(),
+                    "error: boom".into(),
+                ],
+                log_summary: Some(cut.into()),
+                log_entries: vec![thegn_core::ci_log::CiLogEntry {
+                    worktree: "/wt/repo".into(),
+                    run_id: "42".into(),
+                    job_id: "j1".into(),
+                    job_name: "build".into(),
+                    text: "error: boom\n".into(),
+                    truncated: false,
+                    redacted: true,
+                    policy_version: thegn_core::ci_log::REDACTION_POLICY_VERSION,
+                    fetched_at: 7,
+                    head_sha: "abc123".into(),
+                    context: String::new(),
+                    attempt: None,
+                    redaction_changed: Some(false),
+                }],
+                fresh_log_jobs: Vec::new(),
+            }
+        ));
+        let overlay = slot.expect("overlay remains");
+        let DetailContent::Sections(detail) = &overlay.content else {
+            panic!("expected sections");
+        };
+        assert!(detail.sections.iter().any(|section| matches!(
+            section,
+            Section::Heading { label, note: Some(note) }
+                if label == "log tail" && note.contains("partial")
+        )));
+        let Some(Section::Table(log)) = detail.sections.last() else {
+            panic!("expected the log table last");
+        };
+        let lines: Vec<&str> = log
+            .rows
+            .iter()
+            .filter_map(|row| match row.first() {
+                Some(Cell::Text(text, _)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[1], "error: boom");
+        assert_eq!(lines[2], cut, "{lines:?}");
     }
 
     #[test]

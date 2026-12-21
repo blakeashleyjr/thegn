@@ -1,16 +1,31 @@
-//! Panel view-scope toggles — global, render-time flags for the two "show
-//! everything" escape hatches in the right-hand panel.
+//! Panel view-scope values, legacy TUI toggle storage, and the selected
+//! pipeline lane in the right-hand panel.
 //!
-//! By default the panel is scoped to the **active worktree's repo**: the "My
-//! Work" (Mine) feed shows only that repo's issues/PRs, and the System tab shows
-//! only that repo's notifications / containers. A one-key toggle flips each back
-//! to the platform-wide view. There is exactly one panel per session, so — like
-//! the render-cap holder (`caps.rs`) and the chrome palette — the flags live in
-//! process-global atomics read at hydrate time rather than threaded through
-//! every `HydrateHints` / `build_panel` call site.
+//! `PanelScope` is copied into panel hydration so filtering belongs to that
+//! panel's selected worktree. The atomics remain the TUI's toggle storage; a
+//! hydration snapshots them before dispatch and never reads them on its worker.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Scope values captured by one hydration and carried with its panel data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PanelScope {
+    pub mine_all: bool,
+    pub system_all: bool,
+    pub active_wt_tag: String,
+}
+
+impl PanelScope {
+    /// Capture the legacy TUI toggles at the call boundary.
+    pub(crate) fn current(active_wt_tag: String) -> Self {
+        Self {
+            mine_all: mine_all(),
+            system_all: system_all(),
+            active_wt_tag,
+        }
+    }
+}
 
 /// "My Work" (Mine): when set, load the cross-repo `ALL_SCOPE` feed instead of
 /// the active repo's scoped feed.
@@ -41,6 +56,68 @@ static ACROSS_ALL: AtomicBool = AtomicBool::new(false);
 /// Merge-queue section: when set, list every workspace's queued branches
 /// instead of only the active repo's.
 static MERGE_ALL: AtomicBool = AtomicBool::new(false);
+
+/// The lane selected in the panel's pipeline view. The panel is unique per
+/// session, so this scope is read at render time like the other panel scopes.
+static PIPELINE_LANE: Mutex<Option<String>> = Mutex::new(None);
+
+/// The selected pipeline lane key, if the lane is still present.
+pub fn pipeline_lane() -> Option<String> {
+    PIPELINE_LANE
+        .lock()
+        .map(|lane| lane.clone())
+        .unwrap_or(None)
+}
+
+/// Select a lane present in the displayed roster, or clear the selection.
+/// Returns true when the scope changed.
+pub fn set_pipeline_lane(key: Option<&str>, available: &[String]) -> bool {
+    if let Ok(mut lane) = PIPELINE_LANE.lock() {
+        let next = match key {
+            Some(key) => match available.iter().find(|candidate| candidate.as_str() == key) {
+                Some(key) => Some(key.clone()),
+                None => return false,
+            },
+            None => None,
+        };
+        if *lane == next {
+            return false;
+        }
+        *lane = next;
+        return true;
+    }
+    false
+}
+
+/// Clear a selected lane when a fresh roster no longer contains its key.
+/// Returns true when the selection changed.
+pub(crate) fn retain_pipeline_lane(keys: &[String]) -> bool {
+    let Ok(mut selected) = PIPELINE_LANE.lock() else {
+        return false;
+    };
+    retain_pipeline_lane_key(&mut selected, keys)
+}
+
+/// Reconcile against the latest accepted sample. A failed read preserves the
+/// last-known lane keys; with no selection, the event loop does no lane walk.
+pub(crate) fn reconcile_pipeline_lane(roster: &crate::monitor_pipeline::DispatchRoster) -> bool {
+    if roster.stale.is_some() || pipeline_lane().is_none() {
+        return false;
+    }
+    let keys: Vec<String> = roster.lanes.iter().map(|lane| lane.key.clone()).collect();
+    retain_pipeline_lane(&keys)
+}
+
+fn retain_pipeline_lane_key(selected: &mut Option<String>, keys: &[String]) -> bool {
+    let Some(key) = selected.as_ref() else {
+        return false;
+    };
+    if keys.contains(key) {
+        return false;
+    }
+    *selected = None;
+    true
+}
 
 /// Whether the Across section spans all workspaces (the toggle is on).
 pub fn across_all() -> bool {
@@ -111,27 +188,6 @@ pub fn toggle_system_all() -> bool {
     set_system_all(!system_all())
 }
 
-/// The active worktree's log tag (`log_trace::wt_slug` of its path). Set once per
-/// active-model hydration (`build_model`) and read by the Logs section to keep
-/// only this worktree's + host-global lines by default. There is one active
-/// worktree, so — like the toggles above — it lives in a process-global holder
-/// rather than threading through every `FrameModel` construction site.
-static ACTIVE_WT_TAG: Mutex<String> = Mutex::new(String::new());
-
-/// Record the active worktree's log tag (no-op if unchanged).
-pub fn set_active_wt_tag(tag: &str) {
-    if let Ok(mut g) = ACTIVE_WT_TAG.lock()
-        && *g != tag
-    {
-        *g = tag.to_string();
-    }
-}
-
-/// The active worktree's log tag, or empty when none is set.
-pub fn active_wt_tag() -> String {
-    ACTIVE_WT_TAG.lock().map(|g| g.clone()).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod spec {
     use super::*;
@@ -151,5 +207,41 @@ mod spec {
         assert!(system_all());
         set_mine_all(false);
         set_system_all(false);
+    }
+
+    #[test]
+    fn selected_pipeline_lane_is_retained_until_its_key_leaves_the_roster() {
+        let lanes = vec!["THE-694".to_string(), "THE-695".to_string()];
+        assert!(set_pipeline_lane(Some("THE-694"), &lanes));
+        assert_eq!(pipeline_lane().as_deref(), Some("THE-694"));
+        assert!(!set_pipeline_lane(Some("missing"), &lanes));
+        assert!(set_pipeline_lane(Some("THE-695"), &lanes));
+        assert_eq!(pipeline_lane().as_deref(), Some("THE-695"));
+        let stale = crate::monitor_pipeline::DispatchRoster {
+            stale: Some(crate::monitor_pipeline::RosterStale {
+                last_good_ms: Some(1),
+                error: "sample failed".to_string(),
+            }),
+            ..Default::default()
+        };
+        assert!(!reconcile_pipeline_lane(&stale));
+        assert_eq!(pipeline_lane().as_deref(), Some("THE-695"));
+        assert!(set_pipeline_lane(Some("THE-694"), &lanes));
+        let fresh = crate::monitor_pipeline::DispatchRoster {
+            lanes: vec![crate::sidebar_pipeline::Lane {
+                key: "THE-694".to_string(),
+                label: "THE-694".to_string(),
+                finished: false,
+                last_ms: 1,
+                worktrees: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(!reconcile_pipeline_lane(&fresh));
+        assert_eq!(pipeline_lane().as_deref(), Some("THE-694"));
+        assert!(reconcile_pipeline_lane(
+            &crate::monitor_pipeline::DispatchRoster::default()
+        ));
+        assert_eq!(pipeline_lane(), None);
     }
 }

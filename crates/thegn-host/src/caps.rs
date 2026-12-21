@@ -5,15 +5,14 @@
 //! refreshed on config reload / after the async terminal probe
 //! (`run::resolve_termcaps`). It follows the sanctioned pattern the codebase
 //! already uses for cross-cutting render state — the undercurl `AtomicBool` in
-//! [`crate::seg`] and the chrome `PALETTE` `RwLock`: written by the loop,
+//! `crate::seg` and the chrome `PALETTE` `RwLock`: written by the loop,
 //! read lock-free during render.
 //!
 //! Hot-path fields (color depth, glyph level) are plain atomics so the wire
-//! renderer and chrome read them with a branchless load and no allocation. The
-//! whole [`TermCaps`] is also kept behind an `RwLock` for the cold readers
-//! (`thegn doctor`).
+//! renderer and chrome read them with a branchless load and no allocation.
+//! Nothing else is kept: `thegn doctor` runs in its own process, where nothing
+//! is installed, so it resolves capabilities itself (`run::resolve_termcaps`).
 
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use thegn_core::config::AgentGlyphs;
@@ -24,7 +23,6 @@ use thegn_core::theme::AgentGlyphStyle;
 /// chokepoint it resolves against (`crate::caps::glyph(Glyph::…)`).
 pub use thegn_core::termcaps::Glyph;
 
-static CAPS: RwLock<TermCaps> = RwLock::new(TermCaps::FULL);
 static COLOR_DEPTH: AtomicU8 = AtomicU8::new(0);
 static UNICODE_LEVEL: AtomicU8 = AtomicU8::new(0);
 // The `[theme] agent_glyphs` preference (0 = Letter, the shipped default; the
@@ -87,9 +85,6 @@ fn u8_to_agent_glyphs(v: u8) -> AgentGlyphs {
 pub fn install(caps: TermCaps) {
     COLOR_DEPTH.store(color_to_u8(caps.color), Ordering::Relaxed);
     UNICODE_LEVEL.store(level_to_u8(caps.unicode), Ordering::Relaxed);
-    if let Ok(mut w) = CAPS.write() {
-        *w = caps;
-    }
 }
 
 /// The outer terminal's color depth (hot path — the wire renderer).
@@ -165,7 +160,7 @@ pub fn num_marks() -> thegn_core::numfmt::Marks {
 /// on config reload — [`install`] handles the color/glyph atomics, the
 /// `[theme] agent_glyphs` preference is a cheap extra atomic store read back by
 /// [`agent_glyph_style`], and the splash-mascot settings ride along into
-/// [`crate::owl`]'s atomics.
+/// `crate::owl`'s atomics.
 pub fn install_themed(cfg: &thegn_core::config::Config, caps: TermCaps) {
     install(caps);
     AGENT_GLYPHS.store(

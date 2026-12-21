@@ -899,7 +899,7 @@ fn paint_device_minicores(surface: &mut Surface, area: Rect, read: &[f32], write
 }
 
 fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
-    {
+    let body_area = {
         let mut body = panel::panel(grid, Rect::full(rect.cols, rect.rows), "I/O", None);
         let area = body.rect();
         if matches!(model.disk_health, Health::Absent(_)) {
@@ -907,6 +907,9 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             body.put_str(0, 0, &mark, CellStyle::default());
             return;
         }
+        // At compact heights, keep two rows for the mirrored read/write plot
+        // by omitting the optional device trend-scale line.
+        let compact = area.rows <= 5;
         let read = rate_reading(model.read_bps, model.disk_health, area.cols / 2);
         let write = rate_reading(model.write_bps, model.disk_health, area.cols / 2);
         body.put_str(
@@ -914,8 +917,8 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             0,
             &format!(
                 "{}{read}  {}{write}",
-                crate::caps::active_glyphs().arrow_up,
-                crate::caps::active_glyphs().arrow_down
+                crate::caps::active_glyphs().arrow_down,
+                crate::caps::active_glyphs().arrow_up
             ),
             CellStyle::default(),
         );
@@ -939,7 +942,7 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             );
             let scale = format!("window peak read {read_peak} write {write_peak}");
             body.put_str(0, 2, &scale, CellStyle::default());
-            if area.rows > 3 {
+            if area.rows > 3 && !compact {
                 body.put_str(
                     0,
                     3,
@@ -948,8 +951,16 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
                 );
             }
         }
-    }
-    if !matches!(model.disk_health, Health::Absent(_)) && rect.rows > 5 {
+        area
+    };
+    let header_rows = if body_area.rows <= 5 { 3 } else { 4 };
+    let chart_area = Rect {
+        x: body_area.x,
+        y: body_area.y + header_rows,
+        cols: body_area.cols,
+        rows: body_area.rows.saturating_sub(header_rows),
+    };
+    if chart_area.rows >= 2 {
         let mut read = [0.0; HISTORY];
         let read_len = if model.telemetry_read_history.len > 0 {
             model.telemetry_read_history.copy_ordered(&mut read)
@@ -966,10 +977,10 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             grid,
             crate::monitor::kit::history_rect::graph_rect(
                 Rect {
-                    x: rect.cols / 2,
-                    y: 4,
-                    cols: rect.cols.saturating_sub(rect.cols / 2 + 1),
-                    rows: rect.rows.saturating_sub(5),
+                    x: chart_area.x + chart_area.cols / 2,
+                    y: chart_area.y,
+                    cols: chart_area.cols.saturating_sub(chart_area.cols / 2 + 1),
+                    rows: chart_area.rows,
                 },
                 read_len.max(write_len),
                 crate::monitor::graphs::table().braille,
@@ -977,12 +988,22 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
             &read[..read_len],
             &write[..write_len],
         );
-        let device_cols = (rect.cols / 2).saturating_sub(2);
-        for (row, device) in model.devices.iter().take(MAX_DEVICE_HISTORIES).enumerate() {
+        let device_cols = (chart_area.cols / 2).saturating_sub(2);
+        for (row, device) in model
+            .devices
+            .iter()
+            .filter(|device| device.physical)
+            .take(MAX_DEVICE_HISTORIES)
+            .enumerate()
+        {
+            let device_y = chart_area.y + row * 3;
+            if chart_area.y + chart_area.rows < device_y + 2 {
+                break;
+            }
             if let Some(history) = model
                 .device_history
                 .iter()
-                .find(|history| history.id == device.id && device.physical)
+                .find(|history| history.id == device.id)
             {
                 let mut read = [0.0; HISTORY];
                 let read_len = history.read.copy_normalized(&mut read).0;
@@ -991,8 +1012,8 @@ fn paint_io(grid: &mut CellGrid, rect: Rect, model: &DiskModel) {
                 paint_mirrored_history(
                     grid,
                     Rect {
-                        x: 1,
-                        y: 4 + row * 3,
+                        x: chart_area.x,
+                        y: device_y,
                         cols: device_cols,
                         rows: 2,
                     },

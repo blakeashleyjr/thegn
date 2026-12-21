@@ -195,6 +195,8 @@ pub enum Section {
     /// Unified cross-repo, cross-tool "My Work" feed: assigned issues (all
     /// providers), review-requested / authored PRs, high-priority notifications.
     Mine,
+    /// Agent pipeline lanes and their lane-scoped work expansions.
+    Pipeline,
     /// Cross-worktree attention stream (multibuffer-style): failing CI (and,
     /// later, dirty files / content matches) across *all* worktrees, grouped by
     /// worktree with per-row source labels. Read-only.
@@ -249,13 +251,13 @@ pub enum Section {
 /// The accordion's built-in display order — the default when `[panel]
 /// sections` is unset. Grouped by tab:
 /// - Git (5): Changes, Commits, Branches, Stash, Files
-/// - Work (11): Mine, Across, Pr, Ci, MergeQueue, PrQueue, Issues, Problems, Jobs, Tests, Symbols
+/// - Work (12): Pipeline, Mine, Across, Pr, Ci, MergeQueue, PrQueue, Issues, Problems, Jobs, Tests, Symbols
 /// - System (11): Notifications, Logs, Sandbox, Hosts, Environments, Share, Forward, Telemetry, Keys, Media, Usage
 /// - Help (1): Help
 ///
 /// The live order (config-reordered, possibly trimmed) rides on
 /// [`PanelUi::order`]; numbered jump keys index the ACTIVE TAB's slice.
-pub const SECTION_ORDER: [Section; 28] = [
+pub const SECTION_ORDER: [Section; 29] = [
     // Git tab
     Section::Changes,
     Section::Commits,
@@ -263,6 +265,7 @@ pub const SECTION_ORDER: [Section; 28] = [
     Section::Stash,
     Section::Files,
     // Work tab
+    Section::Pipeline,
     Section::Mine,
     Section::Across,
     Section::Pr,
@@ -299,6 +302,7 @@ impl Section {
             Section::Branches => "branches",
             Section::Stash => "stash",
             Section::Mine => "mine",
+            Section::Pipeline => "pipeline",
             Section::Across => "attention",
             Section::Pr => "pr",
             Section::Ci => "ci",
@@ -333,7 +337,8 @@ impl Section {
             | Section::Branches
             | Section::Stash
             | Section::Files => PanelTab::Git,
-            Section::Mine
+            Section::Pipeline
+            | Section::Mine
             | Section::Across
             | Section::Pr
             | Section::Ci
@@ -541,6 +546,9 @@ pub struct ChangeRow {
     /// Display status ("M", "A", "D", "!U", "?").
     pub status: String,
     pub stage: Stage,
+    /// True when the index records this path as a new file, even if its
+    /// worktree copy has since been modified (porcelain `AM`).
+    pub added_in_index: bool,
     /// Directory prefix (possibly shortened), "" for repo-root files.
     pub dir: String,
     /// File name (the bright part).
@@ -567,6 +575,7 @@ impl Default for ChangeRow {
         Self {
             status: String::new(),
             stage: Stage::default(),
+            added_in_index: false,
             dir: String::new(),
             name: String::new(),
             path: String::new(),
@@ -628,8 +637,10 @@ pub struct TestsLite {
     pub failed: usize,
     pub skipped: usize,
     pub error: Option<String>,
-    /// `(name, location)` of failing tests, capped.
-    pub failures: Vec<(String, String)>,
+    /// `(name, location, display)` of failing tests, capped. Keep the optional
+    /// typed location separate from message text so Enter never guesses a path
+    /// from a failure message.
+    pub failures: Vec<(String, Option<TestLocation>, String)>,
     /// Recent runs, newest first.
     pub history: Vec<crate::testkit::model::TestRunRec>,
 }
@@ -692,6 +703,9 @@ pub struct PrBadge {
 /// One row of the branches section.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchRow {
+    pub kind: thegn_svc::git::BranchRefKind,
+    /// Canonical Git refname; unlike `name`, this is unique across namespaces.
+    pub full_ref: String,
     pub name: String,
     pub is_head: bool,
     /// Other Git worktrees currently holding this branch (host paths).
@@ -748,6 +762,8 @@ pub struct ReviewTaskRow {
     pub status: thegn_core::issue::AgentDispatchStatus,
     pub source_revision: String,
     pub worktree_path: String,
+    /// Transient capability refusal from the most recent handle attempt.
+    pub hold_detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -761,6 +777,9 @@ pub struct PanelData {
     /// Local cwd classification from hydration. Git read errors inside a repo
     /// remain represented by the per-field unavailable flags below.
     pub repo_presence: RepoPresence,
+    /// Scope captured for this panel hydration; renderers must not consult a
+    /// process-wide active-worktree value while filtering these rows.
+    pub(crate) scope: crate::panel::scope::PanelScope,
     pub branch: String,
     pub files: Vec<DiffFile>,
     /// `Some` when a PR exists; `None` otherwise (see `pr_note`).
@@ -861,9 +880,9 @@ pub struct PanelData {
     /// Per-directory change totals, computed once alongside `changes` during
     /// hydration so the Files renderer does no dirs-by-changes scans.
     pub dir_changes: std::collections::HashMap<String, DirChange>,
-    /// Local branches with upstream/divergence + PR badges (branches section).
+    /// Typed local, remote-tracking, and tag refs (Branches section).
     pub branches: Vec<BranchRow>,
-    /// Load state for the demand-fetched local branch list.
+    /// Load state for the demand-fetched ref list.
     pub branches_load: crate::panel::gitui::DocLoad,
     /// Structured recent commits (commits section + graph feed). Loaded from
     /// cache synchronously; refreshed by a background `git log` worker.
@@ -1075,6 +1094,25 @@ impl PanelData {
         has_uncovered
     }
 
+    /// Keep pages accepted by the event loop when a hydration captured the
+    /// same checkout before those rows were appended.
+    pub(crate) fn reconcile_commit_page(&mut self, prev: &PanelData) -> bool {
+        let same_checkout = self.branch == prev.branch
+            && self.commits.first().map(|row| &row.sha) == prev.commits.first().map(|row| &row.sha);
+        if !same_checkout || prev.commits.len() <= self.commits.len() {
+            return false;
+        }
+        let mut known: std::collections::HashSet<String> =
+            self.commits.iter().map(|row| row.sha.clone()).collect();
+        self.commits.extend(
+            prev.commits
+                .iter()
+                .filter(|row| known.insert(row.sha.clone()))
+                .cloned(),
+        );
+        true
+    }
+
     /// Recompute `alert_notifications` / `unread_notifications` from the rows
     /// in hand (the hydration path computes them over the full scoped set
     /// before capping the list; after a clear the two agree).
@@ -1162,7 +1200,7 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
                 out.push(FileEntry {
                     name: parts[d - 1].to_string(),
                     path: dir,
-                    depth: (d - 1) as u8,
+                    depth: tree_depth(d - 1),
                     is_dir: true,
                 });
             }
@@ -1170,11 +1208,17 @@ pub fn build_file_tree(paths: &[String]) -> Vec<FileEntry> {
         out.push(FileEntry {
             name: parts[parts.len() - 1].to_string(),
             path: path.clone(),
-            depth: (parts.len() - 1) as u8,
+            depth: tree_depth(parts.len() - 1),
             is_dir: false,
         });
     }
     out
+}
+
+/// Clamp a nesting level to the tree's `u8` depth. A plain `as u8` wrapped a
+/// path nested 256+ levels back to depth 0, drawing it as a top-level row.
+fn tree_depth(level: usize) -> u8 {
+    u8::try_from(level).unwrap_or(u8::MAX)
 }
 
 /// Aggregated changed-file counts and diffstat for a directory.
@@ -1752,6 +1796,7 @@ pub fn build_change_rows(
             ChangeRow {
                 status: status_str,
                 stage,
+                added_in_index: f.staged == 'A',
                 dir,
                 name,
                 incoming: incoming.contains(&f.path),
@@ -1861,7 +1906,7 @@ fn diff_from_state(
 pub fn tests_lite(cache: &crate::testkit::model::TestCache) -> TestsLite {
     let failures = crate::testkit::model::failing_tests(cache.nodes.iter())
         .map(|n| {
-            let at = n
+            let display = n
                 .location
                 .as_ref()
                 .map(|l| format!("{}:{}", l.path, l.line))
@@ -1871,7 +1916,7 @@ pub fn tests_lite(cache: &crate::testkit::model::TestCache) -> TestsLite {
                         .map(|m| m.lines().next().unwrap_or("").to_string())
                 })
                 .unwrap_or_default();
-            (n.label.clone(), at)
+            (n.label.clone(), n.location.clone(), display)
         })
         .collect();
     TestsLite {
@@ -2006,8 +2051,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hydration_keeps_short_page_appended_after_its_snapshot() {
+        let row = |sha: &str| CommitRow {
+            sha: sha.into(),
+            ..Default::default()
+        };
+        let mut hydrated = PanelData {
+            branch: "main".into(),
+            commits: vec![row("tip"), row("middle")],
+            ..Default::default()
+        };
+        let accepted = PanelData {
+            branch: "main".into(),
+            commits: vec![row("tip"), row("middle"), row("older")],
+            ..Default::default()
+        };
+
+        assert!(hydrated.reconcile_commit_page(&accepted));
+        assert_eq!(
+            hydrated
+                .commits
+                .iter()
+                .map(|row| row.sha.as_str())
+                .collect::<Vec<_>>(),
+            ["tip", "middle", "older"]
+        );
+    }
+
+    #[test]
     fn section_order_jump_and_cycle() {
-        assert_eq!(SECTION_ORDER.len(), 28);
+        assert_eq!(SECTION_ORDER.len(), 29);
         // Default tab = Git; Changes is in Git tab.
         let ui = PanelUi::default(); // open = Changes, tab = Git
         assert_eq!(ui.next_section(), Section::Commits); // next in Git tab
@@ -2098,6 +2171,9 @@ mod tests {
         ui.open = Section::Ci;
         ui.width = PanelWidth::Normal;
         ui.remember_width();
+        ui.open = Section::Pipeline;
+        ui.width = PanelWidth::Half;
+        ui.remember_width();
         // Hopping back to a remembered section restores ITS width.
         ui.open = Section::Logs;
         ui.recall_width();
@@ -2105,10 +2181,15 @@ mod tests {
         ui.open = Section::Ci;
         ui.recall_width();
         assert_eq!(ui.width, PanelWidth::Normal);
-        // A section with no memory keeps the current width.
+        ui.open = Section::Pipeline;
+        ui.width = PanelWidth::Normal;
+        ui.recall_width();
+        assert_eq!(ui.width, PanelWidth::Half);
+        // A section with no memory keeps the current width (Half, just
+        // recalled for Pipeline).
         ui.open = Section::Jobs;
         ui.recall_width();
-        assert_eq!(ui.width, PanelWidth::Normal);
+        assert_eq!(ui.width, PanelWidth::Half);
         // E (shrink) walks the cycle backwards; e forwards — round trip.
         assert_eq!(PanelWidth::Full.cycle_back(), PanelWidth::Half);
         assert_eq!(PanelWidth::Half.cycle_back(), PanelWidth::Normal);
@@ -2187,6 +2268,10 @@ mod tests {
         ui.open_section(Section::Changes); // back into Git
         assert_eq!(ui.tab, PanelTab::Git);
 
+        ui.open_section(Section::Pipeline);
+        assert_eq!(ui.tab, PanelTab::Work);
+        assert_eq!(ui.open, Section::Pipeline);
+
         // Invariant: tab always matches the open section's tab.
         assert_eq!(ui.tab, ui.open.tab());
     }
@@ -2249,6 +2334,40 @@ mod tests {
         let root = rows.iter().find(|r| r.name == "Cargo.toml").unwrap();
         assert_eq!(root.dir, "");
         assert!(build_change_rows(&[], &[], &std::collections::HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn rollback_marks_am_staged_new_file_as_delete_without_changing_glyph() {
+        let rows = build_change_rows(
+            &[fstat('A', 'M', "fresh.rs")],
+            &[],
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            rows[0].status, "M",
+            "the Changes display glyph stays projected"
+        );
+
+        let modal =
+            rollback::RollbackModal::from_changes(&rows, std::path::PathBuf::from("/worktree"));
+        assert!(modal.rows[0].deletes);
+        assert!(!modal.rows[0].untracked);
+        assert_eq!(modal.deletes_in_selection(), 1);
+        assert_eq!(modal.badge(), " 1 selected · 1 delete ");
+    }
+
+    #[test]
+    fn change_rows_preserve_index_addition_for_added_then_modified_files() {
+        let rows = build_change_rows(
+            &[fstat('A', 'M', "new.rs")],
+            &[],
+            &std::collections::HashSet::new(),
+        );
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].stage, Stage::Unstaged);
+        assert_eq!(rows[0].status, "M");
+        assert!(rows[0].added_in_index);
     }
 
     #[test]
@@ -2424,10 +2543,60 @@ mod tests {
         let lite = tests_lite(&cache);
         assert_eq!((lite.passed, lite.failed, lite.skipped), (124, 2, 4));
         assert_eq!(lite.failures.len(), 2);
-        assert_eq!(lite.failures[0], ("b::fails".into(), "tabs.rs:412".into()));
+        assert_eq!(
+            lite.failures[0],
+            (
+                "b::fails".into(),
+                Some(TestLocation {
+                    path: "tabs.rs".into(),
+                    line: 412,
+                    column: None,
+                }),
+                "tabs.rs:412".into(),
+            )
+        );
         // No location falls back to the first message line.
-        assert_eq!(lite.failures[1].1, "expected EPERM, got Ok(())");
+        assert_eq!(lite.failures[1].1, None);
+        assert_eq!(lite.failures[1].2, "expected EPERM, got Ok(())");
         assert_eq!(lite.history.len(), 1);
+    }
+
+    #[test]
+    fn compact_test_editor_target_uses_only_typed_locations() {
+        use crate::testkit::model::{TestCache, TestLocation, TestNode, TestNodeKind, TestState};
+
+        let node = |id: &str, location, message: &str| TestNode {
+            id: id.into(),
+            label: id.into(),
+            depth: 0,
+            kind: TestNodeKind::Test,
+            state: TestState::Fail,
+            location,
+            message: Some(message.into()),
+            placeholder: false,
+        };
+        let cache = TestCache {
+            nodes: vec![
+                node("without-location", None, "expected:3"),
+                node(
+                    "trailing-space-path",
+                    Some(TestLocation {
+                        path: "path with trailing space ".into(),
+                        line: 9,
+                        column: None,
+                    }),
+                    "failure",
+                ),
+            ],
+            ..Default::default()
+        };
+        let tests = tests_lite(&cache);
+
+        assert_eq!(crate::panel_util::compact_test_target(&tests, 0), None);
+        assert_eq!(
+            crate::panel_util::compact_test_target(&tests, 1),
+            Some(("path with trailing space ".to_string(), 9))
+        );
     }
 
     #[test]
@@ -2490,6 +2659,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = sections::SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 100,
@@ -2588,7 +2758,7 @@ mod tests {
         );
         // A digit past the tab's section count is not an accordion intent.
         assert_eq!(accordion_key(&KeyCode::Char('6'), none, &ui), None);
-        // In Work tab, digits index Work sections (Mine, Across, Pr, Ci,
+        // In Work tab, digits index Work sections (Pipeline, Mine, Across, Pr, Ci,
         // MergeQueue, Issues, Problems, Jobs, Tests, Symbols).
         let work_ui = PanelUi {
             tab: PanelTab::Work,
@@ -2597,23 +2767,27 @@ mod tests {
         };
         assert_eq!(
             accordion_key(&KeyCode::Char('1'), none, &work_ui),
-            Some(PanelMsg::Open(Section::Mine))
+            Some(PanelMsg::Open(Section::Pipeline))
         );
         assert_eq!(
             accordion_key(&KeyCode::Char('2'), none, &work_ui),
-            Some(PanelMsg::Open(Section::Across))
+            Some(PanelMsg::Open(Section::Mine))
         );
-        // Work order: Mine, Across, Pr, Ci, MergeQueue, … → '3' Pr, '4' Ci, '5' MergeQueue.
         assert_eq!(
             accordion_key(&KeyCode::Char('3'), none, &work_ui),
+            Some(PanelMsg::Open(Section::Across))
+        );
+        // Work order: Pipeline, Mine, Across, Pr, Ci, MergeQueue, …
+        assert_eq!(
+            accordion_key(&KeyCode::Char('4'), none, &work_ui),
             Some(PanelMsg::Open(Section::Pr))
         );
         assert_eq!(
-            accordion_key(&KeyCode::Char('4'), none, &work_ui),
+            accordion_key(&KeyCode::Char('5'), none, &work_ui),
             Some(PanelMsg::Open(Section::Ci))
         );
         assert_eq!(
-            accordion_key(&KeyCode::Char('5'), none, &work_ui),
+            accordion_key(&KeyCode::Char('6'), none, &work_ui),
             Some(PanelMsg::Open(Section::MergeQueue))
         );
         // A custom order filters to the tab's sections.
@@ -2680,6 +2854,21 @@ mod tests {
                 ("src/cmd/pr.rs".into(), 2, false),
                 ("src/main.rs".into(), 1, false),
             ]
+        );
+    }
+
+    #[test]
+    fn file_tree_depth_saturates_instead_of_wrapping() {
+        // 300 components: the leaf sits at level 299, which `as u8` wrapped
+        // to 43 (and the 257th dir to 0, rendering as top-level).
+        let path = vec!["d"; 299].join("/") + "/leaf.rs";
+        let tree = build_file_tree(&[path]);
+        let leaf = tree.last().unwrap();
+        assert!(!leaf.is_dir);
+        assert_eq!(leaf.depth, u8::MAX);
+        assert!(
+            tree.windows(2).all(|w| w[1].depth >= w[0].depth),
+            "depth never wraps back toward 0"
         );
     }
 

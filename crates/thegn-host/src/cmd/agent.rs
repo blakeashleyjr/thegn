@@ -82,8 +82,8 @@ pub enum Action {
     Run {
         /// An `[[agents]]`/`[[tools]]` name, or a provider id (`claude`,
         /// `codex`) when no entry is named that.
-        #[arg(long)]
-        agent: String,
+        #[arg(long, required_unless_present = "env")]
+        agent: Option<String>,
         /// Pin a named backend configured on this role.
         #[arg(long)]
         backend: Option<String>,
@@ -201,10 +201,64 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             keep_running,
             timeout,
             json,
+        } if env.as_deref().is_some_and(|e| is_agent_only_env(cfg, e)) => {
+            // THE-2878: an agent-only env runs a cloud worker; `agent run`
+            // is a thin alias for `thegn worker spawn` there.
+            let env = env.unwrap_or_default();
+            if let Some(refusal) = thegn_core::worker_api::agent_run_alias_refusal(
+                &env,
+                agent.as_deref().unwrap_or("worker"),
+                backend.as_deref(),
+                keep_running,
+            ) {
+                anyhow::bail!("agent run: {refusal}");
+            }
+            if pull {
+                anyhow::bail!(
+                    "agent run: --pull does not apply to agent-only env {env}; collect the \
+                     worker's result with `thegn worker collect`"
+                );
+            }
+            let prompt = crate::cmd::session_brief::resolve_brief(
+                prompt.as_deref().unwrap_or(""),
+                brief_file.as_deref(),
+                &var,
+            )?;
+            let worktree = crate::cmd::resolve_worktree(Some(worktree))
+                .to_string_lossy()
+                .into_owned();
+            super::worker::spawn(
+                cfg,
+                thegn_core::worker_api::WorkerSpawnRequest {
+                    env,
+                    worktree,
+                    prompt,
+                    issue_id: crate::cmd::session_track::qualify_track_account(track, account),
+                    ..Default::default()
+                },
+                wait.then(|| std::time::Duration::from_secs(timeout)),
+                json,
+            )
+        }
+        Action::Run {
+            agent,
+            backend,
+            worktree,
+            env,
+            brief_file,
+            prompt,
+            var,
+            track,
+            account,
+            wait,
+            pull,
+            keep_running,
+            timeout,
+            json,
         } => super::agent_spawn::run(
             cfg,
             super::agent_spawn::RunArgs {
-                agent,
+                agent: agent.unwrap_or_default(),
                 backend,
                 worktree,
                 env,
@@ -223,6 +277,13 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
             super::agent_spawn::result(cfg, super::agent_spawn::ResultArgs { row, session, json })
         }
     }
+}
+
+/// Whether `[env.<name>]` is an agent-only (cloud worker) environment.
+fn is_agent_only_env(cfg: &Config, env: &str) -> bool {
+    cfg.env
+        .get(env.trim())
+        .is_some_and(|e| e.placement == thegn_core::config::PlacementMode::AgentOnly)
 }
 
 #[derive(serde::Serialize)]
@@ -300,6 +361,7 @@ fn backend_status_rows_for_accounts(
                             })
                     })
                     .flat_map(|account| account.windows.iter().filter_map(|w| w.resets_at))
+                    .filter(|reset| *reset > thegn_core::util::now_ms() / 1000)
                     .min();
                 let cooldown = cooldowns
                     .get(&(entry.name.clone(), backend.name.clone()))
@@ -346,7 +408,7 @@ pub(crate) fn choose_backend_excluding(
     pinned: Option<&str>,
     excluded: &[String],
 ) -> Result<Option<String>> {
-    choose_backend_with_policy(cfg, agent, pinned, excluded, true)
+    choose_backend_with_policy(cfg, agent, pinned, excluded, true, false)
 }
 
 pub(crate) fn choose_backend_for_retry_excluding(
@@ -354,7 +416,7 @@ pub(crate) fn choose_backend_for_retry_excluding(
     agent: &str,
     excluded: &[String],
 ) -> Result<Option<String>> {
-    choose_backend_with_policy(cfg, agent, None, excluded, false)
+    choose_backend_with_policy(cfg, agent, None, excluded, false, true)
 }
 
 fn choose_backend_with_policy(
@@ -363,6 +425,7 @@ fn choose_backend_with_policy(
     pinned: Option<&str>,
     excluded: &[String],
     allow_unknown: bool,
+    no_candidate_is_none: bool,
 ) -> Result<Option<String>> {
     let Some(role) = cfg.agents.iter().find(|entry| entry.name == agent) else {
         anyhow::ensure!(
@@ -424,11 +487,11 @@ fn choose_backend_with_policy(
     } else {
         "no distinct untried backend has known headroom: unknown, exhausted, cooling, and attempted backends are skipped"
     };
-    selected
-        .map(|backend| Some(backend.name.clone()))
-        .ok_or_else(|| {
-            anyhow::anyhow!("agent role {agent:?} {refusal}; pin one with --backend to override")
-        })
+    match selected {
+        Some(backend) => Ok(Some(backend.name.clone())),
+        None if no_candidate_is_none => Ok(None),
+        None => anyhow::bail!("agent role {agent:?} {refusal}; pin one with --backend to override"),
+    }
 }
 
 fn automatic_backend_for_accounts<'a>(
@@ -608,12 +671,16 @@ pub(crate) fn hook_note(
             };
             Some((title, Some("alert")))
         }
+        "failure" if !message.is_empty() => Some((
+            format!("{agent} provider failure: {message}"),
+            Some("alert"),
+        )),
         _ => None,
     }
 }
 
-/// The source ref a hook push carries: the daemon reads the worktree after
-/// the `@` (see `notify_push`), since the wire note has no worktree field.
+/// The source ref a hook push carries. The explicit worktree field is
+/// authoritative; the daemon parses this legacy encoding when it is absent.
 pub(crate) fn hook_source(agent: &str, worktree: &str) -> String {
     format!("agent-hook:{agent}@{worktree}")
 }
@@ -660,6 +727,8 @@ fn hook(cfg: &Config, agent: &str, event: &str, payload: &[String]) {
         body: String::new(),
         urgency: urgency.map(str::to_string),
         source: Some(hook_source(agent, &worktree)),
+        kind: None,
+        worktree: Some(worktree),
         automation_origin: None,
     };
     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -894,6 +963,13 @@ mod hook_tests {
             Some(("codex needs you".to_string(), Some("alert")))
         );
         assert_eq!(hook_note("claude", "working", ""), None);
+        assert_eq!(
+            hook_note("pi", "failure", "quota:openai"),
+            Some((
+                "pi provider failure: quota:openai".to_string(),
+                Some("alert")
+            ))
+        );
     }
 
     #[test]
@@ -915,6 +991,8 @@ mod hook_tests {
         let mut cfg = Config::default();
         let mut role = thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "coder".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -930,6 +1008,11 @@ mod hook_tests {
         };
         role.backends = vec![
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "claude-a".into(),
                 harness: "claude".into(),
                 model: None,
@@ -937,6 +1020,11 @@ mod hook_tests {
                 account: Some("/accounts/a".into()),
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "codex".into(),
                 harness: "codex".into(),
                 model: Some("gpt-6-luna".into()),
@@ -945,6 +1033,7 @@ mod hook_tests {
             },
         ];
         cfg.agents.push(role);
+        let claude_reset = thegn_core::util::now_ms() / 1000 + 10_000;
         let accounts = [
             thegn_core::usage::AccountUsage::ok(
                 "claude",
@@ -953,7 +1042,7 @@ mod hook_tests {
                 vec![thegn_core::usage::UsageWindow::new(
                     "weekly",
                     100.0,
-                    Some(10_000),
+                    Some(claude_reset),
                 )],
             )
             .with_home("/accounts/a"),
@@ -964,7 +1053,7 @@ mod hook_tests {
                 vec![thegn_core::usage::UsageWindow::new(
                     "weekly",
                     70.0,
-                    Some(11_000),
+                    Some(claude_reset + 1_000),
                 )],
             ),
         ];
@@ -977,16 +1066,93 @@ mod hook_tests {
         let names = rows.iter().map(|r| r.backend.as_str()).collect::<Vec<_>>();
         assert_eq!(names, vec!["claude-a", "codex"]);
         assert_eq!(rows[0].headroom, "exhausted");
-        assert_eq!(rows[0].resets_at, Some(10_000));
+        assert_eq!(rows[0].resets_at, Some(claude_reset));
         assert_eq!(rows[1].headroom, "available");
         let json = serde_json::to_value(&rows).expect("serialize status rows");
         assert!(!json.to_string().contains("/accounts/a"));
     }
 
     #[test]
+    fn backend_status_rows_ignore_expired_usage_window_resets() {
+        let mut cfg = Config::default();
+        let mut role = thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            name: "coder".into(),
+            command: "claude".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: Default::default(),
+            drawer_cwd: None,
+            failover: Default::default(),
+            params: Default::default(),
+        };
+        role.backends = vec![thegn_core::config::AgentBackend {
+            name: "claude".into(),
+            harness: "claude".into(),
+            model: None,
+            env: Default::default(),
+            account: None,
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
+        }];
+        cfg.agents.push(role);
+        let now = thegn_core::util::now_ms() / 1000;
+        let future = now + 3_600;
+        let accounts = [thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude",
+            None,
+            vec![
+                thegn_core::usage::UsageWindow::new("session", 100.0, Some(now - 60)),
+                thegn_core::usage::UsageWindow::new("weekly", 100.0, Some(future)),
+            ],
+        )];
+
+        let rows = backend_status_rows_for_accounts(
+            &cfg,
+            None,
+            &accounts,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(rows[0].resets_at, Some(future));
+
+        let expired_only = [thegn_core::usage::AccountUsage::ok(
+            "claude",
+            "Claude",
+            None,
+            vec![thegn_core::usage::UsageWindow::new(
+                "session",
+                100.0,
+                Some(now - 60),
+            )],
+        )];
+        let rows = backend_status_rows_for_accounts(
+            &cfg,
+            None,
+            &expired_only,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(rows[0].resets_at, None);
+    }
+
+    #[test]
     fn automatic_backend_selection_prefers_known_headroom_then_unknown_order() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "first".into(),
                 harness: "claude".into(),
                 model: None,
@@ -994,6 +1160,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "second".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1024,6 +1195,11 @@ mod hook_tests {
     fn automatic_backend_selection_skips_exhausted_for_unknown_usage() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "exhausted".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1031,6 +1207,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "unknown".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1057,6 +1238,11 @@ mod hook_tests {
     fn quota_retry_requires_known_headroom_and_skips_excluded_backends() {
         let backends = [
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "attempted".into(),
                 harness: "claude".into(),
                 model: None,
@@ -1064,6 +1250,11 @@ mod hook_tests {
                 account: None,
             },
             thegn_core::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "unknown".into(),
                 harness: "codex".into(),
                 model: None,
@@ -1095,6 +1286,11 @@ mod hook_tests {
 
         let db = Db::open_memory().expect("in-memory db");
         let backend = thegn_core::config::AgentBackend {
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
             name: "claude-a".into(),
             harness: "claude".into(),
             model: None,

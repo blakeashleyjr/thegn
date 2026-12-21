@@ -17,6 +17,7 @@ impl StatRenderer {
             if let Some(y) = y_field
                 // For MVP, just take the last value.
                 && let Some(val) = y.floats().last()
+                && val.is_finite()
             {
                 text = format!("{val:.2}");
             }
@@ -67,5 +68,22 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         StatRenderer::render(&frame, "S", &colors).render(area, &mut buffer);
         assert_eq!(buffer.cell((1, 1)).unwrap().fg, colors.value);
+    }
+
+    #[test]
+    fn latest_nan_sample_shows_missing_data_placeholder() {
+        let frame = Frame::new(vec![Field::new(
+            "val",
+            FieldType::Float64,
+            vec![42.0, f64::NAN],
+        )]);
+        let area = Rect::new(0, 0, 20, 5);
+        let mut buffer = Buffer::empty(area);
+
+        StatRenderer::render(&frame, "Stat", &crate::RenderColors::default())
+            .render(area, &mut buffer);
+
+        assert_eq!(buffer.cell((1, 1)).unwrap().symbol(), "N");
+        assert_eq!(buffer.cell((2, 1)).unwrap().symbol(), "o");
     }
 }

@@ -52,10 +52,13 @@ pub enum PlaybackState {
 impl PlaybackState {
     /// Parse an MPRIS `PlaybackStatus` property value.
     pub fn from_mpris(s: &str) -> PlaybackState {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "playing" => PlaybackState::Playing,
-            "paused" => PlaybackState::Paused,
-            _ => PlaybackState::Stopped, // "Stopped" or unknown
+        let value = s.trim();
+        if value.eq_ignore_ascii_case("playing") {
+            PlaybackState::Playing
+        } else if value.eq_ignore_ascii_case("paused") {
+            PlaybackState::Paused
+        } else {
+            PlaybackState::Stopped // "Stopped" or unknown
         }
     }
 
@@ -102,34 +105,21 @@ impl MediaKind {
     /// every platform.
     pub fn from_hints(player: &str, mime: Option<&str>, url: Option<&str>) -> MediaKind {
         if let Some(m) = mime {
-            let m = m.to_ascii_lowercase();
-            if m.starts_with("video/") {
+            if m.get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("video/"))
+            {
                 return MediaKind::Video;
             }
-            if m.starts_with("audio/") {
+            if m.get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("audio/"))
+            {
                 return MediaKind::Audio;
             }
         }
-        if let Some(u) = url {
-            const VIDEO_EXT: &[&str] = &[
-                "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg", "ts",
-            ];
-            if url_extension(u)
-                .is_some_and(|ext| VIDEO_EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
-            {
-                return MediaKind::Video;
-            }
-            const AUDIO_EXT: &[&str] = &[
-                "mp3", "flac", "ogg", "oga", "opus", "m4a", "wav", "aac", "wma",
-            ];
-            if url_extension(u)
-                .is_some_and(|ext| AUDIO_EXT.iter().any(|e| ext.eq_ignore_ascii_case(e)))
-            {
-                return MediaKind::Audio;
-            }
+        if let Some(kind) = url.and_then(url_kind) {
+            return kind;
         }
         // Player-name heuristic: dedicated video players / browsers lean video.
-        let p = player.to_ascii_lowercase();
         const VIDEO_PLAYERS: &[&str] = &[
             "mpv",
             "vlc",
@@ -144,7 +134,10 @@ impl MediaKind {
             "brave",
             "youtube",
         ];
-        if VIDEO_PLAYERS.iter().any(|n| p.contains(n)) {
+        if VIDEO_PLAYERS
+            .iter()
+            .any(|n| contains_ignore_ascii_case(player, n))
+        {
             return MediaKind::Video;
         }
         const AUDIO_PLAYERS: &[&str] = &[
@@ -160,17 +153,32 @@ impl MediaKind {
             "spotifyd",
             "tidal",
         ];
-        if AUDIO_PLAYERS.iter().any(|n| p.contains(n)) {
+        if AUDIO_PLAYERS
+            .iter()
+            .any(|n| contains_ignore_ascii_case(player, n))
+        {
             return MediaKind::Audio;
         }
         MediaKind::Unknown
     }
 }
 
-/// Return the final path segment's extension without consulting a URL's host,
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Classify the final path segment's extension without consulting a URL's host,
 /// query, or fragment. Bare paths are kept intact because providers such as MPD
 /// commonly supply relative filenames rather than URLs.
-fn url_extension(value: &str) -> Option<String> {
+fn url_kind(value: &str) -> Option<MediaKind> {
+    let decoded;
     let path = if let Some((_, after_scheme)) = value.split_once("://") {
         let boundary = after_scheme.find(['/', '?', '#'])?;
         if after_scheme.as_bytes()[boundary] != b'/' {
@@ -180,16 +188,39 @@ fn url_extension(value: &str) -> Option<String> {
             .split(['?', '#'])
             .next()
             .unwrap_or(&after_scheme[boundary..]);
-        percent_decode(path).unwrap_or_else(|| path.to_string())
+        if path.contains('%') {
+            decoded = percent_decode(path).unwrap_or_else(|| path.to_string());
+            decoded.as_str()
+        } else {
+            path
+        }
     } else {
-        value.to_string()
+        value
     };
     let filename = path.rsplit('/').next()?;
     let (_, extension) = filename.rsplit_once('.')?;
     if extension.is_empty() {
         return None;
     }
-    Some(extension.to_string())
+    const VIDEO_EXT: &[&str] = &[
+        "mp4", "mkv", "webm", "mov", "avi", "m4v", "flv", "wmv", "mpg", "mpeg", "ts",
+    ];
+    if VIDEO_EXT
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    {
+        return Some(MediaKind::Video);
+    }
+    const AUDIO_EXT: &[&str] = &[
+        "mp3", "flac", "ogg", "oga", "opus", "m4a", "wav", "aac", "wma",
+    ];
+    if AUDIO_EXT
+        .iter()
+        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
+    {
+        return Some(MediaKind::Audio);
+    }
+    None
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -218,6 +249,20 @@ pub fn display_text(value: &str) -> String {
     display_text_parts(&[value])
 }
 
+/// The trimmed field, or `""` when nothing in it survives display filtering.
+fn visible_field(value: &str) -> &str {
+    let value = value.trim();
+    if !value
+        .chars()
+        .filter_map(normalize_display_char)
+        .any(|ch| !ch.is_whitespace())
+    {
+        ""
+    } else {
+        value
+    }
+}
+
 fn normalize_display_char(ch: char) -> Option<char> {
     match ch {
         '\u{00ad}'
@@ -231,7 +276,9 @@ fn normalize_display_char(ch: char) -> Option<char> {
         | '\u{2066}'..='\u{2069}'
         | '\u{206a}'..='\u{206f}'
         | '\u{200b}'..='\u{200d}'
-        | '\u{feff}' => None,
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e007f}' => None,
         '\u{2028}' | '\u{2029}' => Some(' '),
         ch if ch.is_control() => Some(' '),
         ch => Some(ch),
@@ -273,9 +320,26 @@ impl DisplayFilter {
     }
 }
 
+fn label_capacity(parts: &[&str]) -> usize {
+    parts
+        .iter()
+        .fold(0usize, |total, part| total.saturating_add(part.len()))
+        .saturating_add(3)
+        .min(MAX_LABEL_CHARS * 4 + 3)
+}
+
 fn display_text_parts(parts: &[&str]) -> String {
+    let mut output = String::with_capacity(label_capacity(parts));
+    push_display_text_parts(&mut output, parts);
+    output
+}
+
+fn push_display_text(output: &mut String, value: &str) {
+    push_display_text_parts(output, &[value]);
+}
+
+fn push_display_text_parts(output: &mut String, parts: &[&str]) {
     let mut chars = parts.iter().flat_map(|part| part.chars());
-    let mut output = String::with_capacity(MAX_LABEL_CHARS + 3);
     let mut filter = DisplayFilter::default();
     let mut count = 0;
     for ch in chars.by_ref() {
@@ -291,7 +355,6 @@ fn display_text_parts(parts: &[&str]) -> String {
     if count == MAX_LABEL_CHARS && chars.any(|ch| filter.admit(ch).is_some()) {
         output.push_str("...");
     }
-    output
 }
 
 /// Repeat mode, normalized across backends (MPRIS `LoopStatus`: None/Track/
@@ -311,11 +374,15 @@ pub enum LoopMode {
 impl LoopMode {
     /// Parse a known MPRIS `LoopStatus` property value.
     pub fn parse_mpris(s: &str) -> Option<LoopMode> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "none" => Some(LoopMode::None),
-            "track" => Some(LoopMode::Track),
-            "playlist" => Some(LoopMode::Playlist),
-            _ => None,
+        let value = s.trim();
+        if value.eq_ignore_ascii_case("none") {
+            Some(LoopMode::None)
+        } else if value.eq_ignore_ascii_case("track") {
+            Some(LoopMode::Track)
+        } else if value.eq_ignore_ascii_case("playlist") {
+            Some(LoopMode::Playlist)
+        } else {
+            None
         }
     }
 
@@ -403,11 +470,27 @@ impl MediaState {
     /// `"Artist — Title"`, falling back gracefully when fields are missing.
     /// Used by both the statusbar badge and the panel header.
     pub fn now_playing(&self) -> String {
-        match (self.artist.trim(), self.title.trim()) {
-            ("", "") => display_text(&self.player),
-            ("", title) => display_text(title),
-            (artist, "") => display_text(artist),
-            (artist, title) => display_text_parts(&[artist, " \u{2014} ", title]),
+        let mut output = String::with_capacity(self.text_byte_hint().min(MAX_LABEL_CHARS * 4 + 3));
+        self.push_now_playing(&mut output);
+        output
+    }
+
+    fn text_byte_hint(&self) -> usize {
+        self.player
+            .len()
+            .saturating_add(self.artist.len())
+            .saturating_add(self.title.len())
+            .saturating_add(8)
+    }
+
+    fn push_now_playing(&self, output: &mut String) {
+        // Judge emptiness after display filtering so an invisible-only field
+        // (e.g. a lone U+200B) falls back instead of rendering a bare glyph.
+        match (visible_field(&self.artist), visible_field(&self.title)) {
+            ("", "") => push_display_text(output, &self.player),
+            ("", title) => push_display_text(output, title),
+            (artist, "") => push_display_text(output, artist),
+            (artist, title) => push_display_text_parts(output, &[artist, " \u{2014} ", title]),
         }
     }
 
@@ -418,17 +501,28 @@ impl MediaState {
         if !self.state.is_active() {
             return None;
         }
-        Some(format!("{} {}", self.state.glyph(), self.now_playing()))
+        let mut output = String::with_capacity(
+            self.text_byte_hint()
+                .min(MAX_LABEL_CHARS * 4 + 3)
+                .saturating_add(8),
+        );
+        output.push_str(self.state.glyph());
+        output.push(' ');
+        self.push_now_playing(&mut output);
+        Some(output)
     }
 
     /// `"m:ss / m:ss"` position-of-length stamp for the panel, or `None` when no
     /// position is known.
     pub fn position_stamp(&self) -> Option<String> {
         let pos = self.position?;
-        match self.length {
-            Some(len) => Some(format!("{} / {}", fmt_mmss(pos), fmt_mmss(len))),
-            None => Some(fmt_mmss(pos)),
+        let mut output = String::with_capacity(24);
+        push_mmss(&mut output, pos);
+        if let Some(len) = self.length {
+            output.push_str(" / ");
+            push_mmss(&mut output, len);
         }
+        Some(output)
     }
 }
 
@@ -497,7 +591,7 @@ impl QueueItem {
 
     /// `"Artist — Title"`, falling back to the title/id when fields are missing.
     pub fn label(&self) -> String {
-        match (self.artist.trim(), self.title.trim()) {
+        match (visible_field(&self.artist), visible_field(&self.title)) {
             ("", "") => display_text(&self.id),
             ("", title) => display_text(title),
             (artist, "") => display_text(artist),
@@ -548,14 +642,18 @@ impl PlaylistPage {
     }
 }
 
-/// Format a duration as `m:ss` (or `h:mm:ss` past an hour).
-pub(crate) fn fmt_mmss(d: Duration) -> String {
+/// Append a duration formatted as `m:ss` (or `h:mm:ss` past an hour).
+fn push_mmss(output: &mut String, d: Duration) {
+    use std::fmt::Write as _;
     let secs = d.as_secs();
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
+    let result = if h > 0 {
+        write!(output, "{h}:{m:02}:{s:02}")
     } else {
-        format!("{m}:{s:02}")
+        write!(output, "{m}:{s:02}")
+    };
+    if result.is_err() {
+        output.clear();
     }
 }
 
@@ -685,6 +783,41 @@ mod tests {
     }
 
     #[test]
+    fn display_text_drops_tag_and_interlinear_annotation_characters() {
+        assert_eq!(
+            display_text("a\u{e0000}b\u{e0001}c\u{e0041}d\u{e007f}e\u{fff9}f\u{fffa}g\u{fffb}h"),
+            "abcdefgh"
+        );
+        // Neighbours of the dropped ranges stay visible.
+        assert_eq!(display_text("\u{fffc}\u{e0080}"), "\u{fffc}\u{e0080}");
+    }
+
+    #[test]
+    fn invisible_only_fields_fall_back_to_visible_text() {
+        let mut s = MediaState {
+            title: "\u{200b}".into(),
+            player: "mpd".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.now_playing(), "mpd");
+        s.artist = "Daft Punk".into();
+        assert_eq!(s.now_playing(), "Daft Punk");
+        s.artist = "\u{feff}\u{e0041}".into();
+        s.title = "Get Lucky".into();
+        assert_eq!(s.now_playing(), "Get Lucky");
+    }
+
+    #[test]
+    fn whitespace_surrounded_by_invisible_title_falls_back_to_player() {
+        let s = MediaState {
+            title: format!("\u{200b}{}\u{200b}", " ".repeat(MAX_LABEL_CHARS + 1)),
+            player: "mpd".into(),
+            ..Default::default()
+        };
+        assert_eq!(s.now_playing(), "mpd");
+    }
+
+    #[test]
     fn display_text_caps_combining_mark_runs() {
         let zalgo = format!("e{}x", "\u{301}".repeat(200));
         let normalized = display_text(&zalgo);
@@ -727,6 +860,32 @@ mod tests {
         };
         assert_eq!(item.label(), "Artist");
         assert!(!item.label().contains('\u{2014}'));
+    }
+
+    #[test]
+    fn queue_item_invisible_only_fields_fall_back_without_dangling_separator() {
+        let hidden_title = QueueItem {
+            id: "q1".into(),
+            artist: "Artist".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_title.label(), "Artist");
+
+        let hidden_artist = QueueItem {
+            id: "q1".into(),
+            artist: "\u{202e}".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_artist.label(), "Title");
+
+        let hidden_fields = QueueItem {
+            id: "q1".into(),
+            title: "\u{200b}".into(),
+            ..Default::default()
+        };
+        assert_eq!(hidden_fields.label(), "q1");
     }
 
     #[test]
@@ -836,6 +995,25 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(q.label(), "Artist \u{2014} Track Name");
+    }
+
+    #[test]
+    fn queue_item_invisible_fields_fall_back_without_dangling_separator() {
+        let q = QueueItem {
+            id: "q1".into(),
+            artist: "\u{200b}".into(),
+            title: "Title".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.label(), "Title");
+
+        let q = QueueItem {
+            id: "q2".into(),
+            artist: "\u{200b}".into(),
+            title: "\u{202e}\u{feff}".into(),
+            ..Default::default()
+        };
+        assert_eq!(q.label(), "q2");
     }
 
     #[test]

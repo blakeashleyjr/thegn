@@ -9,7 +9,10 @@ use thegn_core::remote::GitLoc;
 
 pub trait CherryOps: GitBackend {
     /// Cherry-pick `shas` (the caller orders them oldest-first). Merge
-    /// commits need `mainline` (`-m N`); a mixed selection is refused.
+    /// commits need `mainline` (`-m N`); without it git refuses any merge in
+    /// the selection. With `mainline` set, git (>= 2.21) also applies the
+    /// non-merge commits of a mixed selection normally, so a mixed selection
+    /// is NOT refused.
     fn cherry_pick(
         &self,
         loc: &GitLoc,
@@ -176,6 +179,34 @@ mod tests {
             "side\n"
         );
         assert!(!repo.dir.join("m.txt").exists(), "mainline side excluded");
+        assert!(CliGit.merge_state(&loc).unwrap().is_none());
+    }
+
+    /// THE-3430: the doc used to claim a mixed merge/non-merge selection is
+    /// refused; with `mainline` git applies it. Pin the documented behavior.
+    #[test]
+    fn cherry_pick_with_mainline_applies_a_mixed_selection() {
+        let repo = TestRepo::new("ch-mixed");
+        ident(&repo.dir);
+        repo.commit_file("f.txt", "base\n", "c0");
+        let c0 = repo.sha_of("c0");
+        git_in(&repo.dir, &["checkout", "-q", "-b", "side"]);
+        repo.commit_file("s.txt", "side\n", "s1");
+        git_in(&repo.dir, &["checkout", "-q", "main"]);
+        repo.commit_file("m.txt", "main\n", "m1");
+        git_in(&repo.dir, &["merge", "-q", "--no-edit", "side"]);
+        let merge_sha = repo.head();
+        repo.commit_file("after.txt", "after\n", "plain");
+        let plain_sha = repo.head();
+
+        git_in(&repo.dir, &["checkout", "-q", "-b", "target", &c0]);
+        let loc = repo.loc();
+        CliGit
+            .cherry_pick(&loc, &[&merge_sha, &plain_sha], Some(1), false)
+            .unwrap();
+        assert!(repo.dir.join("s.txt").exists(), "merge picked against -m 1");
+        assert!(repo.dir.join("after.txt").exists(), "non-merge applied too");
+        assert_eq!(repo.subjects()[0], "plain");
         assert!(CliGit.merge_state(&loc).unwrap().is_none());
     }
 }

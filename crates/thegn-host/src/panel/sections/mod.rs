@@ -28,6 +28,7 @@ mod merge_queue;
 mod misc;
 pub(crate) mod my_work;
 pub(crate) mod notifications;
+mod pipeline;
 mod pr_queue;
 mod problems;
 mod stash;
@@ -98,6 +99,8 @@ impl PanelRow {
 pub struct SectionCtx<'a> {
     pub model: &'a crate::chrome::FrameModel,
     pub ui: &'a PanelUi,
+    /// Selected lane scope for work sections and Pipeline composition.
+    pub pipeline_lane: Option<String>,
     /// Usable content columns (the panel width minus the section indent).
     pub cols: usize,
     /// Body rows available. Normal/Half: a post-skeleton estimate (the budget
@@ -275,11 +278,19 @@ pub(super) fn list_detail(
 pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
     match section {
         Section::Files => Some(misc::files_len(ctx)),
+        Section::Pipeline => Some(if ctx.ui.width == crate::layout::PanelWidth::Normal {
+            0
+        } else {
+            ctx.model.dispatches.lanes.len() + 1
+        }),
         Section::Problems => Some(ctx.model.panel.diagnostics.len()),
         Section::Jobs => Some(ctx.model.panel.task_specs.len()),
         Section::Issues => Some(issues::sorted_issues(ctx).len()),
-        Section::Ci => Some(ci::display_runs(&ctx.model.panel).len()),
+        Section::Ci => {
+            Some(ci::display_runs_for_lane(&ctx.model.panel, ctx.pipeline_lane.as_deref()).len())
+        }
         Section::Hosts => Some(ctx.model.panel.hosts.len()),
+        Section::Environments => Some(ctx.model.panel.environments.len()),
         Section::Notifications => {
             Some(notifications::visible_indices(&ctx.model.panel, ctx.ui).len())
         }
@@ -309,7 +320,7 @@ pub(super) fn list_len(section: Section, ctx: &SectionCtx) -> Option<usize> {
             crate::handlers::sandbox_panel::visible_containers(
                 &ctx.model.containers,
                 &ctx.model.active_container_name,
-                crate::panel::scope::system_all(),
+                ctx.model.panel.scope.system_all,
             )
             .len(),
         ),
@@ -348,7 +359,12 @@ pub(super) fn wrap_text(s: &str, w: usize) -> Vec<String> {
             }
         };
         let end = if end == 0 { chunk.len() } else { end };
-        out.push(rest[..end].trim_end().to_string());
+        let line = rest[..end].trim_end();
+        // A leading whitespace-only chunk is only a wrap boundary, not a
+        // display line. Keep indentation above when the full line fits.
+        if !line.is_empty() {
+            out.push(line.to_string());
+        }
         rest = rest[end..].trim_start();
         if out.len() >= 12 {
             break;
@@ -702,10 +718,25 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
             if specs.is_empty() {
                 vec![seg(g2(), "none")]
             } else {
-                let running = runs.values().filter(|r| r.running).count();
-                let failed = runs
-                    .values()
-                    .filter(|r| !r.running && r.exit_code != 0)
+                // Only the configured tasks: the loop-owned run records
+                // outlive a worktree switch or a removed `[[tasks]]` entry,
+                // and the body lists specs, so a stale record must not light
+                // the chip (or count past the `/N` denominator).
+                let mut seen = std::collections::HashSet::new();
+                let current: Vec<_> = specs
+                    .iter()
+                    .filter_map(|spec| {
+                        seen.insert(spec.name.as_str())
+                            .then(|| runs.get(&spec.name))
+                            .flatten()
+                    })
+                    .collect();
+                let running = current.iter().filter(|r| r.running).count();
+                let failed = current
+                    .iter()
+                    .filter(|r| {
+                        !r.running && r.end != crate::task::RunEnd::Stopped && r.exit_code != 0
+                    })
                     .count();
                 if running > 0 {
                     vec![
@@ -795,6 +826,7 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                 v
             }
         }
+        Section::Pipeline => pipeline::summary(model),
         Section::Across => {
             let s = model.panel.across.summary();
             if s.failures + s.dirty + s.matches == 0 {
@@ -868,8 +900,8 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
         Section::Logs => {
             let (n, errors) = logs::scoped_counts(
                 &model.panel.log_lines_structured,
-                crate::panel::scope::system_all(),
-                &crate::panel::scope::active_wt_tag(),
+                model.panel.scope.system_all,
+                &model.panel.scope.active_wt_tag,
             );
             if model.panel.log_lines_structured.is_empty() {
                 vec![seg(g2(), "off")]
@@ -909,8 +941,11 @@ pub fn summary(section: Section, model: &crate::chrome::FrameModel) -> Vec<Seg> 
                         seg(g(), String::new())
                     },
                 ]
-            } else {
+            } else if warnings > 0 {
                 vec![seg(hue(Hue::Amber), format!("⚠ {warnings}"))]
+            } else {
+                // Info/hint only: nothing to warn about, but not clean either.
+                vec![seg(g(), n.to_string())]
             }
         }
         Section::Symbols => {
@@ -1012,7 +1047,8 @@ fn truncate_summary(s: &str, max: usize) -> String {
 }
 
 fn compact_count(n: u64) -> String {
-    if n >= 1_000_000 {
+    // Promote at the rounding edge: 999_950 rounds to "1000.0k" otherwise.
+    if n >= 999_950 {
         format!("{:.1}M", n as f64 / 1_000_000.0)
     } else if n >= 1_000 {
         format!("{:.1}k", n as f64 / 1_000.0)
@@ -1048,6 +1084,7 @@ pub(crate) fn has_deep_view(section: Section) -> bool {
         | Section::Telemetry
         | Section::Keys
         | Section::Mine
+        | Section::Pipeline
         | Section::Across
         | Section::Issues
         | Section::Notifications
@@ -1088,6 +1125,7 @@ pub fn content(section: Section, ctx: &SectionCtx) -> Vec<PanelRow> {
         Section::Telemetry => telemetry::content(ctx),
         Section::Keys => keys::content(ctx),
         Section::Help => help::content(ctx),
+        Section::Pipeline => pipeline::content(ctx),
         Section::Mine => my_work::content(ctx),
         Section::Across => across::content(ctx),
         Section::Issues => issues::content(ctx),
@@ -1211,6 +1249,7 @@ pub fn scroll_extent(
     rows: usize,
 ) -> Option<ScrollExtent> {
     let ctx = SectionCtx {
+        pipeline_lane: crate::panel::scope::pipeline_lane(),
         model,
         ui,
         cols: cols.saturating_sub(if ui.width == crate::layout::PanelWidth::Full {
@@ -1348,6 +1387,7 @@ mod spec {
             deleted: 2,
             count: thegn_svc::git::DiffCount::Exact(12),
             submodule: None,
+            added_in_index: false,
             incoming: false,
         }];
         m.panel.ci_runs = vec![thegn_core::ci::CiRun {
@@ -1382,7 +1422,15 @@ mod spec {
             failed: 1,
             skipped: 2,
             error: None,
-            failures: vec![("flaky::case".into(), "src/lib.rs:42".into())],
+            failures: vec![(
+                "flaky::case".into(),
+                Some(crate::testkit::model::TestLocation {
+                    path: "src/lib.rs".into(),
+                    line: 42,
+                    column: None,
+                }),
+                "src/lib.rs:42".into(),
+            )],
             history: vec![
                 crate::testkit::model::TestRunRec {
                     at: 200,
@@ -1442,6 +1490,8 @@ mod spec {
             parents: vec![],
         }];
         m.panel.branches = vec![crate::panel::BranchRow {
+            kind: thegn_svc::git::BranchRefKind::Local,
+            full_ref: "refs/heads/feat/views".into(),
             name: "feat/views".into(),
             is_head: true,
             held_by: vec![],
@@ -1609,6 +1659,15 @@ mod spec {
             kind: "network".into(),
             detail: "connect 1.2.3.4:443".into(),
         }];
+        // One pipeline lane so the Pipeline section's half (lane + stage)
+        // and full (lane + rows) views have content to differ on.
+        m.dispatches.lanes = vec![crate::sidebar_pipeline::Lane {
+            key: "THE-1".into(),
+            label: "THE-1".into(),
+            finished: false,
+            last_ms: 0,
+            worktrees: Vec::new(),
+        }];
         m
     }
 
@@ -1727,6 +1786,7 @@ mod spec {
             PanelWidth::Full => (150, 38),
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: m,
             ui: &u,
             cols,
@@ -1774,6 +1834,37 @@ mod spec {
         ));
         let s = seg_text(&summary(Section::Notifications, &m));
         assert_eq!(s, "⚑ 1");
+    }
+
+    #[test]
+    fn jobs_summary_does_not_count_stopped_runs_as_failed() {
+        let mut model = FrameModel::default();
+        model.panel.task_specs = vec![thegn_core::config::Task {
+            name: "build".into(),
+            command: "cargo".into(),
+            args: vec!["build".into()],
+            cwd: None,
+            env: Default::default(),
+            kind: thegn_core::config::TaskKind::Build,
+            matcher: None,
+            scope: None,
+        }];
+        model.panel.task_last_runs.insert(
+            "build".into(),
+            crate::panel::TaskRunRecord {
+                name: "build".into(),
+                exit_code: -1,
+                end: crate::task::RunEnd::Stopped,
+                ..Default::default()
+            },
+        );
+
+        let rendered = summary(Section::Jobs, &model)
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect::<String>();
+        assert_eq!(rendered, "1");
+        assert!(!rendered.contains('✗'), "summary: {rendered}");
     }
 
     #[test]
@@ -1830,6 +1921,96 @@ mod spec {
     }
 
     #[test]
+    fn problems_summary_with_only_info_and_hints_is_not_a_zero_warning() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = FrameModel::default();
+        let diag = |severity| crate::panel::DiagnosticItem {
+            file: "src/lib.rs".into(),
+            line: 1,
+            col: None,
+            severity,
+            message: "note".into(),
+            source: "cargo clippy".into(),
+            code: None,
+        };
+        m.panel.diagnostics = vec![
+            diag(crate::panel::Severity::Info),
+            diag(crate::panel::Severity::Hint),
+        ];
+        let s = seg_text(&summary(Section::Problems, &m));
+        assert!(!s.contains('⚠'), "{s:?}");
+        assert_eq!(s, "2");
+
+        m.panel
+            .diagnostics
+            .push(diag(crate::panel::Severity::Warning));
+        assert_eq!(seg_text(&summary(Section::Problems, &m)), "⚠ 1");
+    }
+
+    #[test]
+    fn jobs_summary_ignores_run_records_for_unconfigured_tasks() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let stale = |name: &str, running: bool, exit_code: i32| crate::panel::TaskRunRecord {
+            name: name.into(),
+            exit_code,
+            duration_ms: 1,
+            finished_at: 1,
+            output_tail: String::new(),
+            running,
+            end: Default::default(),
+        };
+        // Records left behind by another worktree's (or a removed) task.
+        m.panel
+            .task_last_runs
+            .insert("lint".into(), stale("lint", true, 0));
+        m.panel
+            .task_last_runs
+            .insert("deploy".into(), stale("deploy", false, 1));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "1");
+
+        m.panel
+            .task_last_runs
+            .insert("build".into(), stale("build", false, 2));
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "✗ 1/1");
+    }
+
+    #[test]
+    fn compact_count_promotes_at_the_rounding_edge() {
+        assert_eq!(compact_count(999), "999");
+        assert_eq!(compact_count(1_000), "1.0k");
+        assert_eq!(compact_count(999_949), "999.9k");
+        assert_eq!(compact_count(999_950), "1.0M");
+        assert_eq!(compact_count(999_999), "1.0M");
+        assert_eq!(compact_count(1_240_000), "1.2M");
+    }
+
+    #[test]
+    fn wrap_text_skips_whitespace_only_wrap_chunk() {
+        let out = wrap_text("  alphabet", 8);
+        assert!(out.iter().all(|line| !line.is_empty()), "{out:?}");
+        assert_eq!(out, vec!["alphabet".to_string()]);
+    }
+
+    #[test]
+    fn wrap_text_preserves_indentation_when_line_fits() {
+        assert_eq!(wrap_text("  short", 8), vec!["  short".to_string()]);
+        assert_eq!(wrap_text("   ", 8), vec!["   ".to_string()]);
+    }
+
+    #[test]
+    fn jobs_summary_counts_duplicate_specs_once_per_run_record() {
+        let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
+        let mut m = model(); // one `build` spec with a passing run
+        let duplicate = m.panel.task_specs[0].clone();
+        m.panel.task_specs.push(duplicate);
+        if let Some(run) = m.panel.task_last_runs.get_mut("build") {
+            run.running = true;
+        }
+        assert_eq!(seg_text(&summary(Section::Jobs, &m)), "… 1/2");
+    }
+
+    #[test]
     fn branches_summary_has_no_oversized_bullet() {
         let seg_text = |segs: &[Seg]| segs.iter().map(|s| s.text.clone()).collect::<String>();
         let m = model(); // one branch, carrying PR #7 (OPEN)
@@ -1853,6 +2034,7 @@ mod spec {
         let m = model();
         let u = ui(PanelWidth::Normal, Section::Forward);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -1908,6 +2090,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.chg_sel = Some(0); // select the row so its entity header renders
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -1936,6 +2119,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.impact_open = true;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -1989,6 +2173,7 @@ mod spec {
             let mut u = ui(PanelWidth::Normal, Section::Changes);
             u.chg_sel = chg_sel;
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &m,
                 ui: &u,
                 cols: 39,
@@ -2042,6 +2227,7 @@ mod spec {
         let mut u = ui(PanelWidth::Normal, Section::Changes);
         u.impact_open = true;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2076,6 +2262,7 @@ mod spec {
         m.panel.commits_loading = true;
         let u = ui(PanelWidth::Normal, Section::Commits);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2117,6 +2304,7 @@ mod spec {
         ];
         let u = ui(PanelWidth::Normal, Section::Sandbox);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2135,6 +2323,7 @@ mod spec {
         let m = model();
         let u = ui(PanelWidth::Normal, Section::Hosts); // cursor = 0
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2181,6 +2370,7 @@ mod spec {
         let mut u = ui(PanelWidth::Half, Section::Hosts);
         u.cursor = 1;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 75,
@@ -2192,6 +2382,7 @@ mod spec {
         let mut u0 = ui(PanelWidth::Half, Section::Hosts);
         u0.cursor = 0;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u0,
             cols: 75,
@@ -2216,6 +2407,7 @@ mod spec {
             .collect::<String>();
         assert_eq!(s, "—");
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &empty,
             ui: &u,
             cols: 39,
@@ -2240,6 +2432,7 @@ mod spec {
             ..ui(PanelWidth::Normal, Section::PrQueue)
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2297,6 +2490,7 @@ mod spec {
                     PanelWidth::Full => (150, 38),
                 };
                 let ctx = SectionCtx {
+                    pipeline_lane: None,
                     model: &m,
                     ui: &u,
                     cols,
@@ -2356,6 +2550,7 @@ mod spec {
         let mut pr_ui = ui(PanelWidth::Full, Section::Pr);
         pr_ui.docs.git = None;
         let pr_ctx = SectionCtx {
+            pipeline_lane: None,
             model: &pr_model,
             ui: &pr_ui,
             cols: 150,
@@ -2381,6 +2576,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Pr);
         u.docs.git = None;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2401,6 +2597,7 @@ mod spec {
     fn sandbox_rows(m: &FrameModel, width: PanelWidth) -> String {
         let u = ui(width, Section::Sandbox);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: m,
             ui: &u,
             cols: match width {
@@ -2708,6 +2905,7 @@ mod spec {
                 u.symbols_cursor = 39;
                 u.cursor = 39;
                 let ctx = SectionCtx {
+                    pipeline_lane: None,
                     model: &m,
                     ui: &u,
                     cols: if width == PanelWidth::Normal { 39 } else { 75 },
@@ -2722,6 +2920,7 @@ mod spec {
         }
         let u = ui(PanelWidth::Normal, Section::Ci);
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 39,
@@ -2751,6 +2950,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Problems);
         u.problems_cursor = 30;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2782,6 +2982,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Jobs);
         u.tasks_cursor = 30;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2814,6 +3015,7 @@ mod spec {
             let mut u = ui(width, Section::Ci);
             u.cursor = 1;
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &m,
                 ui: &u,
                 cols: if width == PanelWidth::Full { 150 } else { 75 },
@@ -2838,6 +3040,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Hosts);
         u.cursor = 1;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2864,6 +3067,7 @@ mod spec {
         let mut u = ui(PanelWidth::Half, Section::Notifications);
         u.notifications_cursor = 0;
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 75,
@@ -2907,6 +3111,7 @@ mod spec {
             scroll: 10,
         });
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 150,
@@ -2932,6 +3137,7 @@ mod spec {
         let mut u = ui(PanelWidth::Full, Section::Files);
         u.file_preview = Some(crate::panel::FilePreview::loading("big.bin"));
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 80,
@@ -2945,6 +3151,7 @@ mod spec {
             ..Default::default()
         });
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols: 80,

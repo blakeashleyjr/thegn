@@ -7,7 +7,7 @@
 //! remote-dir removal, and a recursive `remove_dir_all` (a Rust worktree with a
 //! `target/` is easily multi-GB → tens of seconds). That work MUST NOT run on
 //! the event loop, so it is handed to a spawned thread that pulses the
-//! `TerminalWaker` when done — mirroring [`crate::run::delete_groups_with_mode`]. The
+//! `TerminalWaker` when done — mirroring `crate::run::delete_groups_with_mode`. The
 //! loop retains live groups until each worker reports success, then only
 //! performs the in-memory prune; cache writes stay on the worker.
 
@@ -18,7 +18,6 @@ use thegn_core::store::WorkspaceStore;
 
 use crate::chrome::FrameModel;
 use crate::panes::Panes;
-use crate::run::SIDEBAR_SCOPE;
 
 #[cfg(test)]
 use crate::run::{forget_worktree_group, now_secs};
@@ -101,7 +100,7 @@ pub(crate) fn spawn_delete_workspace_dirs(
 /// loop's switch path.
 ///
 /// The destructive disk-removal is dispatched to a background thread (see
-/// [`spawn_delete_workspace_dirs`]) so the compositor never blocks on git/ssh/fs.
+/// `spawn_delete_workspace_dirs`) so the compositor never blocks on git/ssh/fs.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn remove_workspace(
     session: &mut crate::session::Session,
@@ -112,6 +111,7 @@ pub(crate) fn remove_workspace(
     keep_files: bool,
     cfg: &thegn_core::config::Config,
     waker: Option<termwiz::terminal::TerminalWaker>,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> String {
     let was_active = session.id == repo_path;
 
@@ -147,7 +147,7 @@ pub(crate) fn remove_workspace(
                 .map(|error| format!("{path}: {error}"))
         })
         .collect();
-    remove_workspace_in_memory(session, panes, slug);
+    remove_workspace_in_memory(session, panes, slug, Some(&mut *group_indexed_state));
     let session_id = session.id.clone();
     let repo_path_owned = repo_path.to_string();
     let slug_owned = slug.to_string();
@@ -165,6 +165,7 @@ pub(crate) fn remove_workspace(
     // The caller queues the next workspace through the normal switch path.
     if was_active {
         land_after_workspace_removed(session);
+        group_indexed_state.clear();
     }
 
     let mut status = workspace_removed_status(display, keep_files, live_dirs.len());
@@ -180,7 +181,7 @@ pub(crate) fn remove_workspace(
 }
 
 /// After removing the *active* workspace, empty the session. The caller lands
-/// on the next workspace via [`landing_after_removal`] and the loop's switch
+/// on the next workspace via `landing_after_removal` and the loop's switch
 /// path (warm from the resident pool, otherwise cold on the DB writer), never
 /// through a synchronous switch here.
 pub(crate) fn land_after_workspace_removed(session: &mut crate::session::Session) {
@@ -191,7 +192,7 @@ pub(crate) fn land_after_workspace_removed(session: &mut crate::session::Session
 
 /// Pick the first remaining workspace for the caller's normal switch path.
 /// `workspaces` is `model.sidebar_workspaces` after
-/// [`forget_workspace_in_model`] has removed the deleted workspace, in display
+/// `forget_workspace_in_model` has removed the deleted workspace, in display
 /// order.
 pub(crate) fn landing_after_removal(
     was_active: bool,
@@ -207,6 +208,27 @@ pub(crate) fn landing_after_removal(
         .map(|(_, _, _, repo_path)| repo_path)
         .find(|repo_path| !repo_path.is_empty() && repo_path.as_str() != removed_repo)
         .cloned()
+}
+
+/// Route removal to the focused sidebar project when the sidebar owns focus.
+/// `None` leaves the caller free to use the active project path; `Some(Err)`
+/// means the focused row is not a removable project and must not fall through.
+pub(crate) fn focused_sidebar_project_removal(
+    sb: &crate::handlers::sidebar_persist::SidebarState,
+    model: &FrameModel,
+) -> Option<Result<crate::handlers::sidebar_keys::SidebarOutcome, ()>> {
+    sb.focused
+        .then(|| sb.selected_project_removal(model).ok_or(()))
+}
+
+/// Whether closing the last worktree should end the loop. Removing the active
+/// project clears `session.id`, leaving the splash visible while a landing
+/// switch loads or while no projects remain.
+pub(crate) fn session_closed_last_worktree(
+    session: &crate::session::Session,
+    pending_switch: &crate::workspace_switch_prep::PendingSwitch,
+) -> bool {
+    session.worktrees.is_empty() && !session.id.is_empty() && !pending_switch.in_flight()
 }
 
 /// The status line after a workspace removal. Non-destructive (`keep_files`)
@@ -232,7 +254,7 @@ pub(crate) fn workspace_removed_status(
     }
 }
 
-/// Engine for [`remove_workspace`], split from the process-global `Db::open()`
+/// Engine for `remove_workspace`, split from the process-global `Db::open()`
 /// so tests can inject an isolated DB. Closes the workspace's live groups
 /// (always, reaping their panes) and — when a `db` is present — prunes every DB
 /// trace and persists the trimmed layout. Non-destructive: never touches the
@@ -263,7 +285,19 @@ pub(crate) fn remove_workspace_with_db(
             tracing::debug!(%error, slug, "workspace removal could not prune matching groups from every persisted session");
         }
     }
-    remove_workspace_in_memory(session, panes, slug);
+    let mut counts = std::collections::HashMap::new();
+    let mut fired = std::collections::HashSet::new();
+    let mut extended = std::collections::HashSet::new();
+    remove_workspace_in_memory(
+        session,
+        panes,
+        slug,
+        Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut counts,
+            shell_watchdog_fired: &mut fired,
+            shell_watchdog_extended: &mut extended,
+        }),
+    );
 
     if let Some(db) = db {
         // Prune every DB trace so the workspace doesn't re-render or resurrect.
@@ -285,8 +319,8 @@ pub(crate) fn remove_workspace_with_db(
         // Delete the EXACT key plus the segment-anchored `{slug}/` prefix, never
         // the bare `{slug}` prefix (audit run.rs:1457): a raw `LIKE 'pin:api%'`
         // also wipes an unrelated `pin:api-v2/…` sibling workspace's state.
-        del_ui_state_segment(db, SIDEBAR_SCOPE, "collapse", slug);
-        del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", slug);
+        clear_sidebar_segment("collapse", slug);
+        clear_sidebar_segment("pin", slug);
         // Persist the trimmed layout: otherwise `tab_groups`/`group_tabs`
         // resurrect the closed groups on the next launch (see `delete_groups`).
         let _ = session.persist(db, &session.id, now_secs()); // best-effort: cache write: the trimmed layout feed; git/disk removal already reported
@@ -300,6 +334,7 @@ pub(crate) fn remove_workspace_in_memory(
     session: &mut crate::session::Session,
     panes: &mut Panes,
     slug: &str,
+    mut group_indexed_state: Option<&mut crate::handlers::tab_keys::GroupIndexedState<'_>>,
 ) {
     let mut targets: Vec<usize> = session
         .worktrees
@@ -327,6 +362,9 @@ pub(crate) fn remove_workspace_in_memory(
         crate::panel_git_cache::remove_worktree(Path::new(&dir));
         session.switch_to(gi);
         session.close_active_group();
+        if let Some(state) = group_indexed_state.as_deref_mut() {
+            state.on_group_removed(gi);
+        }
         if !dir.is_empty() {
             crate::drawer_state::request_worktree_eviction(Path::new(&dir));
         }
@@ -339,7 +377,7 @@ pub(crate) fn forget_worktree_path_in_db(db: &thegn_core::db::Db, session_id: &s
     if let Ok(groups) = db.groups_for_session(session_id) {
         for group in groups.into_iter().filter(|group| group.worktree == path) {
             let _ = db.delete_tab_group(session_id, &group.name); // best-effort: cache write: layout is resurrection state
-            del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", &group.name);
+            clear_sidebar_segment("pin", &group.name);
         }
     }
     let _ = db.del_worktree(path); // best-effort: cache write: git is the source of truth
@@ -385,8 +423,8 @@ pub(crate) fn forget_workspace_in_db(
     if db.active_workspace().ok().flatten().as_deref() == Some(repo_path) {
         let _ = db.del_ui_state("", "active_workspace"); // best-effort: cache write: active-workspace pointer
     }
-    del_ui_state_segment(db, SIDEBAR_SCOPE, "collapse", slug);
-    del_ui_state_segment(db, SIDEBAR_SCOPE, "pin", slug);
+    clear_sidebar_segment("collapse", slug);
+    clear_sidebar_segment("pin", slug);
     orphaned_sids
 }
 
@@ -408,20 +446,20 @@ fn daemon_sids_from_pane_sessions(json: &str) -> Vec<String> {
         .collect()
 }
 
-/// Segment-anchored delete of a `{prefix}:{name}` ui_state key family: removes
-/// the exact `{prefix}:{name}` key AND everything under `{prefix}:{name}/` (its
-/// per-branch / per-folder children), but NOT sibling names that merely share a
-/// leading substring (e.g. `pin:api` must not touch `pin:api-v2/…`). See audit
-/// run.rs:1457. All best-effort: these are cache-only sidebar view keys.
-pub(crate) fn del_ui_state_segment(db: &thegn_core::db::Db, scope: &str, prefix: &str, name: &str) {
-    let _ = db.del_ui_state(scope, &format!("{prefix}:{name}")); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
-    let _ = db.del_ui_state_prefix(scope, &format!("{prefix}:{name}/")); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+/// Segment-anchored removal of a `{prefix}:{name}` sidebar key family from the
+/// client preferences: the exact `{prefix}:{name}` key AND everything under
+/// `{prefix}:{name}/` (its per-branch / per-folder children), but NOT sibling
+/// names that merely share a leading substring (e.g. `pin:api` must not touch
+/// `pin:api-v2/…`). See audit run.rs:1457. Safe from a worker thread: it only
+/// mutates the in-memory document and nudges the preferences writer.
+pub(crate) fn clear_sidebar_segment(prefix: &str, name: &str) {
+    crate::client_prefs::update(|prefs| prefs.sidebar.clear_segment(prefix, name));
 }
 
 /// Drop a just-removed workspace (and the registered-worktree rows its
 /// empty-live-groups branch would re-render) from the cached sidebar lists that
 /// `refresh_tab_model` rebuilds from. Without this the row lingers until the
-/// next full hydration re-reads the DB, so [`remove_workspace`] appears to do
+/// next full hydration re-reads the DB, so `remove_workspace` appears to do
 /// nothing. Kept as a free fn so the prune is exercised by the same code the
 /// event loop runs, not a copy.
 pub(crate) fn forget_workspace_in_model(model: &mut FrameModel, slug: &str, repo_path: &str) {
@@ -633,7 +671,19 @@ mod tests {
                 .stash_key(key.clone(), 100 + i as u32, 8, &mut panes);
         }
 
-        remove_workspace_in_memory(&mut session, &mut panes, "lib");
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        remove_workspace_in_memory(
+            &mut session,
+            &mut panes,
+            "lib",
+            Some(&mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            }),
+        );
         assert!(runtime.drain_evictions(&mut panes));
 
         assert!(runtime.pool.contains_key(&keys[0]), "app drawer survives");
@@ -884,46 +934,84 @@ mod tests {
     }
 
     #[test]
-    fn del_ui_state_segment_is_prefix_anchored() {
+    fn clear_sidebar_segment_is_prefix_anchored() {
         // audit run.rs:1457: deleting workspace `api` must NOT wipe `api-v2`.
-        let db_path = std::env::temp_dir().join(format!(
-            "tg-host-uistate-seg-{}-{}.sqlite",
-            std::process::id(),
-            now_secs()
-        ));
-        let db = thegn_core::db::Db::open_at(&db_path).unwrap();
-        // Target workspace `api`: exact + child keys.
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api/main", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api/main/folder:3", "1")
-            .unwrap();
-        // Sibling `api-v2`: must survive.
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api-v2", "1").unwrap();
-        db.set_ui_state(SIDEBAR_SCOPE, "pin:api-v2/main", "1")
-            .unwrap();
+        crate::client_prefs::reset_for_test();
+        crate::client_prefs::update(|prefs| {
+            // Target workspace `api`: exact + child keys.
+            for key in ["api", "api/main", "api/main/folder:3"] {
+                prefs.sidebar.set_key(&format!("pin:{key}"), "1");
+            }
+            // Sibling `api-v2`: must survive.
+            for key in ["api-v2", "api-v2/main"] {
+                prefs.sidebar.set_key(&format!("pin:{key}"), "1");
+            }
+        });
 
-        del_ui_state_segment(&db, SIDEBAR_SCOPE, "pin", "api");
+        clear_sidebar_segment("pin", "api");
 
-        assert_eq!(db.get_ui_state(SIDEBAR_SCOPE, "pin:api").unwrap(), None);
+        let pins = crate::client_prefs::snapshot().sidebar.pins;
         assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api/main").unwrap(),
-            None
+            pins,
+            ["api-v2", "api-v2/main"],
+            "the workspace's pins go, its sibling's survive"
         );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api/main/folder:3")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api-v2").unwrap(),
-            Some("1".to_string()),
-            "sibling workspace pin must survive"
-        );
-        assert_eq!(
-            db.get_ui_state(SIDEBAR_SCOPE, "pin:api-v2/main").unwrap(),
-            Some("1".to_string()),
-            "sibling workspace child pin must survive"
-        );
-        let _ = std::fs::remove_file(&db_path); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+        crate::client_prefs::reset_for_test();
+    }
+    #[test]
+    fn focused_project_removal_refusal_does_not_fall_through_to_active_project() {
+        use crate::sidebar::{RowKind, SidebarRow};
+
+        let model = FrameModel {
+            sidebar_workspaces: vec![(
+                "terminals".into(),
+                "terminals".into(),
+                "repo".into(),
+                "/projects/terminals".into(),
+            )],
+            sidebar_rows: vec![
+                SidebarRow::base(RowKind::Workspace, 0, "terminals", "terminals"),
+                SidebarRow::base(RowKind::SectionHeading, 0, "TERMINALS", "terminals"),
+                SidebarRow::base(RowKind::EmptyHint, 1, "No terminals", "terminals"),
+            ],
+            ..Default::default()
+        };
+        for cursor in [1, 2] {
+            let sb = crate::handlers::sidebar_persist::SidebarState {
+                focused: true,
+                cursor,
+                ..Default::default()
+            };
+            assert!(matches!(
+                focused_sidebar_project_removal(&sb, &model),
+                Some(Err(()))
+            ));
+        }
+    }
+
+    #[test]
+    fn removing_the_last_project_does_not_quit() {
+        use crate::workspace_switch_prep::{AfterSwitch, PendingSwitch, SwitchRequestSpec};
+
+        let idle = PendingSwitch::default();
+        let mut loading = PendingSwitch::default();
+        loading.begin(SwitchRequestSpec {
+            target: "/r/next".into(),
+            group: None,
+            after: AfterSwitch::default(),
+        });
+        // Project removal leaves the splash visible with or without a landing
+        // switch.
+        let removed = Session::default();
+        assert!(!session_closed_last_worktree(&removed, &idle));
+        assert!(!session_closed_last_worktree(&removed, &loading));
+
+        // Closing the last worktree inside a live project still ends the loop.
+        let closed = Session {
+            id: "/r/app".into(),
+            ..Default::default()
+        };
+        assert!(session_closed_last_worktree(&closed, &idle));
+        assert!(!session_closed_last_worktree(&closed, &loading));
     }
 }

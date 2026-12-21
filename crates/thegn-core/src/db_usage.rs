@@ -21,26 +21,50 @@ impl UsageStore for Db {
         let conn = self.conn();
         conn.execute_batch("BEGIN")?;
         let result = (|| -> Result<()> {
-            let mut stmt = conn.prepare(
+            // A steady run keeps its first AND last sample: the forecast's
+            // burn-rate slope must see when the plateau ended, not spread the
+            // next change over the whole steady period. So when the two newest
+            // rows already equal the new value, slide the newest row's
+            // `sampled_at` forward instead of inserting a third copy.
+            let mut newest = conn.prepare(
+                "SELECT rowid, used_percent, resets_at, sampled_at FROM usage_samples \
+                 WHERE account_key=?1 AND window=?2 \
+                 ORDER BY sampled_at DESC, rowid DESC LIMIT 2",
+            )?;
+            let mut insert = conn.prepare(
                 "INSERT INTO usage_samples \
                  (account_key, window, used_percent, resets_at, sampled_at) \
-                 SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS (
-                   SELECT 1 FROM (
-                     SELECT used_percent, resets_at FROM usage_samples
-                     WHERE account_key=?1 AND window=?2
-                     ORDER BY sampled_at DESC LIMIT 1
-                   ) AS latest
-                   WHERE latest.used_percent=?3 AND latest.resets_at IS ?4
-                 )",
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
+            let mut slide =
+                conn.prepare("UPDATE usage_samples SET sampled_at=?1 WHERE rowid=?2")?;
             for s in samples {
-                stmt.execute(params![
-                    s.account_key,
-                    s.window,
-                    f64::from(s.used_percent),
-                    s.resets_at,
-                    s.sampled_at,
-                ])?;
+                let used = f64::from(s.used_percent);
+                let latest: Vec<(i64, f64, Option<i64>, i64)> = newest
+                    .query_map(params![s.account_key, s.window], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                let same =
+                    |row: &(i64, f64, Option<i64>, i64)| row.1 == used && row.2 == s.resets_at;
+                match latest.as_slice() {
+                    [last, prev] if same(last) && same(prev) => {
+                        if s.sampled_at > last.3 {
+                            slide.execute(params![s.sampled_at, last.0])?;
+                        }
+                    }
+                    // A replayed sample (same value, not newer) adds nothing.
+                    [last, ..] if same(last) && s.sampled_at <= last.3 => {}
+                    _ => {
+                        insert.execute(params![
+                            s.account_key,
+                            s.window,
+                            used,
+                            s.resets_at,
+                            s.sampled_at,
+                        ])?;
+                    }
+                }
             }
             Ok(())
         })();
@@ -70,19 +94,31 @@ impl UsageStore for Db {
              WHERE account_key=?1 AND window=?2 AND sampled_at>=?3 \
              ORDER BY sampled_at",
         )?;
-        let rows = stmt
-            .query_map(params![account_key, window, since], |r| {
-                Ok(UsageSample {
-                    account_key: account_key.to_string(),
-                    window: window.to_string(),
-                    used_percent: r.get::<_, f64>(0)? as f32,
-                    resets_at: r.get::<_, Option<i64>>(1)?,
-                    sampled_at: r.get::<_, i64>(2)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-        Ok(rows)
+        let rows = stmt.query_map(params![account_key, window, since], |r| {
+            Ok(UsageSample {
+                account_key: account_key.to_string(),
+                window: window.to_string(),
+                used_percent: r.get::<_, f64>(0)? as f32,
+                resets_at: r.get::<_, Option<i64>>(1)?,
+                sampled_at: r.get::<_, i64>(2)?,
+            })
+        })?;
+        // A pure cache: a corrupt sample is logged and skipped so the rest of
+        // the history still draws.
+        let mut samples = Vec::new();
+        for row in rows {
+            match row {
+                Ok(sample) => samples.push(sample),
+                Err(error) => tracing::warn!(
+                    target: "thegn::db",
+                    account_key = account_key,
+                    window = window,
+                    error = %error,
+                    "stored usage sample is unreadable; skipping it"
+                ),
+            }
+        }
+        Ok(samples)
     }
 
     fn prune_usage_samples(&self, before: i64) -> Result<usize> {
@@ -159,33 +195,109 @@ mod tests {
         assert_eq!(db.prune_usage_samples(250).unwrap(), 0);
     }
 
+    fn rows(db: &Db) -> Vec<(f64, i64)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT used_percent, sampled_at FROM usage_samples ORDER BY sampled_at")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn steady(pct: f32, at: i64) -> UsageSample {
+        UsageSample {
+            resets_at: Some(10_000),
+            ..sample("account-a", "5h", pct, at)
+        }
+    }
+
+    // Behaviour deliberately changed by THE-3359: a repeated identical sample
+    // now records the run's end (second row) instead of being dropped, and a
+    // third identical sample slides that end row forward rather than adding one.
     #[test]
-    fn repeated_identical_sample_does_not_insert_another_row() {
+    fn repeated_identical_sample_keeps_first_and_last_of_the_run() {
         let db = Db::open_memory().unwrap();
-        let original = sample("account-a", "5h", 30.0, 300);
-        db.put_usage_samples(std::slice::from_ref(&original))
-            .unwrap();
-        let mut later_unchanged = sample("account-a", "5h", 30.0, 600);
-        later_unchanged.resets_at = original.resets_at;
-        db.put_usage_samples(std::slice::from_ref(&later_unchanged))
-            .unwrap();
+        for at in [300, 600, 900, 1200] {
+            db.put_usage_samples(&[steady(30.0, at)]).unwrap();
+        }
+        assert_eq!(rows(&db), vec![(30.0, 300), (30.0, 1200)]);
 
-        let count: i64 = db
-            .conn()
-            .query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 1);
+        // Replaying an older identical sample adds nothing.
+        db.put_usage_samples(&[steady(30.0, 900)]).unwrap();
+        assert_eq!(rows(&db), vec![(30.0, 300), (30.0, 1200)]);
 
+        // A changed reset time is a new observation, not part of the run.
         let changed_reset = UsageSample {
-            resets_at: original.resets_at.map(|resets_at| resets_at + 1),
-            ..later_unchanged
+            resets_at: Some(10_001),
+            ..steady(30.0, 1500)
         };
         db.put_usage_samples(std::slice::from_ref(&changed_reset))
             .unwrap();
-        let count: i64 = db
-            .conn()
-            .query_row("SELECT COUNT(*) FROM usage_samples", [], |row| row.get(0))
+        assert_eq!(rows(&db).len(), 3);
+    }
+
+    /// THE-3359: after a steady run and a change, the history must show when
+    /// the plateau ended so the burn-rate slope covers only the real climb.
+    #[test]
+    fn steady_run_then_change_keeps_the_plateau_end_for_the_slope() {
+        let db = Db::open_memory().unwrap();
+        for at in (0..=10).map(|h| h * 3600) {
+            db.put_usage_samples(&[steady(40.0, at)]).unwrap();
+        }
+        db.put_usage_samples(&[steady(60.0, 11 * 3600)]).unwrap();
+        let hist = db.usage_history("account-a", "5h", 0).unwrap();
+        let points: Vec<(i64, f32)> = hist
+            .iter()
+            .map(|h| (h.sampled_at, h.used_percent))
+            .collect();
+        assert_eq!(
+            points,
+            vec![(0, 40.0), (10 * 3600, 40.0), (11 * 3600, 60.0)],
+            "the last steady sample bounds the climb to the final hour"
+        );
+    }
+
+    /// Regression (THE-3482): an undecodable sample was dropped with no log.
+    #[test]
+    fn usage_history_logs_and_skips_an_undecodable_sample() {
+        #[derive(Clone)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let db = Db::open_memory().unwrap();
+        db.put_usage_samples(&[sample("a", "5h", 10.0, 100), sample("a", "5h", 30.0, 300)])
             .unwrap();
-        assert_eq!(count, 2);
+        db.conn()
+            .execute(
+                "UPDATE usage_samples SET used_percent=X'FF00' WHERE sampled_at=300",
+                [],
+            )
+            .unwrap();
+
+        let capture = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish();
+        let hist = tracing::subscriber::with_default(subscriber, || {
+            db.usage_history("a", "5h", 0).unwrap()
+        });
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].sampled_at, 100);
+        let log = String::from_utf8(capture.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("usage sample is unreadable"), "{log}");
     }
 }

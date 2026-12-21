@@ -239,6 +239,96 @@ fn trigger_durations_convert_to_minutes_before() {
     assert_eq!(parse_trigger_minutes("-P1W"), Some(7 * 24 * 60));
     // A trigger AFTER the start is not a reminder we can raise.
     assert_eq!(parse_trigger_minutes("PT10M"), None);
+    assert_eq!(parse_trigger_minutes("-P"), None);
+    assert_eq!(parse_trigger_minutes("-PT90S"), Some(1));
+}
+
+#[test]
+fn organizer_mailto_scheme_is_stripped_case_insensitively() {
+    // URI schemes are case-insensitive (RFC 3986 §3.1); Exchange and Outlook
+    // emit `MAILTO:`, which used to leak into the displayed organizer.
+    for value in [
+        "mailto:jane@example.com",
+        "MAILTO:jane@example.com",
+        "MailTo:jane@example.com",
+        " mailto:jane@example.com ",
+    ] {
+        let doc = format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:o\r\nDTSTART:20260821T090000Z\r\nORGANIZER;CN=Jane:{value}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        let events = parse_ics(&doc, "UTC");
+        assert_eq!(events.len(), 1, "{value:?}");
+        assert_eq!(events[0].organizer, "jane@example.com", "{value:?}");
+    }
+}
+
+#[test]
+fn organizer_with_another_scheme_keeps_its_original_value() {
+    let value = " custom:directory/person ";
+    let doc = format!(
+        "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:o\r\nDTSTART:20260821T090000Z\r\nORGANIZER:{value}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let events = parse_ics(&doc, "UTC");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].organizer, value);
+}
+
+#[test]
+fn oversized_trigger_durations_are_dropped_not_wrapped_or_zeroed() {
+    // 500000 weeks overflows u32 minutes: this used to panic in debug builds
+    // and wrap to an arbitrary lead time in release.
+    assert_eq!(parse_trigger_minutes("-P500000W"), None);
+    assert_eq!(parse_trigger_minutes("-P4000000D"), None);
+    assert_eq!(parse_trigger_minutes("-P400000W2000000D"), None);
+    // A component too large for u32 used to parse as 0, i.e. "remind at start".
+    assert_eq!(parse_trigger_minutes("-PT99999999999M"), None);
+    assert_eq!(parse_trigger_minutes("-PT999999999999999999999S"), None);
+    // The largest representable lead still parses.
+    assert_eq!(
+        parse_trigger_minutes(&format!("-PT{}M", u32::MAX)),
+        Some(u32::MAX)
+    );
+}
+
+#[test]
+fn unsupported_explicit_alarm_suppresses_configured_default() {
+    let event = |alarm: &str| {
+        format!(
+            "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:event\r\nDTSTART:20260821T100000Z\r\n{alarm}END:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    };
+    let explicit = parse_ics(
+        &event("BEGIN:VALARM\r\nTRIGGER:-P500000W\r\nEND:VALARM\r\n"),
+        "UTC",
+    );
+    let no_alarm = parse_ics(&event(""), "UTC");
+    let defaults = [Reminder { minutes_before: 10 }];
+    let start_ms = d(2026, 8, 21)
+        .and_hms_opt(10, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+
+    assert_eq!(explicit.len(), 1);
+    assert!(
+        crate::calendar::reminders::due(
+            &explicit,
+            chrono_tz::UTC,
+            &defaults,
+            start_ms - 600_001,
+            start_ms - 599_999,
+        )
+        .is_empty()
+    );
+    let default_due = crate::calendar::reminders::due(
+        &no_alarm,
+        chrono_tz::UTC,
+        &defaults,
+        start_ms - 600_001,
+        start_ms - 599_999,
+    );
+    assert_eq!(default_due.len(), 1);
+    assert_eq!(default_due[0].trigger_mins, 10);
 }
 
 #[test]
@@ -259,7 +349,14 @@ fn valarm_related_controls_reminder_reference_point() {
         parse_reminder("110000", ";RELATED=END:-PT150M"),
         vec![Reminder { minutes_before: 30 }]
     );
-    assert!(parse_reminder("100000", ";RELATED=END:-PT15M").is_empty());
+    // HUNT-core-8: an explicit alarm thegn cannot schedule (after the start)
+    // stays a sentinel beyond the reminder horizon, so defaults cannot replace it.
+    assert_eq!(
+        parse_reminder("100000", ";RELATED=END:-PT15M"),
+        vec![Reminder {
+            minutes_before: crate::calendar::reminders::MAX_LEAD_MINS + 1
+        }]
+    );
     assert!(parse_reminder("100000", ";RELATED=BOGUS:-PT10M").is_empty());
     assert_eq!(
         parse_reminder("100000", ";RELATED=START:-PT10M"),
@@ -269,7 +366,12 @@ fn valarm_related_controls_reminder_reference_point() {
     let mismatched_zones = "BEGIN:VEVENT\r\nUID:event\r\nDTSTART;TZID=America/Los_Angeles:20260821T090000\r\nDTEND;TZID=Europe/London:20260821T180000\r\nBEGIN:VALARM\r\nTRIGGER;RELATED=END:-PT120M\r\nEND:VALARM\r\nEND:VEVENT\r\n";
     let (result, events) = admitted(mismatched_zones, 10);
     result.unwrap();
-    assert!(events[0].reminders.is_empty());
+    assert_eq!(
+        events[0].reminders,
+        vec![Reminder {
+            minutes_before: crate::calendar::reminders::MAX_LEAD_MINS + 1
+        }]
+    );
 }
 
 #[test]
@@ -792,4 +894,41 @@ fn an_oversized_line_with_a_folded_name_is_refused_inside_an_event() {
     let (r, out) = admitted(&doc, 10);
     r.unwrap();
     assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn last_modified_wins_over_an_earlier_dtstamp() {
+    // Google Calendar exports DTSTAMP (the fetch time) before LAST-MODIFIED.
+    let ms = |s: &str| parse_ics_datetime(s).unwrap().and_utc().timestamp_millis();
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nLAST-MODIFIED:20261001T080000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].updated_at_ms, ms("20261001T080000Z"));
+
+    let reversed = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nLAST-MODIFIED:20261001T080000Z\nDTSTAMP:20261212T120000Z\nEND:VEVENT\nEND:VCALENDAR";
+    assert_eq!(
+        parse_ics(reversed, "UTC")[0].updated_at_ms,
+        ms("20261001T080000Z")
+    );
+}
+
+#[test]
+fn dtstamp_is_the_fallback_without_last_modified() {
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(
+        evs[0].updated_at_ms,
+        parse_ics_datetime("20261212T120000Z")
+            .unwrap()
+            .and_utc()
+            .timestamp_millis()
+    );
+}
+
+#[test]
+fn epoch_last_modified_wins_over_a_nonzero_dtstamp() {
+    let input = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:x\nDTSTART:20261012T090000Z\nDTSTAMP:20261212T120000Z\nLAST-MODIFIED:19700101T000000Z\nEND:VEVENT\nEND:VCALENDAR";
+    let evs = parse_ics(input, "UTC");
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].updated_at_ms, 0);
 }

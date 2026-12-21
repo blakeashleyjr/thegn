@@ -154,11 +154,11 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "model_proxy",
     "network",
     "notifications",
-    "observe",
     "pins",
     "pipeline",
     "placement",
     "plugins",
+    "privacy",
     "pr",
     "pr_queue",
     "presets",
@@ -186,6 +186,8 @@ const SECURITY_RELEVANT_ROOTS: &[&str] = &[
     "usage",
     "voice",
     "workers",
+    "workflow",
+    "workflows",
     "watch",
     "weather",
     "workspace",
@@ -243,6 +245,7 @@ const UNKNOWN_KEY: &str = ": unknown key";
 const HINT_PREFIX: &str = "(did you mean `";
 
 /// Split walk errors into (errors, ignorable warnings) under `policy`.
+#[cfg(test)]
 pub(crate) fn split_unknown_keys(
     messages: Vec<String>,
     policy: UnknownKeys,
@@ -254,7 +257,13 @@ pub(crate) fn split_unknown_keys(
     let mut warnings = Vec::new();
     for message in messages {
         match message.split_once(UNKNOWN_KEY) {
-            Some((path, tail)) => {
+            // Only the walk's own rendering counts: `{path}: unknown key`,
+            // optionally followed by the hint. Any other message that merely
+            // CONTAINS the marker (an enum or semantic error echoing a user
+            // value such as `"a: unknown key"`) stays a hard error.
+            Some((path, tail))
+                if tail.is_empty() || tail.starts_with(&format!(" {HINT_PREFIX}")) =>
+            {
                 let hint = tail
                     .split_once(HINT_PREFIX)
                     .and_then(|(_, rest)| rest.split_once('`'))
@@ -265,7 +274,41 @@ pub(crate) fn split_unknown_keys(
                     warnings.push(format!("{message} (ignored by this build)"));
                 }
             }
-            None => errors.push(message),
+            _ => errors.push(message),
+        }
+    }
+    (errors, warnings)
+}
+
+fn split_classified_unknown_keys(
+    messages: Vec<String>,
+    unknown_keys: &[String],
+    policy: UnknownKeys,
+) -> (Vec<String>, Vec<String>) {
+    if policy == UnknownKeys::Reject {
+        return (messages, Vec::new());
+    }
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    for message in messages {
+        if !unknown_keys.contains(&message) {
+            errors.push(message);
+            continue;
+        }
+        let (path, hint) = message
+            .split_once(UNKNOWN_KEY)
+            .map(|(path, tail)| {
+                let hint = tail
+                    .split_once(HINT_PREFIX)
+                    .and_then(|(_, rest)| rest.split_once('`'))
+                    .map(|(hint, _)| hint);
+                (path, hint)
+            })
+            .unwrap_or((&message, None));
+        if unknown_key_refuses(path, hint) {
+            errors.push(message);
+        } else {
+            warnings.push(format!("{message} (ignored by this build)"));
         }
     }
     (errors, warnings)
@@ -324,7 +367,8 @@ pub fn validate_diagnostics_with_policy(
             message: locate_compat_diagnostic(body, message.clone()),
         })
         .collect();
-    let (errors, ignorable) = split_unknown_keys(validate_normalized(&normalized.body), policy);
+    let (schema_errors, unknown_keys) = validate_normalized(&normalized.body);
+    let (errors, ignorable) = split_classified_unknown_keys(schema_errors, &unknown_keys, policy);
     diagnostics.extend(ignorable.into_iter().map(|message| ValidationDiagnostic {
         severity: ValidationSeverity::Warning,
         message,
@@ -349,6 +393,12 @@ pub fn validate_diagnostics_with_policy(
                 message,
             }
         }));
+        diagnostics.extend(serve_iroh_warnings(&cfg).into_iter().map(|message| {
+            ValidationDiagnostic {
+                severity: ValidationSeverity::Warning,
+                message,
+            }
+        }));
         diagnostics.extend(list_value_warnings(&cfg).into_iter().map(|message| {
             ValidationDiagnostic {
                 severity: ValidationSeverity::Warning,
@@ -365,6 +415,18 @@ pub fn validate_diagnostics_with_policy(
                     message,
                 }),
         );
+        diagnostics.extend(cfg.git_commands.iter().enumerate().filter_map(|(index, cmd)| {
+            cmd.key
+                .chars()
+                .next()
+                .filter(|key| matches!(key.to_ascii_lowercase(), 'j' | 'k' | 'q'))
+                .map(|_| ValidationDiagnostic {
+                    severity: ValidationSeverity::Warning,
+                    message: format!(
+                        "git_commands[{index}].key: reserved menu key (j, k, or q; case-insensitive); command remains available through Enter"
+                    ),
+                })
+        }));
         if cfg.voice.kind == crate::config::VoiceKind::Http
             && let Err(message) = cfg.voice.validate_credential_transport()
         {
@@ -372,6 +434,20 @@ pub fn validate_diagnostics_with_policy(
                 severity: ValidationSeverity::Error,
                 message,
             });
+        }
+        if let Err(message) = crate::privacy_scrub::ordered_rules(&cfg.privacy.replacements) {
+            diagnostics.push(ValidationDiagnostic {
+                severity: ValidationSeverity::Error,
+                message,
+            });
+        }
+        for hook in &cfg.privacy.hooks {
+            if !["pre-commit-lane", "brief", "report"].contains(&hook.as_str()) {
+                diagnostics.push(ValidationDiagnostic {
+                    severity: ValidationSeverity::Error,
+                    message: format!("privacy.hooks contains unknown output class {hook:?}"),
+                });
+            }
         }
         for (index, mount) in cfg.sandbox.mounts.iter().enumerate() {
             if let Err(error) = crate::sandbox_mounts::parse_mount_checked(mount) {
@@ -481,14 +557,20 @@ fn invalid_deny_ref_patterns(cfg: &Config) -> Vec<String> {
         if let Some(git) = &profile.sandbox.git
             && let Some(patterns) = &git.deny_refs
         {
-            check(&format!("profiles.{name}.sandbox.git.deny_refs"), patterns);
+            check(
+                &format!("{}.sandbox.git.deny_refs", join_key("profiles", name)),
+                patterns,
+            );
         }
     }
     for (name, env) in &cfg.env {
         if let Some(git) = &env.sandbox.git
             && let Some(patterns) = &git.deny_refs
         {
-            check(&format!("env.{name}.sandbox.git.deny_refs"), patterns);
+            check(
+                &format!("{}.sandbox.git.deny_refs", join_key("env", name)),
+                patterns,
+            );
         }
     }
     invalid
@@ -509,11 +591,11 @@ fn source_location(body: &str, offset: usize) -> String {
 /// distinguishes repeated array elements.
 fn locate_diagnostic(body: &str, message: String) -> String {
     let diagnostic = message
-        .split_once("config would be rejected on load: ")
-        .map_or(message.as_str(), |(_, detail)| {
+        .strip_prefix("config would be rejected on load: ")
+        .map_or(message.as_str(), |detail| {
             detail.split_once("; ").map_or(detail, |(_, raw)| raw)
         });
-    let Some((path, _)) = diagnostic.split_once(": ") else {
+    let Some((path, _)) = split_diagnostic_path(diagnostic) else {
         return message;
     };
     let Ok(document) = toml_edit::Document::<&str>::parse(body) else {
@@ -571,10 +653,30 @@ fn locate_compat_diagnostic(body: &str, message: String) -> String {
     format!("{message} ({})", source_location(body, offset))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DiagnosticPathPart<'a> {
-    Key(&'a str),
+    Key(std::borrow::Cow<'a, str>),
     Index(usize),
+}
+
+/// Split a diagnostic into its rendered path and the rest at the first `": "`
+/// that is not inside a quoted key (see `join_key`).
+pub(crate) fn split_diagnostic_path(diagnostic: &str) -> Option<(&str, &str)> {
+    let bytes = diagnostic.as_bytes();
+    let mut in_quotes = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if in_quotes => index += 1,
+            b'"' => in_quotes = !in_quotes,
+            b':' if !in_quotes && bytes.get(index + 1) == Some(&b' ') => {
+                return Some((&diagnostic[..index], &diagnostic[index + 2..]));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
@@ -584,16 +686,42 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
+            b'"' if start == index => {
+                // Quoted key written by `join_key`: a TOML basic string with
+                // only `\"` and `\\` escapes.
+                let mut key = String::new();
+                let mut chars = path[index + 1..].char_indices();
+                let close = loop {
+                    let (offset, ch) = chars.next()?;
+                    match ch {
+                        '\\' => key.push(chars.next()?.1),
+                        '"' => break index + 1 + offset,
+                        _ => key.push(ch),
+                    }
+                };
+                parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Owned(key)));
+                index = close + 1;
+                match bytes.get(index) {
+                    None | Some(b'[') => {}
+                    Some(b'.') => index += 1,
+                    Some(_) => return None,
+                }
+                start = index;
+            }
             b'.' => {
                 if start < index {
-                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                    parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+                        &path[start..index],
+                    )));
                 }
                 index += 1;
                 start = index;
             }
             b'[' => {
                 if start < index {
-                    parts.push(DiagnosticPathPart::Key(&path[start..index]));
+                    parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+                        &path[start..index],
+                    )));
                 }
                 let close = path[index + 1..].find(']')? + index + 1;
                 parts.push(DiagnosticPathPart::Index(
@@ -609,7 +737,9 @@ fn diagnostic_path_parts(path: &str) -> Option<Vec<DiagnosticPathPart<'_>>> {
         }
     }
     if start < bytes.len() {
-        parts.push(DiagnosticPathPart::Key(&path[start..]));
+        parts.push(DiagnosticPathPart::Key(std::borrow::Cow::Borrowed(
+            &path[start..],
+        )));
     }
     Some(parts)
 }
@@ -766,14 +896,41 @@ fn mount_exposure_warnings(
             &workspace.sandbox_mounts,
         );
     }
-    crate::sandbox_runtime_escape::exposure_warnings(&labelled, runtime_dir, home)
+    let canonical_runtime = runtime_dir.map(crate::sandbox_runtime_escape::canonical_or_normalized);
+    let canonical_home = crate::sandbox_runtime_escape::canonical_or_normalized(home);
+    let parsed: Vec<_> = labelled
+        .iter()
+        .filter_map(|(label, spec)| {
+            crate::sandbox_mounts::parse_mount_checked(spec)
+                .ok()
+                .map(|mount| {
+                    let host = crate::sandbox_runtime_escape::canonical_or_normalized(
+                        std::path::Path::new(&mount.host),
+                    );
+                    (label.as_str(), spec.as_str(), mount, host)
+                })
+        })
+        .collect();
+    crate::sandbox_runtime_escape::exposure_warnings_for_parsed(
+        &parsed,
+        canonical_runtime.as_deref(),
+        &canonical_home,
+    )
 }
 
-fn validate_normalized(body: &str) -> Vec<String> {
+/// Admission needs this one filesystem-free semantic check from the richer
+/// validation diagnostics, which also inspect configured paths on disk.
+pub(crate) fn has_invalid_deny_ref_patterns(body: &str) -> bool {
+    toml::from_str::<Config>(body)
+        .ok()
+        .is_some_and(|cfg| !invalid_deny_ref_patterns(&cfg).is_empty())
+}
+
+fn validate_normalized(body: &str) -> (Vec<String>, Vec<String>) {
     let mut errs = Vec::new();
-    let val: toml::Value = match toml::from_str(body) {
+    let raw: toml::Value = match toml::from_str(body) {
         Ok(v) => v,
-        Err(e) => return vec![format!("TOML syntax error: {e}")],
+        Err(e) => return (vec![format!("TOML syntax error: {e}")], Vec::new()),
     };
     // The wholesale check load_layered enforces: if the body fails to
     // deserialize into `Config`, the entire file is discarded for defaults.
@@ -788,34 +945,106 @@ fn validate_normalized(body: &str) -> Vec<String> {
             false
         }
     };
-    let val = serde_json::to_value(val).expect("TOML values are JSON-compatible");
+    let relay_url_load_errors = if load_error {
+        relay_url_load_diagnostics(&raw)
+    } else {
+        Vec::new()
+    };
+    let mut val = serde_json::to_value(&raw).expect("TOML values are JSON-compatible");
+    // JSON has no representation for TOML's non-finite floats. Replace only
+    // known warn-and-keep display floats for the shape walk; typed diagnostics
+    // below still see the original TOML values through `Config`.
+    crate::config_admission::replace_non_finite_display_values(&mut val, &raw);
     let root = config_schema();
     let before_schema = errs.len();
-    walk_object(&root.schema, root, &val, "", &mut errs, true);
+    let mut schema_diagnostics = Vec::new();
+    let mut unknown_keys = Vec::new();
+    walk_object(
+        &root.schema,
+        root,
+        &val,
+        "",
+        &mut schema_diagnostics,
+        &mut unknown_keys,
+        true,
+    );
+    errs.extend(render_schema_diagnostics(schema_diagnostics));
     if load_error {
         let schema_errors = &errs[before_schema..];
         let unknown_key_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": unknown key"))
+            .filter(|message| unknown_keys.contains(message))
             .cloned()
             .collect();
         let type_errors: Vec<String> = schema_errors
             .iter()
-            .filter(|message| message.contains(": expected "))
+            .filter(|message| {
+                split_diagnostic_path(message)
+                    .is_some_and(|(_, detail)| detail.starts_with("expected "))
+                    && !message.starts_with("serve.iroh.relay_urls[")
+            })
             .cloned()
             .collect();
         errs.truncate(before_schema);
         errs.extend(unknown_key_errors);
         if type_errors.is_empty() {
-            errs.push("config would be rejected on load: invalid value type".to_string());
+            if relay_url_load_errors.is_empty() {
+                errs.push("config would be rejected on load: invalid value type".to_string());
+            }
         } else {
             errs.push(format!(
                 "config would be rejected on load: invalid value type; {}",
                 type_errors[0]
             ));
         }
+        errs.extend(relay_url_load_errors);
     }
-    errs
+    (errs, unknown_keys)
+}
+
+/// Retain diagnostics for every relay URL when a non-string array element
+/// makes `Config` deserialization fail before the typed relay validator runs.
+fn relay_url_load_diagnostics(value: &toml::Value) -> Vec<String> {
+    let Some(iroh) = value.get("serve").and_then(|serve| serve.get("iroh")) else {
+        return Vec::new();
+    };
+    if !iroh
+        .get("relay")
+        .and_then(toml::Value::as_str)
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("custom"))
+    {
+        return Vec::new();
+    }
+    let Some(urls) = iroh.get("relay_urls").and_then(toml::Value::as_array) else {
+        return Vec::new();
+    };
+    urls.iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let path = format!("serve.iroh.relay_urls[{index}]");
+            match value.as_str() {
+                Some(raw) => crate::config_daemon::validate_relay_url(raw)
+                    .err()
+                    .map(|reason| format!("{path}: {reason}")),
+                None => Some(format!(
+                    "{path}: expected string, got {}",
+                    toml_value_type(value)
+                )),
+            }
+        })
+        .collect()
+}
+
+fn toml_value_type(value: &toml::Value) -> &'static str {
+    match value {
+        toml::Value::String(_) => "string",
+        toml::Value::Integer(_) => "integer",
+        toml::Value::Float(_) => "number",
+        toml::Value::Boolean(_) => "boolean",
+        toml::Value::Datetime(_) => "datetime",
+        toml::Value::Array(_) => "array",
+        toml::Value::Table(_) => "table/object",
+    }
 }
 
 /// Existing typed checks in their original diagnostic order. Checked host
@@ -864,10 +1093,45 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }};
     }
-    let max_load = cfg.sandbox.limits.max_load;
-    if !max_load.is_finite() || max_load < 0.0 {
-        errs.push("sandbox.limits.max_load must be a finite non-negative load average".to_string());
-        stop!();
+    // Every layer that can set `[sandbox.limits]`: a negative or NaN overlay
+    // value would silently disable the heavy gate once applied (THE-3355).
+    let limits_layers = std::iter::once(("sandbox".to_string(), Some(&cfg.sandbox.limits)))
+        .chain(cfg.profiles.iter().map(|(name, profile)| {
+            (
+                format!("profiles.{name}.sandbox"),
+                profile.sandbox.limits.as_ref(),
+            )
+        }))
+        .chain(
+            cfg.env
+                .iter()
+                .map(|(name, env)| (format!("env.{name}.sandbox"), env.sandbox.limits.as_ref())),
+        );
+    for (layer, limits) in limits_layers {
+        let Some(max_load) = limits.map(|limits| limits.max_load) else {
+            continue;
+        };
+        if !max_load.is_finite() || max_load < 0.0 {
+            errs.push(format!(
+                "{layer}.limits.max_load: must be a finite non-negative load average"
+            ));
+            stop!();
+        }
+    }
+    for (name, zone) in &cfg.zone {
+        let Some(limit) = zone
+            .budget
+            .as_ref()
+            .and_then(|budget| budget.limit_compute_cost)
+        else {
+            continue;
+        };
+        if !limit.is_finite() || limit < 0.0 {
+            errs.push(format!(
+                "zone.{name}.budget.limit_compute_cost: must be a finite non-negative amount"
+            ));
+            stop!();
+        }
     }
     check_templates(cfg, &mut errs);
     stop!();
@@ -897,11 +1161,49 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     batch!(cfg.autopilot.validate("autopilot"));
     batch!(cfg.workers.validate());
     for (name, env) in &cfg.env {
-        if env.placement == crate::config::PlacementMode::AgentOnly
-            && env.provider.provider.trim().is_empty()
+        let provider_kind = crate::config::EnvProviderKind::of(env.provider.provider.trim());
+        if crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+            == crate::config_env_tables::EnvProviderKind::ClaudeCloud
+            && !matches!(
+                env.placement,
+                crate::config::PlacementMode::Local | crate::config::PlacementMode::AgentOnly
+            )
         {
             errs.push(format!(
-                "env.{name}.provider.provider must name the agent-only provider"
+                "env.{name}.placement for claude-cloud must be omitted or set to \"agent-only\""
+            ));
+            stop!();
+        }
+        if env.placement == crate::config::PlacementMode::AgentOnly
+            && !matches!(
+                provider_kind,
+                crate::config::EnvProviderKind::ClaudeManaged
+                    | crate::config::EnvProviderKind::CodexCloud
+                    | crate::config::EnvProviderKind::OpenaiAgents
+            )
+        {
+            errs.push(format!(
+                "env.{name}.provider.provider must name an agent-only provider (claude-managed, codex-cloud, openai-agents) for placement = \"agent-only\""
+            ));
+            stop!();
+        }
+        if provider_kind == crate::config::EnvProviderKind::ClaudeManaged
+            && env.placement != crate::config::PlacementMode::AgentOnly
+        {
+            errs.push(format!(
+                "env.{name}.placement must be \"agent-only\" for provider = \"claude-managed\""
+            ));
+            stop!();
+        }
+        if matches!(
+            provider_kind,
+            crate::config::EnvProviderKind::CodexCloud
+                | crate::config::EnvProviderKind::OpenaiAgents
+        ) && env.placement != crate::config::PlacementMode::AgentOnly
+        {
+            errs.push(format!(
+                "env.{name}.placement must be \"agent-only\" for provider \"{}\"",
+                provider_kind.as_str()
             ));
             stop!();
         }
@@ -915,15 +1217,15 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
             stop!();
         }
     }
-    batch!(cfg.jobs.validate("jobs", &cfg.env));
+    batch!(cfg.jobs.validate("jobs", cfg));
     for (slug, ws) in &cfg.workspace {
         batch!(
             ws.autopilot
-                .validate(&format!("workspace.{slug}.autopilot")),
+                .validate(&format!("{}.autopilot", join_key("project", slug))),
         );
         batch!(
             ws.jobs
-                .validate(&format!("workspace.{slug}.jobs"), &cfg.env),
+                .validate(&format!("{}.jobs", join_key("project", slug)), cfg),
         );
     }
     // `[[presets]]` semantic checks (empty preset, template `preset`
@@ -933,6 +1235,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // concurrency, `next` targets and cycles). Structure only — thegn
     // validates the org chart it will never execute.
     batch!(crate::config_pipeline::validate_pipeline(cfg));
+    // Named workflow charts share the config admission boundary with legacy
+    // pipeline stages; the synthesized pipeline chart is marked internal.
+    batch!(crate::config_workflow::validate_workflows(cfg));
     // Compatibility validation entry point; completion policy is generated
     // by the host at runtime and is not inferred from configurable task text.
     batch!(crate::config_pipeline::validate_stage_contracts(cfg));
@@ -943,7 +1248,7 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     // `[apps]` ids are a public cross-surface registry. Keep the diagnostic
     // actionable here, where the typed config (including enable switches) is
     // available.
-    batch!(cfg.apps.validate(cfg.observe.enabled));
+    batch!(cfg.apps.validate());
     // Skill names and directory-list syntax are a config-boundary
     // concern. Directory existence/discovery stays at the host edge.
     batch!(cfg.skills.validate());
@@ -1010,7 +1315,9 @@ pub(crate) fn typed_semantic_errors(cfg: &Config, mode: SemanticMode) -> Vec<Str
     if let Some(lead) = &cfg.lead {
         batch!(lead.validate(&cfg.agents));
     }
+    batch!(crate::mcp::config::validate_server_names(&cfg.mcp_servers));
     batch!(cfg.mcp_proxy.validate(&cfg.mcp_servers));
+    batch!(crate::mcp::config::validate_grants(&cfg.mcp_servers));
     for (name, profile) in &cfg.profiles {
         if profile.automations.is_empty() {
             continue;
@@ -1187,10 +1494,22 @@ fn sidebar_detail_warnings(cfg: &Config) -> Vec<String> {
 /// characters in user text are escaped.
 fn list_value_warnings(cfg: &Config) -> Vec<String> {
     let mut warnings = Vec::new();
-    for (i, value) in cfg.notifications.dnd.windows.iter().enumerate() {
-        if crate::notification_route::parse_window(value).is_none() {
-            warnings.push(format!(
-                "notifications.dnd.windows[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
+    let dnd = &cfg.notifications.dnd;
+    if !dnd.enabled && !dnd.windows.is_empty() {
+        warnings.push(
+            "notifications.dnd.windows is set but notifications.dnd.enabled = false; quiet hours are off (set enabled = true)"
+                .to_string(),
+        );
+    }
+    warnings.extend(invalid_dnd_window_warnings(
+        "notifications.dnd.windows",
+        &cfg.notifications.dnd.windows,
+    ));
+    for (profile, profile_cfg) in &cfg.profiles {
+        if let Some(dnd) = &profile_cfg.notifications.dnd {
+            warnings.extend(invalid_dnd_window_warnings(
+                &format!("profiles.{profile}.notifications.dnd.windows"),
+                &dnd.windows,
             ));
         }
     }
@@ -1198,6 +1517,18 @@ fn list_value_warnings(cfg: &Config) -> Vec<String> {
         if id != "antigravity" && crate::account::provider(id).is_none() {
             warnings.push(format!(
                 "usage.providers[{i}] = {id:?} is not a known usage provider; it is ignored"
+            ));
+        }
+    }
+    warnings
+}
+
+pub(crate) fn invalid_dnd_window_warnings(path: &str, windows: &[String]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (i, value) in windows.iter().enumerate() {
+        if crate::notification_route::parse_window(value).is_none() {
+            warnings.push(format!(
+                "{path}[{i}] = {value:?} is not a window (\"HH:MM-HH:MM\" with optional weekdays); it is ignored"
             ));
         }
     }
@@ -1309,10 +1640,43 @@ pub(crate) fn validate_config_schema_value(value: &serde_json::Value) -> Vec<Str
 pub(crate) fn validate_config_layer_schema_value(
     value: &serde_json::Value,
 ) -> (Vec<String>, Vec<String>) {
-    split_unknown_keys(
-        validate_schema_value_with_root(value, config_schema()),
-        UnknownKeys::RejectSecurityRelevant,
-    )
+    let (errors, unknown_keys) = validate_schema_value_with_root_classified(value, config_schema());
+    split_classified_unknown_keys(errors, &unknown_keys, UnknownKeys::RejectSecurityRelevant)
+}
+
+/// Validate an admitted config layer while preserving recognized reserved
+/// model-proxy providers for the daemon to exclude from routing. Strict user
+/// validation continues to report those kinds by name through
+/// `validate_config_layer_schema_value`. Unknown kinds remain schema errors.
+pub(crate) fn validate_config_layer_schema_value_for_admission(
+    value: &serde_json::Value,
+) -> (Vec<String>, Vec<String>) {
+    let mut schema_value = value.clone();
+    if let Some(providers) = schema_value
+        .get_mut("model_proxy")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|model_proxy| model_proxy.get_mut("providers"))
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for provider in providers {
+            let Some(kind) = provider
+                .as_object_mut()
+                .and_then(|provider| provider.get_mut("kind"))
+                .and_then(|kind| kind.as_str())
+                .and_then(crate::config_model_proxy::ModelProviderKind::from_str_any)
+            else {
+                continue;
+            };
+            if crate::seam::Kind::is_reserved(kind)
+                && let Some(kind_value) = provider
+                    .as_object_mut()
+                    .and_then(|provider| provider.get_mut("kind"))
+            {
+                *kind_value = serde_json::Value::String("openai".to_string());
+            }
+        }
+    }
+    validate_config_layer_schema_value(&schema_value)
 }
 
 #[cfg(test)]
@@ -1343,14 +1707,59 @@ pub(crate) mod semantic_observation {
     }
 }
 
+/// One schema-walk diagnostic: the dotted key path it concerns (empty for
+/// the document root) and the message about that key. Kept structured so
+/// consumers never have to re-split a rendered `"{path}: {message}"` string,
+/// which is ambiguous when a quoted key or the message contains `": "`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SchemaDiagnostic {
+    pub(crate) path: String,
+    pub(crate) message: String,
+}
+
+impl SchemaDiagnostic {
+    fn new(path: &str, message: impl Into<String>) -> Self {
+        SchemaDiagnostic {
+            path: path.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for SchemaDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
 /// Validate a format-neutral document against a config schema.  Repo-local
 /// overlays use this same walker as the trusted `Config` document, but supply
-/// their narrower `RepoConfigFile` schema.
+/// their narrower `RepoConfigFile` schema. Production callers use
+/// `validate_schema_value_structured` or `validate_schema_value_with_root`.
+#[cfg(test)]
 pub(crate) fn validate_schema_value<T: schemars::JsonSchema>(
     value: &serde_json::Value,
 ) -> Vec<String> {
+    render_schema_diagnostics(validate_schema_value_structured::<T>(value))
+}
+
+/// `validate_schema_value` with each diagnostic's path and message kept
+/// apart.
+pub(crate) fn validate_schema_value_structured<T: schemars::JsonSchema>(
+    value: &serde_json::Value,
+) -> Vec<SchemaDiagnostic> {
     let root = RootSchema::for_type::<T>();
-    validate_schema_value_with_root(value, &root)
+    let mut errs = Vec::new();
+    walk_object(
+        &root.schema,
+        &root,
+        value,
+        "",
+        &mut errs,
+        &mut Vec::new(),
+        true,
+    );
+    errs
 }
 
 /// Reuse a generated schema for bounded batches without changing validation.
@@ -1358,9 +1767,29 @@ pub(crate) fn validate_schema_value_with_root(
     value: &serde_json::Value,
     root: &RootSchema,
 ) -> Vec<String> {
+    validate_schema_value_with_root_classified(value, root).0
+}
+
+fn validate_schema_value_with_root_classified(
+    value: &serde_json::Value,
+    root: &RootSchema,
+) -> (Vec<String>, Vec<String>) {
     let mut errs = Vec::new();
-    walk_object(&root.schema, root, value, "", &mut errs, true);
-    errs
+    let mut unknown_keys = Vec::new();
+    walk_object(
+        &root.schema,
+        root,
+        value,
+        "",
+        &mut errs,
+        &mut unknown_keys,
+        true,
+    );
+    (render_schema_diagnostics(errs), unknown_keys)
+}
+
+fn render_schema_diagnostics(diagnostics: Vec<SchemaDiagnostic>) -> Vec<String> {
+    diagnostics.iter().map(ToString::to_string).collect()
 }
 
 /// Check every agent prompt/command template against the variables its surface
@@ -1447,7 +1876,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let p = &ws.pr_queue;
         if let Some(c) = p.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.pr_queue.agent_command"),
+                &format!("{}.pr_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1455,7 +1884,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(c) = ws.autopilot.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.autopilot.agent_command"),
+                &format!("{}.autopilot.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1468,7 +1897,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         ] {
             if let Some(t) = template.as_deref() {
                 check(
-                    &format!("workspace.{slug}.pr_queue.prompts.{name}"),
+                    &format!("{}.pr_queue.prompts.{name}", join_key("project", slug)),
                     t,
                     kind.prompt_vars(),
                     false,
@@ -1479,7 +1908,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         let o = &ws.merge_queue;
         if let Some(c) = o.agent_command.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.agent_command"),
+                &format!("{}.merge_queue.agent_command", join_key("project", slug)),
                 c,
                 COMMAND_VARS,
                 true,
@@ -1487,7 +1916,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.conflict.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.prompts.conflict"),
+                &format!("{}.merge_queue.prompts.conflict", join_key("project", slug)),
                 t,
                 TaskKind::MergeConflict.prompt_vars(),
                 false,
@@ -1495,7 +1924,10 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.prompts.gate_failure.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.prompts.gate_failure"),
+                &format!(
+                    "{}.merge_queue.prompts.gate_failure",
+                    join_key("project", slug)
+                ),
                 t,
                 TaskKind::GateFailure.prompt_vars(),
                 false,
@@ -1503,7 +1935,7 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
         }
         if let Some(t) = o.land_message.as_deref() {
             check(
-                &format!("workspace.{slug}.merge_queue.land_message"),
+                &format!("{}.merge_queue.land_message", join_key("project", slug)),
                 t,
                 LAND_MESSAGE_VARS,
                 false,
@@ -1528,8 +1960,11 @@ fn check_templates(cfg: &Config, errs: &mut Vec<String>) {
 
 /// `[serve]` invariants the schema walk cannot express. A wildcard CORS origin
 /// is rejected: the control API is bearer-token authenticated, and `*` must
-/// never be paired with credentialed cross-origin fetch.
+/// never be paired with credentialed cross-origin fetch. `[serve.iroh]` relay
+/// errors (custom without valid https URLs, n0 with explicit URLs) land here;
+/// its warnings come from `serve_iroh_warnings`.
 fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
+    errs.extend(cfg.serve.device_token_errors());
     if let Err(error) = cfg.serve.resolve_transport(None, false) {
         errs.push(format!("serve transport: {error}"));
     }
@@ -1542,6 +1977,12 @@ fn check_serve(cfg: &Config, errs: &mut Vec<String>) {
             );
         }
     }
+    errs.extend(cfg.serve.iroh.diagnostics().errors);
+}
+
+/// `[serve.iroh]` advisories, e.g. `relay_urls` set while `relay = "off"`.
+fn serve_iroh_warnings(cfg: &Config) -> Vec<String> {
+    cfg.serve.iroh.diagnostics().warnings
 }
 
 /// Resolve a `$ref` (`#/definitions/Name`) to its definition name.
@@ -1554,14 +1995,15 @@ fn walk_schema(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
     // `Schema::Bool` (e.g. `additionalProperties: false`) constrains shape,
     // which the wholesale `Config` parse already enforces — nothing enum-shaped
     // to check.
     if let Schema::Object(obj) = schema {
-        walk_object(obj, root, value, path, errs, check_types);
+        walk_object(obj, root, value, path, errs, unknown_keys, check_types);
     }
 }
 
@@ -1571,13 +2013,14 @@ fn walk_object(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
     // Resolve `$ref` through the root's definitions.
     if let Some(reference) = &obj.reference {
         if let Some(def) = root.definitions.get(ref_name(reference)) {
-            walk_schema(def, root, value, path, errs, check_types);
+            walk_schema(def, root, value, path, errs, unknown_keys, check_types);
         }
         return;
     }
@@ -1587,13 +2030,13 @@ fn walk_object(
     // branch in isolation and accept the union as soon as one branch is clean.
     if let Some(sub) = &obj.subschemas {
         for s in sub.all_of.iter().flatten() {
-            walk_schema(s, root, value, path, errs, check_types);
+            walk_schema(s, root, value, path, errs, unknown_keys, check_types);
         }
         if let Some(branches) = &sub.any_of {
-            walk_union(branches, root, value, path, errs, check_types);
+            walk_union(branches, root, value, path, errs, unknown_keys, check_types);
         }
         if let Some(branches) = &sub.one_of {
-            walk_union(branches, root, value, path, errs, check_types);
+            walk_union(branches, root, value, path, errs, unknown_keys, check_types);
         }
     }
     // `sandbox.failover` and `env.<name>.failover` retain a legacy boolean
@@ -1601,18 +2044,27 @@ fn walk_object(
     // the enum's canonical string shape. Preserve that compatibility while
     // still type-checking every other schema node.
     let legacy_failover_bool = value.is_boolean() && path.rsplit('.').next() == Some("failover");
+    // TOML has no null: serde_json renders a parsed `nan` / `inf` float as
+    // null. Let it reach the duration check (durations refuse non-finite
+    // values) and the typed range warnings instead of misreporting a type error.
+    let non_finite_float = value.is_null()
+        && expected_type(obj, value)
+            .is_some_and(|expected| expected.split(" or ").any(|kind| kind == "number"));
     if check_types
         && !legacy_failover_bool
+        && !non_finite_float
         && let Some(expected) = expected_type(obj, value)
         && !value_matches_type(value, &expected)
     {
-        errs.push(format!(
-            "{path}: expected {expected}, got {}",
-            value_type(value)
+        errs.push(SchemaDiagnostic::new(
+            path,
+            format!("expected {expected}, got {}", value_type(value)),
         ));
         return;
     }
-    crate::config_duration::check_number(obj, value, path, errs);
+    if let Some(message) = crate::config_duration::number_error(obj, value) {
+        errs.push(SchemaDiagnostic::new(path, message));
+    }
     // The strict enum check: only nodes carrying the `config_enum!` marker,
     // and only string TOML values — `failover` keys legally accept a bool
     // (`de_failover`), and genuinely wrong types are already reported by the
@@ -1621,34 +2073,58 @@ fn walk_object(
         && let Some(marker) = obj.extensions.get(ENUM_MARKER)
         && let Err(e) = check_enum(obj, marker, s)
     {
-        errs.push(format!("{path}: {e}"));
+        errs.push(SchemaDiagnostic::new(path, e));
     }
     match value {
         serde_json::Value::Object(table) => {
             if let Some(ov) = &obj.object {
                 for (key, child) in table {
                     let child_path = join_key(path, key);
-                    if let Some(prop) = ov.properties.get(key) {
-                        walk_schema(prop, root, child, &child_path, errs, check_types);
+                    // Serde field aliases (`metrics.interval-secs`) resolve to
+                    // the canonical schema property, as the loader does.
+                    let property = schema_property_key(path, key);
+                    if let Some(prop) = ov.properties.get(property) {
+                        walk_schema(
+                            prop,
+                            root,
+                            child,
+                            &child_path,
+                            errs,
+                            unknown_keys,
+                            check_types,
+                        );
                     } else if path == "inbox" {
                         // `InboxConfig` denies unknown fields at deserialize
                         // time, but schemars exposes an open object here. Keep
                         // the security-relevant account root strict in the
                         // admitted-layer schema walk as well.
-                        errs.push(format!("{child_path}: unknown key"));
+                        let diagnostic = SchemaDiagnostic::new(&child_path, "unknown key");
+                        unknown_keys.push(diagnostic.to_string());
+                        errs.push(diagnostic);
                     } else if let Some(additional) = &ov.additional_properties {
                         // Map tables: `[env.<name>]`, `[host.<name>]`, …
-                        walk_schema(additional, root, child, &child_path, errs, check_types);
+                        walk_schema(
+                            additional,
+                            root,
+                            child,
+                            &child_path,
+                            errs,
+                            unknown_keys,
+                            check_types,
+                        );
                     } else if !LEGACY_KEYS.contains(&child_path.as_str()) {
                         // Not in the schema: the lenient loader drops it
                         // silently (a typo'd key is the classic "my config
                         // does nothing" bug), so strict validation names it,
                         // with a nearest-key hint when one is close.
                         let hint = nearest_key(key, ov.properties.keys().map(String::as_str));
-                        errs.push(match hint {
-                            Some(h) => format!("{child_path}: unknown key (did you mean `{h}`?)"),
-                            None => format!("{child_path}: unknown key"),
-                        });
+                        let message = match hint {
+                            Some(h) => format!("unknown key (did you mean `{h}`?)"),
+                            None => "unknown key".to_string(),
+                        };
+                        let diagnostic = SchemaDiagnostic::new(&child_path, message);
+                        unknown_keys.push(diagnostic.to_string());
+                        errs.push(diagnostic);
                     }
                 }
             }
@@ -1664,12 +2140,22 @@ fn walk_object(
                         child,
                         &format!("{path}[{i}]"),
                         errs,
+                        unknown_keys,
                         check_types,
                     );
                 }
             }
         }
         _ => {}
+    }
+}
+
+fn schema_property_key<'a>(path: &str, key: &'a str) -> &'a str {
+    match (path, key) {
+        ("metrics", "interval-secs") => "interval_secs",
+        ("metrics", "timeout-ms") => "timeout_ms",
+        ("metrics", "max-body-bytes") => "max_body_bytes",
+        _ => crate::config_duration::duration_property_key(path, key),
     }
 }
 
@@ -1682,18 +2168,47 @@ fn walk_union(
     root: &RootSchema,
     value: &serde_json::Value,
     path: &str,
-    errs: &mut Vec<String>,
+    errs: &mut Vec<SchemaDiagnostic>,
+    unknown_keys: &mut Vec<String>,
     check_types: bool,
 ) {
+    let mut enum_error = None;
+    let enum_prefix = format!("{path}: unknown ");
     let matched = branches.iter().any(|branch| match branch {
         Schema::Bool(allowed) => *allowed,
         Schema::Object(_) => {
             let mut branch_errs = Vec::new();
-            walk_schema(branch, root, value, path, &mut branch_errs, check_types);
-            branch_errs.is_empty()
+            let mut branch_unknown_keys = Vec::new();
+            walk_schema(
+                branch,
+                root,
+                value,
+                path,
+                &mut branch_errs,
+                &mut branch_unknown_keys,
+                check_types,
+            );
+            let branch_matched = branch_errs.is_empty();
+            if branch_matched {
+                unknown_keys.extend(branch_unknown_keys);
+            }
+            if enum_error.is_none()
+                && value.is_string()
+                && let Some(error) = branch_errs.into_iter().find(|error| {
+                    error.to_string().starts_with(enum_prefix.as_str())
+                        || error.message.contains(" is reserved:")
+                })
+            {
+                enum_error = Some(error);
+            }
+            branch_matched
         }
     });
     if matched {
+        return;
+    }
+    if let Some(error) = enum_error {
+        errs.push(error);
         return;
     }
 
@@ -1708,9 +2223,9 @@ fn walk_union(
     } else {
         shapes.join(" or ")
     };
-    errs.push(format!(
-        "{path}: expected one of: {accepted}, got {}",
-        value_type(value)
+    errs.push(SchemaDiagnostic::new(
+        path,
+        format!("expected one of: {accepted}, got {}", value_type(value)),
     ));
 }
 
@@ -1808,7 +2323,7 @@ fn value_matches_type(value: &serde_json::Value, expected: &str) -> bool {
 /// values then aliases, and reproduce its exact error message on a miss.
 fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Result<(), String> {
     let norm = raw.trim().to_ascii_lowercase();
-    // Reserved spellings are accepted by the lenient loader (warn + default)
+    // Reserved spellings are accepted by the lenient loader (warn + keep)
     // but are a strict-validation error: the value names a provider this
     // build does not implement, and silently defaulting is not what the user
     // asked for.
@@ -1860,7 +2375,7 @@ fn check_enum(obj: &SchemaObject, marker: &serde_json::Value, raw: &str) -> Resu
 /// Top-level keys that were once real and are now explicitly tolerated by the
 /// lenient loader with their own warning (`Config::load` names them); strict
 /// validation stays quiet about them so the two messages don't double up.
-const LEGACY_KEYS: &[&str] = &["llm_proxy"];
+pub(crate) const LEGACY_KEYS: &[&str] = &["llm_proxy", "observe"];
 
 /// The closest known key by edit distance, when it is close enough to be a
 /// plausible typo (≤ 2 edits, or a case/underscore/hyphen variant).
@@ -1892,10 +2407,28 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Dotted key join; arrays use bracket form (`pins[0].location`).
+/// Dotted key join; arrays use bracket form (`pins[0].location`). A key that
+/// contains a path separator (`.`, `[`, `]`, `:`), a quote or a backslash, or
+/// is empty, is rendered as a TOML basic string (`env."a.b".host`) so the path
+/// stays unambiguous and `diagnostic_path_parts` can split it back.
 fn join_key(path: &str, key: &str) -> String {
+    let needs_quotes = key.is_empty() || key.contains(['.', '[', ']', ':', '"', '\\']);
+    let key = if needs_quotes {
+        let mut quoted = String::with_capacity(key.len() + 2);
+        quoted.push('"');
+        for ch in key.chars() {
+            if matches!(ch, '"' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(ch);
+        }
+        quoted.push('"');
+        std::borrow::Cow::Owned(quoted)
+    } else {
+        std::borrow::Cow::Borrowed(key)
+    };
     if path.is_empty() {
-        key.to_string()
+        key.into_owned()
     } else {
         format!("{path}.{key}")
     }
@@ -1904,6 +2437,47 @@ fn join_key(path: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jira_api_version_is_strict_on_both_config_surfaces_and_defaults_to_v3() {
+        assert!(validate_str("[issues.jira]\napi_version = \"2\"\n").is_empty());
+        assert!(
+            validate_str("[[issues.issue_accounts]]\nprovider = \"jira\"\napi_version = \"3\"\n")
+                .is_empty()
+        );
+        for (body, path) in [
+            (
+                "[issues.jira]\napi_version = \"4\"\n",
+                "issues.jira.api_version",
+            ),
+            (
+                "[[issues.issue_accounts]]\nprovider = \"jira\"\napi_version = \"v3\"\n",
+                "issues.issue_accounts[0].api_version",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors.iter().any(|error| error.contains(path)),
+                "{errors:?}"
+            );
+        }
+        let omitted = toml::from_str::<crate::config::JiraConfig>("").unwrap();
+        assert_eq!(omitted.api_version, crate::config::JiraApiVersion::V3);
+    }
+
+    /// `thegn config validate` rejects an out-of-range input-hold cap with a
+    /// pointed error naming the field and its bound (THE-3426).
+    #[test]
+    fn validate_rejects_an_out_of_range_input_hold_cap() {
+        let errors = validate_str("[daemon]\ninput_hold_cap_secs = 100000\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("input_hold_cap_secs") && e.contains("240")),
+            "{errors:?}"
+        );
+        assert!(validate_str("[daemon]\ninput_hold_cap_secs = 240\n").is_empty());
+    }
 
     #[test]
     fn client_scope_rejects_both_for_every_surface_except_perf_monitor() {
@@ -1929,6 +2503,23 @@ mod tests {
     }
 
     #[test]
+    fn mcp_server_grant_kind_typo_is_reported() {
+        let errors = validate_str(
+            "[mcp_servers.git]\ncommand = [\"npx\"]\ngrants = [{ kind = \"npm-install\", scope = \"**\" }]\n",
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("mcp_servers.git.grants[0].kind") && e.contains("npm-install")),
+            "{errors:?}"
+        );
+        let ok = validate_str(
+            "[mcp_servers.git]\ncommand = [\"npx\"]\ngrants = [{ kind = \"npm:install\", scope = \"**\" }]\n",
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+    }
+
+    #[test]
     fn unknown_client_keys_are_reported_by_config_health_validation() {
         let errors = validate_str("[client]\nunknown_option = true\n");
         assert!(
@@ -1950,6 +2541,32 @@ mod tests {
             diagnostic.severity == ValidationSeverity::Error
                 && diagnostic.message.contains("client.scope.medai")
         }));
+    }
+
+    #[test]
+    fn claude_managed_requires_agent_only_placement() {
+        let misplaced = validate_str(
+            "[env.cloud-dev]\nplacement = \"provider\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
+        );
+        assert!(
+            misplaced.iter().any(|error| {
+                error.contains("env.cloud-dev.placement") && error.contains("agent-only")
+            }),
+            "{misplaced:#?}"
+        );
+
+        let valid = validate_str(
+            "[env.cloud-dev]\nplacement = \"agent-only\"\n[env.cloud-dev.provider]\nprovider = \"claude-managed\"\n",
+        );
+        assert!(valid.is_empty(), "{valid:#?}");
+    }
+
+    #[test]
+    fn privacy_guard_and_hook_policy_are_strictly_validated() {
+        let errors =
+            validate_str("[privacy]\nguard = 'python3 test/guard.py'\nhooks = ['unknown']\n");
+        assert!(errors.iter().any(|error| error.contains("privacy.hooks")));
+        assert!(is_security_relevant_path("privacy.guard"));
     }
 
     #[test]
@@ -2365,9 +2982,29 @@ mod tests {
         // 116 → 118 (THE-2820): `[client.scope]` Scope and
         // `[client.consent]` ClientConsent — per-host surface placement and
         // per-capability consent policy.
+        // 116 → 117 (THE-801-S1): `[env.<name>.provider]` native pane credential
+        // categories — trusted, per-provider-account grants for the native pane.
+        // 118 -> 119: `[sidebar] harness_worktrees` (HarnessWorktrees) -
+        // placement of detected harness-owned worktrees in the sidebar.
+        // 119 -> 120 (fint-2 merge of trial-f1): both slices pinned 119; the
+        // union carries HarnessWorktrees and NativePaneCredentialCategory.
+        // 120 -> 126 (THE-2834-S1): agent backend effort, headroom, cost,
+        // failover trigger, cooldown, and recovery enums.
+        // 126 -> 127 (THE-3447): JiraApiVersion validates the two supported
+        // REST API versions on both legacy and named Jira account surfaces.
+        // 127 -> 128 (READY-HIGHLIGHT): `[sidebar] emphasize` (SidebarEmphasis)
+        // - which unread worktree signals receive bold emphasis.
+        // 118 → 119 (THE-3130): `[serve.iroh] relay` (ServeRelayMode) — Iroh
+        // relay policy; self-hosted (or none) by default, n0 opt-in.
+        // 128 -> 129 (fint-11 merge of THE-3130): ServeRelayMode joins the
+        // 128-enum base.
+        // 129 -> 130 (THE-2887): `[env.<name>.provider] network` (OpenAiNetwork)
+        // - OpenAI Agents worker network mode.
+        // 130 -> 131 (THE-3700): `[sidebar] inactive_workspaces` folds
+        // inactive workspace rows to the main worktree.
         assert_eq!(
             defs.len(),
-            118,
+            131,
             "config_enum definitions in the Config schema changed; update the \
              pin (and the exclusion note) deliberately: {defs:?}"
         );
@@ -2409,6 +3046,8 @@ mod tests {
         has("issues.provider", "IssueProviderKind");
         has("ui.sidebar_focus_detail", "FocusDetail");
         has("ui.sidebar_detail_when", "DetailWhen");
+        has("sidebar.emphasize", "SidebarEmphasis");
+        has("sidebar.inactive_workspaces", "InactiveWorkspaces");
         has("sandbox.git.mode", "SandboxGitMode");
         has("sandbox.git.transport", "GitTransport");
         has("sandbox.git.credential", "GitCredential");
@@ -2489,10 +3128,11 @@ mod tests {
             &serde_json::json!(false),
             "value",
             &mut errs,
+            &mut Vec::new(),
             true,
         );
         assert_eq!(
-            errs,
+            render_schema_diagnostics(errs),
             ["value: expected one of: string or table/object, got boolean"]
         );
     }
@@ -2526,10 +3166,7 @@ pre_create = [
             &apps["properties"]["tab_order"]["items"],
         ] {
             assert_eq!(id_schema["type"], "string");
-            assert_eq!(
-                id_schema["anyOf"][0]["enum"],
-                serde_json::json!(["work", "observe"])
-            );
+            assert_eq!(id_schema["anyOf"][0]["enum"], serde_json::json!(["work"]));
             assert_eq!(
                 id_schema["anyOf"][1]["pattern"],
                 "^plugin:[A-Za-z0-9._-]+:[A-Za-z0-9._-]+$"
@@ -2548,43 +3185,24 @@ pre_create = [
         assert!(
             errors.iter().any(|error| {
                 error.contains("observe-2")
-                    && error
-                        .contains("known tabs are work, observe or plugin:<plugin>:<contribution>")
+                    && error.contains("known tabs are work or plugin:<plugin>:<contribution>")
             }),
             "{errors:#?}"
         );
     }
 
     #[test]
-    fn app_default_must_be_enabled_and_duplicate_order_is_deduplicated() {
-        let errors = validate_str("[apps]\ndefault_tab = \"observe\"\n");
+    fn retired_observe_section_and_tab_id_still_load() {
+        // Configs written while the Observe tab existed carry `[observe]` and
+        // may name `observe` in `[apps]`; both are accepted and ignored.
+        let body = "[observe]\nenabled = false\nrefresh_interval_secs = 15\n\n[observe.prometheus]\nbase_url = \"\"\n\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"work\", \"observe\"]\n";
+        assert!(validate_str(body).is_empty(), "{:#?}", validate_str(body));
+        let cfg = toml::from_str::<Config>(body).expect("lenient load accepts [observe]");
+        assert!(cfg.apps.validate().is_empty());
+        let json = serde_json::to_value(&cfg).unwrap();
         assert!(
-            errors
-                .iter()
-                .any(|error| { error.contains("apps.default_tab") && error.contains("disabled") }),
-            "{errors:#?}"
-        );
-
-        let cfg = toml::from_str::<Config>(
-            "[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"observe\", \"work\", \"observe\"]\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.apps.effective_tab_order(cfg.observe.enabled),
-            ["observe", "work"]
-        );
-        assert!(validate_str(
-            "[observe]\nenabled = true\n[apps]\ndefault_tab = \"observe\"\ntab_order = [\"observe\", \"work\", \"observe\"]\n"
-        )
-        .is_empty());
-
-        // Mentioning a known but disabled app in the order is harmless; the
-        // app's own enable flag controls membership.
-        let disabled = toml::from_str::<Config>("[apps]\ntab_order = [\"observe\"]\n").unwrap();
-        assert!(validate_str("[apps]\ntab_order = [\"observe\"]\n").is_empty());
-        assert_eq!(
-            disabled.apps.effective_tab_order(disabled.observe.enabled),
-            ["work"]
+            json.get("observe").is_none(),
+            "[observe] is dropped, not kept"
         );
     }
 
@@ -2665,6 +3283,136 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
+    fn openai_cloud_worker_admission_checks_billing_secrets_and_egress() {
+        let valid_codex = "[env.codex]\nplacement = \"agent-only\"\n[env.codex.provider]\nprovider = \"codex-cloud\"\nattempts = 4\n";
+        assert!(validate_str(valid_codex).is_empty(), "{valid_codex}");
+
+        let valid_openai = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\n";
+        assert!(validate_str(valid_openai).is_empty(), "{valid_openai}");
+
+        let opted_in_egress = "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\nallow_unrestricted_egress = true\n";
+        assert!(
+            validate_str(opted_in_egress).is_empty(),
+            "{opted_in_egress}"
+        );
+
+        let hundred_hosts = vec!["\"api.example.test\""; 100].join(", ");
+        let hundred_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_hosts}]\n"
+        );
+        assert!(
+            validate_str(&hundred_domains).is_empty(),
+            "{hundred_domains}"
+        );
+        let hundred_one_hosts = vec!["\"api.example.test\""; 101].join(", ");
+        let hundred_one_domains = format!(
+            "[env.openai]\nplacement = \"agent-only\"\n[env.openai.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [{hundred_one_hosts}]\n"
+        );
+        assert!(
+            validate_str(&hundred_one_domains)
+                .iter()
+                .any(|error| error.contains("allowed_domains") && error.contains("1..=100"))
+        );
+
+        for (body, field, reason) in [
+            (
+                "[env.c.provider]\nprovider = \"codex-cloud\"\n",
+                "placement",
+                "must be \"agent-only\"",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\napi_key_env = \"env:TOKEN\"\n",
+                "api_key_env",
+                "does not accept an API key",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = []\n",
+                "allowed_domains",
+                "1..=100",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:KEY=VALUE\"\nbudget_usd = 1.0\n",
+                "api_key_env",
+                "valid API key SecretRef",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nnetwork = \"enabled\"\n",
+                "allow_unrestricted_egress",
+                "requires explicit",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 1.0\nallowed_domains = [\"*.example.test\"]\n",
+                "allowed_domains",
+                "without wildcards",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 5\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+            (
+                "[env.c]\nplacement = \"agent-only\"\n[env.c.provider]\nprovider = \"codex-cloud\"\nattempts = 0\n",
+                "attempts",
+                "must be 1..=4",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = 0.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = -1.0\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = inf\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+            (
+                "[env.o]\nplacement = \"agent-only\"\n[env.o.provider]\nprovider = \"openai-agents\"\napi_key_env = \"env:OPENAI_API_KEY\"\nbudget_usd = nan\n",
+                "budget_usd",
+                "require a finite positive budget",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains(field) && error.contains(reason)),
+                "{body:?} -> {errors:?}"
+            );
+            if body.contains("KEY=VALUE") {
+                assert!(
+                    errors.iter().all(|error| !error.contains("KEY=VALUE")),
+                    "secret ref contents must not appear in diagnostics: {errors:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn reserved_kinds_fail_strict_validation_by_name() {
         // Canonical spelling.
         let errs = validate_str("[ci]\nprovider = \"drone\"\n");
@@ -2687,9 +3435,16 @@ template = "image:registry.example/dev:1"
             ("[search]\nstructural = \"gritql\"\n", true),
             ("[search]\nstructural = \"ast-grep\"\n", false),
             ("[search]\nstructural = \"none\"\n", false),
-            // A reserved kind lenient-loads as the default `command` kind, so
-            // the fixture carries an argv: the reserved error must be the
-            // only (and first) one.
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"gemini\"\n",
+                true,
+            ),
+            (
+                "[[model_proxy.providers]]\nname = \"g\"\nkind = \"openai\"\n",
+                false,
+            ),
+            // The fixture carries an argv so the reserved error is the only
+            // (and first) one whichever way the lenient load lands.
             (
                 "[[inbox.accounts]]\nname = \"m\"\nkind = \"gmail\"\ncommand = [\"feed\"]\n",
                 true,
@@ -2764,6 +3519,102 @@ template = "image:registry.example/dev:1"
         }
     }
 
+    /// THE-3451: a map key containing `.` or `: ` is quoted in the rendered
+    /// path, so the diagnostic still names the key unambiguously and keeps
+    /// its TOML location.
+    #[test]
+    fn map_keys_with_separators_keep_their_location() {
+        assert_eq!(
+            validate_str("[env.\"a.b\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"a.b\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str("[env.\"x: y\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"x: y\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str(
+                "[env.\"config would be rejected on load: example\"]\nhots = \"box\"\n"
+            ),
+            vec![
+                "env.\"config would be rejected on load: example\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            validate_str("[env.\"q\\\"[0]\"]\nhots = \"box\"\n"),
+            vec![
+                "env.\"q\\\"[0]\".hots: unknown key (did you mean `host`?) (line 2, column 8)"
+                    .to_string()
+            ]
+        );
+    }
+
+    /// THE-3451: semantic errors for per-project tables name the canonical
+    /// `project.<slug>` key (as the schema, docs and mounts warnings do), not
+    /// the legacy `workspace.<slug>` spelling, whichever the user wrote.
+    #[test]
+    fn per_project_semantic_errors_use_the_project_prefix() {
+        let errs = validate_str("[project.x.autopilot]\nmax_concurrent = 0\n");
+        assert_eq!(
+            errs,
+            vec![
+                "project.x.autopilot.max_concurrent: must be at least 1 (line 2, column 18)"
+                    .to_string()
+            ]
+        );
+        let errs = validate_str("[project.x.pr_queue]\nagent_command = \"run {nope}\"\n");
+        assert!(
+            errs.iter()
+                .any(|e| e.starts_with("project.x.pr_queue.agent_command:")),
+            "{errs:?}"
+        );
+        assert!(errs.iter().all(|e| !e.contains("workspace.x")), "{errs:?}");
+
+        let errs = validate_str("[project.'q\"r'.autopilot]\nmax_concurrent = 0\n");
+        assert!(
+            errs.iter().any(|error| {
+                error.contains("project.\"q\\\"r\".autopilot.max_concurrent")
+                    && error.contains("(line 2, column 18)")
+            }),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn load_rejection_detail_uses_the_delimiter_after_quoted_keys() {
+        let errors = validate_str("[env.\"x: expected y\"]\nhoss = \"box\"\nhost = 42\n");
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("env.\"x: expected y\".host: expected string")
+                    && error.contains("(line 3, column 8)")
+            }),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_path_parts_reads_quoted_keys() {
+        let parts = diagnostic_path_parts("env.\"a.b\".list[2].\"x\\\"y\"").unwrap();
+        let rendered: Vec<String> = parts
+            .iter()
+            .map(|part| match part {
+                DiagnosticPathPart::Key(key) => format!("k:{key}"),
+                DiagnosticPathPart::Index(index) => format!("i:{index}"),
+            })
+            .collect();
+        assert_eq!(rendered, ["k:env", "k:a.b", "k:list", "i:2", "k:x\"y"]);
+        assert_eq!(join_key("env", "plain-name_1"), "env.plain-name_1");
+        assert_eq!(join_key("env", "a.b"), "env.\"a.b\"");
+        assert_eq!(join_key("", "x: y"), "\"x: y\"");
+    }
+
     #[test]
     fn unknown_key_suggests_nearest() {
         assert_eq!(
@@ -2796,6 +3647,114 @@ template = "image:registry.example/dev:1"
             Some("worktrees_dir")
         );
         assert_eq!(nearest_key("totally", ["worktrees_dir"].into_iter()), None);
+    }
+
+    #[test]
+    fn enum_value_echoing_unknown_key_marker_stays_an_error_under_layer_policy() {
+        // `ui` is not security-relevant, so a REAL unknown key there is an
+        // ignorable warning; an invalid enum value that merely contains the
+        // marker text must not be mistaken for one and demoted.
+        let body = "[ui]\nsidebar_project_sort = \"a: unknown key (did you mean `zzz`?)\"\n";
+        let diagnostics =
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == ValidationSeverity::Error
+                    && d.message
+                        .contains("ui.sidebar_project_sort: unknown workspace sort")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|d| d.message.contains("ignored by this build")),
+            "{diagnostics:?}"
+        );
+        let key_marker = "[ui]\n\"future: unknown key\" = true\n";
+        let diagnostics =
+            validate_diagnostics_with_policy(key_marker, UnknownKeys::RejectSecurityRelevant);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == ValidationSeverity::Warning
+                    && d.message.contains("\"future: unknown key\": unknown key")),
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.severity != ValidationSeverity::Error),
+            "{diagnostics:?}"
+        );
+        // The genuine unknown-key shapes keep their relaxed treatment.
+        let (errors, warnings) = split_unknown_keys(
+            vec![
+                "ui.zzz: unknown key".to_string(),
+                "ui.sidebar_project_srt: unknown key (did you mean `sidebar_project_sort`?)"
+                    .to_string(),
+            ],
+            UnknownKeys::RejectSecurityRelevant,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+    }
+
+    #[test]
+    fn non_finite_display_floats_warn_instead_of_type_error() {
+        for body in [
+            "[media]\nvolume_step = nan\n",
+            "[media]\nvolume_step = inf\n",
+            "[usage]\nwarn_percent = -inf\n",
+            "[stats]\nrefresh_rates = [nan]\n",
+        ] {
+            let errors = validate_str(body);
+            assert!(errors.is_empty(), "{body:?}: {errors:?}");
+            assert!(
+                validate_diagnostics(body)
+                    .iter()
+                    .any(|d| d.severity == ValidationSeverity::Warning
+                        && d.message.contains("finite numbers only")),
+                "{body:?}"
+            );
+            let raw = toml::from_str::<toml::Value>(body).unwrap();
+            let mut value = serde_json::to_value(&raw).unwrap();
+            crate::config_admission::replace_non_finite_display_values(&mut value, &raw);
+            assert!(
+                validate_config_layer_schema_value(&value).0.is_empty(),
+                "{body:?} must not be refused by layer admission"
+            );
+        }
+        // Non-finite DURATIONS still refuse, now with the duration message.
+        let errors = validate_str("[activity]\nquiet_grace_secs = nan\n");
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("activity.quiet_grace_secs: duration must be finite")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn metrics_kebab_aliases_are_known_keys() {
+        // `#[serde(alias = "interval-secs")]` / `"timeout-ms"`: the loader
+        // accepts them, so strict validation must not call them unknown.
+        let body = "[metrics]\ninterval-secs = 5.0\ntimeout-ms = 200\n";
+        assert!(validate_str(body).is_empty(), "{:?}", validate_str(body));
+        assert!(
+            validate_diagnostics_with_policy(body, UnknownKeys::RejectSecurityRelevant).is_empty()
+        );
+        // The alias is still range-checked like its canonical key.
+        let errors = validate_str(&format!(
+            "[metrics]\ntimeout-ms = {}\n",
+            crate::time_policy::MAX_DURATION_MILLIS + 1
+        ));
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.starts_with("metrics.timeout-ms: duration must be")),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -2853,6 +3812,76 @@ template = "image:registry.example/dev:1"
                 .any(|error| error.contains("sandbox.limits.max_load")),
             "{nan:?}"
         );
+    }
+
+    #[test]
+    fn zone_compute_caps_must_be_finite_and_non_negative() {
+        for (value, description) in [
+            ("-1.0", "negative"),
+            ("nan", "NaN"),
+            ("inf", "positive infinity"),
+            ("-inf", "negative infinity"),
+        ] {
+            let body = format!("[zone.clientA.budget]\nlimit_compute_cost = {value}\n");
+            let errors = validate_str(&body);
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.contains("zone.clientA.budget.limit_compute_cost")),
+                "{description} cap was not rejected: {errors:?}"
+            );
+        }
+
+        for (body, description) in [
+            ("[zone.clientA]\n", "omitted"),
+            ("[zone.clientA.budget]\nlimit_compute_cost = 0.0\n", "zero"),
+            (
+                "[zone.clientA.budget]\nlimit_compute_cost = 12.5\n",
+                "positive",
+            ),
+        ] {
+            let errors = validate_str(body);
+            assert!(
+                errors.is_empty(),
+                "valid {description} cap config was rejected: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heavy_gate_rejects_bad_load_limits_in_env_and_profile_overlays() {
+        // THE-3355: only the global table used to be checked.
+        let env = validate_str("[env.ci.sandbox.limits]\nmax_load = -1.0\n");
+        assert!(
+            env.iter().any(|error| {
+                error.contains("env.ci.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
+            "{env:?}"
+        );
+        let profile = validate_str("[profiles.work.sandbox.limits]\nmax_load = -0.5\n");
+        assert!(
+            profile.iter().any(|error| {
+                error.contains("profiles.work.sandbox.limits.max_load: must be")
+                    && error.ends_with("(line 2, column 12)")
+            }),
+            "{profile:?}"
+        );
+        let mut cfg = Config::default();
+        cfg.env.entry("ci".into()).or_default().sandbox.limits =
+            Some(crate::config::SandboxLimits {
+                max_load: f64::NAN,
+                ..crate::config::SandboxLimits::default()
+            });
+        let nan = typed_semantic_errors(&cfg, SemanticMode::AllDiagnostics);
+        assert!(
+            nan.iter()
+                .any(|error| error.contains("env.ci.sandbox.limits.max_load")),
+            "{nan:?}"
+        );
+        // A valid overlay is not flagged.
+        let ok = validate_str("[env.ci.sandbox.limits]\nmax_load = 4.0\n");
+        assert!(!ok.iter().any(|error| error.contains("max_load")), "{ok:?}");
     }
 
     fn float_config(path: &str, value: f64) -> Config {
@@ -2997,7 +4026,7 @@ template = "image:registry.example/dev:1"
     fn list_value_warnings_flag_bad_dnd_windows_and_unknown_providers() {
         assert!(list_value_warnings(&Config::default()).is_empty());
         let good = list_config(
-            "[notifications.dnd]\nwindows = [\"22:00-07:00\", \"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"]\n\
+            "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\", \"mon-fri 09:00-17:00\", \"sat,sun 00:00-08:00\"]\n\
              [usage]\nproviders = [\"codex\", \"claude\", \"antigravity\"]\n",
         );
         assert!(list_value_warnings(&good).is_empty());
@@ -3005,7 +4034,7 @@ template = "image:registry.example/dev:1"
         assert!(list_value_warnings(&empty).is_empty());
         for bad in ["25:00-01:00", "nonsense", ""] {
             let cfg = list_config(&format!(
-                "[notifications.dnd]\nwindows = [\"22:00-07:00\", {bad:?}]\n"
+                "[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\", {bad:?}]\n"
             ));
             let warnings = list_value_warnings(&cfg);
             assert_eq!(warnings.len(), 1, "{bad:?}: {warnings:?}");
@@ -3022,6 +4051,19 @@ template = "image:registry.example/dev:1"
     }
 
     #[test]
+    fn dnd_windows_without_enabled_warn_that_quiet_hours_are_off() {
+        let cfg = list_config("[notifications.dnd]\nwindows = [\"22:00-07:00\"]\n");
+        let warnings = list_value_warnings(&cfg);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("notifications.dnd.enabled = false"),
+            "{warnings:?}"
+        );
+        let on = list_config("[notifications.dnd]\nenabled = true\nwindows = [\"22:00-07:00\"]\n");
+        assert!(list_value_warnings(&on).is_empty());
+    }
+
+    #[test]
     fn bad_dnd_window_is_an_ignorable_warning_not_an_error() {
         let diagnostics = validate_diagnostics("[notifications.dnd]\nwindows = [\"nonsense\"]\n");
         let hit = diagnostics
@@ -3033,6 +4075,22 @@ template = "image:registry.example/dev:1"
             diagnostics
                 .iter()
                 .all(|d| d.severity != ValidationSeverity::Error),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn bad_profile_dnd_window_is_diagnosed() {
+        let diagnostics = validate_diagnostics(
+            "[profiles.work.notifications.dnd]\nenabled = true\nwindows = [\"22:00-24:30\"]\n",
+        );
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == ValidationSeverity::Warning
+                    && diagnostic
+                        .message
+                        .contains("profiles.work.notifications.dnd.windows[0]")
+            }),
             "{diagnostics:?}"
         );
     }
@@ -3483,6 +4541,48 @@ sidebar_workspace_sort = "attention"
     }
 
     #[test]
+    fn mount_exposure_warning_resolves_symlinked_mount_source() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.real_path().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![fixture.path().display().to_string()];
+        let home = std::path::Path::new("/nonexistent-home");
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), home);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn mount_exposure_warning_resolves_symlinked_runtime_dir() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let runtime = fixture.path().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![fixture.real_path().display().to_string()];
+        let home = std::path::Path::new("/nonexistent-home");
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), home);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
+    fn mount_exposure_warning_preserves_non_utf8_resolved_source_bytes() {
+        let fixture = crate::testenv::symlinked_tempdir();
+        let alias = fixture.real_path().join("runtime-alias");
+        if !crate::testenv::symlink_non_utf8_dir(fixture.real_path(), &alias).unwrap() {
+            return;
+        }
+        let runtime = std::fs::read_link(&alias).unwrap().join("user/1000");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec![alias.join("user").display().to_string()];
+        let warnings = mount_exposure_warnings(&cfg, Some(&runtime), fixture.real_path());
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("exposes $XDG_RUNTIME_DIR"));
+    }
+
+    #[test]
     fn mount_exposure_warnings_label_every_mount_layer() {
         let body = "[sandbox]\nmounts = [\"/srv\", \"/run/user/1000\"]\n\
                     [profiles.work.sandbox]\nmounts = [\"/h/.claude-profiles\"]\n\
@@ -3548,6 +4648,102 @@ sidebar_workspace_sort = "attention"
         assert!(ok.is_empty(), "{ok:#?}");
         // Empty (the default) is clean.
         assert!(validate_str("[serve]\ncors_origins = []\n").is_empty());
+    }
+
+    #[test]
+    fn serve_iroh_diagnostics_reach_config_validate() {
+        let bad =
+            validate_str("[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"http://r.example\"]\n");
+        assert!(
+            bad.iter()
+                .any(|e| e.contains("serve.iroh.relay_urls[0]") && e.contains("must use https")),
+            "{bad:#?}"
+        );
+        let off = validate_diagnostics("[serve.iroh]\nrelay_urls = [\"https://r.example\"]\n");
+        assert!(
+            off.iter().any(|d| d.severity == ValidationSeverity::Warning
+                && d.message.contains("ignored while relay = \"off\"")),
+            "{off:#?}"
+        );
+        assert!(
+            !off.iter().any(|d| d.severity == ValidationSeverity::Error),
+            "{off:#?}"
+        );
+        assert!(!validate_str("[serve.iroh]\nrelay = \"bogus\"\n").is_empty());
+        let ok = validate_str(
+            "[serve.iroh]\nrelay = \"custom\"\nrelay_urls = [\"https://r.example:8443\"]\n",
+        );
+        assert!(ok.is_empty(), "{ok:#?}");
+    }
+
+    #[test]
+    fn serve_iroh_invalid_url_diagnostics_do_not_echo_secrets() {
+        let diagnostics = validate_str(
+            r#"[serve.iroh]
+relay = "custom"
+relay_urls = [
+    "https://user:credential-sentinel@relay.example",
+    "https://relay.example/?token=query-sentinel",
+]
+"#,
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[0]")
+                    && error.contains("must not carry credentials")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[1]")
+                    && error.contains("must not have a query")
+            }),
+            "{diagnostics:#?}"
+        );
+        let rendered = diagnostics.join("\n");
+        assert!(!rendered.contains("credential-sentinel"), "{rendered}");
+        assert!(!rendered.contains("query-sentinel"), "{rendered}");
+    }
+
+    #[test]
+    fn serve_iroh_mixed_type_relay_list_reports_every_index() {
+        let diagnostics = validate_str(
+            r#"[serve.iroh]
+relay = "custom"
+relay_urls = [42, "http://relay.example", false]
+"#,
+        );
+        for expected in [
+            "serve.iroh.relay_urls[0]",
+            "serve.iroh.relay_urls[1]",
+            "serve.iroh.relay_urls[2]",
+        ] {
+            assert!(
+                diagnostics.iter().any(|error| error.contains(expected)),
+                "missing {expected} in {diagnostics:#?}"
+            );
+        }
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[0]")
+                    && error.contains("expected string, got integer")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[1]") && error.contains("must use https")
+            }),
+            "{diagnostics:#?}"
+        );
+        assert!(
+            diagnostics.iter().any(|error| {
+                error.contains("serve.iroh.relay_urls[2]")
+                    && error.contains("expected string, got boolean")
+            }),
+            "{diagnostics:#?}"
+        );
     }
 
     #[test]

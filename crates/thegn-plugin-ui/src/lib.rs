@@ -1,9 +1,20 @@
 //! Shared deterministic plugin controller and renderer. No I/O or terminal ownership.
+// No unsafe code, and none may be added: unsafe belongs in the per-OS leaf
+// crates behind a safe API (Google Rust style guide, "Unsafe code").
+#![forbid(unsafe_code)]
+// Every public type implements Debug (Rust API Guidelines C-DEBUG).
+#![warn(missing_debug_implementations)]
 mod editor;
 mod paint;
 pub use editor::{Editor, FIELD_BYTES};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use tg_kit::ratatui::{buffer::Buffer, layout::Rect};
+use tg_kit::ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    text::Line,
+    widgets::{Paragraph, Wrap},
+};
 use tg_kit::{InputEvent, InputResult, Key, Modifiers, Theme};
 use thegn_core::plugin_app::{
     Action, AppEvent, AppEventResult, AppView, Field, FieldKind, FormEdit, FormIdentity,
@@ -81,6 +92,7 @@ struct SelectionState {
 #[derive(Debug, Clone)]
 struct ChoicePopup {
     widget: String,
+    instance: String,
     field: String,
     query: Editor,
     index: usize,
@@ -108,6 +120,15 @@ pub struct UiEngine {
     scopes: VecDeque<String>,
     glyphs: &'static thegn_core::termcaps::GlyphSet,
 }
+
+impl std::fmt::Debug for UiEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UiEngine")
+            .field("focus", &self.focus)
+            .finish_non_exhaustive()
+    }
+}
+
 impl UiEngine {
     pub fn new(theme: Theme) -> Self {
         Self {
@@ -143,14 +164,14 @@ impl UiEngine {
     }
     pub fn status_line(&self) -> Option<String> {
         self.message.clone().or_else(|| {
-            if self.recovery_count() > 0 {
+            let count = self.recovery_count();
+            if count > 0 {
                 Some(format!(
                     "{} unsaved drafts {} plugin-app-drafts action (F2 by default): inspect recovery",
-                    self.recovery_count(),
-                    self.glyphs.middot,
+                    count, self.glyphs.middot,
                 ))
             } else {
-                self.view.as_ref().map(|v| v.status.clone())
+                self.view.as_ref().map(|v| diagnostic(&v.status))
             }
         })
     }
@@ -178,7 +199,7 @@ impl UiEngine {
         self.forms.values().filter(|s| s.dirty()).count()
     }
     fn current_form_fields(&self) -> BTreeMap<FormKey, BTreeSet<String>> {
-        self.widgets()
+        widgets(self.view.as_ref())
             .into_iter()
             .filter_map(|w| {
                 if let Widget::Form {
@@ -189,8 +210,8 @@ impl UiEngine {
                 } = w
                 {
                     Some((
-                        self.key(&id, &instance),
-                        fields.into_iter().map(|f| f.id).collect(),
+                        self.key(id, instance),
+                        fields.iter().map(|f| f.id.clone()).collect(),
                     ))
                 } else {
                     None
@@ -259,11 +280,11 @@ impl UiEngine {
         }
     }
     fn current_form_keys(&self) -> BTreeSet<FormKey> {
-        self.widgets()
+        widgets(self.view.as_ref())
             .into_iter()
             .filter_map(|w| {
                 if let Widget::Form { id, instance, .. } = w {
-                    Some(self.key(&id, &instance))
+                    Some(self.key(id, instance))
                 } else {
                     None
                 }
@@ -279,36 +300,17 @@ impl UiEngine {
             id.into(),
         )
     }
-    fn widgets(&self) -> Vec<Widget> {
-        fn walk(w: &Widget, out: &mut Vec<Widget>) {
-            match w {
-                Widget::Split { children, .. } => {
-                    for c in children {
-                        walk(c, out)
-                    }
-                }
-                Widget::WeightedSplit { children, .. } => {
-                    for c in children {
-                        walk(&c.widget, out)
-                    }
-                }
-                _ => out.push(w.clone()),
-            }
-        }
-        let mut out = Vec::new();
-        if let Some(v) = &self.view {
-            walk(&v.root, &mut out);
-        }
-        out
-    }
     pub fn replace_view(&mut self, view: AppView) -> Result<(), String> {
         view.validate()?;
         let snapshot = self.clone();
-        let old_focus = self.widgets().get(self.focus).map(|w| w.id().to_string());
+        let old_focus = widgets(self.view.as_ref())
+            .get(self.focus)
+            .copied()
+            .map(|w| w.id().to_string());
         let old_scope = self.view.as_ref().map(|v| v.state_scope.as_str());
         let same_scope = old_scope == Some(view.state_scope.as_str());
         self.view = Some(view);
-        let widgets = self.widgets();
+        let widgets = widgets(self.view.as_ref());
         let current = self.current_form_keys();
         self.forms.retain(|k, v| current.contains(k) || v.dirty());
         if !same_scope {
@@ -326,13 +328,38 @@ impl UiEngine {
         while self.scopes.len() > 8 {
             self.scopes.pop_front();
         }
-        let widget_ids: BTreeSet<_> = widgets.iter().map(|w| w.id().to_string()).collect();
+        let widget_ids: BTreeSet<_> = widgets
+            .iter()
+            .copied()
+            .map(|w| w.id().to_string())
+            .collect();
         self.selection.retain(|(s, id), _| {
             self.scopes.contains(s) && (s != &scope || widget_ids.contains(id))
         });
         self.scroll.retain(|id, _| widget_ids.contains(id));
-        if self.popup.as_ref().is_some_and(|p|!widgets.iter().any(|w|matches!(w,Widget::Form{id,fields,..}if *id==p.widget&&fields.iter().any(|f|f.id==p.field)))){self.popup=None;}
-        for w in &widgets {
+        if self.popup.as_ref().is_some_and(|popup| {
+            !widgets.iter().copied().any(|widget| {
+                matches!(
+                    widget,
+                    Widget::Form {
+                        id,
+                        instance,
+                        fields,
+                        ..
+                    } if id == &popup.widget
+                        && instance == &popup.instance
+                        && fields.iter().any(|field| {
+                            field.id == popup.field
+                                && !field.disabled
+                                && !field.read_only
+                                && (!field.choices.is_empty() || field.kind == FieldKind::Choice)
+                        })
+                )
+            })
+        }) {
+            self.popup = None;
+        }
+        for &w in &widgets {
             if let Widget::Form {
                 id,
                 instance,
@@ -367,6 +394,7 @@ impl UiEngine {
                     fields.iter().any(|f| &f.id == id)
                         || state.baseline.get(id).is_none_or(|v| v != e.text())
                 });
+                state.baseline.retain(|id, _| state.fields.contains_key(id));
                 state.field = state.field.min(fields.len().saturating_sub(1));
             }
             let key = self.selection_key(w.id());
@@ -391,7 +419,11 @@ impl UiEngine {
                     }
                     state.initialized = true;
                 }
-                let ids: BTreeSet<_> = all_row_ids(w);
+                let ids: BTreeSet<_> = if let Widget::Tree { items, .. } = w {
+                    items.iter().map(|i| i.id.clone()).collect()
+                } else {
+                    rows.iter().map(|r| r.id.clone()).collect()
+                };
                 state.marked.retain(|id| ids.contains(id));
                 state.expanded.retain(|id| ids.contains(id));
                 if state.current.as_ref().is_none_or(|id| !ids.contains(id)) {
@@ -442,7 +474,9 @@ impl UiEngine {
             form.pending = false;
             if accepted && result.field_errors.is_empty() {
                 for (id, value) in submitted {
-                    form.baseline.insert(id.clone(), value.clone());
+                    if form.fields.contains_key(id) {
+                        form.baseline.insert(id.clone(), value.clone());
+                    }
                 }
                 if form.version == draft_version {
                     form.errors.clear();
@@ -489,14 +523,31 @@ impl UiEngine {
         self.area = area;
         self.layout.clear();
         self.cursor = None;
-        let widgets = self.widgets();
-        let focus = widgets.get(self.focus).map(|w| w.id().to_string());
+        let widgets = widgets(self.view.as_ref());
+        let focus = widgets.get(self.focus).copied().map(|w| w.id().to_string());
         if let Some(view) = &self.view {
             layout(&view.root, area, focus.as_deref(), &mut self.layout);
         }
         let mut intents = Vec::new();
         let mut next = BTreeMap::new();
-        for w in &widgets {
+        for &w in &widgets {
+            if let Widget::Text { id, text, .. } = w
+                && let Some(viewport) = self.layout.get(id).copied()
+            {
+                let viewport = inner(viewport);
+                if viewport.width > 0 && viewport.height > 0 {
+                    let lines = text
+                        .lines()
+                        .map(|line| Line::raw(display_safe(line).into_owned()))
+                        .collect::<Vec<_>>();
+                    let line_count = Paragraph::new(lines)
+                        .wrap(Wrap { trim: false })
+                        .line_count(viewport.width);
+                    let max_scroll = line_count.saturating_sub(viewport.height as usize);
+                    let scroll = self.scroll.entry(id.clone()).or_default();
+                    *scroll = (*scroll as usize).min(max_scroll) as u16;
+                }
+            }
             if let Widget::Grid { id, .. } = w {
                 let rect = self.layout.get(id).copied().unwrap_or_default();
                 let size = (rect.width, rect.height);
@@ -574,6 +625,7 @@ impl UiEngine {
                                             && !f.read_only
                                             && f.choices.is_empty()
                                             && f.kind != FieldKind::Toggle
+                                            && y >= form.scroll
                                             && x < inner.right()
                                             && cy < inner.bottom()
                                         {
@@ -674,12 +726,12 @@ impl UiEngine {
             }
             return UiOutcome::consumed(vec![]);
         }
-        let widgets = self.widgets();
+        let widgets = widgets(self.view.as_ref());
         if widgets.is_empty() {
             return UiOutcome::consumed(vec![]);
         }
         self.focus %= widgets.len();
-        let w = widgets[self.focus].clone();
+        let w = (*widgets[self.focus]).clone();
         if self.popup.is_some() {
             return self.popup_input(&w, event);
         }
@@ -729,7 +781,7 @@ impl UiEngine {
                 instance,
                 fields,
                 ..
-            }) = widgets.get(self.focus)
+            }) = widgets.get(self.focus).copied()
             {
                 let k = self.key(id, instance);
                 if let Some(s) = self.forms.get_mut(&k) {
@@ -786,6 +838,9 @@ impl UiEngine {
                     },
                 })],
                 InputEvent::Paste(text) => {
+                    // Events reject carriage returns; normalize clipboard line
+                    // endings the same way form and choice-search paste does.
+                    let text = text.replace("\r\n", "\n").replace('\r', "\n");
                     if text.len() <= FIELD_BYTES {
                         vec![AppEvent::Paste {
                             widget: id.clone(),
@@ -862,7 +917,7 @@ impl UiEngine {
                         state.context = false;
                         return UiOutcome::consumed(vec![event]);
                     }
-                    self.message = Some(a.disabled_reason.clone());
+                    self.message = Some(diagnostic(&a.disabled_reason));
                 }
                 _ => {}
             }
@@ -937,11 +992,15 @@ impl UiEngine {
                 } else if let Widget::Table { columns, .. } = &w
                     && !columns.is_empty()
                 {
-                    state.column = if key == Key::Right {
+                    let column = if key == Key::Right {
                         (state.column + 1) % columns.len()
                     } else {
                         (state.column + columns.len() - 1) % columns.len()
                     };
+                    if column != state.column {
+                        state.column = column;
+                        state.descending = false;
+                    }
                 }
             }
             Key::Char('s') => {
@@ -981,10 +1040,13 @@ impl UiEngine {
             return UiOutcome::consumed(vec![]);
         }
         let k = self.key(id, instance);
-        let Some(previous) = self.forms.get(&k).cloned() else {
+        let Some(active) = self
+            .forms
+            .get(&k)
+            .map(|state| state.field.min(fields.len() - 1))
+        else {
             return UiOutcome::consumed(vec![]);
         };
-        let active = previous.field.min(fields.len() - 1);
         let f = &fields[active];
         if matches!(
             &event,
@@ -1057,6 +1119,7 @@ impl UiEngine {
         {
             self.popup = Some(ChoicePopup {
                 widget: id.clone(),
+                instance: instance.clone(),
                 field: f.id.clone(),
                 query: Editor::new(String::new()),
                 index: 0,
@@ -1067,7 +1130,7 @@ impl UiEngine {
         let Some(e) = state.fields.get_mut(&f.id) else {
             return UiOutcome::consumed(vec![]);
         };
-        let old = e.text().to_string();
+        let previous = e.clone();
         match event {
             InputEvent::Paste(text) if f.choices.is_empty() && f.kind != FieldKind::Toggle => {
                 let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -1114,42 +1177,54 @@ impl UiEngine {
             }
             _ => {}
         }
-        if e.text() == old {
+        if e.text() == previous.text() {
             return UiOutcome::consumed(vec![]);
         }
-        self.finish_edit(k, previous, id, instance)
+        self.finish_edit(k, f.id.clone(), previous, id, instance)
     }
     fn finish_edit(
         &mut self,
         k: FormKey,
-        previous: FormState,
+        field_id: String,
+        previous: Editor,
         id: &str,
         instance: &str,
     ) -> UiOutcome {
         let current_fields = self.current_form_fields().remove(&k).unwrap_or_default();
-        let state = self.forms.get_mut(&k).expect("current form");
-        state.version = state.version.saturating_add(1);
-        state.errors.clear();
+        let (next_version, values): (u64, BTreeMap<String, String>) = {
+            let state = self.forms.get(&k).expect("current form");
+            (
+                state.version.saturating_add(1),
+                state
+                    .values()
+                    .into_iter()
+                    .filter(|(id, _)| current_fields.contains(id))
+                    .collect(),
+            )
+        };
         let event = AppEvent::Change(FormEdit {
             widget: id.into(),
             instance: instance.into(),
-            values: state
-                .values()
-                .into_iter()
-                .filter(|(id, _)| current_fields.contains(id))
-                .collect(),
-            draft_version: state.version,
+            values,
+            draft_version: next_version,
         });
         let dirty = self.forms.values().filter(|s| s.dirty()).count();
         if encoded_len(&event) > EVENT_BYTES
             || dirty.saturating_add(self.external_records) > RECOVERY_RECORDS
             || self.retained_bytes().saturating_add(self.external_bytes) > RECOVERY_BYTES
         {
-            self.forms.insert(k, previous);
+            self.forms
+                .get_mut(&k)
+                .expect("current form")
+                .fields
+                .insert(field_id, previous);
             self.message =
                 Some("Edit exceeds the event or recovery limit; text was preserved".into());
             return UiOutcome::consumed(vec![]);
         }
+        let state = self.forms.get_mut(&k).expect("current form");
+        state.version = next_version;
+        state.errors.clear();
         self.trim_history();
         UiOutcome::consumed(vec![event])
     }
@@ -1202,7 +1277,15 @@ impl UiEngine {
         else {
             return UiOutcome::consumed(vec![]);
         };
-        let Some(field) = fields.iter().find(|f| f.id == popup.field) else {
+        if id != &popup.widget || instance != &popup.instance {
+            return UiOutcome::consumed(vec![]);
+        }
+        let Some(field) = fields.iter().find(|f| {
+            f.id == popup.field
+                && !f.disabled
+                && !f.read_only
+                && (!f.choices.is_empty() || f.kind == FieldKind::Choice)
+        }) else {
             return UiOutcome::consumed(vec![]);
         };
         let query = popup.query.text().to_lowercase();
@@ -1230,15 +1313,25 @@ impl UiEngine {
                     && !c.disabled
                 {
                     let k = self.key(id, instance);
-                    if let Some(previous) = self.forms.get(&k).cloned() {
-                        self.forms
+                    if let Some(previous) = self
+                        .forms
+                        .get(&k)
+                        .and_then(|state| state.fields.get(&field.id).cloned())
+                    {
+                        let changed = self
+                            .forms
                             .get_mut(&k)
                             .expect("current form")
                             .fields
                             .get_mut(&field.id)
                             .expect("current field")
                             .replace_all(&c.value);
-                        return self.finish_edit(k, previous, id, instance);
+                        // Re-choosing the current value is not an edit: no new
+                        // draft version and no Change event.
+                        if !changed {
+                            return UiOutcome::consumed(vec![]);
+                        }
+                        return self.finish_edit(k, field.id.clone(), previous, id, instance);
                     }
                 }
             }
@@ -1322,7 +1415,13 @@ fn validate(fields: &[Field], values: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 fn valid_date(s: &str) -> bool {
     let parts: Vec<_> = s.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        // `u32::from_str` accepts a leading `+`, which is not an RFC 3339 date.
         return false;
     }
     let (y, m, d) = (
@@ -1431,11 +1530,27 @@ struct Row {
     binding: InteractionBinding,
     disabled: bool,
 }
-fn all_row_ids(w: &Widget) -> BTreeSet<String> {
-    match w {
-        Widget::Tree { items, .. } => items.iter().map(|i| i.id.clone()).collect(),
-        _ => rows(w, None).into_iter().map(|r| r.id).collect(),
+fn widgets(view: Option<&AppView>) -> Vec<&Widget> {
+    fn walk<'a>(w: &'a Widget, out: &mut Vec<&'a Widget>) {
+        match w {
+            Widget::Split { children, .. } => {
+                for c in children {
+                    walk(c, out);
+                }
+            }
+            Widget::WeightedSplit { children, .. } => {
+                for c in children {
+                    walk(&c.widget, out);
+                }
+            }
+            _ => out.push(w),
+        }
     }
+    let mut out = Vec::new();
+    if let Some(v) = view {
+        walk(&v.root, &mut out);
+    }
+    out
 }
 fn rows(w: &Widget, state: Option<&SelectionState>) -> Vec<Row> {
     match w {
@@ -1453,7 +1568,7 @@ fn rows(w: &Widget, state: Option<&SelectionState>) -> Vec<Row> {
             .iter()
             .map(|i| Row {
                 id: i.id.clone(),
-                label: i.cells.join("  "),
+                label: String::new(),
                 depth: 0,
                 binding: i.binding.clone(),
                 disabled: i.disabled,
@@ -1572,7 +1687,15 @@ fn visible_values(fields: &[Field], state: &FormState) -> BTreeMap<String, Strin
 }
 fn diagnostic(message: &str) -> String {
     let mut text = String::new();
-    for character in message.chars().filter(|c| !c.is_control()) {
+    for character in message.chars() {
+        if character.is_control() {
+            continue;
+        }
+        let character = if thegn_core::terminal_text::is_format(character) {
+            '\u{FFFD}'
+        } else {
+            character
+        };
         if text.len() + character.len_utf8() > 8192 {
             break;
         }
@@ -1581,8 +1704,27 @@ fn diagnostic(message: &str) -> String {
     text
 }
 
+fn display_safe(text: &str) -> Cow<'_, str> {
+    if text.chars().any(thegn_core::terminal_text::is_format) {
+        Cow::Owned(
+            text.chars()
+                .map(|character| {
+                    if thegn_core::terminal_text::is_format(character) {
+                        '\u{FFFD}'
+                    } else {
+                        character
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn field_label_width(field: &Field) -> u16 {
-    (unicode_width::UnicodeWidthStr::width(field.label.as_str()).min(u16::MAX as usize) as u16)
+    let label = display_safe(&field.label);
+    (unicode_width::UnicodeWidthStr::width(label.as_ref()).min(u16::MAX as usize) as u16)
         .saturating_add(4)
         .saturating_add(u16::from(field.required))
 }

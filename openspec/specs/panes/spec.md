@@ -154,13 +154,23 @@ operation through the same tree mutations as the keyboard; Esc or release
 over a non-target cancels with no layout change. Drop-target resolution MUST
 be a pure function of the pointer cell and the pane rects, and drag feedback
 MUST render as chrome damage. Every drop outcome MUST also be reachable from
-the keyboard (swap actions; splits + swaps compose to any re-anchor).
+the keyboard (swap actions; splits + swaps compose to any re-anchor). The two
+outer cells on a two-cell axis SHALL remain in their respective edge bands, so
+short and narrow panes retain both opposing anchor targets.
 
-#### Scenario: Drop on a pane center swaps
+#### Scenario: Drop on a pane center swaps distinct positional slots
 
-- **WHEN** the user drags pane A's frame onto the center of pane B and
-  releases
+- **GIVEN** panes A and B occupy distinct positional slots
+- **WHEN** the user drags pane A's frame onto the center of pane B and releases
 - **THEN** A and B exchange positions exactly as `swap-pane` would
+
+#### Scenario: Center drop onto another member of the same stack is a no-op
+
+- **GIVEN** panes A and B are members of the same stack and A is expanded
+- **WHEN** the user starts dragging A's frame, the stack's expanded member
+  changes to B before release, and the user drops on B's center
+- **THEN** the layout remains unchanged because A and B share one positional
+  slot
 
 #### Scenario: Drop on an edge re-anchors
 
@@ -257,9 +267,10 @@ While a tab is maximized or full-window, thegn SHALL draw the focused pane
 expanded and every other pane of the tab as a one-row title bar: panes before
 it in tree order above it, and panes after it below. A left click on a bar
 SHALL focus and expand that pane. When the center is too short to keep a
-usable expanded pane under the bars, the bars SHALL be omitted. Vertical focus
-moves SHALL step through the stack in its visual order; horizontal moves keep
-the split geometry.
+usable expanded pane under the bars, the bars SHALL be omitted. Directional
+focus navigation SHALL use the tab's real split layout at every zoom level, so
+it selects the same pane as tiled navigation. Collapsed members of a real stack
+SHALL remain reachable at their title-bar rectangles.
 
 #### Scenario: Stack bars show the hidden panes
 
@@ -271,6 +282,14 @@ the split geometry.
 
 - **WHEN** the user clicks a collapsed bar while zoomed
 - **THEN** that pane becomes focused and expanded, and the tab stays zoomed
+
+#### Scenario: Directional navigation keeps tiled geometry while zoomed
+
+- **WHEN** the user moves focus by arrow key in a maximized or full-window tab
+- **THEN** focus moves to the same pane it would reach in the tab's tiled split
+  layout
+- **AND** collapsed members of a real stack remain reachable at their title
+  bars
 
 #### Scenario: A stack is too narrow to paint its bars
 
@@ -308,6 +327,18 @@ gestures MUST use the same rects the renderer drew.
 
 - **WHEN** the user drag-selects inside a zoomed pane
 - **THEN** the selection starts at the cell under the pointer in that pane
+
+### Requirement: Layout file paths preserve native paths
+
+Layout export and import prompts SHALL trim surrounding whitespace and expand
+a leading `~/` against the user's home directory without converting the path
+through UTF-8. An extra slash after `~` SHALL NOT discard the home directory.
+
+#### Scenario: Import or export a home-relative layout
+
+- **WHEN** the user enters `~/layouts/dev.json` or `~//layouts/dev.json`
+- **THEN** the path resolves beneath the user's home directory and retains its
+  native path representation
 
 ### Requirement: Host-side drag selection freezes the visible pane grid
 
@@ -384,7 +415,9 @@ visible across phase changes. Reattached sessions and program (non-shell)
 panes MUST NOT show the shell-prompt card; pre-fork state MUST be keyed by
 group, tab and leaf so a card never appears on another tab. Sampled argv
 MUST be redacted (URL userinfo, query tokens, sensitive flag values) before
-it is drawn.
+it is drawn. Publishing a sample MUST require that the pane remains a target
+with the same pid that was sampled, so a retired pane or replaced process
+cannot receive stale progress.
 
 #### Scenario: An instant spawn never flashes the card
 
@@ -418,6 +451,41 @@ it is drawn.
 
 - **WHEN** no pane is between its spawn and its first output
 - **THEN** no sampler thread exists and no descendant sampling occurs
+
+#### Scenario: A waiting pane keeps its ticker through an exit race
+
+- **WHEN** a pane becomes visible for spawn progress while the ticker thread
+  is releasing ownership to exit
+- **THEN** the ticker remains active or a replacement starts, so the card
+  continues updating without unrelated input
+
+#### Scenario: A retired pane does not regain a sampler slot
+
+- **WHEN** a pane is removed or its pid changes while its descendants are being
+  sampled
+- **THEN** the completed sample is discarded and cannot recreate the retired
+  slot or overwrite progress for the replacement process
+
+### Requirement: Natural PTY exits are reported without termination grace
+
+When a PTY child has already exited, the host SHALL report its exit without
+waiting for the configured termination grace, while still terminating any
+surviving members of the owned process group. If the child exits during the
+grace, the host SHALL detect that exit promptly. Unix teardown SHALL keep the
+leader waitable until after the final process-group signal.
+
+#### Scenario: PTY child exits naturally
+
+- **WHEN** a PTY child exits and its output stream reaches EOF
+- **THEN** the host reports the child's exit without the termination grace delay
+- **AND** any surviving process group members are still killed
+
+#### Scenario: Child exits while teardown grace is pending
+
+- **WHEN** a PTY reaches EOF while its child is still running and the child
+  exits during the termination grace
+- **THEN** the host detects the exit during that grace and reports it without
+  waiting for the full grace interval
 
 ### Requirement: Tabs reorder and panes move between tabs
 
@@ -493,6 +561,8 @@ above the pinned Lead footer, listing split, swap, resize, zoom, lock and the
 tab / pane move chords as read from the live keymap. The block MUST drop its
 lowest-priority rows and truncate text when space is short, MUST never cover
 panel content, and MUST NOT take rows from the Lead footer.
+Truncation SHALL follow grapheme display widths, and label width SHALL account
+for the chord capsule padding and gap painted by the renderer.
 
 #### Scenario: A rebind shows
 
@@ -503,6 +573,19 @@ panel content, and MUST NOT take rows from the Lead footer.
 
 - **WHEN** `[panel] layout_hints = false`
 - **THEN** no Layout keys block is drawn
+
+### Requirement: Removed tabs keep ordinal titles contiguous
+
+When a terminal tab is removed because its pane exits while its workspace is
+parked, remaining ordinal tab titles SHALL match their one-based tab positions,
+while custom titles SHALL be preserved.
+
+#### Scenario: A parked terminal tab exits
+
+- **WHEN** a terminal pane exits while its workspace is parked and its tab is
+  removed
+- **THEN** remaining ordinal tab titles match their one-based tab positions
+- **AND** custom tab titles are preserved
 
 ### Requirement: Tab chips can use an agent's terminal title
 
@@ -588,12 +671,24 @@ the status line and restore the prior status when the pointer leaves.
 When a saved preset opens a new tab in the active worktree, the masthead tab
 strip SHALL immediately list that tab and mark it as active. The strip SHALL
 derive its labels and active index from the live session after tab creation.
+Tabs opened, resumed, or forked by an agent SHALL appear in the strip. A tab
+addition or rename SHALL be visible on the next rendered frame.
 
 #### Scenario: Opening a saved preset focuses a visible tab
 
 - **WHEN** a saved preset creates and focuses a new tab
 - **THEN** the next frame lists the new tab in the active worktree's strip
 - **AND** highlights the newly focused tab
+
+#### Scenario: A newly added or renamed tab repaints
+
+- **WHEN** a tab is added or renamed
+- **THEN** the next rendered frame shows the updated tab list
+
+#### Scenario: Agent launches update the strip
+
+- **WHEN** an agent opens, resumes, or forks a tab
+- **THEN** the next frame includes that tab alongside the existing tabs
 
 ### Requirement: A focused pane's split can be rotated
 
@@ -614,3 +709,16 @@ A lone leaf or pane whose parent is a Stack SHALL be unchanged.
 
 - **WHEN** the focused pane is a member of a Stack child
 - **THEN** the tree is unchanged
+
+### Requirement: Dropping a file onto a terminal inserts its literal path
+
+Dropping a file onto a terminal pane SHALL insert a shell-quoted repo-relative
+path at the prompt without submitting it. Paths beginning with `=` SHALL be
+quoted so zsh does not apply its equals expansion.
+
+#### Scenario: Dropping a path beginning with equals at a zsh prompt
+
+- **WHEN** the user drops a file whose repo-relative path begins with `=` onto
+  a terminal pane running zsh
+- **THEN** the prompt contains the literal path, such as `'=ls'`
+- **AND** the command is not submitted until the user presses Enter

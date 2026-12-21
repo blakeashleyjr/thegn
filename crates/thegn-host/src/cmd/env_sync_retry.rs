@@ -27,25 +27,33 @@ pub struct RetryRow {
     pub detail: Option<String>,
 }
 
+/// The rows retried plus the journal files that could not be read (and so
+/// could not be retried).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RetryReport {
+    pub rows: Vec<RetryRow>,
+    pub unreadable: Vec<String>,
+}
+
 const WORKTREE_GONE: &str = "worktree directory is gone; the entry is kept (thegn doctor lists it)";
 const PULL_IN_PROGRESS: &str = "a pull may be running in another thegn process";
 const PULL_ON_CLOSE: &str = "pull-back runs when the worktree closes";
 
 pub fn run(json: bool) -> Result<()> {
-    let rows = retry_failed()?;
+    let RetryReport { rows, unreadable } = retry_failed()?;
 
     if json {
-        super::emit_json(&serde_json::json!({ "rows": rows }))?;
+        super::emit_json(&serde_json::json!({ "rows": rows, "unreadable": unreadable }))?;
     } else if !rows.is_empty() {
         let table_rows = rows
             .iter()
             .map(|row| {
                 vec![
-                    row.worktree.clone(),
-                    row.env.clone(),
-                    row.sandbox.clone(),
+                    display_text(&row.worktree),
+                    display_text(&row.env),
+                    display_text(&row.sandbox),
                     outcome_name(row.outcome).to_owned(),
-                    row.detail.clone().unwrap_or_default(),
+                    row.detail.as_deref().map(display_text).unwrap_or_default(),
                 ]
             })
             .collect::<Vec<_>>();
@@ -54,11 +62,12 @@ pub fn run(json: bool) -> Result<()> {
             .iter()
             .filter(|row| row.outcome == RetryOutcome::Pulled)
         {
-            outln!(
-                "sandbox {} is kept; thegn env down --worktree {} removes it",
-                row.sandbox,
-                row.worktree
-            );
+            outln!("{}", teardown_hint(row));
+        }
+    }
+    if !json {
+        for line in unreadable_lines(&unreadable) {
+            outln!("{line}");
         }
     }
 
@@ -66,20 +75,57 @@ pub fn run(json: bool) -> Result<()> {
         .iter()
         .filter(|row| row.outcome == RetryOutcome::Failed)
         .count();
+    let mut problems = Vec::new();
     if failed > 0 {
-        anyhow::bail!("{failed} pull-back(s) still failing");
+        problems.push(format!("{failed} pull-back(s) still failing"));
+    }
+    if !unreadable.is_empty() {
+        problems.push(format!("{} journal entr(ies) unreadable", unreadable.len()));
+    }
+    if !problems.is_empty() {
+        anyhow::bail!("{}", problems.join("; "));
     }
     Ok(())
 }
 
-/// Retry every failed pull-back once (the `env sync-retry` core). Never destroys a sandbox.
-pub(crate) fn retry_failed() -> Result<Vec<RetryRow>> {
+/// One line per unreadable journal file, naming its basename.
+fn unreadable_lines(unreadable: &[String]) -> Vec<String> {
     let dir = thegn_svc::sync_journal::dir();
-    let entries = thegn_svc::sync_journal::list_at(&dir)?;
-    Ok(retry_with(
-        entries,
-        &|path| Path::new(path).is_dir(),
-        &mut |path| match thegn_svc::sync_journal::load_at(&dir, path) {
+    unreadable
+        .iter()
+        .map(|name| unreadable_line(&dir.join(name)))
+        .collect()
+}
+
+fn unreadable_line(path: &Path) -> String {
+    let basename = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or("<non-UTF-8 filename>");
+    format!(
+        "journal entry {} is unreadable and was not retried; inspect or remove it",
+        escape_filename(basename)
+    )
+}
+
+fn escape_filename(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Retry every failed pull-back once (the `env sync-retry` core). Never destroys a sandbox.
+pub(crate) fn retry_failed() -> Result<RetryReport> {
+    let dir = thegn_svc::sync_journal::dir();
+    retry_failed_at(&dir, &|path| Path::new(path).is_dir(), &mut |path| {
+        match thegn_svc::sync_journal::load_at(&dir, path) {
             Ok(Some(entry)) if matches!(entry.state, SyncState::Failed { .. }) => {
                 crate::agent::deprovision_sync(path)
             }
@@ -91,12 +137,34 @@ pub(crate) fn retry_failed() -> Result<Vec<RetryRow>> {
                 Err("the journal entry was removed since it was listed; not pulled".to_owned())
             }
             Err(error) => Err(format!("journal entry unreadable: {error:#}")),
-        },
-    ))
+        }
+    })
 }
 
-/// One toast line: "pull-backs: N pulled, M still failing, K skipped" or "no failed pull-backs".
-pub(crate) fn summary_line(rows: &[RetryRow]) -> String {
+fn retry_failed_at(
+    directory: &Path,
+    worktree_exists: &dyn Fn(&str) -> bool,
+    pull: &mut dyn FnMut(&str) -> Result<(), String>,
+) -> Result<RetryReport> {
+    let view = thegn_svc::sync_journal::list_at(directory)?;
+    let rows = retry_with(view.entries, worktree_exists, pull);
+    Ok(RetryReport {
+        rows,
+        unreadable: view.unreadable,
+    })
+}
+
+/// One toast line: "pull-backs: N pulled, M still failing, K skipped" or "no failed pull-backs",
+/// followed by "; U journal entries unreadable" when any journal file could not be read.
+pub(crate) fn summary_line(report: &RetryReport) -> String {
+    let base = rows_summary(&report.rows);
+    match report.unreadable.len() {
+        0 => base,
+        bad => format!("{base}; {bad} journal entries unreadable"),
+    }
+}
+
+fn rows_summary(rows: &[RetryRow]) -> String {
     if rows.is_empty() {
         return "no failed pull-backs".to_owned();
     }
@@ -123,13 +191,18 @@ pub(crate) fn spawn_retry(
 ) {
     tokio::task::spawn_blocking(move || {
         let (message, priority) = match retry_failed() {
-            Ok(rows) => {
-                let priority = if rows.iter().any(|row| row.outcome == RetryOutcome::Failed) {
+            Ok(report) => {
+                let priority = if !report.unreadable.is_empty()
+                    || report
+                        .rows
+                        .iter()
+                        .any(|row| row.outcome == RetryOutcome::Failed)
+                {
                     thegn_core::notification::Priority::Alert
                 } else {
                     thegn_core::notification::Priority::Info
                 };
-                (summary_line(&rows), priority)
+                (summary_line(&report), priority)
             }
             Err(error) => {
                 let first_line = format!("{error:#}")
@@ -163,14 +236,16 @@ pub(crate) fn retry_with(
     entries
         .into_iter()
         .map(|entry| {
-            let worktree = sanitize(&entry.worktree);
-            let env = sanitize(&entry.env_name);
-            let sandbox = sanitize(&entry.sandbox);
+            // Keep journal identifiers intact in JSON; human rendering applies
+            // terminal-safe display rules without changing the returned row.
+            let worktree = entry.worktree;
+            let env = entry.env_name;
+            let sandbox = entry.sandbox;
             let (outcome, detail) = match entry.state {
-                SyncState::Failed { reason: _ } if !worktree_exists(&entry.worktree) => {
+                SyncState::Failed { reason: _ } if !worktree_exists(&worktree) => {
                     (RetryOutcome::Skipped, Some(WORKTREE_GONE.to_owned()))
                 }
-                SyncState::Failed { reason: _ } => match pull(&entry.worktree) {
+                SyncState::Failed { reason: _ } => match pull(&worktree) {
                     Ok(()) => (RetryOutcome::Pulled, None),
                     Err(error) => (RetryOutcome::Failed, Some(sanitize(&error))),
                 },
@@ -196,18 +271,50 @@ fn outcome_name(outcome: RetryOutcome) -> &'static str {
     }
 }
 
+/// A bounded, control-free detail line (error text).
 fn sanitize(value: &str) -> String {
     value
         .chars()
+        .take(300)
         .map(|character| {
-            if character.is_control() {
-                '?'
+            if thegn_core::terminal_text::is_terminal_sensitive(character) {
+                '\u{fffd}'
             } else {
                 character
             }
         })
-        .take(300)
         .collect()
+}
+
+fn display_text(value: &str) -> String {
+    thegn_core::terminal_text::display_text(value).into_owned()
+}
+
+fn teardown_hint(row: &RetryRow) -> String {
+    let sandbox = display_text(&row.sandbox);
+    if row
+        .worktree
+        .chars()
+        .any(thegn_core::terminal_text::is_terminal_sensitive)
+    {
+        format!(
+            concat!(
+                "sandbox {sandbox} is kept; its worktree path contains terminal-sensitive ",
+                "characters; use the exact worktree path from `thegn env sync-retry --json` ",
+                "with `thegn env down`"
+            ),
+            sandbox = sandbox
+        )
+    } else {
+        format!(
+            "sandbox {sandbox} is kept; thegn env down --worktree {} removes it",
+            shell_quote(&row.worktree)
+        )
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -307,9 +414,74 @@ mod tests {
 
         let detail = rows[0].detail.as_deref().expect("pull error detail");
         assert_eq!(rows[0].outcome, RetryOutcome::Failed);
-        assert!(!detail.chars().any(char::is_control));
+        assert!(
+            !detail
+                .chars()
+                .any(thegn_core::terminal_text::is_terminal_sensitive)
+        );
         assert!(detail.len() <= 300);
-        assert_eq!(detail, "bad??[31mnetwork?");
+        assert_eq!(detail, "bad\u{fffd}\u{fffd}[31mnetwork\u{fffd}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn long_worktree_path_is_reported_in_full() {
+        let long = format!(
+            "/worktree/{}/{}/{}/{}",
+            "a".repeat(100),
+            "b".repeat(100),
+            "c".repeat(100),
+            "d".repeat(100)
+        );
+        let rows = retry_with(
+            vec![entry(
+                &long,
+                SyncState::Failed {
+                    reason: "old failure".into(),
+                },
+            )],
+            &|_| true,
+            &mut |_| Ok(()),
+        );
+        assert_eq!(rows[0].outcome, RetryOutcome::Pulled);
+        assert_eq!(rows[0].worktree, long);
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[0]["worktree"], long);
+        assert!(teardown_hint(&rows[0]).contains(&shell_quote(&long)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn retry_json_preserves_identifier_controls_and_hints_quote_or_explain_paths() {
+        let path_with_tab = "/worktree/has\ttab";
+        let rows = retry_with(
+            vec![
+                entry(
+                    "/worktree/with spaces",
+                    SyncState::Failed {
+                        reason: "old failure".into(),
+                    },
+                ),
+                entry(
+                    path_with_tab,
+                    SyncState::Failed {
+                        reason: "old failure".into(),
+                    },
+                ),
+            ],
+            &|_| true,
+            &mut |_| Ok(()),
+        );
+
+        let json = serde_json::to_value(&rows).unwrap();
+        assert_eq!(json[1]["worktree"], path_with_tab);
+        assert_eq!(
+            teardown_hint(&rows[0]),
+            "sandbox sprite-1 is kept; thegn env down --worktree '/worktree/with spaces' removes it"
+        );
+        let hint = teardown_hint(&rows[1]);
+        assert!(hint.contains("terminal-sensitive characters"), "{hint}");
+        assert!(!hint.contains(path_with_tab), "{hint:?}");
     }
 
     #[test]
@@ -342,8 +514,80 @@ mod tests {
         ];
 
         for (rows, expected) in cases {
-            assert_eq!(summary_line(&rows), expected);
+            let report = RetryReport {
+                rows,
+                unreadable: Vec::new(),
+            };
+            assert_eq!(summary_line(&report), expected);
         }
+    }
+
+    #[test]
+    fn summary_line_counts_unreadable_journal_entries() {
+        let report = RetryReport {
+            rows: Vec::new(),
+            unreadable: vec!["aa.json".into(), "bb.json".into()],
+        };
+
+        assert_eq!(
+            summary_line(&report),
+            "no failed pull-backs; 2 journal entries unreadable"
+        );
+    }
+
+    #[test]
+    fn retry_failed_retries_readable_entries_despite_a_corrupt_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = "/worktrees/retry-me";
+        thegn_svc::sync_journal::record_at(
+            temp.path(),
+            &entry(
+                path,
+                SyncState::Failed {
+                    reason: "previous pull failed".into(),
+                },
+            ),
+        )
+        .unwrap();
+        let corrupt = temp.path().join("0000000000000000000000000000000f.json");
+        std::fs::write(&corrupt, b"{").unwrap();
+        let mut attempted = Vec::new();
+
+        let report = retry_failed_at(temp.path(), &|_| true, &mut |worktree| {
+            attempted.push(worktree.to_owned());
+            Err("deterministic local target failure".to_owned())
+        })
+        .expect("one corrupt entry must not fail the listing");
+
+        assert_eq!(attempted, [path]);
+        assert_eq!(report.rows.len(), 1);
+        assert_eq!(report.rows[0].worktree, path);
+        assert_eq!(report.rows[0].outcome, RetryOutcome::Failed);
+        assert_eq!(report.unreadable, ["0000000000000000000000000000000f.json"]);
+        let lines = unreadable_lines(&report.unreadable);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("0000000000000000000000000000000f.json"));
+    }
+
+    #[test]
+    fn unreadable_lines_escape_controls_and_keep_long_basenames_whole() {
+        let name = format!("{}.json\n", "a".repeat(240));
+        let mut long_root = std::path::PathBuf::from("/");
+        let root_component = "x".repeat(100);
+        for _ in 0..3 {
+            long_root.push(root_component.as_str());
+        }
+        let lines = [
+            unreadable_line(&long_root.join(&name)),
+            unreadable_line(&long_root.join("bad\u{1b}name.json")),
+        ];
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(&escape_filename(&name)));
+        assert!(lines[0].ends_with("inspect or remove it"));
+        assert!(lines[1].contains("bad\\u{1b}name.json"));
+        assert!(!lines[0].contains(root_component.as_str()));
+        assert!(!lines.iter().any(|line| line.chars().any(char::is_control)));
     }
 
     #[test]

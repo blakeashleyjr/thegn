@@ -272,9 +272,14 @@ pub fn draw_plugin_view(
         let fg = plugin_span_color(span, accent_rgb);
         let bg = col(S::Bg1);
         let max_cols = max_x.saturating_sub(x);
-        let clipped = crate::seg::take_cols(&span.text, max_cols);
+        // Measure the text as painted: sanitization replaces zero-width and
+        // bidi controls, and the surface reserves one cell for standalone
+        // zero-width graphemes. Raw display width can let the next span
+        // overwrite this one's tail.
+        let safe = crate::chrome_text::chrome_safe_text(&span.text);
+        let clipped = crate::chrome_text::take_painted_cols(&safe, max_cols);
         draw_text(surface, x, rect.y, clipped, fg, bg, max_cols);
-        x += crate::seg::cells(clipped);
+        x += crate::chrome_text::painted_cells(clipped);
     }
 }
 
@@ -359,8 +364,7 @@ pub enum DaemonChipState {
     Client,
     /// The daemon this instance expects is registered but its heartbeat has gone
     /// stale (crashed or wedged) — an error, not an unremarkable stale value.
-    /// Activating the chip runs the on-demand probe, which distinguishes an
-    /// unreachable socket from an alive-but-stale daemon.
+    /// The sessions view distinguishes an unreachable daemon from a live one.
     Error,
 }
 
@@ -372,8 +376,8 @@ pub enum DaemonChipState {
 /// This is the **registry row**, and nothing more. Session counts deliberately
 /// do NOT live here: they were once derived from the lease table, which only
 /// records *detached* sessions, so an actively-served daemon reported zero. The
-/// daemon's in-memory registry is the source of truth and is fetched over the
-/// control socket on demand — see `detail::status_modal::DaemonSessions`.
+/// daemon's in-memory registry is the source of truth and arrives over the
+/// shared sessions view stream.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DaemonStatus {
     /// True once a daemon row has been resolved (else the modal shows a hint).
@@ -588,10 +592,10 @@ pub struct FrameModel {
     /// in the same pass as `workspace_envs`. Read by the sidebar workspace chip
     /// (via `sidebar_status.zones`) and the zone palette flows.
     pub zone_catalog: ZoneCatalog,
-    /// Worktrees registered for workspaces NOT loaded in the session (their
-    /// sidebar rows switch workspace on activate).
+    /// Worktrees from the daemon's complete sidebar view. Rows in workspaces
+    /// not loaded in the session switch workspace on activate.
     pub sidebar_db_worktrees: Vec<crate::sidebar::DbWorktree>,
-    /// All folders for loaded workspaces, straight from DB, used by row builder.
+    /// All folders from the daemon's sidebar view, used by the row builder.
     pub sidebar_db_folders: Vec<thegn_core::models::FolderRow>,
     /// All terminals, straight from DB, used by row builder.
     pub sidebar_db_terminals: Vec<thegn_core::models::TerminalRow>,
@@ -806,6 +810,9 @@ pub struct FrameModel {
     /// `sprite:<id>`); `None` when it runs locally. Shown in the System → Sandbox
     /// panel section (the terse `active_placement_kind` covers the tab-bar chip).
     pub active_placement_label: Option<String>,
+    /// The ssh transport of the active worktree's placement, when it has one:
+    /// the input a private browser-preview forward is built from.
+    pub active_preview_ssh: Option<thegn_core::placement::SshPlacement>,
     /// Running containers (thegn-owned first) for the SANDBOXES section.
     pub containers: Vec<thegn_core::sandbox::ContainerInfo>,
     /// False until the container worker has delivered a first listing. The
@@ -1062,7 +1069,13 @@ fn pin_chips_start(model: &FrameModel, strip: Rect) -> usize {
     let total: usize = model
         .pins
         .iter()
-        .map(|c| UnicodeWidthStr::width(format!(" {} {} ", c.glyph, c.label).as_str()))
+        // Measured after sanitizing, as `build_pin_strip`'s segs paint it.
+        .map(|c| {
+            UnicodeWidthStr::width(
+                crate::chrome_text::chrome_safe_text(&format!(" {} {} ", c.glyph, c.label))
+                    .as_ref(),
+            )
+        })
         .sum();
     end.saturating_sub(total).max(strip.x)
 }
@@ -1078,7 +1091,8 @@ fn issue_badge(model: &FrameModel) -> Option<String> {
         .tracker_issues
         .iter()
         .find(|i| &i.id == issue_id)?;
-    Some(format!(" \u{25c8}{}", issue.number))
+    // Sanitized here so the reserved width equals the painted width.
+    Some(crate::chrome_text::chrome_safe_text(&format!(" \u{25c8}{}", issue.number)).into_owned())
 }
 
 /// The column at which the tab chips stop: the pin strip's start, less the env
@@ -2057,7 +2071,7 @@ pub(crate) fn fit_stats_cluster(parts: &[(String, usize)], avail: usize) -> Vec<
 /// The single-row masthead: a regular-font text brand + app-tab chips +
 /// `top_left` breadcrumb on the left and the `[bars]`-configured stats cluster
 /// on the right. Built on the same seg / [`crate::seg::Line::split`] machinery
-/// as the statusbar (see [`crate::masthead::masthead_layout`]), so it degrades
+/// as the statusbar (see `crate::masthead::masthead_layout`), so it degrades
 /// identically at narrow widths — display-width measurement, atomic-unit left
 /// fit, a ghost `…` on the breadcrumb, and the stats cluster shedding by
 /// priority — with nothing ever clipping mid-glyph or overlapping. (The pixel
@@ -2615,28 +2629,46 @@ pub(crate) fn fleet_widget(
     // over the trailing hour. The zero-hide rule applies to the total.
     let burn = cost.total_hourly + snap.ai.burn_hourly.max(0.0);
     let warn = view.orphans > 0 || !view.missing.is_empty() || !cost.budget.is_empty();
+    let partial = cost.sprites.is_some_and(|s| s.partial);
     // Sprites billed today from the usage API keeps the meter on the bar even
     // when nothing burns right now (it is real spend, not an estimate).
-    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0);
-    if view.rows.is_empty() && burn <= 0.0 && !warn && !billed {
+    // Cloud workers billed today count the same way (THE-2879).
+    let workers_billed = snap.workers.today_usd > 0.0 || snap.workers.stale;
+    let billed = cost.sprites.is_some_and(|s| s.today_usd > 0.0) || workers_billed;
+    if view.rows.is_empty() && burn <= 0.0 && !warn && !billed && !partial {
         return None;
     }
     // A zero burn with nothing to flag (no unpriced VM, no warning) is hidden
     // unless `[bars] fleet_always_show` keeps the meter on the bar.
-    if !always_show && burn <= 0.0 && cost.unpriced == 0 && !warn && !billed {
+    if !always_show && burn <= 0.0 && cost.unpriced == 0 && !warn && !billed && !partial {
         return None;
     }
-    let mut text = if burn > 0.0 && burn < 0.01 {
+    let mut text = if partial {
+        format!("${:.2}/h", (burn.max(0.0) * 100.0).floor() / 100.0)
+    } else if burn > 0.0 && burn < 0.01 {
         "<$0.01/h".to_string()
     } else {
         format!("${:.2}/h", burn.max(0.0))
     };
+    // An incomplete Sprites usage window makes the figure a lower bound.
+    if partial {
+        text.insert(0, '≥');
+    }
     // Sprites burn is estimated from recent usage at the published rates.
     if cost.sprites.is_some_and(|s| s.burn_usd_per_hour > 0.0) {
         text.push_str(" est.");
     }
     if cost.unpriced > 0 {
         write!(text, " +{}", cost.unpriced).expect("writing to String cannot fail");
+    }
+    // Worker spend today, a lower bound (`≥`) while a cost report is stale.
+    if workers_billed {
+        write!(
+            text,
+            " wk {}",
+            thegn_core::worker_budget::spend_label(snap.workers.today_usd, snap.workers.stale)
+        )
+        .expect("writing to String cannot fail");
     }
     if warn {
         write!(text, " {}", crate::caps::active_glyphs().warn)
@@ -2645,18 +2677,31 @@ pub(crate) fn fleet_widget(
     Some((text, warn))
 }
 
-/// `owner/repo` parsed from a forge PR/issue URL
-/// (`https://github.com/owner/repo/pull/7` → `owner/repo`).
+/// The repo path parsed from a forge PR/issue URL
+/// (`https://github.com/owner/repo/pull/7` → `owner/repo`,
+/// `https://gitlab.com/group/sub/project/-/merge_requests/7` → `group/sub/project`).
 fn forge_repo_from_url(url: &str) -> Option<String> {
+    if let Some(identity) = thegn_core::forge::model::repo_identity_from_pr_url(url) {
+        return Some(identity.path);
+    }
+
+    // Keep the permissive display fallback for forge URL forms that the
+    // stricter PR suffix parser does not recognize (for example, URLs with
+    // additional suffix text after the number).
     let rest = url.split("://").nth(1)?;
     let mut parts = rest.split('/');
     let _host = parts.next()?;
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if owner.is_empty() || repo.is_empty() {
+    // The repo path runs up to GitLab's `/-/` route marker or GitHub's
+    // `pull`/`issues` segment, so nested GitLab groups (`group/sub/project`)
+    // keep their full path instead of being cut to two segments.
+    let segments: Vec<&str> = parts
+        .take_while(|seg| !matches!(*seg, "-" | "pull" | "pulls" | "issues"))
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.len() < 2 {
         return None;
     }
-    Some(format!("{owner}/{repo}"))
+    Some(segments.join("/"))
 }
 
 /// Resolve a BOTTOM-bar widget id to its display text + color.
@@ -2989,11 +3034,11 @@ pub(crate) fn highlight_segs(
 
 /// Lay out the statusbar right cluster from [`statusbar_items`]: join items with
 /// separators (` │ ` between adjacent config widgets, a single space before each
-/// badge, trailing space) and, when `sel` is `Some`, highlight that item.
+/// badge and before a widget that follows a badge, trailing space) and, when `sel` is `Some`, highlight that item.
 /// Returns the seg run for `draw_line` plus each item's `(id, x_offset, width)`
 /// WITHIN the cluster (offset 0 = the cluster's left cell). Separators add width
 /// but are not items, so offsets account for them.
-fn statusbar_right_layout(
+pub(crate) fn statusbar_right_layout(
     items: &[(BarItemId, Vec<crate::seg::Seg>)],
     sel: Option<(usize, ColorAttribute, ColorAttribute)>,
 ) -> (Vec<crate::seg::Seg>, Vec<(BarItemId, usize, usize)>) {
@@ -3011,6 +3056,12 @@ fn statusbar_right_layout(
                 let s = seg(Tok::Slot(S::Ghost3), " \u{2502} ");
                 off += seg_width(std::slice::from_ref(&s));
                 r.push(s);
+            } else if idx > 0 {
+                // A widget after a badge (the `update` chip is pushed after
+                // the badges) keeps the badges' one-space gap instead of
+                // butting against the previous chip.
+                r.push(seg(Tok::Slot(S::Text), " "));
+                off += 1;
             }
         } else {
             r.push(seg(Tok::Slot(S::Text), " "));
@@ -3054,7 +3105,15 @@ pub fn statusbar_items_fitted(
     model: &FrameModel,
     cols: usize,
 ) -> Vec<(BarItemId, Vec<crate::seg::Seg>)> {
-    let avail = cols.saturating_sub(statusbar_left_reserve(model));
+    // The compact LOCKED chip plus the daemon chip, their separators, and the
+    // cluster's trailing pad need nine cells. On a narrower locked bar, let
+    // that keeper pair take precedence over the help chip's usual reserve.
+    let reserve = if model.key_locked {
+        statusbar_left_reserve(model).min(cols.saturating_sub(9))
+    } else {
+        statusbar_left_reserve(model)
+    };
+    let avail = cols.saturating_sub(reserve);
     crate::statusbar_fit::fit(statusbar_items(model), avail)
 }
 
@@ -3071,9 +3130,12 @@ pub fn statusbar_item_spans(model: &FrameModel, rect: Rect) -> Vec<(BarItemId, R
     let (r, spans) = statusbar_right_layout(&items, None);
     let rl = seg_width(&r);
     // `Line::Split` right-aligns the right cluster: it begins at `cols - rl`.
-    let base = (rect.x + rect.cols).saturating_sub(rl);
+    let base = rect.x + rect.cols.saturating_sub(rl);
     spans
         .into_iter()
+        .filter(|(_, off, w)| {
+            *w > 0 && base + *off >= rect.x && base + *off + *w <= rect.x + rect.cols
+        })
         .map(|(id, off, w)| {
             (
                 id,
@@ -3425,10 +3487,9 @@ fn draw_panel_hints(surface: &mut Surface, rect: Rect, title: &str, pairs: &[(St
         if y >= max_y {
             break;
         }
-        let inner = rect.cols.saturating_sub(1);
         let chord_w = unicode_width::UnicodeWidthStr::width(chord.as_str());
-        let cap_w = chord_w.saturating_add(2).min(inner);
-        let action_w = inner.saturating_sub(cap_w + 1);
+        let action_w = crate::panel::layout_hints::label_budget(rect.cols, chord_w);
+        let cap_w = crate::panel::layout_hints::capsule_width(rect.cols, chord_w);
         let cap_x = rect.x + rect.cols.saturating_sub(cap_w);
         let cap = format!(" {chord} ");
         if action_w > 0 {
@@ -4097,7 +4158,7 @@ impl ZoneCatalog {
         let pairs = db.workspace_zones();
         match (names, pairs) {
             (Ok(names), Ok(pairs)) => Self {
-                names: names.into_iter().map(|z| z.name).take(64).collect(),
+                names: names.into_iter().map(|z| z.name).collect(),
                 by_repo: pairs.into_iter().collect(),
                 read_failed: false,
             },

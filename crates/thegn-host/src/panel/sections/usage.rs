@@ -4,12 +4,14 @@
 //!
 //! The three width tiers answer three different questions:
 //!   * **Normal** — "how much have I got left?" One row per account: its
-//!     worst window as a bar, the percentage, and the reset countdown.
+//!     worst window as a bar, the percentage, the reset countdown, and proxy
+//!     spend totals when available.
 //!   * **Half** — "on which window?" Every window of every account, indented
 //!     under the account, plus the plan.
 //!   * **Full** — "which account is this, exactly?" The above plus identity
 //!     (org, seat, rate-limit tier, credential home) summarised on one facts
-//!     line below the numbers, the host-wide token rollup, and a legend.
+//!     line below the numbers, the host-wide token rollup, route-level proxy
+//!     spend, and a legend.
 //!
 //! Every decision that is not layout — which account leads, what a window is
 //! called in plain language, what tone a percentage gets, the reset/forecast
@@ -122,6 +124,9 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 "Claude needs [usage] allow_network = true".to_string(),
             )])));
         }
+        // The proxy spend block is independent of the quota accounts: an
+        // empty (or still-gathering) account list must not hide it.
+        proxy_spend_rows(ctx, &mut rows);
         return rows;
     }
 
@@ -164,9 +169,7 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     if ctx.full() {
         token_rows(ctx, &mut rows);
     }
-    if ctx.deep() {
-        proxy_spend_rows(ctx, &mut rows);
-    }
+    proxy_spend_rows(ctx, &mut rows);
     if ctx.full() {
         // The legend closes the body, directly above the hint row: the reader
         // meets it after the numbers it explains. Not at Normal/Half — there
@@ -184,6 +187,11 @@ pub(super) fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 /// for the trailing week, beside the per-account quota windows. Absent when the
 /// proxy is disabled (`model_proxy_spend` is `None`) or has served nothing.
 fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
+    use thegn_core::usage::fmt_tokens;
+
+    if !ctx.model.usage_cfg.enabled {
+        return;
+    }
     let Some(r) = &ctx.model.model_proxy_spend else {
         return;
     };
@@ -199,11 +207,15 @@ fn proxy_spend_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
         sp(2),
         seg(t(), format!("${:.2}", r.totals.cost_usd)),
         seg(g2(), format!("   {} req", r.totals.requests)),
+    ])));
+    rows.push(PanelRow::plain(Line::segs(vec![
+        sp(2),
         seg(
             d(),
             format!(
-                "   {} in / {} out",
-                r.totals.input_tokens, r.totals.output_tokens
+                "{} in / {} out",
+                fmt_tokens(r.totals.input_tokens),
+                fmt_tokens(r.totals.output_tokens)
             ),
         ),
     ])));
@@ -237,8 +249,8 @@ fn token_rows(ctx: &SectionCtx, rows: &mut Vec<PanelRow>) {
     ])));
     let note = match v.skipped {
         0 => format!("{} responses", r.records),
-        // A truncated scan presented as a total is worse than no scan.
-        n => format!("{} responses (+{n} files not read)", r.records),
+        // An incomplete scan presented as a total is worse than no scan.
+        n => format!("{} responses (+{n} incomplete files)", r.records),
     };
     rows.push(PanelRow::plain(Line::segs(vec![
         sp(2),
@@ -311,6 +323,7 @@ mod tests {
             PanelWidth::Full => (150, 38),
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &m,
             ui: &u,
             cols,
@@ -372,6 +385,68 @@ mod tests {
 
     fn bar_rows(rows: &[String]) -> Vec<&String> {
         rows.iter().filter(|r| bar_col(r).is_some()).collect()
+    }
+
+    /// The model-proxy spend block is documented as part of the section
+    /// whenever the proxy is enabled; an empty account list (still gathering,
+    /// or no tracked harness at all) must not swallow it.
+    #[test]
+    fn proxy_spend_shows_even_with_no_usage_accounts() {
+        let spend = thegn_core::proxy::stats::Rollup {
+            totals: thegn_core::proxy::stats::Agg {
+                requests: 3,
+                input_tokens: 12_345_678,
+                output_tokens: 87_654_321,
+                cost_usd: 1.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let m = FrameModel {
+            model_proxy_spend: Some(spend),
+            usage_cfg: thegn_core::config::UsageConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..FrameModel::default()
+        };
+        let u = PanelUi {
+            open: Section::Usage,
+            width: PanelWidth::Normal,
+            ..Default::default()
+        };
+        let ctx = SectionCtx {
+            pipeline_lane: None,
+            model: &m,
+            ui: &u,
+            cols: 30,
+            rows: 32,
+        };
+        let text: Vec<String> = content(&ctx)
+            .iter()
+            .map(|r| match &r.line {
+                Line::Segs(v) => v.iter().map(|s| s.text.clone()).collect(),
+                _ => String::new(),
+            })
+            .collect();
+        let cost = text.iter().find(|r| r.contains("$1.25"));
+        assert!(cost.is_some(), "spend block missing: {text:?}");
+        assert!(
+            cost.is_some_and(|row| row.len() <= 27),
+            "cost row clips: {cost:?}"
+        );
+        let input = text.iter().find(|r| r.contains("12M in"));
+        assert!(input.is_some(), "input total missing: {text:?}");
+        assert!(
+            input.is_some_and(|row| row.len() <= 27),
+            "input row clips: {input:?}"
+        );
+        let output = text.iter().find(|r| r.contains("88M out"));
+        assert!(output.is_some(), "output total missing: {text:?}");
+        assert!(
+            output.is_some_and(|row| row.len() <= 27),
+            "output row clips: {output:?}"
+        );
     }
 
     // ── the view's notes ───────────────────────────────────────────────────

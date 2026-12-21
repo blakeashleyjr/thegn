@@ -38,7 +38,7 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
         ),
         (
             std::time::Duration::from_secs(1),
-            16 * 1024 + 1,
+            1024 * 1024 + 1,
             "capability capture exceeds its fixed safety policy",
         ),
     ] {
@@ -53,7 +53,9 @@ fn capability_fixed_policy_refuses_invalid_limits_before_spawn() {
 fn capability_budget_is_independent_of_git_budget() {
     static GIT: AtomicUsize = AtomicUsize::new(0);
     static CAPABILITY: AtomicUsize = AtomicUsize::new(0);
-    let capability = budget_for(&CAPABILITY, CaptureLane::Capability).unwrap();
+    let capability: Vec<_> = (0..8)
+        .map(|_| budget_for(&CAPABILITY, CaptureLane::Capability).unwrap())
+        .collect();
     let refused = budget_for(&CAPABILITY, CaptureLane::Capability).unwrap_err();
     assert_eq!(
         refused.to_string(),
@@ -312,3 +314,66 @@ fn budget_is_released_only_when_nothing_can_outlive_the_capture() {
 
 #[path = "platform/bounded_capability_tests.rs"]
 mod capability_process_tests;
+
+#[test]
+fn capability_lane_test_lock_is_reentrant_per_thread_and_exclusive_across_threads() {
+    let outer = capability_lane_test_lock();
+    // A timed test holding the lane must not deadlock its own capture.
+    let inner = capability_lane_test_lock();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let other = std::thread::spawn(move || {
+        let _held = capability_lane_test_lock();
+        entered_tx.send(()).unwrap();
+    });
+    drop(inner);
+    assert!(
+        entered_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .is_err(),
+        "another thread entered while this thread still held the lane"
+    );
+    drop(outer);
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("lane released after the last token dropped");
+    other.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn capability_capture_waits_for_test_lane_before_spawning() {
+    let held = capability_lane_test_lock();
+    let (attempt_tx, attempt_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let command = std::process::Command::new("/bin/sh");
+        let command = {
+            let mut command = command;
+            command.args(["-c", "printf fixture"]);
+            command
+        };
+        attempt_tx.send(()).unwrap();
+        done_tx
+            .send(capture_capability(
+                command,
+                std::time::Duration::from_secs(2),
+                128,
+            ))
+            .unwrap();
+    });
+    attempt_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .unwrap();
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    drop(held);
+    let output = done_rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.stdout, b"fixture");
+    worker.join().unwrap();
+}

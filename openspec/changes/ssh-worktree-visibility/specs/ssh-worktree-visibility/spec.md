@@ -25,3 +25,10 @@ render loop.
 
 - **WHEN** the SSH probe does not complete before its deadline
 - **THEN** the host is reported unreachable and the command remains bounded
+
+#### Scenario: Fleet SSH probes share one deadline
+
+- **WHEN** a fleet report has more distinct SSH placements than its concurrent
+  probe capacity
+- **THEN** all scheduled batches share one six-second deadline and placements
+  not started by that deadline are reported unreachable

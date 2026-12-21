@@ -54,7 +54,7 @@ pub fn run(cfg: &Config, action: Action) -> Result<()> {
 
 fn status(cfg: &Config, json: bool) -> Result<()> {
     let mp = &cfg.model_proxy;
-    let up = mp.enabled && daemon::probe_up(mp);
+    let up = mp.enabled && daemon::probe_up(mp)?;
     let tgproxy_path = daemon::find_tgproxy();
     let tgproxy = tgproxy_path.as_ref().map(|path| path.display().to_string());
     let tgproxy_status = daemon::tgproxy_status_line(tgproxy_path.as_deref());
@@ -129,7 +129,7 @@ fn status(cfg: &Config, json: bool) -> Result<()> {
 
 fn stats_cmd(_cfg: &Config, hours: i64, json: bool) -> Result<()> {
     let db = Db::open()?;
-    let since_ms = chrono::Utc::now().timestamp_millis() - hours.max(0) * 3_600_000;
+    let since_ms = window_start_ms(chrono::Utc::now().timestamp_millis(), hours);
     let rows = db.model_proxy_requests_since(since_ms, 100_000)?;
     let rollup = stats::rollup(&rows);
     if json {
@@ -178,6 +178,12 @@ fn stats_cmd(_cfg: &Config, hours: i64, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The epoch-millisecond start of a `--hours` window ending at `now_ms`.
+/// Saturates so a huge `--hours` means "everything" instead of overflowing.
+fn window_start_ms(now_ms: i64, hours: i64) -> i64 {
+    now_ms.saturating_sub(hours.max(0).saturating_mul(3_600_000))
+}
+
 fn start(cfg: &Config) -> Result<()> {
     if !cfg.model_proxy.enabled {
         bail!("[model_proxy] is disabled; set enabled = true to start the proxy");
@@ -208,4 +214,21 @@ fn serve(cfg: &Config) -> Result<()> {
     }
     let code = daemon::serve_foreground(&cfg.model_proxy)?;
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::window_start_ms;
+
+    #[test]
+    fn stats_window_start_saturates_instead_of_overflowing() {
+        assert_eq!(window_start_ms(10_000_000, 1), 6_400_000);
+        assert_eq!(window_start_ms(10_000_000, -5), 10_000_000);
+        // `--hours 9223372036854775807` used to overflow the multiplication.
+        assert_eq!(
+            window_start_ms(1_700_000_000_000, i64::MAX),
+            1_700_000_000_000 - i64::MAX
+        );
+        assert_eq!(window_start_ms(i64::MIN + 1, i64::MAX), i64::MIN);
+    }
 }

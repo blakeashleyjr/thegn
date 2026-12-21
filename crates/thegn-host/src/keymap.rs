@@ -229,6 +229,8 @@ pub enum Action {
     PlacementExplain,
     /// Return a seen (hollow) activity dot to its filled unread state.
     MarkUnread,
+    /// Explain a setting key for the selected repository.
+    ExplainConfig,
     /// Open the tabbed system monitor.
     OpenMonitor,
     /// Open the system monitor straight onto the agent-pipeline board.
@@ -542,6 +544,54 @@ pub fn chord_hint_for_mode(
     id: &str,
     mode: Mode,
 ) -> Option<String> {
+    let layers = cfg.effective_keybinds(None, None);
+    chord_hint_for_mode_with_layers(id, mode, &layers)
+}
+
+pub(crate) fn chord_hint_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Option<String> {
+    resolved_chord_for_mode_with_layers(id, mode, layers).0
+}
+
+/// All default chords for an action unless a config layer replaces them, in
+/// which case the single effective chord is returned.
+pub(crate) fn chord_hints_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<String> {
+    let (effective, overridden) = resolved_chord_for_mode_with_layers(id, mode, layers);
+    if overridden {
+        return effective.into_iter().collect();
+    }
+
+    let canonical_summon = id
+        .strip_prefix("summon-workspace-")
+        .map(|slot| format!("summon-project-{slot}"));
+    let canonical = canonical_summon
+        .as_deref()
+        .unwrap_or_else(|| canonical_action_id(id));
+    if let Some(spec) = action_spec(canonical) {
+        return spec
+            .default_chords
+            .iter()
+            .map(|chord| chord.replace(' ', "-"))
+            .collect();
+    }
+    summon_default_chord(canonical)
+        .map(|chord| chord.replace(' ', "-"))
+        .into_iter()
+        .collect()
+}
+
+fn resolved_chord_for_mode_with_layers(
+    id: &str,
+    mode: Mode,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> (Option<String>, bool) {
     let canonical_summon = id
         .strip_prefix("summon-workspace-")
         .map(|slot| format!("summon-project-{slot}"));
@@ -555,18 +605,33 @@ pub fn chord_hint_for_mode(
         .and_then(|s| s.default_chords.first().copied())
         .map(str::to_string)
         .or_else(|| summon_default_chord(canonical));
-    for layer in cfg.effective_keybinds(None, None) {
-        if let Some(override_chord) = layer
-            .normal
-            .get(canonical)
-            .or_else(|| legacy_action_id(canonical).and_then(|legacy| layer.normal.get(legacy)))
-            .or_else(|| {
-                legacy_summon
-                    .as_deref()
-                    .and_then(|legacy| layer.normal.get(legacy))
+    // `apply_override` resolves each `[keybinds]` id through `Action::from_key`,
+    // so every alias spelling (`diff` for `show-diff`, `pin-3` for
+    // `summon-pin-3`, …) rebinds the action. Match the same way; within one
+    // table the last matching entry in iteration order wins, as it does there.
+    let target = Action::from_key(canonical);
+    let rebinds = |id: &str| match &target {
+        Some(target) => Action::from_key(id).as_ref() == Some(target),
+        None => {
+            id == canonical
+                || legacy_action_id(canonical) == Some(id)
+                || legacy_summon.as_deref() == Some(id)
+        }
+    };
+    let last_override = |table: &std::collections::BTreeMap<String, String>| {
+        table
+            .iter()
+            .rev()
+            .find(|(id, chord)| {
+                rebinds(id) && !chord.chars().any(char::is_control) && parse_chord(chord).is_ok()
             })
-        {
-            chord = Some(override_chord.clone());
+            .map(|(_, c)| c.clone())
+    };
+    let mut overridden = false;
+    for layer in layers {
+        if let Some(override_chord) = last_override(&layer.normal) {
+            chord = Some(override_chord);
+            overridden = true;
         }
         let mode_table = match mode {
             Mode::Normal => None,
@@ -574,15 +639,12 @@ pub fn chord_hint_for_mode(
             Mode::VimInsert => Some(&layer.vim_insert),
             Mode::Emacs => Some(&layer.emacs),
         };
-        if let Some(override_chord) = mode_table.and_then(|t| {
-            t.get(canonical)
-                .or_else(|| legacy_action_id(canonical).and_then(|legacy| t.get(legacy)))
-                .or_else(|| legacy_summon.as_deref().and_then(|legacy| t.get(legacy)))
-        }) {
-            chord = Some(override_chord.clone());
+        if let Some(override_chord) = mode_table.and_then(last_override) {
+            chord = Some(override_chord);
+            overridden = true;
         }
     }
-    chord.map(|c| c.replace(' ', "-"))
+    (chord.map(|c| c.replace(' ', "-")), overridden)
 }
 
 impl Action {
@@ -697,6 +759,7 @@ impl Action {
             Action::PlacementPlan => "placement-plan",
             Action::PlacementExplain => "placement-explain",
             Action::MarkUnread => "mark-unread",
+            Action::ExplainConfig => "explain-config",
             Action::OpenMonitor => "open-monitor",
             Action::OpenPipelineBoard => "open-pipeline-board",
             Action::OpenCalendar => "open-calendar",
@@ -875,6 +938,7 @@ impl Action {
             "placement-plan" => Action::PlacementPlan,
             "placement-explain" => Action::PlacementExplain,
             "mark-unread" => Action::MarkUnread,
+            "explain-config" | "config-explain" => Action::ExplainConfig,
             "open-monitor" => Action::OpenMonitor,
             "open-pipeline-board" | "pipeline-board" => Action::OpenPipelineBoard,
             "open-calendar" => Action::OpenCalendar,
@@ -1038,12 +1102,7 @@ pub enum CompositeAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCustomAction {
     /// A shell command (`[[actions]] run = "…"`).
-    Shell {
-        name: String,
-        run: String,
-        floating: bool,
-        close_on_exit: bool,
-    },
+    Shell { name: String, run: String },
     /// A built-in composite operation (`[[actions]] action = "…"`).
     Composite {
         name: String,
@@ -1179,6 +1238,8 @@ pub struct KeyMap {
     app_context: Option<(Mode, String, bool)>,
     custom_actions: Vec<HostCustomAction>,
     config: thegn_core::config::Config,
+    keybind_layers: Vec<thegn_core::config::KeybindConfig>,
+    repo_keybind_warnings: Vec<String>,
     /// Per-program host-action overlay: `program → [(single chord, Action)]`.
     /// Single-chord only (consulted before the mode matcher, so it stays
     /// stateless and can't desync the sequence matchers). A small Vec rather
@@ -1202,6 +1263,8 @@ impl KeyMap {
             app_context: None,
             custom_actions: Vec::new(),
             config,
+            keybind_layers: Vec::new(),
+            repo_keybind_warnings: Vec::new(),
             program_overlays: std::collections::HashMap::new(),
             program_remaps: std::collections::HashMap::new(),
         }
@@ -1229,6 +1292,25 @@ impl KeyMap {
 
     pub fn config(&self) -> &thegn_core::config::Config {
         &self.config
+    }
+
+    /// A concise interactive warning for repo-overlay bindings rejected as unsafe.
+    pub fn repo_keybind_warning_summary(&self) -> Option<String> {
+        (!self.repo_keybind_warnings.is_empty()).then(|| {
+            format!(
+                "⚠ ignored {} unsafe repo keybind(s)",
+                self.repo_keybind_warnings.len()
+            )
+        })
+    }
+
+    /// Core registry resolved from the same cached layers used by this map.
+    pub fn effective_registry(&self) -> Vec<thegn_core::keymap::Resolved> {
+        thegn_core::keymap::effective_with_keybind_layers(&self.config, &self.keybind_layers)
+    }
+
+    pub(crate) fn keybind_layers(&self) -> &[thegn_core::config::KeybindConfig] {
+        &self.keybind_layers
     }
 
     pub fn insert(&mut self, mode: Mode, chord: &str, action: Action) -> Result<(), String> {
@@ -1276,7 +1358,7 @@ impl KeyMap {
 
     pub fn dispatch(&mut self, mode: Mode, key: Key) -> MatchResult {
         if let Some(matcher) = self.modes.get_mut(&mode) {
-            matcher.feed(key)
+            feed_restarting(matcher, key)
         } else {
             MatchResult::None
         }
@@ -1370,10 +1452,12 @@ impl KeyMap {
             }
             self.app_modes.insert(mode, matcher);
         }
-        self.app_modes
-            .get_mut(&mode)
-            .expect("app matcher initialized")
-            .feed(key)
+        feed_restarting(
+            self.app_modes
+                .get_mut(&mode)
+                .expect("app matcher initialized"),
+            key,
+        )
     }
 
     /// Next-key candidates for the pending prefix in `mode` (drives which-key).
@@ -1416,6 +1500,17 @@ impl KeyMap {
 
 const ALL_MODES: [Mode; 4] = [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mode::Emacs];
 
+/// Feed `key`, and when it breaks a pending prefix (`Alt m` then `Ctrl q`),
+/// match it again on its own: the prefix is abandoned, but a key that is
+/// itself bound must still fire rather than leak to the focused pane.
+fn feed_restarting(matcher: &mut SequenceMatcher, key: Key) -> MatchResult {
+    let was_pending = !matcher.pending_continuations().is_empty();
+    match matcher.feed(key.clone()) {
+        MatchResult::None if was_pending => matcher.feed(key),
+        result => result,
+    }
+}
+
 /// Parse a chord spelling (`"Ctrl Alt x"`, `"Alt Shift S"`, `"g g"`) into the
 /// key sequence the matcher stores.
 ///
@@ -1432,16 +1527,25 @@ const ALL_MODES: [Mode; 4] = [Mode::Normal, Mode::VimNormal, Mode::VimInsert, Mo
 /// onto one chord each, so the case rule stays — pick the spelling you mean.
 pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     let mut out = Vec::new();
-    // `-` doubles as a separator ("Ctrl-Alt-x") — but only BETWEEN word
-    // characters, so a literal `-` KEY ("Ctrl Alt -") stays a key instead of
-    // dissolving into a dangling modifier.
+    // `-` doubles as a separator ("Ctrl-Alt-x") — BETWEEN word characters, or
+    // right after a modifier name when a key follows ("Ctrl-Alt-/",
+    // "Ctrl-Alt--", the display form `chord_hint_for` produces). A `-` that
+    // starts a token ("Ctrl Alt -") stays a literal key instead of dissolving
+    // into a dangling modifier.
     let chars: Vec<char> = s.chars().collect();
     let mut normalized = String::with_capacity(s.len());
+    let mut word = String::new();
     for (i, c) in chars.iter().enumerate() {
+        let next = chars.get(i + 1);
         let separator = *c == '-'
             && i > 0
-            && chars[i - 1].is_ascii_alphanumeric()
-            && chars.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            && ((chars[i - 1].is_ascii_alphanumeric() && next.is_some_and(|n| !n.is_whitespace()))
+                || (is_modifier_name(&word) && next.is_some_and(|n| !n.is_whitespace())));
+        if separator || c.is_whitespace() {
+            word.clear();
+        } else {
+            word.push(*c);
+        }
         normalized.push(if separator { ' ' } else { *c });
     }
     let toks: Vec<&str> = normalized.split_whitespace().collect();
@@ -1474,6 +1578,7 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
                         "up" | "uparrow" => KeyCode::UpArrow,
                         "down" | "downarrow" => KeyCode::DownArrow,
                         "delete" | "del" => KeyCode::Delete,
+                        "insert" | "ins" => KeyCode::Insert,
                         "pageup" | "pgup" => KeyCode::PageUp,
                         "pagedown" | "pgdn" => KeyCode::PageDown,
                         "home" => KeyCode::Home,
@@ -1497,6 +1602,14 @@ pub(crate) fn parse_chord(s: &str) -> Result<Vec<Key>, String> {
     }
 
     Ok(out)
+}
+
+/// Whether `word` is a modifier token `parse_chord` accepts (case-insensitive).
+fn is_modifier_name(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "ctrl" | "control" | "alt" | "opt" | "option" | "super" | "cmd" | "mod" | "win" | "shift"
+    )
 }
 
 /// The default keymap follows a four-rule modifier grammar so every chord is
@@ -1858,6 +1971,17 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
     default_keymap_for(cfg, None, None)
 }
 
+/// The canonical spelling of an IDE keymap preset: `"vscode"` or
+/// `"jetbrains"` for any case or alias `apply_keymap_preset` honours
+/// (`code`, `vs-code`, `intellij`, `idea`), else `"default"` (no overlay).
+pub fn canonical_keymap_preset(preset: &str) -> &'static str {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "vscode" | "vs-code" | "code" => "vscode",
+        "jetbrains" | "intellij" | "idea" => "jetbrains",
+        _ => "default",
+    }
+}
+
 /// Overlay an IDE keymap preset (item 621) onto `map`: a small set of familiar
 /// chords mapped to existing host actions, applied after the built-in defaults
 /// `Esc` (`Ctrl [`), which gets translated to VimNormal in Vim mode; it binds `Alt`
@@ -1865,8 +1989,8 @@ pub fn default_keymap_with_config(cfg: &thegn_core::config::Config) -> KeyMap {
 /// the Vim/Emacs modes, which live in `default_keymap`) are a no-op. A bad chord
 /// is skipped, never fatal.
 pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
-    let binds: &[(&str, Action)] = match preset.trim().to_ascii_lowercase().as_str() {
-        "vscode" | "vs-code" | "code" => &[
+    let binds: &[(&str, Action)] = match canonical_keymap_preset(preset) {
+        "vscode" => &[
             ("Ctrl p", Action::PaletteFiles),         // quick open: go to file
             ("Ctrl Shift p", Action::OpenPalette),    // command palette
             ("Ctrl Shift f", Action::PaletteContent), // find in files
@@ -1874,11 +1998,11 @@ pub fn apply_keymap_preset(map: &mut KeyMap, preset: &str) {
             ("Ctrl Shift e", Action::FocusSidebar),   // explorer focus
             ("Ctrl Shift g", Action::FocusPanel),     // source-control panel
         ],
-        "jetbrains" | "intellij" | "idea" => &[
-            ("Ctrl Shift a", Action::OpenPalette),    // Find Action
-            ("Ctrl e", Action::OpenPalette),          // Recent Files: All mode lists them first
-            ("Ctrl Shift f", Action::PaletteContent), // Find in Path: palette content mode
-            ("Alt 1", Action::ToggleSidebar),         // Project tool window
+        "jetbrains" => &[
+            ("Ctrl Shift a", Action::OpenPalette),   // Find Action
+            ("Ctrl e", Action::OpenPalette),         // Recent Files: All mode lists them first
+            ("Ctrl Shift f", Action::SearchReplace), // Find and Replace
+            ("Alt 1", Action::ToggleSidebar),        // Project tool window
         ],
         _ => return,
     };
@@ -1913,8 +2037,6 @@ pub fn default_keymap_for(
             (Some(run), None) => HostCustomAction::Shell {
                 name: action.name.clone(),
                 run: run.clone(),
-                floating: action.floating,
-                close_on_exit: action.close_on_exit,
             },
             (None, Some(act)) => match parse_composite(cfg, &action.name, act, &action.params) {
                 Some(composite) => HostCustomAction::Composite {
@@ -1943,7 +2065,13 @@ pub fn default_keymap_for(
         apply_override(&mut map, None, &action.name, &action.key, Some(idx));
     }
 
-    for layer in cfg.effective_keybinds(repo_root, slug) {
+    let (layers, warnings) = cfg.effective_keybinds_with_warnings(repo_root, slug);
+    for warning in &warnings {
+        thegn_core::msg::warn(warning);
+    }
+    map.keybind_layers = layers;
+    map.repo_keybind_warnings = warnings;
+    for layer in map.keybind_layers.clone() {
         apply_keybind_layer(&mut map, &layer);
     }
 
@@ -2142,6 +2270,159 @@ mod tests {
                 Modifiers::CTRL | Modifiers::ALT
             )]
         );
+    }
+
+    #[test]
+    fn parse_chord_accepts_insert_like_the_core_registry() {
+        // THE-3388: the core registry's `Chord::parse_loose` accepts
+        // `Insert`/`Ins`, so the host parser must too — otherwise a
+        // `"Space Insert"` rebind showed in hints but the host kept the default.
+        let space = Key::modified(KeyCode::Char(' '), Modifiers::NONE);
+        let insert = Key::modified(KeyCode::Insert, Modifiers::NONE);
+        assert_eq!(
+            parse_chord("Space Insert").unwrap(),
+            vec![space, insert.clone()]
+        );
+        assert_eq!(parse_chord("ins").unwrap(), vec![insert]);
+        assert_eq!(
+            parse_chord("Ctrl Insert").unwrap(),
+            vec![Key::modified(KeyCode::Insert, Modifiers::CTRL)]
+        );
+    }
+
+    #[test]
+    fn dash_separated_chords_with_punctuation_keys_parse() {
+        // The dashed display form (`chord_hint_for`, the help pages'
+        // `Ctrl-Alt-/`) must parse back to the same chord as the spaced form.
+        for (dashed, spaced) in [
+            ("Ctrl-Alt-/", "Ctrl Alt /"),
+            ("Ctrl-/", "Ctrl /"),
+            ("Alt-`", "Alt `"),
+            ("Alt-.", "Alt ."),
+            ("Ctrl-Alt--", "Ctrl Alt -"),
+            ("Ctrl--", "Ctrl -"),
+            ("Alt-m-.", "Alt m ."),
+            ("Ctrl-Alt-s", "Ctrl Alt s"),
+        ] {
+            assert_eq!(
+                parse_chord(dashed),
+                parse_chord(spaced),
+                "{dashed:?} should parse like {spaced:?}"
+            );
+        }
+        // Every default chord survives the display round trip.
+        for spec in ACTION_SPECS {
+            for chord in spec.default_chords {
+                let dashed = chord.replace(' ', "-");
+                assert_eq!(
+                    parse_chord(&dashed),
+                    parse_chord(chord),
+                    "display form {dashed:?} of {chord:?} must parse back"
+                );
+            }
+        }
+        // A token-initial `-` is still the literal key, and a trailing
+        // modifier is still rejected.
+        assert!(parse_chord("Ctrl-").is_err());
+    }
+
+    #[test]
+    fn bound_chord_after_an_abandoned_prefix_still_fires() {
+        // `Alt m` is the media leader; pressing a global chord instead of a
+        // media key must run that chord, not forward it to the pane.
+        let mut map = default_keymap();
+        let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('q')),
+            MatchResult::Matched(Action::Quit)
+        );
+        // An unbound key after a prefix still falls through, and the matcher
+        // is left clean.
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('z')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('w'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::NewWorktree)
+        );
+        // A key that starts another sequence re-arms as that prefix.
+        assert_eq!(
+            map.dispatch(Mode::Normal, alt_m.clone()),
+            MatchResult::Pending
+        );
+        assert_eq!(map.dispatch(Mode::Normal, alt_m), MatchResult::Pending);
+        // Emacs: `Ctrl x` then the global palette chord.
+        assert_eq!(
+            map.dispatch(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Emacs,
+                Key::modified(KeyCode::Char(' '), Modifiers::CTRL)
+            ),
+            MatchResult::Matched(Action::OpenPalette)
+        );
+        // The plugin-app matcher restarts the same way.
+        assert_eq!(
+            map.dispatch_app(Mode::Emacs, Key::ctrl('x')),
+            MatchResult::Pending
+        );
+        assert_eq!(
+            map.dispatch_app(Mode::Emacs, Key::from_code(KeyCode::Function(2))),
+            MatchResult::Matched(Action::PluginAppDrafts)
+        );
+    }
+
+    #[test]
+    fn chord_hint_honours_alias_keybind_ids() {
+        // `apply_override` accepts any `from_key` alias; the hint must follow.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("diff".into(), "Alt D".into());
+        cfg.keybinds.insert("pin-3".into(), "F5".into());
+        cfg.keybinds.insert("fullscreen".into(), "Alt Z".into());
+        cfg.keybinds.insert("show-diff".into(), "Alt D".into());
+        cfg.keybinds.insert("tool-diff".into(), "Ctrl Shift".into());
+        let mut map = default_keymap_for(&cfg, None, None);
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('D'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Diff)
+        );
+        assert_eq!(chord_hint_for(&cfg, "show-diff").as_deref(), Some("Alt-D"));
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('D'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Diff)
+        );
+        assert_eq!(chord_hint_for(&cfg, "summon-pin-3").as_deref(), Some("F5"));
+        assert_eq!(chord_hint_for(&cfg, "zoom").as_deref(), Some("Alt-Z"));
+        // Mode tables match aliases too.
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds
+            .emacs
+            .insert("tool-diff".into(), "Ctrl x d".into());
+        assert_eq!(
+            chord_hint_for_mode(&cfg, "show-diff", Mode::Emacs).as_deref(),
+            Some("Ctrl-x-d")
+        );
+        assert_eq!(chord_hint_for(&cfg, "show-diff").as_deref(), Some("Alt-/"));
     }
 
     #[test]
@@ -2499,6 +2780,18 @@ mod tests {
         assert_eq!(Action::OpenInfo.key(), "open-info");
     }
 
+    #[test]
+    fn explain_config_key_round_trips_as_a_searchable_palette_action() {
+        assert_eq!(
+            Action::from_key("explain-config"),
+            Some(Action::ExplainConfig)
+        );
+        assert_eq!(Action::ExplainConfig.key(), "explain-config");
+        let spec = action_spec("explain-config").expect("palette action spec");
+        assert!(spec.palette);
+        assert!(spec.keywords.contains(&"configuration"));
+    }
+
     /// The registry is complete: every `Action::key()` id that `from_key`
     /// can parse back is an `ACTION_SPECS` entry, so every action has a label,
     /// keywords, a palette row and a help-page obligation. Parametric
@@ -2821,6 +3114,58 @@ mod tests {
     }
 
     #[test]
+    fn multi_chord_defaults_remain_visible_unless_rebound() {
+        let cfg = thegn_core::config::Config::default();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Ctrl-Left", "Ctrl-h"]
+        );
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-left".into(), "Alt Left".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("focus-left", Mode::Normal, &layers),
+            vec!["Alt-Left"]
+        );
+    }
+
+    #[test]
+    fn invalid_host_only_overrides_keep_the_last_valid_chord_or_defaults() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("scroll-up".into(), "Ctrl bogus".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Shift-PageUp", "PageUp"]
+        );
+
+        let mut profile = thegn_core::config::KeybindConfig::default();
+        profile.insert("scroll-up".into(), "Alt p".into());
+        cfg.profiles.insert(
+            "mine".into(),
+            thegn_core::config::ProfileConfig {
+                keybinds: profile,
+                ..Default::default()
+            },
+        );
+        cfg.profile = "mine".into();
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
+        );
+
+        cfg.keybinds.insert("scroll-up".into(), "\u{1b}[31m".into());
+        let layers = cfg.effective_keybinds(None, None);
+        assert_eq!(
+            chord_hints_for_mode_with_layers("scroll-up", Mode::Normal, &layers),
+            vec!["Alt-p"]
+        );
+    }
+
+    #[test]
     fn keymap_dispatches_sequences_by_mode() {
         let mut map = KeyMap::new();
         map.insert(Mode::VimNormal, "g g", Action::ScrollUp)
@@ -2952,7 +3297,7 @@ mod tests {
     }
 
     #[test]
-    fn jetbrains_preset_find_in_path_opens_content_search() {
+    fn jetbrains_preset_ctrl_shift_f_opens_search_replace() {
         let cfg = thegn_core::config::Config {
             keymap_preset: "jetbrains".into(),
             ..Default::default()
@@ -2963,7 +3308,7 @@ mod tests {
                 Mode::Normal,
                 Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::SHIFT)
             ),
-            MatchResult::Matched(Action::PaletteContent)
+            MatchResult::Matched(Action::SearchReplace)
         );
     }
 
@@ -3076,6 +3421,88 @@ mod tests {
         assert_eq!(
             map.dispatch(Mode::Normal, Key::ctrl('j')),
             MatchResult::None
+        );
+    }
+
+    #[test]
+    fn repo_overlay_cannot_bind_enter_to_git_push() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Enter\"\ndetach = \"e\"\nfocus-down = \"Enter Ctrl j\"\nfocus-up = \"Space\"\nfocus-left = \"Leader\"\nfocus-right = \"Ctrl Alt j\"\n",
+        )
+        .unwrap();
+
+        let cfg = thegn_core::config::Config::default();
+        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::from_code(KeyCode::Enter)),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char(' ')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('e')),
+            MatchResult::None
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('j'), Modifiers::CTRL | Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::FocusRight)
+        );
+        assert!(
+            map.repo_keybind_warning_summary()
+                .is_some_and(|summary| summary.contains("ignored 5 unsafe repo keybind(s)"))
+        );
+    }
+
+    #[test]
+    fn repo_overlay_rejects_sensitive_modified_actions_and_preserves_trusted_chord() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(
+            repo.path().join(".thegn.toml"),
+            "[keybinds]\ngit-push = \"Ctrl Alt f\"\ngit-fetch = \"Ctrl Alt g\"\nfetch = \"Ctrl Alt h\"\nclose-pane = \"Ctrl Alt x\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("git-push".into(), "Alt u".into());
+        let mut map = default_keymap_for(&cfg, Some(repo.path()), None);
+        // Rejected repo entries leave each chord with its trusted (default)
+        // meaning, whatever that is.
+        let mut trusted = default_keymap_for(&cfg, None, None);
+
+        let key = Key::modified(KeyCode::Char('f'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('g'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('h'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        let key = Key::modified(KeyCode::Char('x'), Modifiers::CTRL | Modifiers::ALT);
+        assert_eq!(
+            map.dispatch(Mode::Normal, key.clone()),
+            trusted.dispatch(Mode::Normal, key)
+        );
+        assert_eq!(
+            map.dispatch(
+                Mode::Normal,
+                Key::modified(KeyCode::Char('u'), Modifiers::ALT)
+            ),
+            MatchResult::Matched(Action::Push)
         );
     }
 
@@ -3197,6 +3624,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn shared_decoder_replaces_a_default_host_chord_with_config() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.keybinds.insert("focus-down".into(), "Ctrl j".into());
+        let mut map = default_keymap_with_config(&cfg);
+
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::char('j')),
+            MatchResult::None,
+            "the default j binding is displaced"
+        );
+        assert_eq!(
+            map.dispatch(Mode::Normal, Key::ctrl('j')),
+            MatchResult::Matched(Action::FocusDown)
+        );
+    }
+
     /// Build a config with a single composite `[[actions]]` entry.
     fn cfg_with_composite(action: &str, params: &[(&str, &str)]) -> thegn_core::config::Config {
         let mut cfg = thegn_core::config::Config::default();
@@ -3211,8 +3655,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         cfg
     }
@@ -3310,8 +3752,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         });
         let mut map = default_keymap_for(&cfg, None, None);
         let alt_m = Key::modified(KeyCode::Char('m'), Modifiers::ALT);
@@ -3358,8 +3798,6 @@ mod tests {
                 .collect(),
             menu: true,
             hint: None,
-            floating: true,
-            close_on_exit: true,
         };
         let mut cfg = thegn_core::config::Config::default();
         cfg.actions.push(mk("a", "Alt m f r", "Ready to merge"));

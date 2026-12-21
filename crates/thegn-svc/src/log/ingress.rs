@@ -7,8 +7,8 @@
 //! input line to 8 KiB and pushes at most 64 records / 64 KiB estimated parsed
 //! payload per batch. This queue retains at most 2,000 records / 1 MiB of
 //! estimated parsed strings plus record overhead. The host retains 1,000
-//! display rows. The parser estimate counts original, message, timestamp, and
-//! worktree strings; queue and transient batches are separate bounds.
+//! display rows. The parser estimate counts original, message, timestamp,
+//! worktree, and target strings; queue and transient batches are separate bounds.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -68,6 +68,7 @@ pub(crate) fn parsed_cost(log: &ParsedLog) -> usize {
         + log.message.len()
         + log.timestamp.len()
         + log.worktree.as_ref().map_or(0, String::len)
+        + log.target.as_ref().map_or(0, String::len)
 }
 
 /// Truncate a raw line on a UTF-8 boundary and append an explicit marker.
@@ -122,12 +123,14 @@ impl LogIngress {
         was_empty
     }
 
-    /// Take at most `max_records` in source order, preceded by a gap marker.
-    /// The marker is metadata and does not count against the record budget.
-    pub fn take(&self, max_records: usize) -> Vec<ParsedLog> {
+    /// Take at most `max_records` records in source order, preceded by a gap marker.
+    /// Returns the slice and whether a metadata marker was prepended.
+    /// The marker does not count against the record budget.
+    pub fn take(&self, max_records: usize) -> (Vec<ParsedLog>, bool) {
         let mut state = self.lock();
         let mut out = Vec::with_capacity(max_records.min(state.queue.len()) + 1);
-        if state.gap > 0 {
+        let prepended_gap_marker = state.gap > 0;
+        if prepended_gap_marker {
             out.push(gap_marker(state.gap));
             state.gap = 0;
             state.gap_markers_total = state.gap_markers_total.saturating_add(1);
@@ -140,7 +143,7 @@ impl LogIngress {
             state.taken_total = state.taken_total.saturating_add(1);
             out.push(entry.log);
         }
-        out
+        (out, prepended_gap_marker)
     }
 
     /// True when records or an unreported gap remain.
@@ -193,13 +196,16 @@ mod tests {
         let stats = queue.stats();
         assert_eq!(stats.pending, MAX_PENDING_RECORDS);
         assert_eq!(stats.dropped_total, 50);
-        let out = queue.take(usize::MAX);
+        let (out, has_gap_marker) = queue.take(usize::MAX);
+        assert!(has_gap_marker);
         assert!(out[0].message.contains("50 log lines dropped"));
         assert_eq!(out[1].message, "line-50");
         assert_eq!(out.last().unwrap().message, format!("line-{}", count - 1));
         assert!(!queue.has_pending());
         queue.push(vec![rec("recovered")]);
-        assert_eq!(queue.take(10)[0].message, "recovered");
+        let (out, has_gap_marker) = queue.take(10);
+        assert!(!has_gap_marker);
+        assert_eq!(out[0].message, "recovered");
     }
 
     #[test]
@@ -215,12 +221,38 @@ mod tests {
     }
 
     #[test]
+    fn cost_counts_the_separately_owned_target() {
+        // A Brand text line owns its target twice: in `message` and in `target`.
+        let target = "t".repeat(4096);
+        let log = rec(&format!("2026-01-01T00:00:00Z INFO {target} msg"));
+        assert_eq!(log.target.as_deref(), Some(target.as_str()));
+        let owned = log.original.len()
+            + log.message.len()
+            + log.timestamp.len()
+            + log.worktree.as_ref().map_or(0, String::len)
+            + target.len();
+        assert_eq!(parsed_cost(&log), RECORD_OVERHEAD + owned);
+
+        // The aggregate bound therefore holds for retained target bytes too.
+        let queue = LogIngress::new();
+        for _ in 0..400 {
+            queue.push(vec![log.clone()]);
+        }
+        let stats = queue.stats();
+        let retained = stats.pending * (RECORD_OVERHEAD + owned);
+        assert!(retained <= MAX_PENDING_BYTES, "{stats:?}");
+    }
+
+    #[test]
     fn take_slices_work_and_preserves_the_remaining_order() {
         let queue = LogIngress::new();
         queue.push((0..10).map(|i| rec(&format!("line-{i}"))).collect());
-        assert_eq!(queue.take(4).len(), 4);
+        let (first, has_gap_marker) = queue.take(4);
+        assert_eq!(first.len(), 4);
+        assert!(!has_gap_marker);
         assert!(queue.has_pending());
-        let rest = queue.take(100);
+        let (rest, has_gap_marker) = queue.take(100);
+        assert!(!has_gap_marker);
         assert_eq!(rest.len(), 6);
         assert_eq!(rest[0].message, "line-4");
     }
@@ -230,7 +262,7 @@ mod tests {
         let queue = LogIngress::new();
         assert!(queue.push(vec![rec("first")]));
         assert!(!queue.push(vec![rec("second")]));
-        queue.take(10);
+        drop(queue.take(10));
         assert!(queue.push(vec![rec("third")]));
     }
 
@@ -258,7 +290,7 @@ mod tests {
     fn counters_track_push_take_and_drop() {
         let queue = LogIngress::new();
         queue.push((0..3).map(|index| rec(&format!("line-{index}"))).collect());
-        queue.take(2);
+        drop(queue.take(2));
 
         let stats = queue.stats();
         assert_eq!(stats.pushed_total, 3);
@@ -288,7 +320,7 @@ mod tests {
             saturated.taken_total + saturated.dropped_total + saturated.pending as u64
         );
 
-        queue.take(usize::MAX);
+        drop(queue.take(usize::MAX));
         let drained = queue.stats();
         assert_eq!(drained.gap_markers_total, 1);
         assert_eq!(drained.taken_total, MAX_PENDING_RECORDS as u64);
@@ -305,13 +337,13 @@ mod tests {
         for index in 0..=MAX_PENDING_RECORDS {
             queue.push(vec![rec(&format!("first-{index}"))]);
         }
-        queue.take(usize::MAX);
+        drop(queue.take(usize::MAX));
         assert_eq!(queue.stats().gap_markers_total, 1);
 
         for index in 0..=MAX_PENDING_RECORDS {
             queue.push(vec![rec(&format!("second-{index}"))]);
         }
-        queue.take(usize::MAX);
+        drop(queue.take(usize::MAX));
         assert_eq!(queue.stats().gap_markers_total, 2);
     }
 

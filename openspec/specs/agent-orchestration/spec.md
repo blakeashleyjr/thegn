@@ -6,6 +6,40 @@ TBD - created by archiving change harden-pipeline-slot-accounting. Update Purpos
 
 ## Requirements
 
+### Requirement: Workflow configuration is format-neutral and preserves legacy pipeline charts
+
+The core configuration SHALL expose typed `[workflow]` and
+`[workflows.<name>]` values that deserialize through TOML, YAML, and JSON using
+the same serde schema. `Step`, `Transition`, and `Condition` SHALL reject
+unknown fields. A step's `next` SHALL accept either one destination name or an
+ordered list of `{ if, goto }` transitions. Legacy `[[pipeline.stages]]`
+configuration SHALL be projected into the reserved in-memory `pipeline`
+workflow, and user configuration SHALL NOT define `[workflows.pipeline]`.
+When no legacy stages exist, the reserved chart SHALL contain only the
+implement → review → gate → land path. Workflow kinds SHALL be `implement`,
+`review`, `docs`, `agent`, `gate`, `approval`, `lead_decision`, and `land`, with
+`custom` retained as an alias for `agent`. Steps SHALL support role, prompt,
+user-defined verdicts, block policy, failover, task and dependency fields.
+
+#### Scenario: Legacy stages appear in the reserved workflow chart
+
+- **WHEN** a configuration contains `[[pipeline.stages]]` and no named
+  `pipeline` workflow
+- **THEN** each legacy stage appears in order in the in-memory `pipeline`
+  workflow with its agent, prompt, validation tasks, requirements and next edge
+  preserved
+
+#### Scenario: User-defined reserved chart is rejected
+
+- **WHEN** a configuration defines `[workflows.pipeline]`
+- **THEN** workflow validation reports that `pipeline` is reserved
+
+#### Scenario: Shipped default remains minimal
+
+- **WHEN** no legacy pipeline stages are configured
+- **THEN** the reserved chart contains implement, review, gate and land in that
+  order, with each step transitioning to the next and land terminal
+
 ### Requirement: MCP can launch and durably track one configured agent
 
 thegn SHALL expose a write-scoped `agent.dispatch` MCP action that accepts a
@@ -80,6 +114,13 @@ unbound worktree is pinned to `pipeline` when that environment exists.
   to a worktree
 - **THEN** the daemon refuses before launch resolution and preserves any
   existing daemon-owned worktree agent binding
+
+#### Scenario: A Lead-confined open cannot resume a harness session
+
+- **WHEN** a Lead-confined `sessions.open` request sets `agent.resume` or
+  `agent.continue_last`
+- **THEN** the transport and the daemon's own re-check refuse it naming the
+  field, as they refuse `agent.fork`, before any launch resolution or spawn
 
 #### Scenario: Malformed dispatch identity is refused before launch
 
@@ -157,6 +198,40 @@ supervisor closes it — exiting is not the same as being reconciled.
   before stamping
 - **THEN** the row reports as live, so nothing closes work that may still be
   running
+
+#### Scenario: An unobservable handoff stays active for retry
+
+- **WHEN** a worker has a durable exit stamp but an artifact-specific Git
+  probe fails, or HEAD/artifact observations change while the reap facts are
+  collected
+- **THEN** `dispatch reap --apply` leaves the row active and periodic daemon
+  reconciliation does not park it; both may fail or park the row only after a
+  stable observation confirms that the artifact is absent, untracked, or
+  modified relative to HEAD
+- **AND** the row continues occupying its stage slot until a later reap pass
+  can establish the artifact state or a supervisor reconciles it
+
+#### Scenario: A daemon-parked worker can be closed after a host restart
+
+- **GIVEN** the daemon reaper parked a dispatch in `waiting_human` with its
+  `reaped (daemon):` note
+- **WHEN** `thegn dispatch reap --apply` can reach the daemon and the recorded
+  session is absent from its live-session snapshot
+- **THEN** the CLI marks the row `failed` and records why in its note
+- **AND** ordinary human-parked rows, live sessions, and unavailable liveness
+  remain unchanged
+- **AND** the park reason is taken from the latest dispatch note and apply is
+  fenced on the observed run and that note, so an older park cannot close a
+  replacement run
+
+#### Scenario: A park outside automatic reap policy names manual recovery
+
+- **WHEN** a duplicate tracking attempt is blocked by an active row that reap
+  cannot safely close, such as an unknown worker exit or a stale spawning row
+  without a session id
+- **THEN** the refusal names `thegn dispatch set-status <id> abandoned --why
+'worker session is gone'` for an operator who has confirmed the session is
+  gone
 
 ### Requirement: Creating a dispatch is one atomic, checkable step
 
@@ -237,6 +312,15 @@ output MUST NOT be replayed into the finisher prompt.
   has no recorded exit
 - **THEN** the finisher is refused without creating a row or a session
 
+#### Scenario: A source relaunched after the resume preflight is preserved
+
+- **WHEN** a resume preflight saw an exited spawning or running source, but the
+  source was retry-parked and republished (exit stamp cleared) before the
+  atomic claim
+- **THEN** the claim re-checks the exit stamp under its write lock, refuses
+  with a retryable source-changed conflict, and leaves the live run's status
+  and roster unchanged
+
 #### Scenario: A finisher obeys the same stage ceiling
 
 - **WHEN** a supervisor resumes eligible queued, parked, failed, or positively
@@ -279,7 +363,11 @@ output MUST NOT be replayed into the finisher prompt.
 During chunk admission, a worker-supplied `overlaps:` entry MUST NOT suppress
 file collision checks against an active sibling. A collision can only be
 waived through the separate authorized scope-override path; the frontmatter
-value itself is descriptive metadata and grants no authority.
+value itself is descriptive metadata and grants no authority. Frontmatter
+supports full-line `#` comments and trailing comments after a closed inline
+list (for example, `files: [src/a.rs] # core`). Hash characters remain literal
+in block-list items and scalar values, including paths such as
+`docs/Release #1.md`.
 
 #### Scenario: A worker names an active sibling in `overlaps:`
 
@@ -382,6 +470,44 @@ and transport retry SHALL emit the same envelope.
 - **THEN** it includes the versioned `thegn.pipeline-handoff/v1` envelope and
   the dispatch row id, regardless of the configured task prose
 
+### Requirement: A stage launch intent is durable before session open
+
+Before opening a stage session, the host SHALL persist a unique client launch id
+on the roster row with the row's exact `run_gen`, worktree, stage, effective
+config digest, and stable issuing authority. The worker identity SHALL still
+match the agent recorded on the roster row. The claim SHALL serialize with
+competing claims and SHALL only authorize an unbound `queued` reservation with
+no session id. An exact retry SHALL return the same stored intent only while the
+row remains at that generation and is still an unbound `queued` reservation;
+closed, session-bound, or advanced rows SHALL refuse permission to open. Reuse
+with a changed launch id binding or authority SHALL be refused. The open request
+SHALL carry the persisted launch id, run generation, row id, and config digest.
+
+#### Scenario: A stage launch intent is retried exactly
+
+- **WHEN** the same launch id is claimed again with the same row, generation,
+  worktree, stage, config digest, and authority while the reservation is still
+  queued and unbound
+- **THEN** the database returns the same durable intent
+
+#### Scenario: A retry cannot open a reservation after it has advanced or closed
+
+- **WHEN** an exact historical intent is retried after the row generation
+  advances, the row closes, or a session becomes bound
+- **THEN** the claim is refused as permission to open; historical intent
+  data, if read for reconciliation, does not authorize another open
+
+#### Scenario: A launch id is reused with changed authority or configuration
+
+- **WHEN** a launch id is claimed again with a changed generation, authority, or
+  config digest
+- **THEN** the claim is refused and the stored intent remains unchanged
+
+#### Scenario: Concurrent claimants present the same stage intent
+
+- **WHEN** concurrent transactions claim the same launch id and row identity
+- **THEN** they observe one identical persisted intent
+
 ### Requirement: Reclaiming build output never fights a running build
 
 thegn SHALL NOT reclaim a worktree's build output when that worktree still
@@ -449,6 +575,27 @@ evidence for a run MUST be bounded in both line count and line length.
 - **THEN** the result is recorded as inconclusive rather than being attributed
   to the build, the tests or the linter
 
+#### Scenario: A run stopped at its time limit blames nothing
+
+- **WHEN** a validation command is stopped because it exceeded the configured
+  test time limit, having already printed a test-failure or compiler line
+- **THEN** the result is classified as an environment fact before any output
+  line is consulted, and its stored evidence ends with the reason it stopped
+
+#### Scenario: Stored evidence carries no credentials
+
+- **WHEN** a failing validation run prints a credential (a provider token, a
+  bearer header, a private key block) in a line selected as evidence
+- **THEN** the stored evidence carries a redaction marker in its place, so the
+  credential reaches neither the database nor any revision brief
+
+#### Scenario: Trimmed validation output says it was trimmed
+
+- **WHEN** a sandboxed validation command prints more than the bounded runner
+  retains, so only the tail of its stdout or stderr is kept
+- **THEN** the retained text begins with an `[earlier output truncated]` line,
+  so the report does not read as the command's whole output
+
 ### Requirement: An approval is bound to the commit it was granted against
 
 thegn SHALL record an approval of a pipeline stage's output against a specific
@@ -511,6 +658,13 @@ requirement.
   result is an environment failure
 - **THEN** the transition is refused, because "not a failure" is not "passed"
 
+#### Scenario: A stage that validates nothing does not count as a pass
+
+- **WHEN** a stage requires a passing validation result and its parent stage
+  declares no validation tasks
+- **THEN** the transition is refused rather than authorized by an empty set of
+  results
+
 ### Requirement: The supervisor's decisions are inspectable before anything is switched on
 
 thegn SHALL provide a read-only surface that reports, for every pipeline lane,
@@ -549,6 +703,43 @@ change.
 - **THEN** the lane is left alone, because absence of an exit record means
   unknown rather than finished
 
+#### Scenario: A row that already handed its lane on is not re-validated
+
+- **WHEN** a row's next stage has already been dispatched and that child's
+  commits move the shared lane tip past the row's recorded validation
+- **THEN** the row is left alone, so no validation runs in a worktree the
+  child's worker may still be writing
+
+#### Scenario: A recorded stage handoff survives a chart change
+
+- **WHEN** a row has a recorded child at a different stage, the chart changes
+  the row's `next` stage, and the child shares the lane worktree
+- **THEN** the row is left alone, so it cannot validate the child's live tree;
+  same-stage chunk and retry children do not count as stage handoffs
+
+### Requirement: Legacy pipeline policy survives workflow normalization
+
+When a legacy `[[pipeline.stages]]` chart is lowered into the reserved
+`pipeline` workflow, the normalized chart MUST preserve stage declaration order,
+entry, trimmed edges and requirements, named validations, blocked policy,
+concurrency, timeout, and effective execution environment. It MUST retain the
+legacy supervisor switches and terminal requirements as planner inputs, and
+resolve stage launch data with the same agent, harness, model, environment and
+permission precedence as legacy launches. An empty legacy chart MUST NOT carry
+legacy stage or supervisor policy into the reserved workflow.
+
+#### Scenario: A legacy stage is lowered without losing launch policy
+
+- **WHEN** a legacy chart has stage overrides and pipeline defaults
+- **THEN** the reserved workflow carries the same effective launch values and
+  stage policy, with stage execution environment taking precedence over the
+  pipeline default
+
+#### Scenario: An empty legacy chart has no legacy policy inputs
+
+- **WHEN** the legacy chart contains no stages
+- **THEN** the reserved workflow contains no legacy stage or supervisor policy
+
 ### Requirement: A pipeline configuration that could never be satisfied is refused
 
 thegn SHALL reject, at explicit config validation, a validation step that does
@@ -565,6 +756,19 @@ command execution from configuration.
   it declares nothing to validate
 - **THEN** config validation fails, naming both stages, rather than the
   configuration being accepted and its lanes silently never moving
+
+If a chart reaches the supervisor without explicit config validation, a
+`validation:green` escalation for an empty parent `validate` list SHALL name
+the parent stage and report the missing task entries as a configuration error,
+regardless of `validate_on_exit`.
+
+#### Scenario: A runtime empty validation list is reported as configuration
+
+- **WHEN** a stage requires `validation:green` but its parent stage has no
+  `validate` entries and config validation was skipped
+- **THEN** the supervisor names the parent stage and empty `validate` list
+  instead of describing an incomplete handoff or suggesting that validation
+  be enabled without any tasks to run
 
 #### Scenario: A misspelled requirement is refused with the known values
 

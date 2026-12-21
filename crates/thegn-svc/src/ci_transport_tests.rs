@@ -138,6 +138,31 @@ fn argv_text(cmd: &Command) -> String {
     text
 }
 
+fn decoded_ssh_payloads(cmd: &Command) -> Vec<String> {
+    use base64::Engine as _;
+
+    const PREFIX: &str = "/bin/sh -c 'if decoded=$(printf %s ";
+    let decoded = cmd
+        .get_args()
+        .filter_map(|arg| {
+            let wrapper = arg.to_string_lossy();
+            let payload = wrapper
+                .strip_prefix(PREFIX)?
+                .split_once(" | base64 -d 2>/dev/null)")?
+                .0;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .expect("decode SSH script");
+            Some(String::from_utf8(bytes).expect("SSH script is UTF-8"))
+        })
+        .collect::<Vec<_>>();
+    if decoded.is_empty() {
+        vec![argv_text(cmd)]
+    } else {
+        decoded
+    }
+}
+
 #[test]
 fn transport_non_local_commands_never_export_a_token_and_use_the_remote_login_form() {
     let _env = thegn_core::testenv::EnvGuard::mutate_pairs(&[
@@ -169,11 +194,13 @@ fn transport_non_local_commands_never_export_a_token_and_use_the_remote_login_fo
             assert!(!keys.iter().any(|key| key == "GH_TOKEN"), "{name}");
             assert!(keys.iter().any(|key| key == "GITLAB_HOST"), "{name}");
             let argv = argv_text(&cmd);
+            let decoded = decoded_ssh_payloads(&cmd).join("\n");
             assert!(
-                argv.contains(&format!("--hostname={HOST_A}")),
-                "{name}: {argv}"
+                decoded.contains(&format!("--hostname={HOST_A}")),
+                "{name}: {decoded}"
             );
             assert!(!argv.contains(TOKEN_A), "{name}: {argv}");
+            assert!(!decoded.contains(TOKEN_A), "{name}: {decoded}");
         }
         let github = GithubCi {
             remote: Some(github_remote.clone()),

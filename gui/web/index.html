@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<!-- CSP is a <meta>, so it cannot set frame-ancestors or report; a server
+     that can send headers should repeat it with `frame-ancestors 'none'`.
+     The two hashes pin the page's one inline style block and one inline module script below;
+     test/native-client-demo/check-csp.sh recomputes them. Edit either block
+     and re-run it with the update argument.
+     connect-src defaults to this page's origin and loopback only. Deployments
+     that pair with a remote daemon pin that daemon's exact origin at build time
+     (THEGN_WEB_CONNECT_ORIGINS=https://host:port gui/web/build.sh) or in a
+     deployment-specific CSP header; do not widen this static default. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval' 'sha256-8537UcH3FK2GYyRxRzuUpifUFuGEBaAhXzegf9ZNA1E='; style-src 'sha256-Yhep0g4oT5Wa8dmpdjG0Og60riZzqFnhcwNLeQqrmPU='; style-src-attr 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* http://[::1]:* ws://[::1]:*; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="thegn-build" content="__BUILD__">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>thegn</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0e16; color: #c6ccdb;
+    font: 13px/1.4 system-ui, sans-serif; }
+  /* winit appends its canvas to <body>; it reports the CSS size as the window size. */
+  canvas { display: block; width: 100vw; height: 100vh; outline: none; }
+  #status { position: fixed; left: 50%; top: 40%; transform: translate(-50%, -50%); max-width: 70vw;
+    padding: 14px 18px; border-radius: 8px; background: #151a28; border: 1px solid #222942;
+    white-space: pre-wrap; z-index: 10; }
+  /* A bar that keeps moving while the page loads: a frozen box looks hung. The
+     wasm rewrites the box's text (and its class) as it starts, so the bar is a
+     pseudo-element and survives that. */
+  #status.info::after { content: ""; display: block; height: 3px; margin-top: 10px; border-radius: 2px;
+    background: linear-gradient(90deg, #222942 0%, #6f788e 50%, #222942 100%); background-size: 200% 100%;
+    animation: thegn-load 1.2s linear infinite; }
+  @keyframes thegn-load { from { background-position: 200% 0; } to { background-position: 0 0; } }
+  @media (prefers-reduced-motion: reduce) { #status.info::after { animation: none; } }
+  #status.error { color: #ef6f6f; border-color: #ef6f6f; }
+  #status.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="status" class="info">loading thegn…</div>
+<noscript>thegn needs JavaScript and WebAssembly.</noscript>
+<script type="module">
+  // The wasm module's `#[wasm_bindgen(start)]` runs on init; it reads
+  // `#demo`, `#pair=<code>&api=<origin>` or a stored token itself.
+  const status = document.getElementById("status");
+  const fail = (what, e) => {
+    console.error(what, e);
+    status.className = "error";
+    status.textContent = `${what}: ${e && e.message ? e.message : e}`;
+  };
+  if (!("WebAssembly" in window)) {
+    fail("thegn-gui failed to start", "this browser has no WebAssembly");
+  } else {
+    // build.sh stamps the thegn-build meta tag with a hash of the wasm (never
+    // name its placeholder in this script: the stamp would rewrite the script
+    // and break its CSP hash), so a new
+    // bundle is never shadowed by the browser's cached copy of the old one
+    // (a plain static server sends no cache headers, and a hard reload does
+    // not refetch a module's wasm).
+    const v = document.querySelector('meta[name="thegn-build"]').content;
+    // The wasm is streamed: it is compiled while it downloads
+    // (WebAssembly.instantiateStreaming, which wasm-bindgen's init uses for a
+    // Response). The response is re-wrapped with the application/wasm type
+    // so streaming compilation also works behind a static server that does
+    // not know the type; the wrapper counts the bytes for the status line.
+    // Nothing is listening for input until the app starts (the canvas does
+    // not exist yet), so keys pressed before then are ignored, not queued.
+    const mb = (n) => (n / 1048576).toFixed(1);
+    const streamed = async (url) => {
+      const r = await fetch(url);
+      if (!r.ok || !r.body) throw new Error(`the wasm answered HTTP ${r.status}`);
+      let got = 0;
+      const reader = r.body.getReader();
+      const body = new ReadableStream({
+        async pull(c) {
+          const { done, value } = await reader.read();
+          if (done) return c.close();
+          got += value.length;
+          if (status.classList.contains("info")) status.textContent = `loading thegn… ${mb(got)} MB`;
+          c.enqueue(value);
+        },
+        cancel: (why) => reader.cancel(why),
+      });
+      return new Response(body, { headers: { "content-type": "application/wasm" } });
+    };
+    Promise.all([import(`./thegn_gui.js?v=${v}`), streamed(`./thegn_gui_bg.wasm?v=${v}`)])
+      .then(([m, wasm]) => m.default({ module_or_path: wasm }))
+      .catch((e) => fail("thegn-gui failed to start", e));
+  }
+  window.addEventListener("error", (e) => fail("thegn-gui error", e.error || e.message));
+</script>
+</body>
+</html>

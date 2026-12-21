@@ -1,4 +1,4 @@
-use std::io::{Cursor, ErrorKind};
+use std::io::{self, Cursor, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 use thegn_guest_proto::{
@@ -103,9 +103,64 @@ fn assignment_authentication_binds_attempt_and_epoch() {
         authenticator: Vec::new(),
     };
     sign_assignment(&mut assignment, &key).unwrap();
-    verify_assignment(&assignment, &key).unwrap();
+    verify_assignment(&assignment, &key, 8999).unwrap();
     assignment.epoch += 1;
-    assert!(verify_assignment(&assignment, &key).is_err());
+    assert!(verify_assignment(&assignment, &key, 8999).is_err());
+}
+
+#[test]
+fn verified_assignment_is_rejected_once_its_lease_expires() {
+    let key = [0x5a; 32];
+    let mut assignment = Assignment {
+        run_id: "run-1".into(),
+        attempt_id: "attempt-1".into(),
+        worker_id: "worker-1".into(),
+        epoch: 7,
+        lease_deadline_ms: 9000,
+        authenticator: Vec::new(),
+    };
+    sign_assignment(&mut assignment, &key).unwrap();
+    verify_assignment(&assignment, &key, 0).unwrap();
+    verify_assignment(&assignment, &key, 8999).unwrap();
+    for now_ms in [9000, 9001, u64::MAX] {
+        let error = verify_assignment(&assignment, &key, now_ms).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("lease expired"), "{error}");
+    }
+}
+
+/// Accepts the first `write` call whole and fails every later one, exposing
+/// whether a frame is offered as one contiguous buffer.
+struct FailAfterFirstWrite {
+    written: Vec<u8>,
+    calls: usize,
+}
+
+impl Write for FailAfterFirstWrite {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.calls += 1;
+        if self.calls > 1 {
+            return Err(io::Error::new(ErrorKind::TimedOut, "send timed out"));
+        }
+        self.written.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn write_frame_offers_the_complete_frame_in_one_write_call() {
+    let mut writer = FailAfterFirstWrite {
+        written: Vec::new(),
+        calls: 0,
+    };
+    let message = read_frame(&mut &GOLDEN[..], MAX_FRAME_BYTES).unwrap();
+    write_frame(&mut writer, &message, MAX_FRAME_BYTES).unwrap();
+    assert_eq!(writer.calls, 1, "frame must be written in one write call");
+    assert_eq!(writer.written, GOLDEN);
 }
 
 #[test]

@@ -30,3 +30,7 @@ replay_overlay.rs
 # rather than the thin bar, via `.into_caret()`. Pinned only because the scan reads
 # glyphs, not call shapes.
 search.rs
+
+# menu.rs (fint-5 lane): TEST-ONLY literals asserting a rendered caret/glyph
+# survives wide-character clipping; production menu glyphs are unchanged.
+menu.rs

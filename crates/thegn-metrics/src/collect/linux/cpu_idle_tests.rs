@@ -26,7 +26,7 @@ fn state_tree(root: &Path) -> PathBuf {
 
 #[test]
 fn held_state_times_produce_residency_and_c0_from_two_samples() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::collect::linux::private_tempdir();
     let cpu = state_tree(root.path());
     let mut collector = CpuIdleCollector::with_root(root.path());
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
@@ -63,7 +63,7 @@ fn held_state_times_produce_residency_and_c0_from_two_samples() {
 
 #[test]
 fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::collect::linux::private_tempdir();
     let cpu = state_tree(root.path());
     let mut collector = CpuIdleCollector::with_root(root.path());
     assert_eq!(collector.discover(&Env::default()), Health::Warming);
@@ -96,7 +96,7 @@ fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
             .is_some()
     );
 
-    let missing = tempfile::tempdir().unwrap();
+    let missing = crate::collect::linux::private_tempdir();
     let missing_cpu = missing.path().join("devices/system/cpu");
     std::fs::create_dir_all(&missing_cpu).unwrap();
     std::fs::write(missing_cpu.join("online"), "0\n").unwrap();
@@ -104,5 +104,45 @@ fn backwards_time_degrades_only_that_attribute_and_missing_cpuidle_is_absent() {
     assert_eq!(
         absent.discover(&Env::default()),
         Health::Absent(Absent::NoHardware)
+    );
+}
+
+#[test]
+fn disable_flag_is_reread_after_discovery() {
+    let root = crate::collect::linux::private_tempdir();
+    let cpu = state_tree(root.path());
+    let mut collector = CpuIdleCollector::with_root(root.path());
+    assert_eq!(collector.discover(&Env::default()), Health::Warming);
+    let mut frame = MonitorFrame::default();
+    let tick = |collector: &mut CpuIdleCollector, frame: &mut MonitorFrame, tick: u64| {
+        collector
+            .sample(
+                &TickCtx {
+                    tick,
+                    now_ms: tick * 1_000,
+                },
+                frame,
+            )
+            .unwrap();
+    };
+    tick(&mut collector, &mut frame, 5);
+    assert_eq!(
+        frame.parts.cpu_idle.cores[0].states[1].disabled,
+        Some(false)
+    );
+    // An admin disables C2 at runtime; the next sample (the collector runs
+    // every 5 ticks) must publish it without a rediscovery.
+    std::fs::write(cpu.join("cpu0/cpuidle/state1/disable"), "1\n").unwrap();
+    tick(&mut collector, &mut frame, 10);
+    assert_eq!(
+        frame.parts.cpu_idle.cores[0].states[0].disabled,
+        Some(false)
+    );
+    assert_eq!(frame.parts.cpu_idle.cores[0].states[1].disabled, Some(true));
+    std::fs::write(cpu.join("cpu0/cpuidle/state1/disable"), "0\n").unwrap();
+    tick(&mut collector, &mut frame, 15);
+    assert_eq!(
+        frame.parts.cpu_idle.cores[0].states[1].disabled,
+        Some(false)
     );
 }

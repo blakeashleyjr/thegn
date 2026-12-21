@@ -79,38 +79,67 @@ pub enum ComputeVerdict {
     Allow,
     /// Kill-switch or cap breach with `on_exhaustion` ∈ {reject, error}.
     Refuse(String),
-    /// Cap breach with `on_exhaustion = queue`.
-    Queue,
+    /// Cap breach or unreadable ledger with `on_exhaustion = queue`.
+    Queue(String),
 }
 
 /// Walk `global` (+ the zone scope when any): kill-switch always refuses; a
-/// spent ≥ limit breach defers or refuses per `queue_on_breach`.
+/// spent ≥ limit breach defers or refuses per `queue_on_breach`. A ledger
+/// read error is treated like a breach (fail closed).
 pub fn check_compute_budget<S: ComputeLedgerStore>(
     db: &S,
     zone: Option<&str>,
     queue_on_breach: bool,
+) -> ComputeVerdict {
+    check_compute_budget_at(db, zone, queue_on_breach, crate::util::now_ms())
+}
+
+/// Spend recorded in a window
+/// whose `reset_ms` has already elapsed belongs to the previous period and
+/// does not count: the stored total rolls on the next charge, and a cap breach
+/// stops the paid lanes that would make that charge.
+fn check_compute_budget_at<S: ComputeLedgerStore>(
+    db: &S,
+    zone: Option<&str>,
+    queue_on_breach: bool,
+    now_ms: i64,
 ) -> ComputeVerdict {
     let mut scopes = vec!["global".to_string()];
     if let Some(z) = zone.filter(|z| !z.is_empty()) {
         scopes.push(format!("zone:{z}"));
     }
     for scope in scopes {
-        let Some(b) = db.compute_budget(&scope).ok().flatten() else {
-            continue;
+        // Fail closed: an unreadable ledger (SQLITE_BUSY past the timeout, a
+        // missing/corrupt table) must stop new spend, never read as "no
+        // budget row" and wave a killed or cap-breached scope through.
+        let read = db
+            .recover_compute_budget_window(&scope, now_ms)
+            .and_then(|()| db.compute_budget(&scope));
+        let b = match read {
+            Ok(Some(b)) => b,
+            Ok(None) => continue,
+            Err(e) => {
+                let why = format!("compute ledger unreadable ({scope}): {e:#}");
+                return if queue_on_breach {
+                    ComputeVerdict::Queue(why)
+                } else {
+                    ComputeVerdict::Refuse(why)
+                };
+            }
         };
         if b.killed {
             return ComputeVerdict::Refuse(format!("compute kill-switch on ({scope})"));
         }
         if let Some(limit) = b.limit_cost
             && limit > 0.0
-            && b.spent_cost >= limit
+            && current_compute_spend(&b, now_ms) >= limit
         {
             let why = format!(
                 "compute cap reached ({scope}: {:.2}/{:.2} USD)",
                 b.spent_cost, limit
             );
             return if queue_on_breach {
-                ComputeVerdict::Queue
+                ComputeVerdict::Queue(why)
             } else {
                 ComputeVerdict::Refuse(why)
             };
@@ -119,13 +148,26 @@ pub fn check_compute_budget<S: ComputeLedgerStore>(
     ComputeVerdict::Allow
 }
 
+/// Return spend in the current window, treating an elapsed reset as the start
+/// of a fresh window before the next charge updates the stored row.
+pub fn current_compute_spend(budget: &ComputeBudgetRow, now_ms: i64) -> f64 {
+    if budget.reset_ms > 0 && now_ms >= budget.reset_ms {
+        0.0
+    } else {
+        budget.spent_cost
+    }
+}
+
 /// Pure watermark math (also the unit-test surface): cost of the slice from
 /// `last_ms` to `now_ms` at `rate_hourly`, clamped ≥ 0 (clock skew reads 0).
 pub fn accrue_cost(rate_hourly: f64, last_ms: i64, now_ms: i64) -> f64 {
     if now_ms <= last_ms || !rate_hourly.is_finite() || rate_hourly <= 0.0 {
         return 0.0;
     }
-    rate_hourly * ((now_ms - last_ms) as f64 / 3_600_000.0)
+    // Widen before subtracting: a provider-reported creation time far in the
+    // past would overflow `i64` (a debug panic, a negative cost in release).
+    let elapsed_ms = (i128::from(now_ms) - i128::from(last_ms)) as f64;
+    rate_hourly * (elapsed_ms / 3_600_000.0)
 }
 
 impl Db {
@@ -196,6 +238,27 @@ impl ComputeLedgerStore for Db {
             .optional()?)
     }
 
+    fn capped_zone_compute_budget_scopes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn().prepare(
+            "SELECT scope FROM compute_budgets
+             WHERE substr(scope, 1, 5) = 'zone:' AND limit_cost IS NOT NULL
+             ORDER BY scope",
+        )?;
+        let scopes = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(scopes)
+    }
+
+    fn recover_compute_budget_window(&self, scope: &str, now_ms: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE compute_budgets SET reset_ms=?2
+             WHERE scope=?1 AND reset_ms<=0 AND spent_cost>0",
+            params![scope, now_ms.saturating_add(MONTH_MS)],
+        )?;
+        Ok(())
+    }
+
     fn set_compute_budget_limits(
         &self,
         scope: &str,
@@ -224,7 +287,10 @@ impl ComputeLedgerStore for Db {
     }
 
     fn add_compute_spend(&self, scope: &str, cost: f64, now_ms: i64) -> Result<(f64, bool)> {
-        // Window roll: elapsed reset ⇒ spend restarts at this charge.
+        // Window roll: elapsed reset ⇒ spend restarts at this charge. A row
+        // with no window yet (`reset_ms <= 0`: created by a cap or kill-switch
+        // write before any spend) anchors one at this charge, keeping its
+        // spend — otherwise its "monthly" cap would never roll.
         self.conn().execute(
             "INSERT INTO compute_budgets (scope, spent_cost, reset_ms)
              VALUES (?1, ?2, ?3 + ?4)
@@ -233,8 +299,8 @@ impl ComputeLedgerStore for Db {
                                   AND ?3 >= compute_budgets.reset_ms
                              THEN excluded.spent_cost
                              ELSE compute_budgets.spent_cost + excluded.spent_cost END,
-               reset_ms = CASE WHEN compute_budgets.reset_ms > 0
-                                AND ?3 >= compute_budgets.reset_ms
+               reset_ms = CASE WHEN compute_budgets.reset_ms <= 0
+                                 OR ?3 >= compute_budgets.reset_ms
                            THEN ?3 + ?4
                            ELSE compute_budgets.reset_ms END",
             params![scope, cost, now_ms, MONTH_MS],
@@ -268,6 +334,43 @@ impl ComputeLedgerStore for Db {
             ],
         )?;
         Ok(())
+    }
+
+    fn admit_managed_host_meter(&self, m: &ComputeMeterRow, max_hosts: u32) -> Result<bool> {
+        self.transaction_immediate(|db| {
+            let occupied: i64 = db.conn().query_row(
+                "SELECT
+                   (SELECT COUNT(*) FROM host_capacity WHERE ownership='managed') +
+                   (SELECT COUNT(*) FROM compute_meters AS meter
+                     WHERE meter.category='fixed' AND meter.stopped_at_ms IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM host_capacity AS capacity
+                          WHERE capacity.host_id=('host:' || meter.resource)
+                            AND capacity.ownership='managed'
+                       ))",
+                [],
+                |row| row.get(0),
+            )?;
+            if occupied >= i64::from(max_hosts) {
+                return Ok(false);
+            }
+            let inserted = db.conn().execute(
+                "INSERT OR IGNORE INTO compute_meters
+                   (resource, provider, category, rate_hourly, scope, zone,
+                    started_at_ms, last_accrued_ms, stopped_at_ms)
+                 VALUES (?1, ?2, 'fixed', ?3, ?4, ?5, ?6, ?7, NULL)",
+                params![
+                    m.resource,
+                    m.provider,
+                    m.rate_hourly,
+                    m.scope,
+                    m.zone,
+                    m.started_at_ms,
+                    m.last_accrued_ms,
+                ],
+            )?;
+            Ok(inserted == 1)
+        })
     }
 
     fn live_compute_meters(&self) -> Result<Vec<ComputeMeterRow>> {
@@ -333,6 +436,123 @@ mod tests {
         assert_eq!(s, 1.5, "window rolled");
     }
 
+    /// A cap written before any spend (config sync at startup, `thegn
+    /// placement budget --set`) stores `reset_ms = 0`; the first charge must
+    /// anchor the monthly window so the cap rolls instead of becoming a
+    /// lifetime cap.
+    #[test]
+    fn a_cap_set_before_any_spend_still_gets_a_monthly_window() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.add_compute_spend("global", 4.0, 1_000).unwrap();
+        let b = db.compute_budget("global").unwrap().unwrap();
+        assert_eq!(b.spent_cost, 4.0, "first charge keeps prior spend");
+        assert_eq!(b.reset_ms, 1_000 + MONTH_MS, "window anchored");
+        let (s, _) = db.add_compute_spend("global", 1.0, b.reset_ms + 1).unwrap();
+        assert_eq!(s, 1.0, "window rolled a month later");
+
+        // Same for a row first created by the kill-switch.
+        db.set_compute_kill_switch("zone:z", true).unwrap();
+        db.add_compute_spend("zone:z", 2.0, 5_000).unwrap();
+        assert_eq!(
+            db.compute_budget("zone:z").unwrap().unwrap().reset_ms,
+            5_000 + MONTH_MS
+        );
+    }
+
+    /// Last period's spend must not keep the cap breached: with no paid lane
+    /// allowed, no charge arrives to roll the stored total.
+    #[test]
+    fn a_lapsed_window_no_longer_breaches_the_cap() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.add_compute_spend("global", 12.0, 1_000).unwrap();
+        let reset = db.compute_budget("global").unwrap().unwrap().reset_ms;
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, reset - 1),
+            ComputeVerdict::Queue("compute cap reached (global: 12.00/10.00 USD)".to_string()),
+            "still breached inside the window"
+        );
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, reset),
+            ComputeVerdict::Allow,
+            "a new period starts with no spend"
+        );
+        // The kill-switch is not windowed.
+        db.set_compute_kill_switch("global", true).unwrap();
+        assert!(matches!(
+            check_compute_budget_at(&db, None, true, reset),
+            ComputeVerdict::Refuse(_)
+        ));
+    }
+
+    #[test]
+    fn legacy_breached_budget_recovers_a_window_without_live_meters() {
+        let db = db();
+        db.set_compute_budget_limits("global", "monthly", Some(10.0), 0)
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_budgets SET spent_cost=12.0, reset_ms=0 WHERE scope='global'",
+                [],
+            )
+            .unwrap();
+        assert!(db.live_compute_meters().unwrap().is_empty());
+
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, 1_000),
+            ComputeVerdict::Queue("compute cap reached (global: 12.00/10.00 USD)".to_string()),
+            "legacy spend remains breached until the recovered reset"
+        );
+        let recovered = db.compute_budget("global").unwrap().unwrap();
+        assert_eq!(recovered.spent_cost, 12.0, "recovery preserves spend");
+        assert_eq!(recovered.reset_ms, 1_000 + MONTH_MS);
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, recovered.reset_ms),
+            ComputeVerdict::Allow,
+            "the paid lane recovers at the reset without another charge"
+        );
+        assert_eq!(
+            db.compute_budget("global").unwrap().unwrap().spent_cost,
+            12.0,
+            "starting a new window does not rewrite the stored ledger total"
+        );
+
+        db.set_compute_kill_switch("zone:legacy", true).unwrap();
+        db.conn()
+            .execute(
+                "UPDATE compute_budgets SET spent_cost=12.0, reset_ms=0 \
+                 WHERE scope='zone:legacy'",
+                [],
+            )
+            .unwrap();
+        db.recover_compute_budget_window("zone:legacy", 1_000)
+            .unwrap();
+        let recovered_killed = db.compute_budget("zone:legacy").unwrap().unwrap();
+        assert!(
+            recovered_killed.killed,
+            "recovery preserves the kill-switch"
+        );
+        assert_eq!(recovered_killed.spent_cost, 12.0);
+        assert_eq!(recovered_killed.reset_ms, 1_000 + MONTH_MS);
+    }
+
+    #[test]
+    fn current_compute_spend_excludes_a_breached_expired_window() {
+        let budget = ComputeBudgetRow {
+            scope: "global".into(),
+            period: "monthly".into(),
+            spent_cost: 12.0,
+            limit_cost: Some(10.0),
+            reset_ms: 100,
+            killed: false,
+        };
+        assert_eq!(current_compute_spend(&budget, 99), 12.0);
+        assert_eq!(current_compute_spend(&budget, 100), 0.0);
+    }
+
     fn meter(resource: &str, rate: f64, zone: &str) -> ComputeMeterRow {
         ComputeMeterRow {
             resource: resource.into(),
@@ -345,6 +565,63 @@ mod tests {
             last_accrued_ms: 0,
             stopped_at_ms: None,
         }
+    }
+
+    #[test]
+    fn managed_host_admission_persists_until_confirmed_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("compute-admission.db");
+        let db = Db::open_at(&path).unwrap();
+        let first = meter("tg-auto-cx32-a", 1.0, "");
+        let second = meter("tg-auto-cx32-b", 1.0, "");
+        assert!(db.admit_managed_host_meter(&first, 1).unwrap());
+        assert!(
+            !db.admit_managed_host_meter(&second, 1).unwrap(),
+            "a second distinct ID created in the same admission window must count"
+        );
+        assert!(
+            db.admit_managed_host_meter(&second, 2).unwrap(),
+            "raising the ceiling admits another host without losing the first reservation"
+        );
+        drop(db);
+        let db = Db::open_at(&path).unwrap();
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-c", 1.0, ""), 2)
+                .unwrap(),
+            "a process restart does not release outstanding admissions"
+        );
+        assert!(
+            db.live_compute_meters()
+                .unwrap()
+                .iter()
+                .any(|m| m.resource == first.resource)
+        );
+        assert_eq!(db.stop_compute_meter(&first.resource, 0).unwrap(), 0.0);
+        assert!(
+            db.admit_managed_host_meter(&meter("tg-auto-cx32-c", 1.0, ""), 2)
+                .unwrap()
+        );
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-d", 1.0, ""), 1)
+                .unwrap(),
+            "lowering the ceiling below occupancy refuses additional create"
+        );
+    }
+
+    #[test]
+    fn managed_host_admission_counts_registered_capacity() {
+        let db = db();
+        db.conn()
+            .execute(
+                "INSERT INTO host_capacity (host_id, ownership) VALUES ('host:registered', 'managed')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            !db.admit_managed_host_meter(&meter("tg-auto-cx32-next", 1.0, ""), 1)
+                .unwrap(),
+            "registered managed hosts consume the same ceiling as pending admissions"
+        );
     }
 
     #[test]
@@ -390,26 +667,62 @@ mod tests {
     #[test]
     fn verdict_ladder_walks_global_then_zone() {
         let db = db();
-        assert_eq!(check_compute_budget(&db, None, true), ComputeVerdict::Allow);
+        assert_eq!(
+            check_compute_budget_at(&db, None, true, 2),
+            ComputeVerdict::Allow
+        );
         db.set_compute_budget_limits("zone:clientA", "monthly", Some(10.0), 0)
             .unwrap();
         db.add_compute_spend("zone:clientA", 10.0, 1).unwrap();
         // Zone cap hits members only.
-        assert_eq!(check_compute_budget(&db, None, true), ComputeVerdict::Allow);
         assert_eq!(
-            check_compute_budget(&db, Some("clientA"), true),
-            ComputeVerdict::Queue
+            check_compute_budget_at(&db, None, true, 2),
+            ComputeVerdict::Allow
+        );
+        assert_eq!(
+            check_compute_budget_at(&db, Some("clientA"), true, 2),
+            ComputeVerdict::Queue(
+                "compute cap reached (zone:clientA: 10.00/10.00 USD)".to_string()
+            )
         );
         assert!(matches!(
-            check_compute_budget(&db, Some("clientA"), false),
+            check_compute_budget_at(&db, Some("clientA"), false, 2),
             ComputeVerdict::Refuse(_)
         ));
         // Kill-switch always refuses, queue or not.
         db.set_compute_kill_switch("global", true).unwrap();
         assert!(matches!(
-            check_compute_budget(&db, None, true),
+            check_compute_budget_at(&db, None, true, 2),
             ComputeVerdict::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn ledger_read_error_fails_closed_not_open() {
+        // THE-3453: an unreadable compute_budgets ledger (SQLITE_BUSY past the
+        // timeout, a missing/corrupt table) must stop new spend, not read as
+        // "no budget row" and Allow past a kill-switch.
+        let db = db();
+        db.set_compute_kill_switch("global", true).unwrap();
+        db.conn().execute("DROP TABLE compute_budgets", []).unwrap();
+        assert!(db.compute_budget("global").is_err());
+        match check_compute_budget(&db, None, false) {
+            ComputeVerdict::Refuse(why) => {
+                assert!(why.contains("global"), "{why}");
+                assert!(why.contains("unreadable"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
+            }
+            other => panic!("ledger outage must refuse, got {other:?}"),
+        }
+        match check_compute_budget(&db, None, true) {
+            ComputeVerdict::Queue(why) => {
+                assert!(why.contains("global"), "{why}");
+                assert!(why.contains("compute_budgets"), "{why}");
+                assert!(why.contains("no such table"), "{why}");
+            }
+            other => panic!("ledger outage must queue with a diagnostic, got {other:?}"),
+        }
     }
 
     #[test]

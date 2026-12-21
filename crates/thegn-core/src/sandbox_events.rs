@@ -36,7 +36,7 @@ pub enum EventsCap {
 /// Which event stream to subscribe to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventKind {
-    /// `exec` + `die`: what ran inside each container (the audit panel's
+    /// `exec` + `exec_died`: what ran inside each container (the audit panel's
     /// command log).
     Exec,
     /// `network`: container network attach/detach rows (podman's `network`
@@ -50,7 +50,7 @@ pub enum EventKind {
 pub struct RawEvent {
     /// The container's runtime name (`thegn-{slug}`).
     pub container: String,
-    /// Audit kind (`exec`, `die`, `network`).
+    /// Audit kind (`exec`, `exec_died`, `network`).
     pub kind: String,
     /// Free-form detail (the execID, the network name).
     pub detail: Option<String>,
@@ -256,19 +256,16 @@ pub fn persist(db: &Db, ev: &RawEvent) -> usize {
     1
 }
 
-/// Map a container name back to a worktree path, preferring exact names before
-/// interpreting companion suffixes.
+/// Map a container locator back to a worktree path, preferring exact names
+/// before checking legacy companion suffixes.
 ///
-/// Container names are `thegn-{slug}` where the slug is built by
-/// `util::slugify`. We can't reverse the slug deterministically, so we look it
-/// up in the DB — the worktree path was stored when the container was created.
+/// Versioned container locators contain opaque path digests and cannot be
+/// reversed. Look them up in the DB, where the worktree path was stored.
 pub fn worktree_from_container_name(db: &Db, name: &str) -> Option<String> {
     let lookup = crate::sandbox::strip_vpn_suffix(crate::sandbox::strip_agent_suffix(name));
     // Linear scan of the worktree list. Fine: there are at most a few dozen.
-    // Match BOTH name forms: plain `thegn-{slug}` and the profile form
-    // `thegn-{profile}-{slug}` — under a non-default profile every container
-    // uses the latter, and matching only the plain form dropped every audit
-    // event (the TIMELINE stayed permanently empty).
+    // Match both default and profile-scoped v2 locators. Matching only the
+    // default form would drop events whenever a non-default profile is active.
     let profile = crate::profile::name();
     let rows = db.worktrees().ok()?;
     let owns = |worktree: &str, candidate: &str| {
@@ -415,6 +412,19 @@ mod tests {
                 }
             ),
             0
+        );
+        assert_eq!(
+            persist(
+                &db,
+                &RawEvent {
+                    container: "nginx".into(),
+                    kind: "network".into(),
+                    detail: Some("tcp".into()),
+                    ts: 1,
+                }
+            ),
+            0,
+            "network events without a Podman label filter still require thegn ownership"
         );
         assert!(db.container_events("/wt/feat", 10).unwrap().is_empty());
     }

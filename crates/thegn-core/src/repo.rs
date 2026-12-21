@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 16 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
 
 /// Resolve Git's canonical common directory as an exact, bounded path.
 ///
@@ -57,6 +57,14 @@ fn trim_git_line(output: &[u8]) -> Option<&[u8]> {
         .len()
         .checked_sub(1)
         .filter(|&end| output[end] == b'\n')?;
+    // Windows Git may write a CRLF record terminator through the text-mode
+    // stdout stream. On Unix, CR can be part of the native filename.
+    #[cfg(windows)]
+    let end = if end > 0 && output[end - 1] == b'\r' {
+        end - 1
+    } else {
+        end
+    };
     (end > 0).then_some(&output[..end])
 }
 
@@ -87,17 +95,48 @@ pub fn toplevel_checked(dir: &Path) -> Result<PathBuf, String> {
         &crate::git_run::GitPolicy::read(Duration::from_secs(60)),
         &cancel,
     );
-    let text = output
-        .into_text()
-        .map_err(|error| format!("could not read git toplevel in {}: {error}", dir.display()))?;
-    let text = text.trim();
-    if text.is_empty() {
-        return Err(format!(
+    let bytes = match output {
+        crate::git_run::GitOutcome::Ok(bytes) => bytes,
+        other => {
+            return Err(format!(
+                "could not read git toplevel in {}: {other}",
+                dir.display()
+            ));
+        }
+    };
+    let path_bytes = trim_git_line(&bytes).ok_or_else(|| {
+        format!(
             "could not read git toplevel in {}: Git returned empty output",
             dir.display()
-        ));
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        util::path_from_git_bytes(path_bytes).ok_or_else(|| {
+            format!(
+                "could not read git toplevel in {}: Git returned empty output",
+                dir.display()
+            )
+        })
     }
-    Ok(PathBuf::from(text))
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(path_bytes.to_vec())
+            .map(PathBuf::from)
+            .map_err(|_| {
+                format!(
+                    "could not read git toplevel in {}: Git output is not valid UTF-8",
+                    dir.display()
+                )
+            })
+    }
+}
+
+/// One path Git printed on a line of its own, kept byte-exact: only the line
+/// terminator is removed, so a non-UTF-8 name or one with trailing spaces
+/// survives. `None` for an empty line.
+fn git_path_line(output: &[u8]) -> Option<PathBuf> {
+    trim_git_line(output).and_then(util::path_from_git_bytes)
 }
 
 /// The worktree root owning `cwd` — the "connect to root" resolver: from any
@@ -117,15 +156,17 @@ pub fn worktree_root_for_cwd(cwd: &Path) -> Option<PathBuf> {
 /// The MAIN worktree root for `dir`'s repo — climb out of any linked worktree
 /// so we never create worktrees-of-worktrees. None if `dir` isn't in a repo.
 ///
-/// Memoised per path under a stat fingerprint of `<dir>/.git` (and, for a
-/// linked worktree, the `commondir` file it points through), so the idle
-/// hydration tick does not fork `git rev-parse` for an answer that cannot have
-/// changed (THE-718). A path with no `.git` entry (a subdirectory, a bare
-/// repo) cannot be fingerprinted and still spawns every call, as before.
+/// A worktree root (`<dir>/.git` exists) is answered from the git admin files
+/// without a subprocess (see [`main_worktree_from_files`]); anything else (a
+/// subdirectory, a bare repo, a layout the file reader does not model) asks
+/// `git rev-parse`. Either way the answer is memoised per path under a stat
+/// fingerprint of `<dir>/.git` (and, for a linked worktree, the `commondir`
+/// file it points through), so the idle hydration tick does not redo work for
+/// an answer that cannot have changed (THE-718). A path with no `.git` entry
+/// cannot be fingerprinted and still spawns every call, as before.
 pub fn main_worktree(dir: &Path) -> Option<PathBuf> {
-    static MEMO: Mutex<Option<git_memo::Memo<Option<PathBuf>>>> = Mutex::new(None);
     git_memo::memoised_checked(
-        &MEMO,
+        &MAIN_WORKTREE_MEMO,
         MAIN_WORKTREE_MEMO_CAP,
         dir,
         git_memo::fingerprint(dir),
@@ -133,34 +174,117 @@ pub fn main_worktree(dir: &Path) -> Option<PathBuf> {
     )
 }
 
-const MAIN_WORKTREE_MEMO_CAP: usize = 512;
+/// [`main_worktree`]'s memoised answer for `dir`, without ever spawning git:
+/// `Some(answer)` when a previous [`main_worktree`] call stored one under the
+/// path's current fingerprint, `None` on a miss. Only stats/reads the `.git`
+/// entry, so it is safe on the host event loop.
+pub fn main_worktree_memoised(dir: &Path) -> Option<Option<PathBuf>> {
+    git_memo::peek(&MAIN_WORKTREE_MEMO, dir, git_memo::fingerprint(dir))
+}
 
-/// The subprocess answer plus whether it is memoisable: a git that could not be
-/// spawned is transient (EAGAIN/EMFILE under load) and must not be remembered;
-/// a non-zero exit is deterministic for the fingerprinted inputs and may be.
+static MAIN_WORKTREE_MEMO: Mutex<Option<git_memo::Memo<Option<PathBuf>>>> = Mutex::new(None);
+
+/// Sized above the registry of a many-worktree install: hydration walks every
+/// registry row of every workspace each pass, and a memo smaller than that
+/// working set would evict each entry before it is asked for again.
+const MAIN_WORKTREE_MEMO_CAP: usize = 8192;
+
+/// The answer plus whether it is memoisable: a git that could not be spawned is
+/// transient (EAGAIN/EMFILE under load) and must not be remembered; a non-zero
+/// exit is deterministic for the fingerprinted inputs and may be.
 fn main_worktree_checked(dir: &Path) -> (Option<PathBuf>, bool) {
-    let out = util::git_cmd(dir)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output();
-    let Ok(out) = out else {
-        return (None, false);
+    if let Some(root) = main_worktree_from_files(dir) {
+        return (Some(root), true);
+    }
+    // `git -C` on a path that does not exist fails without telling us more.
+    if std::fs::metadata(dir).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return (None, true);
+    }
+    main_worktree_from_git(dir)
+}
+
+/// `git rev-parse --git-common-dir` for inputs the file reader cannot answer.
+fn main_worktree_from_git(dir: &Path) -> (Option<PathBuf>, bool) {
+    const ARGS: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let cancel = AtomicBool::new(false);
+    let outcome = crate::git_run::git_run(
+        dir,
+        &ARGS,
+        &crate::git_run::GitPolicy {
+            deadline: crate::git_run::IDENTITY_DEADLINE,
+            stdout_cap: crate::git_run::IDENTITY_STDOUT_CAP,
+            stderr_tail: 16 * 1024,
+            empty_ok: true,
+        },
+        &cancel,
+    );
+    let bytes = match outcome {
+        crate::git_run::GitOutcome::Ok(bytes) => bytes,
+        crate::git_run::GitOutcome::EmptyOk => Vec::new(),
+        crate::git_run::GitOutcome::Spawn(_)
+        | crate::git_run::GitOutcome::Supervise(_)
+        | crate::git_run::GitOutcome::Timeout
+        | crate::git_run::GitOutcome::Cancelled
+        | crate::git_run::GitOutcome::OutputLimit(_) => return (None, false),
+        crate::git_run::GitOutcome::Exit { .. } | crate::git_run::GitOutcome::EmptyRefused => {
+            return (None, true);
+        }
     };
-    if !out.status.success() {
+    let Some(common) = git_path_line(&bytes) else {
         return (None, true);
+    };
+    (Some(root_of_common_dir(common)), true)
+}
+
+/// Normal repo: ".../.git" -> parent is the main worktree.
+/// Bare repo (or a submodule's module dir): the common dir is the repo itself.
+fn root_of_common_dir(common: PathBuf) -> PathBuf {
+    if common.file_name().is_some_and(|n| n == ".git")
+        && let Some(parent) = common.parent()
+    {
+        return parent.to_path_buf();
     }
-    let common = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if common.is_empty() {
-        return (None, true);
+    common
+}
+
+/// What `git rev-parse --path-format=absolute --git-common-dir` would answer
+/// for a worktree root, read from the admin files: `<dir>/.git` as a directory
+/// is the common dir; a `.git` file names the per-worktree git dir, whose
+/// `commondir` file points at the common dir (a submodule's git dir has none
+/// and is its own common dir). The result is canonicalised, as git's absolute
+/// path format is. `None` when `<dir>/.git` is absent or the layout is not one
+/// git would accept (no `HEAD`, no `objects`/`refs` in the common dir), so the
+/// caller asks git instead of guessing.
+fn main_worktree_from_files(dir: &Path) -> Option<PathBuf> {
+    let gitdir = git_memo::git_dir(dir)?;
+    if !gitdir.join("HEAD").is_file() {
+        return None;
     }
-    let common = PathBuf::from(common);
-    // Normal repo: ".../.git" -> parent is the main worktree.
-    // Bare repo: the common dir is the repo itself.
-    let root = if common.file_name().map(|n| n == ".git").unwrap_or(false) {
-        common.parent().map(|p| p.to_path_buf())
+    let common = if gitdir == dir.join(".git") {
+        gitdir
     } else {
-        Some(common)
+        match std::fs::read_to_string(gitdir.join("commondir")) {
+            Ok(text) => {
+                let text = text.trim_end_matches(['\n', '\r']);
+                if text.is_empty() {
+                    return None;
+                }
+                let target = Path::new(text);
+                if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    gitdir.join(target)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir,
+            Err(_) => return None,
+        }
     };
-    (root, true)
+    let common = std::fs::canonicalize(common).ok()?;
+    if !(common.join("objects").is_dir() && common.join("refs").is_dir()) {
+        return None;
+    }
+    Some(root_of_common_dir(common))
 }
 
 #[cfg(test)]
@@ -724,6 +848,67 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn repo_probes_keep_utf8_whitespace_and_record_terminators_exact() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        for name in [b"repo " as &[u8], b"repo\n", b"repo\r"] {
+            let repo = base.join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&repo).unwrap();
+            git_ok(&repo, &["init", "-q"]);
+            let nested = repo.join("sub");
+            std::fs::create_dir(&nested).unwrap();
+            assert_eq!(toplevel_checked(&nested).unwrap(), repo, "{name:?}");
+            assert_eq!(
+                main_worktree_uncached(&nested),
+                Some(repo.clone()),
+                "{name:?}"
+            );
+
+            let mut bare_name = b"bare".to_vec();
+            bare_name.extend_from_slice(name);
+            let bare = base.join(std::ffi::OsStr::from_bytes(&bare_name));
+            std::fs::create_dir(&bare).unwrap();
+            git_ok(&bare, &["init", "--bare", "-q"]);
+            assert_eq!(
+                canonical_common_dir(&bare).unwrap().as_path(),
+                bare.as_path(),
+                "{name:?}"
+            );
+        }
+        assert_eq!(git_path_line(b"\n"), None);
+        assert_eq!(git_path_line(b"/a b \r\n"), Some(PathBuf::from("/a b \r")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_probes_keep_non_utf8_paths_exact_when_supported() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(scratch.path()).unwrap();
+        let name = b"repo-\xff";
+        let repo = base.join(std::ffi::OsStr::from_bytes(name));
+        assert_eq!(
+            git_path_line(b"/repo-\xff\n")
+                .unwrap()
+                .as_os_str()
+                .as_bytes(),
+            b"/repo-\xff"
+        );
+        match std::fs::create_dir(&repo) {
+            Ok(()) => {}
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => return,
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
+        git_ok(&repo, &["init", "-q"]);
+        let nested = repo.join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        assert_eq!(toplevel_checked(&nested).unwrap(), repo);
+        assert_eq!(main_worktree_uncached(&nested), Some(repo));
+    }
+
     #[test]
     fn checked_repo_probes_cover_bare_and_worktree_arms() {
         let scratch = tempfile::tempdir().unwrap();
@@ -945,6 +1130,26 @@ mod tests {
     }
 
     #[test]
+    fn main_worktree_memoised_never_spawns_and_sees_a_stored_answer() {
+        let root = tmp("mw-peek");
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-q"]);
+        assert_eq!(main_worktree_memoised(&root), None, "a miss stays a miss");
+        assert_eq!(
+            main_worktree_memoised(&root),
+            None,
+            "the peek itself stores nothing (no git ran)"
+        );
+        let answer = main_worktree(&root);
+        assert!(answer.is_some());
+        assert_eq!(main_worktree_memoised(&root), Some(answer));
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn main_worktree_linked_worktree_and_reuse_for_another_repo() {
         let base = tmp("mw-linked");
         // best-effort: test cleanup: scratch removal must never fail the test
@@ -990,6 +1195,84 @@ mod tests {
         assert!(main_worktree(&p).is_some(), "retried once the path exists");
         // best-effort: test cleanup: scratch removal must never fail the test
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The file reader answers exactly what `git rev-parse --git-common-dir`
+    /// does for worktree roots, and declines (so git is asked) for inputs it
+    /// does not model.
+    #[cfg(unix)]
+    #[test]
+    fn main_worktree_from_files_matches_git() {
+        let scratch = tempfile::tempdir().unwrap();
+        let base = scratch.path();
+        let main = base.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        git_ok(&main, &["init", "-q"]);
+        git_ok(&main, &["commit", "-q", "--allow-empty", "-m", "i"]);
+        let linked = base.join("linked");
+        git_ok(
+            &main,
+            &["worktree", "add", "-q", "-b", "x", linked.to_str().unwrap()],
+        );
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&linked, &alias).unwrap();
+        let rel = base.join("rel");
+        git_ok(
+            &main,
+            &["worktree", "add", "-q", "-b", "y", rel.to_str().unwrap()],
+        );
+        // A relative `gitdir:` line (as `--relative-paths` writes it).
+        std::fs::write(rel.join(".git"), "gitdir: ../main/.git/worktrees/rel\n").unwrap();
+
+        for dir in [&main, &linked, &alias, &rel] {
+            let from_files = main_worktree_from_files(dir);
+            assert!(from_files.is_some(), "no file answer for {}", dir.display());
+            assert_eq!(
+                from_files,
+                main_worktree_from_git(dir).0,
+                "file and git answers differ for {}",
+                dir.display()
+            );
+        }
+
+        // A subdirectory and a bare repo have no `.git` entry: git answers.
+        let sub = main.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let bare = base.join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_ok(&bare, &["init", "-q", "--bare"]);
+        for dir in [&sub, &bare] {
+            assert_eq!(main_worktree_from_files(dir), None);
+            assert!(
+                main_worktree(dir).is_some(),
+                "git fallback for {}",
+                dir.display()
+            );
+        }
+        // A `.git` directory git would not accept is not guessed at.
+        let fake = base.join("fake");
+        std::fs::create_dir_all(fake.join(".git")).unwrap();
+        assert_eq!(main_worktree_from_files(&fake), None);
+    }
+
+    #[test]
+    fn main_worktree_git_fallback_records_one_bounded_spawn_at_its_callsite() {
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::git_spawn_stats::reset_for_test();
+        let dir = tempfile::tempdir().unwrap();
+        git_ok(dir.path(), &["init", "-q"]);
+        assert!(main_worktree_from_git(dir.path()).0.is_some());
+        let entries = crate::git_spawn_stats::take_window();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.0.starts_with("repo.rs:") && entry.2 == "rev-parse")
+                .map(|entry| entry.3)
+                .sum::<u64>(),
+            1
+        );
     }
 
     #[test]

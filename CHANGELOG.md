@@ -7,6 +7,396 @@ All notable changes to **thegn** are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.183] — 2026-12-19
+
+### Fixed
+
+- Fast mouse-wheel or trackpad scrolling no longer types stray characters such as `[<65;40;12M` into a pane. A mouse report split across a full terminal read is now held until it completes.
+
+## [0.1.0-alpha.182] — 2026-12-18
+
+### Fixed
+
+- Release admission accepts a recorded native macOS build of the release commit while the CI workflow is off. alpha.181 was tagged but never built, so this release carries everything listed under alpha.181.
+
+## [0.1.0-alpha.181] — 2026-12-18
+
+### Added
+
+- `thegn serve` can listen on an Iroh relay, and control clients can opt in to dialing configured relays.
+- Workers can be configured for Codex Cloud and OpenAI Agents (each needs a secret reference and an explicit egress opt-in).
+- Search results for commands can be copied, or re-run after a confirmation.
+- Live-pane hibernation keeps typed suspension records.
+
+### Changed
+
+- Phone pairings carry a device policy, and the control API enforces it at the authorization gate.
+- Repo config overlays with an ambiguous or unsafe format are refused instead of guessed.
+- The reaper quarantines autoscale orphans that have no ownership evidence instead of destroying them.
+
+### Fixed
+
+- Dragging in the sidebar (for example, moving a workspace) keeps autoscroll and the drop indicator stable.
+- Dotfile uploads to providers that resolve outside your home directory or the Nix store are refused.
+- Hardened sandbox, devcontainer, Compose, SSH job recovery, rsync delivery, LSP request IDs, CI log caching, media playlists and the merge/pipeline launch paths against races and lost errors.
+
+## [0.1.0-alpha.180] — 2026-12-17
+
+### Fixed
+
+- The macOS (Apple silicon) build compiles again; alpha.179 was tagged but its macOS build failed, so this release carries everything listed under alpha.179.
+
+## [0.1.0-alpha.179] — 2026-12-17
+
+### Changed
+
+- `thegn pair list` shows a device column (`phone`, or `-` for an ordinary token), and `--json` includes each
+  pairing's device kind, device policy and bound peer.
+
+### Fixed
+
+- The merge queue keeps retrying when a fixer leaves the branch unchanged, returns a cancelled fixer's row to the queue, and holds a deleted branch for drift instead of reporting a gate error.
+- Stopping a remote SSH job checks the job is still alive; a stop that fails leaves the job marked indeterminate and keeps its slot. Job attempt records are written owner-only.
+- A split pane opens in the worktree of the pane it splits.
+- Control API observers need only read scope, and worker budget refusals return precise error codes.
+- A config schema that refers to itself no longer crashes the config reader.
+- Fixes and hardening from 62 lanes across Sprites, sandboxes, devcontainers, panes, the sidebar, search, the Lead, releases and packaging.
+
+## [0.1.0-alpha.178] — 2026-12-17
+
+### Fixed
+
+- A running thegn no longer exhausts the GitHub API quota. CI cache reads ran `gh api user` for every worktree on every refresh (about 10,000 calls an hour); the account is now looked up once per 10 minutes and not at all while GitHub is rate-limiting.
+- The daemon gives in-flight control requests 10 seconds to finish on shutdown, and `thegn daemon stop` waits long enough for it.
+- Agent sessions open for the right worktree when several launch at once, and named agent launches keep their identity.
+- Sandboxed agents get the SSH config and host keys they need, CPU caps stay within what systemd accepts, and secrets stay owned by the daemon until a pane has started.
+- Git reads on the host never touch a nested submodule's working tree.
+- A dirty worktree is never force-removed, and prune stages and targets the right branch.
+- The SSH config snapshot never copies a private key.
+- Fixes from bug hunts in remote polling and sync, image paste into remote panes, the PR queue, the calendar and CI drill-down, search, previews, the MCP proxy, plugins, integration queues, release retries and the Sprites exec bridge.
+
+## [0.1.0-alpha.177] — 2026-12-16
+
+### Fixed
+
+- New Sprites and other provider worktrees finish provisioning again. Since alpha.165 the last setup step reported "another thegn process is finishing this sandbox's background setup" and destroyed the new sandbox.
+- Re-opening a provider worktree uploads only what its sandbox lacks: nothing when it already has the branch tip, or just the newer commits. Before, it uploaded the full repository history, which large repositories could not fit under the provider's upload limit.
+- A new provider or SSH checkout is seeded from the git remote plus the local commits only, so the full history no longer crosses a slow link (shipped in alpha.176, listed here).
+
+## [0.1.0-alpha.176] — 2026-12-16
+
+### Added
+
+- Sprites and ssh worktrees of a large repository now provision over a slow link. A new remote checkout fetches what the git remote already has itself, and only the local commits are uploaded; if the remote is unreachable, only the branch tip is sent (23 MB for thegn instead of a 480 MB bundle that Sprites refused). An existing remote checkout still only fast-forwards.
+- Click the CPU or memory widget for a breakdown by project, worktree and process.
+- `thegn doctor` checks the non-interactive Codex Cloud CLI.
+
+### Fixed
+
+- The macOS release smoke detects processes left running after quit; it compared uids in two formats and matched none. alpha.175 was never published; this release carries its changes.
+- The daemon now ends its sessions on SIGTERM even while an events client is connected. Control requests keep being answered until shutdown starts.
+- Logs (stderr, tracing and audit) are created and reopened with owner-only permissions.
+- Control gRPC authentication runs asynchronously; a broken control-store lock returns an error instead of crashing the daemon.
+- Local OCI archive staging is serialized per digest, so parallel creates no longer race.
+- Pipeline roster retention is bounded, and dispatch no longer scans the whole table.
+- The statusbar and the masthead tab strip keep their fit and truncation priorities; stale repaints and overflow are fixed.
+- Fixes from bug hunts in toolchain and theme trust detection, SSH credentials, snapshot metadata, plugin sync, the usage overlay and panel caches, panel sections and telemetry, the VPS registry, Jira issues, the pool reconcile and loading splash, pipeline reaping and merge admission, and zone and parity capture.
+
+## [0.1.0-alpha.175] — 2026-12-16
+
+### Fixed
+
+- The macOS release smoke runs from a staging directory the unprivileged test user can read, so the macOS build publishes. alpha.173 and alpha.174 were never published; this release carries their changes.
+
+## [0.1.0-alpha.174] — 2026-12-16
+
+### Fixed
+
+- The macOS release smoke now finds the built binary when it runs as an unprivileged user, so the macOS build publishes. alpha.173 was never published; this release carries its changes.
+
+## [0.1.0-alpha.173] — 2026-12-16
+
+### Fixed
+
+- Placement broker: releasing a tenancy works (it bound the wrong number of
+  parameters), hosts whose transport fails are skipped, and a reserved row is
+  released only by an exact compare-and-release.
+- Stable logging and CPU use, the dev CLI talking to the stable daemon, and
+  the `issues.get` / `issues.list` API calls returning the wrong team or a
+  generic error.
+- Refused commands no longer create the state logs directory to record their
+  error.
+- `just smoke` finds the binary when `CARGO_TARGET_DIR` is an absolute path.
+
+## [0.1.0-alpha.172] — 2026-12-16
+
+Integrates about 240 reviewed fix lanes from the bug hunts and the Linear
+board (three integration batches, each gated on the full test suite).
+
+### Fixed
+
+- VPS destroy fails closed when the provider still lists the machine after a
+  404, refuses a provider or account mismatch, and no longer waits on the
+  custody lock when no custody row exists.
+- Sprites file writes return a typed HTTP status, so a missing parent
+  directory is created instead of the write failing.
+- Many fixes across the merge queue, sandboxing, SSH config handling, phone
+  pairing, plugins, the sidebar and panels, remote hosts and agent launches.
+
+## [0.1.0-alpha.171] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.170 and earlier unpublished tags back
+to 0.1.0-alpha.167. The 170 tag was created but its macOS release build failed
+in the first-run smoke, so it was not published.
+
+### Fixed
+
+- The first-run smoke's leaked-process check counts only processes owned by
+  the user thegn runs as, so the build machine's own background jobs no longer
+  fail it.
+
+## [0.1.0-alpha.170] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.169, 0.1.0-alpha.168 and
+0.1.0-alpha.167. The 169 tag was created but its macOS release build failed in
+the smoke-harness self-test, so it was not published.
+
+### Fixed
+
+- The macOS smoke-harness self-test accepts the sandbox's "Operation not
+  permitted" denial and keeps its leaked-process fixture alive until the leak
+  check runs.
+
+## [0.1.0-alpha.169] — 2026-12-16
+
+Ships everything listed under 0.1.0-alpha.168 and 0.1.0-alpha.167. Both tags
+were created but their release builds failed in the first-run smoke, so
+neither was published.
+
+### Fixed
+
+- The macOS first-run release smoke now actually starts thegn: a missing
+  argument left it running an empty command. Its sandbox also allows the
+  terminal device and resolves `/tmp` to its real path.
+- The first-run smoke flushes its terminal log on every write, so it sees the
+  welcome screen as soon as it is drawn.
+- The Linux smoke-harness self-test runs its fixtures on an executable tmpfs,
+  reads keypresses as raw bytes, and detaches its leaked-process fixture so
+  the leak check is exercised.
+
+## [0.1.0-alpha.168] — 2026-12-15
+
+Ships everything listed under 0.1.0-alpha.167. That tag was created but its
+release build failed, so 0.1.0-alpha.167 was never published.
+
+### Fixed
+
+- Workspaces with hundreds of worktrees no longer stall startup and
+  switching. alpha.166 checked each worktree's Git identity with several Git
+  commands per worktree, repeated on every session load, and gave up on
+  repositories whose worktree list exceeded 64 KiB. A repository is now
+  checked with four Git commands in total, and the listing limit is 64 MiB.
+- The sidebar refresh no longer runs Git once or twice for every registered
+  worktree. Repository roots are read from Git's own files, the default
+  branch is cached per repository, and Git is started by its resolved path.
+- Agent sandboxes start on systemd 255 (Ubuntu 24.04). The CPU-cap scope
+  passed `systemd-run --unsetenv`, which needs systemd 256.
+- Registry rows with no repository or tab name are no longer reported as an
+  ambiguous legacy tab every few seconds.
+- The first-run release smoke recognises the full-size welcome header, not
+  only the small-window fallback, so release builds no longer fail when the
+  first frame is drawn at full size.
+
+## [0.1.0-alpha.167] — 2026-12-15
+
+Lands 183 more reviewed lanes in two large integration batches.
+
+### Added
+
+- Git panel: edit a selected commit's author, choose keep-index when stashing, search staged and unstaged diffs,
+  page older commits from a pinned history tip, and remember which PR files you have viewed per worktree.
+- SSH hosts can be reached through jump hosts; SSH builder status and admission are exposed in the CLI and doctor.
+- A `scrub` command removes private data from a worktree.
+- Create account-bound Linear issues; `issues.list` cursors pass through every control surface.
+- Worker result landing, a worker service provider contract, and Claude Cloud worker configuration on stable.
+- Worktree auto-suspend configuration, and recognition of agent-harness worktree patterns.
+- Search scope cycle gains Past; calendar month and weekday labels are localized; theme IDs persist.
+- pi lifecycle extension and pi 1.8 MCP settings.
+
+### Changed
+
+- Lead issue creation is allowed only through the daemon gate.
+- HTTP clients share one WebPKI-backed builder.
+- Container names are bounded with a `thegn-v2-` prefix; legacy containers are quarantined instead of collected.
+- Account listing fails closed when an account row cannot be read.
+
+### Fixed
+
+- Share writes are fenced by generation, so a stale writer cannot delete another generation's row.
+- MPRIS playlists require the player to report CanControl.
+- Many smaller fixes across process-tree ownership, leases, media, measurement, sandbox launch identity and
+  provider custody.
+
+## [0.1.0-alpha.166] — 2026-12-15
+
+Lands 104 more reviewed lanes and removes the Observe tab.
+
+### Added
+
+- Cloud workers: the `thegn worker` CLI, `workers.*` control capabilities and MCP tools, worker rows,
+  transcript panes, approvals and notices in the UI, structured worker logs, a doctor and an idle reaper.
+- A Codex app-server worker provider that runs on the ChatGPT plan.
+- A resumable local release train.
+- Headless capability is reported per task kind.
+
+### Fixed
+
+- Remote SSH hardening: isolated control sockets, validated destinations and remote writes, I/O deadlines,
+  and recovery of interrupted managed SSH key rotations.
+- Mosh commands are never replayed ambiguously; provider pull-back downloads are bounded.
+- Loop, tab and group state is re-keyed when tabs and groups close, and restored session layouts keep valid
+  pointers.
+- The merge queue honours drain cancellation and lease boundaries and recovers from worker panics.
+- Plugin requests are always answered under rate limits; secrets, bearer tokens and budget alerts are redacted or
+  neutralized in diagnostics.
+- Kitty graphics queries, DECOM replies and wide fill glyphs render correctly.
+- Many smaller fixes across measurement scans, LSP recovery, media sources, logs and the Sprites budget.
+
+### Removed
+
+- The Observe tab is removed. An existing `[observe]` section still loads and is ignored.
+
+## [0.1.0-alpha.165] — 2026-12-14
+
+Lands 49 more reviewed lanes: tracker-driven worktrees, Slack Socket Mode intake, Claude cloud dispatch and a
+batch of security and reliability fixes.
+
+### Added
+
+- Start a worktree, and optionally an agent, straight from a tracker issue. Branch names follow a configurable
+  `session_name_template` (default `{identifier}-{slug}`).
+- Slack Socket Mode intake adapter for the inbox.
+- Claude cloud dispatch through the CLI and routines, registered as the `claude-managed` provider kind.
+- The Branches panel shows typed remote refs and tags.
+- Shell command history is captured from OSC 133 marks.
+- The model gateway hook has a versioned v1 wire contract with JSON schemas.
+- Declarative workflow contracts are integrated and validated.
+
+### Fixed
+
+- The host no longer crashes when a pane reports damage past its last column.
+- Launches carry the registered worktree identity, workspace overlays bind to the captured checkout identity, and
+  legacy git fences fail closed when they cannot be verified.
+- Pairing revocation closes the affected streams.
+- Config warnings and bundles redact calendar paths, environment values and URL secrets.
+- SSH transfer failures keep their classification, and SSH seed checkouts are scoped to the worktree.
+- Compose launches bind their identity and pin snapshots; remote compose refuses an environment policy it cannot
+  verify.
+- Pane request IDs survive spawn retries, and deferred respawns no longer block the respawn worker.
+- ICS cancellations are resolved before window pruning and keep their revisions.
+- Linear issue paging stays correct under shared filters.
+
+### Changed
+
+- The state database schema moves to v130 (lane and warm-spare ownership, sandbox backend hints, verifier claims
+  and the publication ledger).
+- The release workflow records external publications in a ledger and supports break-glass release retirement.
+
+## [0.1.0-alpha.164] — 2026-12-14
+
+A hardening release. It lands about 160 bug-hunt and review follow-ups across thegn-host, thegn-svc, thegn-core
+and thegn-metrics, plus the first piece of the cloud worker runtime.
+
+### Added
+
+- A provider-neutral cloud worker runtime: a worker provider trait, a ledger of worker runs, a driver, a fake
+  provider for tests and a conformance suite.
+
+### Fixed
+
+- Host commands, fleet SSH probes, remote journal reads, control client connects, login polling and transcript
+  reads are bounded by time or size, and timed-out command groups are killed as a whole.
+- Plugins: launch trust and path checks are stricter, plugin status is bound to the process across reboots, plugin
+  stderr control characters are escaped, and bubblewrap plugins start in their relative working directory.
+- Account and agent homes stay owner-only; unsafe adopted account homes and env wrappers are refused.
+- Windows named pipes verify the server identity and bind checks to the connected object.
+- Config: `config set` resolves values by target field and keeps digit strings as strings; overrides, warnings and
+  refusals no longer echo the supplied values; profile env reloads no longer race authorization.
+- Git: read paths fail closed on signature, unborn-branch and config errors; rebase, reword, stash and cherry-pick
+  edge cases are fixed; ref case is folded under `core.ignorecase`.
+- Automations: debounce handles clock steps, cleanup and proposal admission are serialized, and exits reconcile
+  from the daemon lifecycle state.
+- Daemon: session teardown, signal handling, startup errors and idle exit are fixed; per-pane attach ids are unique.
+- Metrics: thermal, cpufreq, PSI, RAPL, GPU (NVIDIA, AMD), zram, hwmon and `/proc` counters recover after transient
+  failures and reject implausible readings.
+- The control service keeps store work off async workers, matches MCP SSE responses by id and tightens audit
+  capture and approval acknowledgement.
+- JSON made terminal-safe stays valid, with newlines escaped.
+- Doctor rows, zsh completion guidance, `wt rm`, `repo recent`, archive listing, IMAP, MPD, Loki and Prometheus
+  parsing each get correctness fixes from the hunt findings.
+
+### Changed
+
+- The state database schema moves to v126, which adds the cloud worker ledger.
+
+## [0.1.0-alpha.163] — 2026-12-14
+
+A hardening release. It lands the follow-up fixes from automated bug hunts across thegn-core and thegn-host: about
+130 findings in 40 areas, from calendar recurrence to the semantic index, devcontainer trust and CI refresh.
+
+### Fixed
+
+- The file-manager drawer no longer drops a command when two control sequences arrive in one read, or when a
+  sequence is split across reads.
+- CI refresh backs off again after a failed or incomplete job-detail fetch, while runs cut short only by the log
+  size limit still refresh.
+- Calendar recurrence rules handle week-number boundaries at the edges of the supported date range.
+- Crash diagnostics go through the log instead of printing to stderr.
+- Devcontainer feature and inventory handling refuses unsafe paths, and privilege checks cover more of the
+  configuration.
+- Usage history and the semantic index record files that have no entities, so they are not re-indexed on every
+  pass.
+- Account listings skip an unreadable row and keep the readable ones, instead of failing the whole list.
+- Atomic owner-only file writes, git ref handling, forge checkout, keymap parsing, host probes, MCP docs and
+  managed-tool installs each get small correctness fixes from the hunt findings.
+- Local OCI archive staging keeps literal operands intact.
+
+### Changed
+
+- The state database schema moves to v125, which keeps the names of verified failed CI jobs after the CI-log cache
+  evicts them.
+
+## [0.1.0-alpha.162] — 2026-12-13
+
+A hardening release. Most of it comes from a sweep of automated bug hunts across the core crates: overflow-safe
+capacity and size arithmetic, stricter config validation, and read-only state reports. It also adds private
+previews for remote worktrees and the first pieces of the mobile and self-hosted relay work.
+
+### Added
+
+- Remote app previews and hot reload go through a private ssh forward bound to the selected worktree.
+- Session listings include each session's live agent state.
+- Per-device allowlist checks, with exhaustive verb rules and denied paths hidden from the device.
+- Deployment files for a self-hosted iroh relay, and documentation of the default n0 relays and how to override
+  them.
+- An Android mobile dev shell.
+
+### Changed
+
+- `info` and worktree reports are strictly read-only and never write state.
+- The MCP semantic readers stay read-only, serve an explicit read scope from read-only state, and fall back
+  cleanly for older semantic state.
+
+### Fixed
+
+- Placement capacity, snapshot artifact byte caps and fit sums saturate instead of overflowing.
+- Config validation catches bad `[[inbox.accounts]]` env keys and values, and sandbox overlay, ref-glob and
+  skills-dir mistakes, with single-line diagnostics. Literal paths and valid ref globs are preserved.
+- The live session agent roster reports correctly.
+- Flat ASCII bands in raster charts stay visible on a cell edge, and the weather widget decodes non-finite
+  numbers as zero.
+- The Windows (WSL) uname probe escapes PowerShell variables correctly.
+
 ## [0.1.0-alpha.161] — 2026-12-12
 
 A groundwork release. It tightens how thegn treats untrusted agent output and provider credentials, makes the

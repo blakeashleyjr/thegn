@@ -150,6 +150,7 @@ pub(crate) fn reusable_failure(
     result
 }
 
+#[cfg(test)]
 pub(crate) fn remember_failure(generation: u64, key: Key, backend: &str, warning: &str) {
     #[cfg(test)]
     ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -157,6 +158,23 @@ pub(crate) fn remember_failure(generation: u64, key: Key, backend: &str, warning
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remember_failure(generation, key, backend.to_string(), warning.to_string());
+}
+
+pub(crate) fn remember_failure_fenced(
+    generation: u64,
+    epoch: i64,
+    key: Key,
+    backend: &str,
+    warning: &str,
+) {
+    #[cfg(test)]
+    ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut memo = memo()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if thegn_core::sandbox_backend::observed_recheck_epoch() == epoch {
+        memo.remember_failure(generation, key, backend.to_string(), warning.to_string());
+    }
 }
 
 #[cfg(test)]
@@ -201,7 +219,6 @@ pub(crate) fn clear_worktree(worktree: &str) {
         .clear_worktree(worktree);
 }
 
-#[cfg(test)]
 pub(crate) fn clear_all() {
     let mut memo = memo()
         .lock()

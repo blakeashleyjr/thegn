@@ -56,17 +56,16 @@ pub(crate) fn paint_minicore(
     ramp: RampId,
     palette: &Palette,
 ) {
-    let pct = if pct.is_nan() {
-        0.0
+    let pct_text = if pct.is_nan() {
+        format!("{:>width$}", "—", width = w.min(PCT_W))
     } else {
-        pct.clamp(0.0, 100.0)
+        fmt(pct.clamp(0.0, 100.0), Unit::Percent, w.min(PCT_W))
     };
     let depth = crate::caps::color_depth();
     let label = clip_label(label, w / 3);
     let label_w = seg::cells(label);
     let lead = if label_w > 0 { label_w + 1 } else { 0 };
-    let pct_owned = fmt(pct, Unit::Percent, w.min(PCT_W));
-    let pct_text = pct_owned.as_str();
+    let pct_text = pct_text.as_str();
     let label_tok = tok(depth, S::Dim);
     let pct_tok = tok(depth, S::Text);
 

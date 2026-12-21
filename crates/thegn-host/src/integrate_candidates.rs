@@ -69,7 +69,9 @@ impl LocalIdentity {
         // The per-worktree administration directory must point back to this exact
         // checkout, not merely live under another repository's worktrees folder.
         let backlink = read_backlink(&git_dir.join("gitdir"))?;
-        let backlink = std::fs::canonicalize(backlink.trim())
+        // A relative registration (`worktree.useRelativePaths`) is relative to
+        // the admin directory; joining keeps an absolute one unchanged.
+        let backlink = std::fs::canonicalize(git_dir.join(backlink.trim()))
             .context("linked worktree registration target unavailable")?;
         ensure!(
             backlink == std::fs::canonicalize(worktree.join(".git"))?,

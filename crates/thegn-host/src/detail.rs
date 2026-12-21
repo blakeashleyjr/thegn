@@ -38,7 +38,7 @@ pub struct StatusCtx<'a> {
     pub hist: &'a TelemetryHistory,
     pub loop_perf: &'a crate::telemetry::LoopPerfHistory,
     pub daemon: &'a crate::chrome::DaemonStatus,
-    /// The daemon's live session list (probe state included).
+    /// The daemon's live session list from the shared sessions view topic.
     pub sessions: &'a DaemonSessions,
     /// Seconds since the session list landed (`None` until a probe answers).
     pub sessions_age_secs: Option<u64>,
@@ -129,6 +129,8 @@ pub struct GraphDetail {
 /// the loop needs to execute it without re-borrowing the model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailAction {
+    /// Ask for a key and explain it for the repository shown by the Info popup.
+    ExplainConfig { repo: String },
     /// Open a URL in the system browser.
     OpenUrl(String),
     /// Drill a CI run's detail *in place* in the modal. Carries the cached run so
@@ -161,6 +163,9 @@ pub enum DetailAction {
         month: u32,
         from: chrono::NaiveDate,
         to: chrono::NaiveDate,
+        /// The popup's `r` key: bypass the `[calendar] ttl_secs` freshness
+        /// guard so the accounts are really re-fetched, not just re-read.
+        force: bool,
     },
     /// Drill the notification overlay into the log viewer *in place*, carrying a
     /// snapshot of the log tail so no model re-borrow / loop round-trip is needed
@@ -226,7 +231,7 @@ pub enum DetailAction {
     /// section, keyed by the row's explicit worktree `path` (not the panel
     /// cursor). Intercepted by the loop's Act arm — the fold/drive locals live
     /// there, not in `CiActionCtx` — and dispatched to
-    /// [`crate::handlers::merge_queue::sidebar_action`].
+    /// `crate::handlers::merge_queue::sidebar_action`.
     MergeQueueAction {
         path: String,
         action: crate::handlers::merge_queue::SidebarMq,
@@ -280,9 +285,7 @@ pub(crate) mod info;
 pub(crate) mod placement;
 pub(crate) mod usage_dash;
 use ci_drill::{ci_fmt_secs, ci_glyph_marker, ci_state_word};
-pub use usage_dash::{
-    TokenRollupView, UsagePayload, apply_usage, history_key, usage_loading, usage_overlay,
-};
+pub use usage_dash::{TokenRollupView, apply_usage, history_key, usage_loading, usage_overlay};
 pub(crate) mod status_modal;
 pub use status_modal::DaemonSessions;
 
@@ -498,7 +501,7 @@ impl Placement {
 /// The summoned bar-item detail overlay.
 pub struct DetailOverlay {
     title: String,
-    content: DetailContent,
+    pub(crate) content: DetailContent,
     cols: usize,
     rows: usize,
     placement: Placement,
@@ -524,6 +527,24 @@ pub struct DetailOverlay {
     ci_autofix: Option<CiAutofixAvailability>,
     /// The grouped/foldable model when this is the unified notifications list.
     notif: Option<notif_tree::NotifTree>,
+    /// The Info popup's per-open ticket: a worker's report lands only on the
+    /// popup it was spawned for, so a stale report for an earlier open with the
+    /// same title cannot replace a fresh one. `None` outside the Info popup.
+    info_ticket: Option<u64>,
+
+    /// The `(cols, rows)` content cap for the latest screen size observed by
+    /// `fit_to_screen` or key handling, kept so an in-place drill stays within
+    /// what the layer will draw. `None` until the overlay has been fitted.
+    screen_cap: Option<(usize, usize)>,
+
+    /// The tallest content height the layer can draw on the last screen this
+    /// overlay was sized or painted against (`screen.rows - 3`, mirroring
+    /// `layer::box_dims`). Popups whose content height changes after open —
+    /// the calendar and the CI drill — clamp `rows` to it, so `rows` never
+    /// exceeds what is actually drawn. `usize::MAX` until a screen is known.
+    max_rows: usize,
+    /// Repository identity attached to the project/worktree Info popup.
+    info_repo: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -559,6 +580,12 @@ impl DetailRefusal {
 }
 
 impl DetailOverlay {
+    /// Attach the repository path used by the Info screen's config explanation
+    /// shortcut.
+    pub(crate) fn with_info_repo(mut self, repo: String) -> Self {
+        self.info_repo = Some(repo);
+        self
+    }
     /// The overlay's title bar text — lets the loop recognise an already-open
     /// surface (e.g. to toggle the unified notifications overlay shut).
     pub fn title(&self) -> &str {
@@ -581,6 +608,53 @@ impl DetailOverlay {
             DetailContent::Log(lg) => lg.match_count(),
             _ => 0,
         }
+    }
+
+    /// Record the screen this overlay is drawn on, and re-fit any popup whose
+    /// box height tracks its content (the calendar) to it.
+    ///
+    /// The loop calls this every frame before [`DetailOverlay::render`], so a
+    /// terminal resize re-clamps the box too.
+    pub fn note_screen(&mut self, screen: Rect) {
+        let max_rows = screen.rows.saturating_sub(3).max(1);
+        if self.max_rows == max_rows {
+            return;
+        }
+        self.max_rows = max_rows;
+        self.refit_calendar();
+        self.refit_ci_drill();
+    }
+
+    /// Re-derive a calendar popup's box height from its current content.
+    ///
+    /// The calendar's content height moves after open — the agenda grows with
+    /// the selected day's events and the grid with the month's week count —
+    /// and the calendar never scrolls (every key and wheel notch navigates),
+    /// so a height frozen at open clips the weather and clock blocks off the
+    /// bottom, or leaves blank rows. No-op for any other content.
+    fn refit_calendar(&mut self) {
+        if let DetailContent::Calendar(c) = &self.content {
+            self.rows = calendar::content_height(&c.st).min(self.max_rows).max(1);
+        }
+    }
+
+    /// Re-derive a CI drill's box height from its content and the last screen.
+    /// CI detail can arrive before the first paint, and its log tail can be
+    /// taller than a later resized viewport. Keep the scroll offset within the
+    /// rows the layer can actually draw.
+    fn refit_ci_drill(&mut self) {
+        if !self.title.starts_with("CI ") {
+            return;
+        }
+        // A drill scrolled to its last row stays there when the box changes
+        // height; any other offset is only clamped.
+        let at_end = self.scroll > 0 && self.scroll >= self.scroll_max();
+        self.rows = self.content_rows().clamp(3, 22).min(self.max_rows).max(1);
+        self.scroll = if at_end {
+            self.scroll_max()
+        } else {
+            self.scroll.min(self.scroll_max())
+        };
     }
 
     /// Total stacked row height of a Sections popup (0 otherwise).
@@ -780,7 +854,32 @@ impl DetailOverlay {
     /// j/k/arrows/PageUp/Down and closes on Enter. An actionable list moves a
     /// row cursor with j/k, fires the selected row's `enter` action on Enter,
     /// and its char-keyed actions on the bound key (all as `Act`).
+    #[cfg(test)]
     pub fn handle_key(&mut self, key: &KeyCode, mods: Modifiers) -> DetailOutcome {
+        self.handle_key_with_viewport(key, mods, None)
+    }
+
+    /// Handle a key using the content height the layer actually paints.
+    pub(crate) fn handle_key_on_screen(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        screen: Rect,
+    ) -> DetailOutcome {
+        // Refresh the drill cap from the live screen (a resize since the last
+        // paint must not keep the old bound), then page by the painted height.
+        if self.screen_cap.is_some() {
+            self.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+        }
+        self.handle_key_with_viewport(key, mods, self.inner_rect(screen).map(|r| r.rows))
+    }
+
+    fn handle_key_with_viewport(
+        &mut self,
+        key: &KeyCode,
+        mods: Modifiers,
+        viewport_rows: Option<usize>,
+    ) -> DetailOutcome {
         // The log viewer owns every key (it has a text-filter edit sub-mode where
         // Esc/letters must not close/navigate), so it dispatches before the shared
         // guards below.
@@ -791,7 +890,14 @@ impl DetailOverlay {
         // `t` all mean navigation here, and the shared guards below would
         // otherwise read them as scroll or close.
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_key(&mut c.st, key, mods);
+            let out = calendar::keys::handle_calendar_key_with_viewport(
+                &mut c.st,
+                key,
+                mods,
+                viewport_rows,
+            );
+            self.refit_calendar();
+            return out;
         }
         if key == &KeyCode::Char('f')
             && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
@@ -820,6 +926,12 @@ impl DetailOverlay {
         }
         if crate::input::is_escape_key(key) {
             return DetailOutcome::Close;
+        }
+        if key == &KeyCode::Char('c')
+            && !mods.intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
+            && let Some(repo) = self.info_repo.clone()
+        {
+            return DetailOutcome::Act(DetailAction::ExplainConfig { repo });
         }
         let actionable = self.actionable();
         // Row-cursor max for actionable lists; scroll-offset max otherwise
@@ -1117,6 +1229,16 @@ impl DetailOverlay {
         l.lines.get(idx).map(|ln| ln.raw.clone())
     }
 
+    /// Re-clamp `cols`/`rows` to the latest screen cap, so key-driven scroll
+    /// state (`scroll_max`/`scroll_to_sel`) reasons about the box actually drawn.
+    /// No-op for an overlay never fitted.
+    fn apply_screen_cap(&mut self) {
+        if let Some((cols, rows)) = self.screen_cap {
+            self.cols = self.cols.min(cols).max(1);
+            self.rows = self.rows.min(rows).max(1);
+        }
+    }
+
     /// Swap this overlay's content in place for the log viewer over `lines`
     /// (the notification → log drilldown). Opens error-gated and pinned to the
     /// most-recent matching line; grows the box to the log size.
@@ -1132,6 +1254,7 @@ impl DetailOverlay {
         self.title = log_title(level);
         self.cols = 72;
         self.rows = 18;
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1166,6 +1289,7 @@ impl DetailOverlay {
         self.title = "Notification".into();
         self.cols = 72;
         self.rows = (n + 2).clamp(5, 22);
+        self.apply_screen_cap();
         self.hint = None;
         self.notif = None;
         self.scroll = 0;
@@ -1245,26 +1369,84 @@ impl DetailOverlay {
             return DetailOutcome::Pending;
         };
         let scroll = self.scroll;
-        let DetailContent::Calendar(c) = &mut self.content else {
-            return DetailOutcome::Pending;
+        let out = match &mut self.content {
+            DetailContent::Calendar(c) => match calendar::hit(inner, scroll, &c.st, x, y) {
+                Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
+                None => DetailOutcome::Pending,
+            },
+            DetailContent::Sections(detail) => {
+                let Some(cursor) = detail.cursor.as_ref() else {
+                    return DetailOutcome::Pending;
+                };
+                if x < inner.x
+                    || x >= inner.x + inner.cols
+                    || y < inner.y
+                    || y >= inner.y + inner.rows
+                {
+                    return DetailOutcome::Pending;
+                }
+                let table_top = detail
+                    .sections
+                    .iter()
+                    .take(cursor.table)
+                    .map(Section::height)
+                    .sum::<usize>();
+                let has_header = matches!(
+                    detail.sections.get(cursor.table),
+                    Some(Section::Table(t) | Section::FixedTable { table: t, .. }) if !t.header.is_empty()
+                );
+                let content_row = y - inner.y + scroll;
+                let Some(row) = content_row
+                    .checked_sub(table_top + usize::from(has_header))
+                    .and_then(|index| cursor.rows.get(index))
+                else {
+                    return DetailOutcome::Pending;
+                };
+                match row.enter.as_ref() {
+                    Some(action @ DetailAction::FocusWorktree(_)) => {
+                        DetailOutcome::Act(action.clone())
+                    }
+                    _ => DetailOutcome::Pending,
+                }
+            }
+            _ => DetailOutcome::Pending,
         };
-        match calendar::hit(inner, scroll, &c.st, x, y) {
-            Some(h) => calendar::keys::handle_calendar_click(&mut c.st, h),
-            None => DetailOutcome::Pending,
-        }
+        self.note_screen(screen);
+        out
     }
 
     /// Handle a wheel notch: the calendar pages months, everything else scrolls.
-    pub fn handle_wheel(&mut self, delta: i32) -> DetailOutcome {
+    pub fn handle_wheel(&mut self, delta: i32, screen: Rect) -> DetailOutcome {
         if let DetailContent::Calendar(c) = &mut self.content {
-            return calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            let out = calendar::keys::handle_calendar_wheel(&mut c.st, delta);
+            self.refit_calendar();
+            return out;
         }
-        let max = self.scroll_max();
+        let inner_rows = self.inner_rect(screen).map_or(self.rows, |r| r.rows);
+        let visible_rows = match &self.content {
+            DetailContent::List(_) => inner_rows.saturating_sub(self.hint.is_some() as usize),
+            DetailContent::Log(_) => inner_rows.saturating_sub(1),
+            _ => inner_rows,
+        };
+        let max = if matches!(self.content, DetailContent::List(_) | DetailContent::Log(_)) {
+            self.content_len().saturating_sub(visible_rows.max(1))
+        } else {
+            self.scroll_max()
+        };
         self.scroll = if delta < 0 {
             self.scroll.saturating_sub(1)
         } else {
             (self.scroll + 1).min(max)
         };
+        // Cursor-follow painting otherwise undoes an explicit wheel scroll.
+        // Move the cursor to the first row in the requested window so both the
+        // painted offset and its cursor agree, including on a clipped layer.
+        if matches!(self.content, DetailContent::Log(_)) {
+            self.log_untail();
+            self.sel = self.scroll;
+        } else if self.actionable() {
+            self.sel = self.scroll;
+        }
         DetailOutcome::Pending
     }
 }
@@ -1283,6 +1465,25 @@ fn render_graph(surface: &mut Surface, inner: Rect, g: &GraphDetail) {
         ..Default::default()
     };
     draw_graph_block(surface, inner, inner.x, inner.y as i64, inner.cols, &sec);
+}
+
+/// The scroll offset that keeps row `sel` inside a window of `body_rows` rows
+/// actually drawn.
+///
+/// The key handlers scroll against the overlay's requested `rows`, but the
+/// layer clamps the box to the screen, so on a short terminal the drawn window
+/// can be smaller than the one they assumed. Re-deriving the offset from the
+/// rect being painted keeps the cursor row (the log viewer's pinned newest
+/// line, an actionable list's `❯`) on screen whatever the requested size.
+fn keep_row_visible(scroll: usize, sel: usize, body_rows: usize) -> usize {
+    if body_rows == 0 || sel < scroll {
+        return scroll.min(sel);
+    }
+    if sel >= scroll + body_rows {
+        sel + 1 - body_rows
+    } else {
+        scroll
+    }
 }
 
 fn render_list(
@@ -1307,6 +1508,7 @@ fn render_list(
     // Reserve the last inner row for the key-hint footer, when present.
     let body_rows = inner.rows.saturating_sub(hint.is_some() as usize);
     let scroll = scroll.min(l.rows.len().saturating_sub(1));
+    let scroll = sel.map_or(scroll, |sel| keep_row_visible(scroll, sel, body_rows));
     // Actionable lists reserve a leading `❯`/space column for the row cursor;
     // plain lists keep their original layout (no extra indent).
     let cursored = sel.is_some();
@@ -1509,6 +1711,7 @@ fn render_log(surface: &mut Surface, inner: Rect, lg: &LogDetail, scroll: usize,
         );
     } else {
         let scroll = scroll.min(idxs.len().saturating_sub(1));
+        let scroll = keep_row_visible(scroll, sel, body_rows);
         for (row, &li) in idxs.iter().skip(scroll).take(body_rows).enumerate() {
             let Some(line) = lg.lines.get(li) else {
                 continue;
@@ -1703,6 +1906,12 @@ fn graph(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1727,6 +1936,12 @@ fn keyval(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1745,6 +1960,12 @@ fn table(title: &str, t: TableDetail, cols: usize, height: usize) -> DetailOverl
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -1795,6 +2016,12 @@ fn sections_detail(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
+        info_repo: None,
     };
     fit_to_screen(&mut ov, screen);
     ov.set_sections(detail);
@@ -1828,6 +2055,12 @@ fn list(
         live_ci: None,
         ci_autofix: None,
         notif: None,
+        info_ticket: None,
+
+        screen_cap: None,
+
+        max_rows: usize::MAX,
+        info_repo: None,
     }
 }
 
@@ -2462,6 +2695,7 @@ fn badge_detail(
                 &model.usage,
                 &model.usage_history,
                 model.usage_tokens.as_ref(),
+                model.model_proxy_spend.as_ref(),
                 &model.usage_cfg,
                 false,
                 ctx.screen.cols,
@@ -2484,11 +2718,11 @@ fn badge_detail(
                 }
             };
             // Worktree usage on this fs + the regenerable `target/` share.
-            // Summed through `grand_total` rather than a plain fold: workspace
-            // MAIN checkouts are measured too, and under `worktree_mode =
-            // "in_repo"` a repo's worktrees sit at `<root>/.worktrees/<slug>` —
-            // inside the root's own `du`. A naive sum counts those bytes twice
-            // and can trip the warning threshold on a repo nowhere near it.
+            // `grand_total` sums the cache's net-of-known-children totals and
+            // each registered worktree's own target share. Under
+            // `worktree_mode = "in_repo"`, the root's worktrees sit at
+            // `<root>/.worktrees/<slug>` and otherwise disappear from the
+            // aggregate when their parent row is present.
             let owned: Vec<(std::path::PathBuf, u64, u64)> = model
                 .sidebar_status
                 .disk_sizes
@@ -2567,7 +2801,7 @@ fn badge_detail(
             "Offline",
             vec![(
                 "state".into(),
-                "network unreachable — remote refreshes + network MCPs paused; caches served stale"
+                "network unreachable — remote refreshes paused; MCPs may still need network; caches served stale"
                     .into(),
                 Tok::Hue(Hue::Amber),
             )],
@@ -2602,7 +2836,7 @@ fn badge_detail(
 /// - **Logs** — one quiet entry point into thegn.log (never a red alert;
 ///   self-diagnostics are gated off by default, see `surface_self_log_errors`).
 fn unified_detail(model: &FrameModel, screen: Rect) -> Option<DetailOverlay> {
-    use notif_tree::{Leaf, is_stale};
+    use notif_tree::Leaf;
     use thegn_core::notification::Priority;
     let now = thegn_core::util::now();
 
@@ -2651,7 +2885,7 @@ fn unified_detail(model: &FrameModel, screen: Rect) -> Option<DetailOverlay> {
             kind: notif_kind(n.kind, prio),
             source,
             ts: Some(n.created_at_ms),
-            stale: is_stale(Some(n.created_at_ms), now),
+            stale: n.is_stale(now, prio),
             row,
             id: (n.id != 0).then_some(n.id),
             ack: None,
@@ -2745,8 +2979,9 @@ fn row_width(r: &DetailRow) -> usize {
 /// `screen` (mirrors [`layer::box_dims`]), so `rows` — which `scroll_max`
 /// measures the content against — never exceeds the visible window.
 fn fit_to_screen(ov: &mut DetailOverlay, screen: Rect) {
-    ov.cols = ov.cols.min(screen.cols.saturating_sub(6)).max(1);
-    ov.rows = ov.rows.min(screen.rows.saturating_sub(3)).max(1);
+    ov.screen_cap = Some((screen.cols.saturating_sub(6), screen.rows.saturating_sub(3)));
+    ov.apply_screen_cap();
+    ov.max_rows = screen.rows.saturating_sub(3).max(1);
 }
 
 /// One Merge-queue row for the unified surface. Marker glyph + hue come from the
@@ -2903,10 +3138,42 @@ fn needs_you_leaves(
     model: &FrameModel,
     now: i64,
 ) -> (Vec<notif_tree::Leaf>, std::collections::HashSet<String>) {
+    use crate::sidebar::ActivityState;
     use notif_tree::{AckTarget, Leaf, NKind};
-    use thegn_core::attention::AttentionTier;
+    use thegn_core::attention::{AttentionReason, AttentionScore, AttentionTier};
     let mut paths = std::collections::HashSet::new();
-    let leaves = crate::handlers::attention::needs_user_ordered(model)
+    let mut scored = crate::handlers::attention::needs_user_ordered(model);
+    for row in &model.sidebar_rows {
+        let Some(path) = row.worktree_path.as_deref() else {
+            continue;
+        };
+        if !row.kind.is_worktree() || scored.iter().any(|(known, _)| known == path) {
+            continue;
+        }
+        let (tier, reason) = match row.activity {
+            ActivityState::Active => (AttentionTier::Working, AttentionReason::AgentWorking),
+            ActivityState::Loading => (AttentionTier::Working, AttentionReason::Building),
+            ActivityState::Failed => (AttentionTier::Failure, AttentionReason::AgentFailed),
+            _ => continue,
+        };
+        if model
+            .sidebar_status
+            .attention
+            .get(path)
+            .is_some_and(|score| score.needs_user() || score.tier == AttentionTier::Failure)
+        {
+            continue;
+        }
+        scored.push((
+            path.to_string(),
+            AttentionScore {
+                tier,
+                reason,
+                ..AttentionScore::default()
+            },
+        ));
+    }
+    let leaves = scored
         .into_iter()
         .map(|(path, score)| {
             paths.insert(path.clone());

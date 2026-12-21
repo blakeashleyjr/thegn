@@ -2,7 +2,7 @@
 //! an invitation to guess whether quoting a value would be safe in context.
 
 use super::{TemplateCtx, TemplateError, resolve};
-use crate::config::GitCommand;
+use crate::config::{GitCmdOutput, GitCommand};
 use std::time::Duration;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -137,11 +137,7 @@ fn append(out: &mut String, value: &str, budget: usize) -> Result<(), TemplateEr
 // Mirrors sh_quote's representation length without constructing it. Check
 // expansion amplification before allocating the quoted representation.
 fn quoted_len(value: &str) -> usize {
-    if !value.is_empty()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_./=:@%+,".contains(&b))
-    {
+    if crate::util::sh_quote_is_bare(value) {
         value.len()
     } else {
         value
@@ -199,6 +195,14 @@ fn substitute(
     Ok(out)
 }
 
+/// The bytes `sh` splits words on. `u8::is_ascii_whitespace` also accepts CR
+/// and form feed, which the shell keeps inside a word, so using it would admit
+/// a placeholder glued to the previous word (`printf\r{{..}}` runs a command
+/// named after the value).
+fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n')
+}
+
 /// Only a small, explicit shell subset is admitted when data placeholders are
 /// present. Static commands without placeholders preserve shell semantics.
 fn validate_shell(template: &str) -> Result<(), TemplateError> {
@@ -210,7 +214,7 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
     while i < bytes.len() {
         let b = bytes[i];
         if bytes[i..].starts_with(b"{{") {
-            if command_start || quote.is_some() || (i > 0 && !bytes[i - 1].is_ascii_whitespace()) {
+            if command_start || quote.is_some() || (i > 0 && !is_blank(bytes[i - 1])) {
                 return Err(err(
                     "shell placeholders must be complete unquoted words; use argv for embedded values",
                 ));
@@ -220,7 +224,7 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
                 .ok_or_else(|| err("unterminated placeholder"))?
                 + i
                 + 4;
-            if end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+            if end < bytes.len() && !is_blank(bytes[end]) {
                 return Err(err(
                     "separate shell placeholders from operators and adjacent words with whitespace",
                 ));
@@ -247,7 +251,7 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
                 _ => {}
             }
         }
-        if quote.is_none() && (b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&')) {
+        if quote.is_none() && (is_blank(b) || matches!(b, b';' | b'|' | b'&')) {
             if !word.is_empty() {
                 if command_start
                     && matches!(
@@ -290,7 +294,11 @@ fn validate_shell(template: &str) -> Result<(), TemplateError> {
 }
 
 fn validate(cmd: &GitCommand) -> Result<Mode, TemplateError> {
-    if cmd.timeout_secs == 0 || cmd.timeout_secs > MAX_TIMEOUT_SECS {
+    // Terminal-mode commands run in a pane and are never timed, so only the
+    // captured modes (`none`, `popup`) bound the wall-clock limit.
+    if cmd.output != GitCmdOutput::Terminal
+        && (cmd.timeout_secs == 0 || cmd.timeout_secs > MAX_TIMEOUT_SECS)
+    {
         return Err(err("timeout_secs must be between 1 and 86400"));
     }
     let mode = mode(cmd)?;
@@ -340,7 +348,27 @@ pub fn validate_write(before: &str, after: &str) -> Result<(), String> {
         .clone()
         .try_into()
         .map_err(|_| "git_commands: invalid command definitions".to_string())?;
-    let errors = validate_commands(&commands);
+    // Only definitions this write adds or edits are admitted here; entries
+    // carried over verbatim (an unmigrated legacy command) must not block
+    // deleting a sibling or adding a new, valid one.
+    let prior = before
+        .get("git_commands")
+        .and_then(toml::Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let entries = value.as_array().map_or(&[][..], Vec::as_slice);
+    let mut unmatched_prior = prior.to_vec();
+    let mut errors = Vec::new();
+    for (i, cmd) in commands.iter().enumerate() {
+        if let Some(entry) = entries.get(i)
+            && let Some(prior_index) = unmatched_prior.iter().position(|old| old == entry)
+        {
+            unmatched_prior.remove(prior_index);
+            continue;
+        }
+        if let Err(error) = validate(cmd) {
+            errors.push(format!("git_commands[{i}]: {error}"));
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

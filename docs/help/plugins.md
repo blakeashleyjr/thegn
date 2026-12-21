@@ -19,15 +19,20 @@ Two equivalent homes:
 - A `[[plugins]]` entry in your config (the full spec: id, name, version,
   `api = "0.6.0"`, `command = ["…"]`, contributions).
 - A directory: `<config dir>/plugins/<name>/plugin.toml` with the same
-  fields. Its `cwd` defaults to that directory.
+  fields. Its `cwd` defaults to that directory, and a relative `cwd` is
+  resolved against that directory. It must resolve inside the plugin directory;
+  parent paths and symlinks that leave the directory are refused. A one-shot
+  launch refuses a configured or default `cwd` that no longer exists (say the
+  directory was renamed).
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system
 variables a process needs) are passed through, along with the plugin's own
 `env` map. Tokens, agent sockets, and thegn's own variables are not passed
 through unless the user's `[[plugins]]` entry sets `trusted_native = true`,
-which keeps the full environment. In particular, untrusted plugins do not
-receive `XDG_*` config, state, data, or runtime paths; `DISPLAY`,
+which keeps the full environment, including variables whose name or value
+is not UTF-8. In particular, untrusted plugins do not receive `XDG_*`
+config, state, data, or runtime paths; `DISPLAY`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `SHELL`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `RUST_LOG`, or proxy variables. Notification and GUI
 plugins, plugins that need HTTPS certificate configuration on non-NixOS
@@ -57,6 +62,9 @@ dropped because the plugin's previous run was still going) and `deferred` (a
 tick retried next interval because the global one-shot cap was full); JSON
 names them `sched_skipped` and `sched_overloaded`. This reads `GET /v1/plugins/status` from the daemon; counters
 are available while the UI is running with `[daemon] enabled`.
+`thegn doctor` reports configured plugin commands that are missing. A one-shot
+plugin that cannot start its executable, or exits with code 127, is disabled
+until config reload and reported once in the status line.
 For each enabled plugin, `check` prints the negotiated plugin/host API versions,
 host-call scopes, granted and missing capabilities, and every accepted or
 rejected contribution with its rejection reason. Inspection never starts the
@@ -123,27 +131,44 @@ rejected before parsing.
 
 Plugin declarations are bounded too: a manifest may have up to 64 contributions
 and 64 capabilities. Each contribution allows 32 metadata entries (keys up to
-256 B and values up to 1 KiB); labels and chords can be up to 256 B. The plugin
-ID, name, and version, plus contribution, surface, and capability identifiers,
-are limited to 128 B, and contribution capability data to 4 KiB. `thegn plugin
-check` reports the specific quota reason when an oversized manifest is rejected.
+256 B and values up to 1 KiB); labels and chords can be up to 256 B. The generic
+manifest quota limits the plugin ID, name, and version, plus contribution,
+surface, and capability identifiers, to 128 B, and contribution capability
+data to 4 KiB. The runtime plugin ID rule is stricter: IDs must be 1 to 64 ASCII
+bytes of `[A-Za-z0-9._-]` and may not be `.` or `..`. `thegn plugin check`
+reports the specific quota or ID-rule reason when a declaration is rejected.
 Command arguments, `cwd`, and `env` keys and values may not contain NUL bytes;
 `env` keys must match `[A-Za-z_][A-Za-z0-9_]*` and be at most 128 bytes, all
 launch fields together are limited to 64 KiB, and plugin ids differing only by
-letter case are duplicates.
+letter case are duplicates, because plugin IDs name private state directories.
 An alert source over 128 B is refused; a message longer than 1 KiB is truncated
 for display.
-A plugin may subscribe to 64 event kinds; a 65th subscription is refused.
-State, views, and retained events share an 8 MiB per-plugin limit. When state or a view needs
-room, the oldest retained events are evicted first; a new item is refused if
-state and views alone would exceed the limit. A new event is refused if it
-cannot fit alongside state and views, otherwise older events are evicted as
-needed. The 256-event queue also drops the oldest 64 events when full.
+Resident plugins with an accepted `WorktreeField` contribution and valid caps
+may subscribe to `thegn.worktree_scanned`. This host-to-plugin event carries the
+changed worktree path and branch. Subscriptions last only for that resident
+session and must be re-established after a restart. Pending notifications
+coalesce by plugin and worktree; if the bounded writer queue is full or closed,
+the notification is dropped and a later changed scan can deliver fresh state.
+Other event names are refused as unsupported, and plugins cannot send events to
+the host: `emit` is reserved. `io` and `host.value` are also reserved and are
+refused before their request payloads or grants are evaluated; an id-bearing
+resident request receives a typed `unsupported` response. One-shot output and
+notifications have no reply channel. The support table's permitted modes are
+empty for all reserved verbs.
 
-Resident plugin messages use a bounded queue of 1024 per plugin and 8192 total.
-Repeated `update` and `invalidate` notifications for one surface, and `state.set`
-for one key, coalesce to the latest value. At the limit, notifications are
-dropped; requests get a `rate_limited` reply with `host plugin queue full`.
+Plugin state and views share an 8 MiB per-plugin limit; new state or views are
+refused when they cannot fit. No incoming-event retention is promised.
+
+Resident plugin messages use a bounded queue of 1024 messages and 8 MiB per
+plugin, and 8192 messages and 32 MiB total. Repeated `update` and `invalidate`
+notifications for one surface, and `state.set` for one key, coalesce to the
+latest value. At any of these limits, notifications are dropped. Requests
+rejected because the inbox is full are queued for a `rate_limited` reply with
+`host plugin queue full`, subject to a separate FIFO limit of 1024 pending
+rejections per plugin and 8192 total. Once either rejection limit is full,
+further requests that need a new pending entry are dropped without a reply.
+Rejected replies are delivered on a best-effort basis: a session may close or
+its live writer may be full before the reply is admitted.
 Saturation logs one `thegn::plugin` warning per plugin per flush. Exit is never
 dropped.
 
@@ -179,8 +204,10 @@ is refused as unsupported). `x-thegn-host-call-capabilities` is the exact set
 of dispatchable catalog ids; `merge.add` is intentionally absent because the
 daemon cannot bind a plugin session to a canonical worktree and branch at the
 queue mutation.
-The `io` host verb is reserved and not implemented; an `io` request is refused
-with an `unsupported` error naming it as reserved.
+The `subscribe` verb requires an accepted resident `WorktreeField` contribution
+with valid caps. `io`, `emit`, and `host.value` are reserved; each receives a
+typed `unsupported` response only for an id-bearing resident request. A
+one-shot process and a notification have no reply channel.
 `StatusBarSegment`, `NotificationSource`, and `PaletteAction` accept one-shot
 or resident plugins. `IssueProvider` is resident-only because provider calls
 need a reply channel. Palette actions and providers are on-demand; status and
@@ -197,10 +224,16 @@ third-party code.
 
 Inside a plugin app, your configured quit, detach, palette, and help chords
 remain available, as do the Alt tab-switch chords. Other input goes to the app.
+Text widgets stop scrolling when their content ends, and table sort direction
+restarts when you change the selected column. Plugin app content and
+diagnostics rendered by the shared UI engine have terminal controls and bidi or
+invisible formatting characters neutralized.
 F2 (`plugin-app-drafts`) opens draft recovery and F3
 (`plugin-app-requests`) opens request recovery for submissions whose outcome is
-unknown. Both actions are rebindable. F2 and F3 pass through to terminal
-programs in the Work tab.
+unknown. Both actions are rebindable. These chords remain available when focus
+is on the masthead or status bar, while editing a panel filter, and while an
+inline Files preview is open. F2 and F3 pass through to terminal programs in
+the Work tab.
 
 For a resident plugin, set `background = true` and declare the
 `background:sync` capability to let a hidden app keep syncing.
@@ -211,15 +244,21 @@ For a resident plugin, set `background = true` and declare the
 account, network or plugin process. Add `--headless` for a one-line JSON screen snapshot (`--size COLSxROWS` sets the
 geometry), or pass `--fixture <file>` with your own `{"view": ..., "inputs": [...]}` document. `--record <file>` writes a
 new owner-only trace (an existing file is never overwritten); only synthetic fixtures recorded with `--include-content`
-can be replayed with `--replay <file>`. If a fixture file in the current directory is named `gallery`, pass it as
+can be replayed with `--replay <file>`. Input that replay would refuse (a paste over 32 KiB, a function key above F35,
+a control-character key) is left out of the trace, with a log warning while recording. If a fixture file in the
+current directory is named `gallery`, pass it as
 `--fixture ./gallery` to distinguish it from the bundled fixture. Use `--plugin-dir <DIR> --headless [--wait-ms N]` to
 preview the first valid view from the resident plugin in DIR; its manifest must declare mode `resident` and an `AppTab`
 contribution. The preview grants `surface:app` only, answers plugin requests with `denied`, and reads no secrets, manifest
 environment or plugin state. The JSON snapshot includes a `live` object with `plugin`, `surface`, `revision`,
 `rejected_views` and `junk_lines`. Without `--headless`, the plugin's views render live in the terminal; keyboard,
 paste and resize input is forwarded as `on_event`, and Ctrl+Q closes the preview. A crash keeps the last view visible
-with a status note. `--wait-ms` applies only to headless previews. A headless crash, timeout or unclean shutdown exits
-non-zero; the plugin is stopped and reaped before the command exits.
+with a status note; notes about rejected views or dropped events clear when a
+later valid view arrives. Host-call denials wait for writer capacity, and an
+exhausted bounded request queue closes the session with a visible failure.
+`--wait-ms` applies only to headless previews. A headless crash, timeout or
+unclean shutdown exits non-zero; the plugin is stopped and reaped before the
+command exits.
 `--record <file>` also works with `--plugin-dir`: it writes a new owner-only trace of what the plugin and thegn exchanged,
 as metadata only (method name, request id and an error flag per frame, never a payload, and the real session token is not
 recorded). A live trace is capped at 8 MiB and 20,000 records, is written even when the preview fails (a crash trace),
@@ -312,8 +351,10 @@ under a Seatbelt profile thegn generates for that plugin and runs through
 - **Filesystem.** Your home directory, thegn's own config, state, data and
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
-  hidden. The plugin sees its own directory (or configured `cwd`) and its
-  program read-only by default, and its `THEGN_PLUGIN_STATE_DIR` read-write. A
+  hidden. The plugin sees its own directory (or configured `cwd`, a relative
+  one resolved against the host's working directory, where it also starts)
+  and its program read-only by default, and its `THEGN_PLUGIN_STATE_DIR`
+  read-write. A
   permitted writable grant can cover the plugin directory or program. An
   `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
   `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be
@@ -378,7 +419,9 @@ state and reports an enabled plugin as `unknown` with
 If the plugin host, restart worker, or a scheduled run cannot start, the status
 line reports the failure. A restart that cannot be scheduled counts as a failed
 restart, so the plugin is disabled after the usual attempts. A scheduled run
-start failure is reported once until a run starts successfully.
+start failure is reported once until a run starts successfully. If any enabled
+plugin fails validation, no plugin starts and the status line names the first
+problem (`thegn plugin check` lists them all).
 A failed one-shot run (non-zero exit, timeout, start or protocol failure) is
 reported on the status line: every time for a palette action, once per distinct
 failure for a scheduled run until a run succeeds. The plugin's stderr is never
@@ -390,8 +433,8 @@ Resident-plugin stderr is drained and, when debug logging is enabled, written
 to the debug log at most 20 lines per second; a line is capped at 512 bytes,
 and excess lines are suppressed. thegn keeps the last 8 KiB and line counts
 internally; no command shows them yet. On Linux, stopping or timing out a
-resident plugin also kills descendant processes it started in a new session,
-such as with `setsid`, while they remain its descendants.
+resident plugin also kills observed descendants it started in a new session,
+such as with `setsid`, including those re-parented before cleanup.
 A `trusted_native` plugin is _not sandboxed_: treat it like any program you
 choose to run. For a non-empty list, `thegn plugin list` ends with a note that
 capabilities are not containment; its `--json` rows carry `"containment"`

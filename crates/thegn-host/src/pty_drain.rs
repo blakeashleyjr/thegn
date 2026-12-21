@@ -1,12 +1,12 @@
 //! The budgeted PTY drain — receive, stash, and parse pane output on the event
-//! loop under the pure [`crate::loop_policy`] byte/deadline budget. Extracted
+//! loop under the pure `crate::loop_policy` byte/deadline budget. Extracted
 //! from the ratchet-pinned `run.rs` (the old inline drain was a chunk-count
 //! loop: up to 64 × 8KB of unbounded vt100 parsing per iteration, with input
 //! discovered mid-drain waiting out the entire backlog).
 //!
 //! Shape per iteration:
-//! 1. **Receive** (no parsing): `try_recv` every queued [`PaneEvent`] into the
-//!    [`PtyBacklog`] stash, stopping at [`crate::loop_policy::BACKLOG_HIGH_WATER`] so
+//! 1. **Receive** (no parsing): `try_recv` every queued `PaneEvent` into the
+//!    `PtyBacklog` stash, stopping at `crate::loop_policy::BACKLOG_HIGH_WATER` so
 //!    the bounded channel fills and reader threads block — end-to-end
 //!    backpressure to the child, exactly what a plain terminal does to
 //!    `cat bigfile`. Bytes are NEVER dropped: a dropped chunk can split an
@@ -17,7 +17,7 @@
 //!    in scrollback before the pane leaves the table.
 //! 3. **Parse**: round-robin across ordinary and pending-exit panes,
 //!    coalescing each
-//!    pane's queued chunks into one buffer per [`crate::loop_policy::pane_slice`] —
+//!    pane's queued chunks into one buffer per `crate::loop_policy::pane_slice` —
 //!    one emulator feed + one query scan + one OSC pass per merged buffer
 //!    instead of per 8KB chunk. Slices are capped (`loop_policy::MAX_SLICE`)
 //!    so the deadline check between them has real granularity; splitting a
@@ -45,6 +45,42 @@ use crate::run::{
     DrawerRuntime, SidebarState, active_cwd, persist_pin_state, prospective_corner_rect,
     update_crash_count,
 };
+
+fn pin_respawn_failure_status(name: &str, error: &anyhow::Error) -> String {
+    format!(
+        "Pin '{name}' failed to respawn: {}",
+        crate::panes::spawn_failure_line(error)
+    )
+}
+
+/// Respawn a pin after `on_exit` selected `Respawn`. Shared by strip and
+/// corner exit handling so both paths retain and safely report the spawn cause.
+fn respawn_pin_after_exit(
+    pin: &thegn_core::config::Pin,
+    panes: &mut Panes,
+    supervisor: &mut crate::pins::PinSupervisor,
+    active_dir: Option<std::path::PathBuf>,
+    rect: Rect,
+    status: &mut String,
+) -> Option<u32> {
+    let argv = crate::pins::PinSupervisor::argv(pin);
+    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(pin)
+        .into_iter()
+        .collect();
+    let cwd = pin_cwd(pin, active_dir);
+    match panes.spawn_argv_env_local(&argv, Some(&cwd), &env, rect) {
+        Ok(fresh) => {
+            supervisor.reattach(&pin.name, fresh);
+            Some(fresh)
+        }
+        Err(error) => {
+            let line = crate::panes::spawn_failure_line(&error);
+            tracing::warn!(pin = %pin.name, error = %line, "pin respawn failed");
+            *status = pin_respawn_failure_status(&pin.name, &error);
+            None
+        }
+    }
+}
 
 /// A pane that exits within this of being spawned is a "fast crash" —
 /// bwrap/sandbox failures write their error to the PTY before dying, so
@@ -226,7 +262,7 @@ impl PtyBacklog {
         self.total == 0 && self.pending_exits.is_empty()
     }
 
-    fn push(&mut self, id: u32, chunk: Vec<u8>) {
+    pub(crate) fn push(&mut self, id: u32, chunk: Vec<u8>) {
         self.total += chunk.len();
         let q = self.per_pane.entry(id).or_default();
         if q.is_empty() && !self.rr.contains(&id) {
@@ -465,7 +501,15 @@ pub(crate) struct DrainCtx<'a> {
     pub loading_state: &'a mut crate::loading::track::LoadingTracker,
     pub loading_remote: &'a mut HashMap<(String, usize), bool>,
     pub loading_retired: &'a mut HashSet<(String, usize)>,
+    pub materialize_inflight: &'a mut HashSet<(String, usize)>,
+    pub materialize_failed: &'a mut HashSet<(String, usize)>,
+    pub prewarm_inflight: &'a mut HashSet<(String, usize)>,
+    pub prewarm_failed: &'a mut HashSet<(String, usize)>,
+    pub halt_dismissed: &'a mut HashSet<(String, usize)>,
+    pub creating_tabs: &'a mut HashSet<(String, usize)>,
     pub respawn_crash_count: &'a mut HashMap<(usize, usize), u32>,
+    pub shell_watchdog_fired: &'a mut HashSet<(usize, usize)>,
+    pub shell_watchdog_extended: &'a mut HashSet<(usize, usize)>,
     /// Fast provider failures waiting for the matching leaf's materialize
     /// worker. Keyed by stable pane id so a stale failure cannot mark a later
     /// tab or worktree unhealthy.
@@ -473,15 +517,15 @@ pub(crate) struct DrainCtx<'a> {
     /// Degrade moments (`Instant::now()` at the `SessionFallback`) per pane: a
     /// degraded pane's session is FRESH and may never print (cold rc eval / rc
     /// hang), so the degraded-session watchdog sweeps this map (see
-    /// [`crate::handlers::startup_watchdog::tick`]). Exited panes prune in the
+    /// `crate::handlers::startup_watchdog::tick`). Exited panes prune in the
     /// exits loop; panes that printed anything drop their entry lazily
-    /// ([`prune_output_degraded`]). Pane ids are monotonic and never reused, so
+    /// (`prune_output_degraded`). Pane ids are monotonic and never reused, so
     /// a missed prune is harmless memory, not a correctness bug.
     pub degraded_at: &'a mut HashMap<u32, std::time::Instant>,
     pub center_dormant: &'a mut bool,
     /// The loop's shutdown flag. A terminal shell exiting while this is set is
     /// teardown, not a user close — its `terminals` registry row must be kept so
-    /// the terminal survives to the next launch (see [`close_exited_terminal`]).
+    /// the terminal survives to the next launch (see `close_exited_terminal`).
     pub shutdown: &'a std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub event_bus: &'a thegn_core::event_bus::EventBus,
     pub notify_state: &'a std::sync::Arc<crate::notify::NotifyState>,
@@ -510,6 +554,7 @@ fn finish_exit(
             .clipboard
             .submit(|bytes| ctx.writer.try_submit_clipboard(bytes, || {}));
         let discarded = reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+        p.reset_command_capture(false);
         discarded && (!refusal_was_reported || refused)
     } else {
         false
@@ -556,18 +601,34 @@ pub(crate) fn note_discarded_clipboard(
     append_to_status: bool,
 ) {
     if discarded {
-        if append_to_status && !model.status.is_empty() {
-            model.status.push_str("; ");
-            model.status.push_str(PANE_CLIPBOARD_DISCARDED);
-        } else {
-            model.status = PANE_CLIPBOARD_DISCARDED.to_string();
+        // Several panes can discard in one drain (a daemon restart degrades
+        // every pane at once), and the status survives across drains: say it
+        // once rather than growing the line with repeats.
+        let already_noted = append_to_status && model.status.contains(PANE_CLIPBOARD_DISCARDED);
+        if !already_noted {
+            if append_to_status && !model.status.is_empty() {
+                model.status.push_str("; ");
+                model.status.push_str(PANE_CLIPBOARD_DISCARDED);
+            } else {
+                model.status = PANE_CLIPBOARD_DISCARDED.to_string();
+            }
         }
         *dirty = true;
     }
 }
 
+fn note_discarded_clipboard_after_fallbacks(
+    model: &mut FrameModel,
+    dirty: &mut bool,
+    discarded: bool,
+) {
+    if discarded {
+        note_discarded_clipboard(model, dirty, true, true);
+    }
+}
+
 #[derive(Default)]
-struct BacklogDrainSummary {
+pub(crate) struct BacklogDrainSummary {
     fed_panes: Vec<u32>,
     completed_exits: Vec<(u32, Option<i32>)>,
     preempted: bool,
@@ -577,7 +638,7 @@ struct BacklogDrainSummary {
 /// tails. The full drain supplies the emulator/clipboard callback; tests can
 /// supply a recording parser and deterministic input source without bypassing
 /// the scheduling path itself.
-fn drain_backlog_work(
+pub(crate) fn drain_backlog_work(
     backlog: &mut PtyBacklog,
     max_bytes: usize,
     deadline: Duration,
@@ -685,6 +746,7 @@ pub(crate) fn drain<T: Terminal>(
                         let refusal_was_reported = p.clipboard.refusal_was_reported();
                         let discarded =
                             reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+                        p.reset_command_capture(true);
                         discarded && !refusal_was_reported
                     })
                     .unwrap_or(false);
@@ -704,6 +766,7 @@ pub(crate) fn drain<T: Terminal>(
                         let refusal_was_reported = p.clipboard.refusal_was_reported();
                         let discarded =
                             reset_terminal_streams(&mut p.clipboard, &mut p.query_parser);
+                        p.reset_command_capture(false);
                         discarded && !refusal_was_reported
                     })
                     .unwrap_or(false);
@@ -732,12 +795,13 @@ pub(crate) fn drain<T: Terminal>(
     // A warm reattach degraded to a fresh session: repaint the persisted
     // scrollback tail + arm the relaunch overlay (before parsing the fresh
     // session's output, so the restored history lands underneath it).
-    for (id, discarded) in fallbacks {
+    let discarded_clipboard = fallbacks.iter().any(|(_, discarded)| *discarded);
+    for (id, _) in fallbacks {
         crate::handlers::daemon_lifecycle::handle_session_fallback(ctx, id);
-        // The fallback handler sets the fresh-session/relaunch status. Add the
-        // discard notice afterwards so its Enter-to-relaunch instruction stays visible.
-        note_discarded_clipboard(&mut *ctx.model, &mut *ctx.dirty, discarded, true);
     }
+    // Each fallback replaces the status, so append once after the whole batch
+    // to retain the final pane's fresh-session/relaunch status.
+    note_discarded_clipboard_after_fallbacks(&mut *ctx.model, &mut *ctx.dirty, discarded_clipboard);
 
     // 2+3+4. Parse ordinary and pending-exit panes under one shared budget,
     // with input preemption between every parser slice. An exit is finalized
@@ -818,10 +882,10 @@ pub(crate) fn drain<T: Terminal>(
     summary
 }
 
-/// Drop degraded-session entries whose pane has printed anything: a pane that
-/// produced output is not blank, so the degraded-session watchdog's
-/// precondition already failed (see [`crate::handlers::startup_watchdog::tick`])
-/// and the entry can go. Cheap gate first — the map is almost always empty.
+/// Drop degraded-session entries whose pane printed after it degraded: a pane
+/// that produced fresh output no longer needs the watchdog. Repainted scrollback
+/// is historical context and must not clear the entry. Cheap gate first — the
+/// map is almost always empty.
 /// Narrow params (not a `DrainCtx`) so the watchdog tests can drive it
 /// directly; `drain` calls it after the parse pass, when this drain's output
 /// has landed in the emulators.
@@ -833,13 +897,17 @@ pub(crate) fn prune_output_degraded(
         return;
     }
     let spoke: Vec<u32> = degraded_at
-        .keys()
-        .copied()
-        .filter(|id| {
+        .iter()
+        .filter_map(|(id, since)| {
             panes
                 .table
                 .get(id)
-                .is_some_and(|p| !p.history_tail(1).trim().is_empty())
+                .is_some_and(|p| {
+                    p.output_stamps()
+                        .0
+                        .is_some_and(|output_at| output_at >= *since)
+                })
+                .then_some(*id)
         })
         .collect();
     for id in spoke {
@@ -941,7 +1009,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             ctx.corner_relay.feed_with_rect(b, content_size, |piece| {
                 match piece {
                     crate::kitty_relay::Piece::Emulator(t) => {
-                        p.feed(&t);
+                        feed_generation_output(p, &t, admit_generation);
                         emu_text.extend_from_slice(&t);
                     }
                     crate::kitty_relay::Piece::GfxDisplay(seq) => {
@@ -965,6 +1033,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
                             );
                         }
                     }
+                    crate::kitty_relay::Piece::GfxNoop => {}
                     crate::kitty_relay::Piece::Rejected => {}
                 }
             });
@@ -1002,7 +1071,7 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
             // and flushes `corner_gfx`.
             ctx.dirty_panes.insert(id);
         } else {
-            p.feed(b);
+            feed_generation_output(p, b, admit_generation);
             // Answer terminal queries (DA/DSR/OSC color, kitty probes) the app
             // just sent — without a reply, programs like yazi warn or time out.
             let resp = if admit_generation {
@@ -1030,24 +1099,32 @@ fn handle_output(ctx: &mut DrainCtx<'_>, id: u32, b: &[u8], admit_generation: bo
     // Private drawer→host control channel (OSC 5379): a file manager whose caps
     // declare a control channel signals close/open-in-editor here so it keeps
     // ownership of every key (no host key-stealing). Decoded through the
-    // file_manager seam — a capless manager (custom) is never scanned.
-    if *ctx.drawer == Some(id)
-        && let Some(cmd) = thegn_core::file_manager::decode_control(ctx.current_config, b)
-    {
-        crate::actions::dispatch_drawer_command(
-            cmd,
-            ctx.session,
-            ctx.panes,
-            ctx.drawer_runtime,
-            ctx.focus,
-            ctx.model,
-            ctx.sb,
-            ctx.keymap_config,
-            ctx.chrome_center,
-        );
-        *ctx.need_relayout = true;
-        *ctx.dirty = true;
+    // file_manager seam — a capless manager (custom) is never scanned. The
+    // runtime carries an unterminated sequence across PTY reads.
+    if *ctx.drawer == Some(id) {
+        let commands = ctx.drawer_runtime.decode_control(id, ctx.current_config, b);
+        for cmd in commands {
+            crate::actions::dispatch_drawer_command(
+                cmd,
+                ctx.session,
+                ctx.panes,
+                ctx.drawer_runtime,
+                ctx.focus,
+                ctx.model,
+                ctx.sb,
+                ctx.keymap_config,
+                ctx.chrome_center,
+            );
+            *ctx.need_relayout = true;
+            *ctx.dirty = true;
+        }
     }
+}
+
+/// Preserve queued bytes across a lifecycle barrier without counting them as
+/// output from the pane's current session generation.
+fn feed_generation_output(pane: &mut crate::pane::PtyPane, bytes: &[u8], fresh_generation: bool) {
+    pane.feed_generation(bytes, fresh_generation);
 }
 
 /// Record output damage only for panes in the current render projection.
@@ -1070,7 +1147,7 @@ fn feed_pane_clipboard_output(
     clipboard.feed(bytes, config.allow_pane_writes);
 }
 
-/// Pure exit classification for [`handle_exit`]: an *agent session exit* is a
+/// Pure exit classification for `handle_exit`: an *agent session exit* is a
 /// daemon-backed pane running a non-routine, non-wrapper program
 /// (`pane::is_routine_pane` — interactive shells and unnamed panes are
 /// routine; `pane::is_runtime_wrapper` — bwrap/ssh/systemd-run/… — is what a
@@ -1134,7 +1211,7 @@ fn apply_auto_exit_status(
 ///
 /// Returns `true` when an active tab's sole pane died and its dead leaf was
 /// left in the tree for the off-thread materialize pipeline (see
-/// [`DrainSummary::left_for_materialize`]). No spawn — and no sandbox
+/// `DrainSummary::left_for_materialize`). No spawn — and no sandbox
 /// resolution — happens here on the loop.
 fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool {
     // Keep the spawn age before removing the pane's bookkeeping below. Exit
@@ -1146,7 +1223,7 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         .panes
         .table
         .get(&id)
-        .and_then(|pane| pane.output_stamps().1);
+        .and_then(crate::pane::PtyPane::user_input_stamp);
     let (oom_verdict, oom_ran) = crate::mem_watch::on_pane_exit(id, exit_code, last_input);
     let oom_restart = oom_verdict == thegn_core::pane_memwatch::RestartVerdict::Restart;
     let oom_status = crate::mem_watch::exit_status(oom_verdict, oom_ran.as_deref());
@@ -1267,16 +1344,14 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                 let active_dir = active_cwd(ctx.session);
                 let content =
                     crate::pins::inset1(prospective_corner_rect(&pin, ctx.cols, ctx.rows));
-                let argv = crate::pins::PinSupervisor::argv(&pin);
-                let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                    .into_iter()
-                    .collect();
-                let cwd = pin_cwd(&pin, active_dir);
-                if let Ok(fresh) = ctx
-                    .panes
-                    .spawn_argv_env_local(&argv, Some(&cwd), &env, content)
-                {
-                    ctx.supervisor.reattach(&name, fresh);
+                if let Some(fresh) = respawn_pin_after_exit(
+                    &pin,
+                    ctx.panes,
+                    ctx.supervisor,
+                    active_dir,
+                    content,
+                    &mut ctx.model.status,
+                ) {
                     *ctx.corner = Some(fresh);
                     *ctx.corner_name = Some(name);
                     // Corner panes parse on the loop (kitty relay feeds
@@ -1306,17 +1381,14 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
                     .find(|p| p.name == name)
                     .cloned();
                 if let Some(pin) = pin {
-                    let argv = crate::pins::PinSupervisor::argv(&pin);
-                    let env: Vec<(String, String)> = crate::pins::PinSupervisor::spawn_env(&pin)
-                        .into_iter()
-                        .collect();
-                    let cwd = pin_cwd(&pin, active_dir);
-                    if let Ok(fresh) =
-                        ctx.panes
-                            .spawn_argv_env_local(&argv, Some(&cwd), &env, ctx.chrome_center)
-                    {
-                        ctx.supervisor.reattach(&name, fresh);
-                    }
+                    respawn_pin_after_exit(
+                        &pin,
+                        ctx.panes,
+                        ctx.supervisor,
+                        active_dir,
+                        ctx.chrome_center,
+                        &mut ctx.model.status,
+                    );
                 }
             }
             crate::pins::RestartDecision::Leave => {}
@@ -1336,7 +1408,20 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
         .find(|(_, _, t)| t.center.pane_ids().contains(&id))
         .map(|(gi, ti, t)| (gi, ti, t.center.pane_ids().len() == 1));
     if owner.is_none()
-        && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(id)
+        && let Some(exit) = ctx.workspace_pool.detach_exited_terminal_pane(
+            id,
+            &mut crate::handlers::tab_keys::NamedTabScopedState {
+                loading_state: &mut *ctx.loading_state,
+                loading_remote: &mut *ctx.loading_remote,
+                loading_retired: &mut *ctx.loading_retired,
+                materialize_inflight: &mut *ctx.materialize_inflight,
+                materialize_failed: &mut *ctx.materialize_failed,
+                prewarm_inflight: &mut *ctx.prewarm_inflight,
+                prewarm_failed: &mut *ctx.prewarm_failed,
+                halt_dismissed: &mut *ctx.halt_dismissed,
+                creating_tabs: &mut *ctx.creating_tabs,
+            },
+        )
     {
         let age = pane_age;
         ctx.panes.forget_spawn_time(id);
@@ -1350,11 +1435,6 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             );
         }
         if exit.group_closed {
-            ctx.loading_state
-                .remove(&(exit.name.clone(), exit.tab_index));
-            ctx.loading_remote
-                .retain(|(group, _), _| group != &exit.name);
-            ctx.loading_retired.retain(|(group, _)| group != &exit.name);
             if interactive_close
                 && let Some(pos) = ctx
                     .model
@@ -1375,18 +1455,6 @@ fn handle_exit(ctx: &mut DrainCtx<'_>, id: u32, exit_code: Option<i32>) -> bool 
             } else {
                 format!("Terminal \"{}\" exited", exit.name)
             };
-        } else if exit.tab_closed {
-            ctx.loading_state.on_tab_closed(&exit.name, exit.tab_index);
-            crate::handlers::tab_keys::shift_named_map(
-                ctx.loading_remote,
-                &exit.name,
-                exit.tab_index,
-            );
-            crate::handlers::tab_keys::shift_named_set(
-                ctx.loading_retired,
-                &exit.name,
-                exit.tab_index,
-            );
         }
         crate::run::persist_session_layout_cached(&exit.snapshot);
         crate::run::refresh_tab_model(ctx.model, ctx.session, ctx.sb);
@@ -1918,8 +1986,7 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     // Bound before the detach: on the multi-tab path only tab `ti` is removed,
     // and the loop's `(group, tab index)` / `(group index, tab index)` keyed
     // state has to be re-keyed with it (see `handlers::tab_keys`). DrainCtx
-    // carries the splash/crash-count slice of that state; the rest is re-keyed
-    // by the interactive close path.
+    // carries all tab-scoped keys used by the exit and watchdog paths.
     let group_name = ctx.session.worktrees.get(gi).map(|g| g.name.clone());
     let closed_group = detach_exited_terminal(
         ctx.session,
@@ -1927,6 +1994,11 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
         gi,
         ti,
         delete_registry,
+        &mut crate::handlers::tab_keys::GroupIndexedState {
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        },
     );
     if let Some(group) = &group_name {
         crate::lead::mcp::revoke_closed_tab_off_loop(
@@ -1938,11 +2010,22 @@ fn close_exited_terminal(ctx: &mut DrainCtx<'_>, gi: usize, ti: usize, delete_re
     if closed_group.is_none()
         && let Some(group) = group_name
     {
-        // Only the dead TAB left the group: shift the tab-index-keyed state.
-        ctx.loading_state.on_tab_closed(&group, ti);
-        crate::handlers::tab_keys::shift_named_map(ctx.loading_remote, &group, ti);
-        crate::handlers::tab_keys::shift_named_set(ctx.loading_retired, &group, ti);
-        crate::handlers::tab_keys::shift_indexed_map(ctx.respawn_crash_count, gi, ti);
+        crate::handlers::tab_keys::TabScopedState {
+            loading_state: &mut *ctx.loading_state,
+            loading_remote: &mut *ctx.loading_remote,
+            loading_retired: &mut *ctx.loading_retired,
+            materialize_inflight: &mut *ctx.materialize_inflight,
+            materialize_failed: &mut *ctx.materialize_failed,
+            prewarm_inflight: &mut *ctx.prewarm_inflight,
+            prewarm_failed: &mut *ctx.prewarm_failed,
+            halt_dismissed: &mut *ctx.halt_dismissed,
+            creating_tabs: &mut *ctx.creating_tabs,
+            respawn_crash_count: &mut *ctx.respawn_crash_count,
+            shell_watchdog_fired: &mut *ctx.shell_watchdog_fired,
+            shell_watchdog_extended: &mut *ctx.shell_watchdog_extended,
+        }
+        .on_named_tab_closed(&group, ti);
+        ctx.panes.on_tab_closed(&group, ti);
     }
     if let Some((name, db_id)) = closed_group {
         // Keep-case leaves the registry row in the snapshot (above), so the
@@ -1989,6 +2072,7 @@ fn detach_exited_terminal(
     gi: usize,
     ti: usize,
     remove_from_snapshot: bool,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> Option<(String, Option<i64>)> {
     // Keep focus on whatever group the user was on (the terminal may have been a
     // background one); restore it by name after the remove shifts indices.
@@ -1998,9 +2082,16 @@ fn detach_exited_terminal(
         // Other tabs are still alive — close just this one, keep the terminal.
         let g = &mut session.worktrees[gi];
         g.tabs.remove(ti);
+        // `Vec::remove` shifts every later tab down one slot: keep the same
+        // tab focused when the dead one sat before it, then clamp.
+        if ti < g.active_tab {
+            g.active_tab -= 1;
+        }
         if g.active_tab >= g.tabs.len() {
             g.active_tab = g.tabs.len().saturating_sub(1);
         }
+        group_indexed_state.on_tab_closed(gi, ti);
+        g.renumber();
         None
     } else {
         // Last tab: drop the group. On an interactive close also remove the
@@ -2016,6 +2107,7 @@ fn detach_exited_terminal(
         };
         session.switch_to(gi);
         session.close_active_group();
+        group_indexed_state.on_group_removed(gi);
         Some((name, db_id))
     };
 
@@ -2074,6 +2166,160 @@ mod tests {
     use thegn_core::db::Db;
     use thegn_core::issue::{AgentDispatchStatus, DispatchRunRef, NewDispatch};
     use thegn_core::store::NotificationStore;
+
+    #[test]
+    fn strip_and_corner_pin_respawn_failures_report_cause_and_stay_unregistered() {
+        for location in [
+            thegn_core::config::PinLocation::Strip,
+            thegn_core::config::PinLocation::Corner,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let pin = thegn_core::config::Pin {
+                name: "watcher".into(),
+                command: temp
+                    .path()
+                    .join("missing-pin-executable")
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec!["positional-secret".into()],
+                cwd: None,
+                location,
+                scope: thegn_core::config::PinScope::Global,
+                workspace: None,
+                start: thegn_core::config::PinStart::Lazy,
+                restart: thegn_core::config::PinRestart::Always,
+                singleton: true,
+                env: Default::default(),
+                label: None,
+                ratio: None,
+                corner: thegn_core::config::PinCorner::BottomRight,
+                corner_width: None,
+                corner_height: None,
+            };
+            let cfg = thegn_core::config::Config {
+                pins: vec![pin.clone()],
+                ..Default::default()
+            };
+            let (tx, _rx) = tokio_mpsc::channel(1);
+            let mut panes = Panes::new(tx);
+            let mut supervisor = crate::pins::PinSupervisor::new(true, 0.2);
+            supervisor.attach(&pin, 1);
+            assert_eq!(
+                supervisor.on_exit(1, false),
+                crate::pins::RestartDecision::Respawn
+            );
+            let mut status = String::new();
+
+            assert_eq!(
+                respawn_pin_after_exit(
+                    &pin,
+                    &mut panes,
+                    &mut supervisor,
+                    None,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        cols: 80,
+                        rows: 24,
+                    },
+                    &mut status,
+                ),
+                None
+            );
+
+            assert!(status.contains("Pin 'watcher' failed to respawn"));
+            assert!(
+                status.contains("No such file or directory")
+                    || status.contains("os error 2")
+                    || status.contains("The system cannot find the file specified"),
+                "status must retain the OS cause: {status}"
+            );
+            assert!(!status.contains("positional-secret"));
+            assert_eq!(
+                panes.table.len(),
+                0,
+                "failed respawn must not register a pane"
+            );
+            assert_eq!(supervisor.chips(&cfg, None)[0].glyph, '✖');
+        }
+    }
+
+    #[test]
+    fn queued_pre_fallback_output_stays_visible_without_counting_as_fresh_output() {
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(8);
+        let mut panes = Panes::new(pane_tx);
+        panes
+            .table
+            .insert(9, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+        let mut degraded_at = HashMap::from([(9, Instant::now())]);
+        let mut backlog = PtyBacklog::default();
+        backlog.push(9, b"old session output\n".to_vec());
+        backlog.barrier(9);
+
+        let result = drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, fresh_generation| {
+                let pane = panes.table.get_mut(&id).expect("fixture pane is live");
+                feed_generation_output(pane, bytes, fresh_generation);
+            },
+            || false,
+        );
+
+        assert_eq!(result.fed_panes, [9]);
+        assert!(
+            panes.table[&9]
+                .history_tail(1)
+                .contains("old session output"),
+            "pre-fallback bytes remain visible in history"
+        );
+        prune_output_degraded(&mut degraded_at, &panes);
+        assert!(
+            degraded_at.contains_key(&9),
+            "queued old-session bytes do not count as output from the silent fresh session"
+        );
+    }
+
+    #[test]
+    fn prior_generation_output_does_not_retire_degraded_watchdog() {
+        let (event_tx, _event_rx) = tokio_mpsc::channel(1);
+        let (control_tx, _control_rx) = tokio_mpsc::channel(1);
+        let mut panes = Panes::new(event_tx);
+        let pane = crate::pane::PtyPane::test_stream(control_tx, 24, 80);
+        pane.set_loop_fed(true);
+        panes.table.insert(9, pane);
+        let mut backlog = PtyBacklog::default();
+        backlog.push(9, b"old-session-fragment".to_vec());
+        // The receive loop handles SessionFallback after this fragment was
+        // queued, advancing the generation before the parse pass.
+        backlog.barrier(9);
+        let mut degraded_at = HashMap::from([(9, Instant::now())]);
+
+        drain_backlog_work(
+            &mut backlog,
+            1024,
+            Duration::from_secs(1),
+            Instant::now(),
+            |id, bytes, admitted| {
+                let pane = panes.table.get_mut(&id).unwrap();
+                pane.feed_generation(bytes, admitted);
+            },
+            || false,
+        );
+        prune_output_degraded(&mut degraded_at, &panes);
+
+        assert!(
+            panes.table[&9].output_stamps().0.is_none(),
+            "old-generation bytes do not stamp the fresh shell as active"
+        );
+        assert!(
+            degraded_at.contains_key(&9),
+            "the silent replacement remains eligible for watchdog expiry"
+        );
+    }
 
     #[test]
     fn hidden_pane_output_does_not_schedule_render_damage() {
@@ -2338,12 +2584,29 @@ mod tests {
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        let mut crash_count = std::collections::HashMap::from([((1, 0), 8), ((1, 1), 3)]);
+        let mut watchdog_fired = std::collections::HashSet::from([(1, 0), (1, 1)]);
+        let mut watchdog_extended = watchdog_fired.clone();
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(closed, Some(("local".to_string(), Some(7))));
         assert!(session.worktrees.iter().all(|g| g.name != "local"));
         assert_eq!(session.worktrees.len(), 1, "only the home worktree remains");
         assert!(db_terminals.is_empty(), "registry snapshot row removed");
+        assert!(crash_count.is_empty());
+        assert!(watchdog_fired.is_empty());
+        assert!(watchdog_extended.is_empty());
     }
 
     #[test]
@@ -2358,7 +2621,21 @@ mod tests {
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, false);
+        let mut crash_count = std::collections::HashMap::new();
+        let mut watchdog_fired = std::collections::HashSet::new();
+        let mut watchdog_extended = std::collections::HashSet::new();
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            false,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         // Still reports the closed terminal (for status), but keeps the snapshot.
         assert_eq!(closed, Some(("local".to_string(), Some(7))));
@@ -2381,8 +2658,22 @@ mod tests {
         session.add_group(term); // gi 1
         session.switch_to(1);
         let mut db_terminals = vec![term_row(7, "local")];
+        let mut crash_count = std::collections::HashMap::from([((1, 0), 8), ((1, 1), 3)]);
+        let mut watchdog_fired = std::collections::HashSet::from([(1, 0), (1, 1)]);
+        let mut watchdog_extended = watchdog_fired.clone();
 
-        let closed = detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(closed, None, "the terminal survives, so nothing to delete");
         let g = session
@@ -2392,6 +2683,59 @@ mod tests {
             .expect("terminal still present");
         assert_eq!(g.tabs.len(), 1, "only the dead tab was closed");
         assert_eq!(db_terminals.len(), 1, "DB registry row untouched");
+        assert_eq!(crash_count, std::collections::HashMap::from([((1, 0), 3)]));
+        assert_eq!(watchdog_fired, std::collections::HashSet::from([(1, 0)]));
+        assert_eq!(watchdog_extended, std::collections::HashSet::from([(1, 0)]));
+    }
+
+    #[test]
+    fn detach_exited_terminal_keeps_focus_on_the_active_tab_when_an_earlier_tab_dies() {
+        // Tabs [main, 2, 3] with "2" focused. The background "main" tab's
+        // shell dies: the focused tab must stay focused (its index shifts
+        // down with the removal) and the ordinal chips renumber like an
+        // interactive close does.
+        let mut session = Session::default();
+        session.add_group(WorktreeGroup::new("app/home", GroupKind::Home, "/tmp/app"));
+        let mut term = WorktreeGroup::terminal("local");
+        term.add_tab();
+        term.add_tab();
+        for (ti, tab) in term.tabs.iter_mut().enumerate() {
+            let id = 10 + ti as u32;
+            tab.center = crate::center::CenterTree::Leaf(id);
+            tab.focused_pane = id;
+        }
+        term.active_tab = 1;
+        session.add_group(term); // gi 1
+        session.switch_to(1);
+        let mut db_terminals = vec![term_row(7, "local")];
+
+        let closed = detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut Default::default(),
+                shell_watchdog_fired: &mut Default::default(),
+                shell_watchdog_extended: &mut Default::default(),
+            },
+        );
+
+        assert_eq!(closed, None);
+        let g = session.active_group().expect("terminal still active");
+        assert_eq!(g.name, "local");
+        assert_eq!(g.tabs.len(), 2);
+        assert_eq!(
+            g.tabs[g.active_tab].focused_pane, 11,
+            "the tab the user was on stays focused"
+        );
+        let titles: Vec<&str> = g.tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["1", "2"],
+            "ordinal chips renumber after the removal"
+        );
     }
 
     #[test]
@@ -2404,8 +2748,22 @@ mod tests {
         session.add_group(WorktreeGroup::terminal("local")); // gi 1 (background)
         session.switch_to(0);
         let mut db_terminals = vec![term_row(7, "local")];
+        let mut crash_count = std::collections::HashMap::new();
+        let mut watchdog_fired = std::collections::HashSet::new();
+        let mut watchdog_extended = std::collections::HashSet::new();
 
-        detach_exited_terminal(&mut session, &mut db_terminals, 1, 0, true);
+        detach_exited_terminal(
+            &mut session,
+            &mut db_terminals,
+            1,
+            0,
+            true,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crash_count,
+                shell_watchdog_fired: &mut watchdog_fired,
+                shell_watchdog_extended: &mut watchdog_extended,
+            },
+        );
 
         assert_eq!(
             session.active_group().map(|g| g.name.as_str()),
@@ -3153,6 +3511,25 @@ mod tests {
     }
 
     #[test]
+    fn discarded_clipboard_note_is_not_repeated_on_the_status_line() {
+        // Two panes discard in one drain (or a second refusal lands while the
+        // first notice is still shown): the notice appears once.
+        let mut model = FrameModel {
+            status: "Session restarted; press Enter to relaunch".into(),
+            ..FrameModel::default()
+        };
+        let mut dirty = false;
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        note_discarded_clipboard(&mut model, &mut dirty, true, true);
+        assert_eq!(model.status.matches(PANE_CLIPBOARD_DISCARDED).count(), 1);
+        assert!(model.status.contains("press Enter to relaunch"));
+
+        note_discarded_clipboard(&mut model, &mut dirty, true, false);
+        assert_eq!(model.status, PANE_CLIPBOARD_DISCARDED);
+        assert!(dirty);
+    }
+
+    #[test]
     fn fallback_status_keeps_relaunch_instruction_and_adds_clipboard_discard_notice() {
         let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
         let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
@@ -3184,6 +3561,88 @@ mod tests {
                 .contains("Copy from a pane was not sent to the terminal clipboard")
         );
         assert!(dirty);
+    }
+
+    #[test]
+    fn exited_terminal_tab_rekeys_pending_spawn_trackers() {
+        // Terminal "term" has tabs [0, 1, 2]; tab 1's shell exits. Tab 2's
+        // pending spawn card must follow it to index 1, and tab 1's own
+        // tracker retires with it.
+        let (tx, _rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let mut panes = Panes::new(tx);
+        let now = std::time::Instant::now();
+        for (group, tab, reason) in [
+            ("term", 0, "tab zero"),
+            ("term", 1, "exiting tab"),
+            ("term", 2, "surviving tab"),
+            ("other", 2, "other group"),
+        ] {
+            let mut progress = crate::spawn_progress::SpawnProgress::kicked(now);
+            progress.fail(reason, now);
+            panes.spawn_pending.insert((group.into(), tab, 7), progress);
+        }
+        // The exit path re-keys loop state through `TabScopedState` and then
+        // the pending spawn cards through `Panes::on_tab_closed`.
+        panes.on_tab_closed("term", 1);
+
+        let mut keys: Vec<_> = panes.spawn_pending.keys().cloned().collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                ("other".to_string(), 2, 7),
+                ("term".to_string(), 0, 7),
+                ("term".to_string(), 1, 7),
+            ]
+        );
+        let survivor = panes
+            .spawn_pending
+            .get(&("term".to_string(), 1, 7))
+            .expect("renumbered tab tracker");
+        assert!(format!("{survivor:?}").contains("surviving tab"));
+        assert!(
+            !panes
+                .spawn_pending
+                .values()
+                .any(|progress| format!("{progress:?}").contains("exiting tab"))
+        );
+    }
+
+    #[test]
+    fn mixed_fallback_batch_keeps_one_discard_notice_with_the_last_fallback_status() {
+        let (pane_tx, _pane_rx) = tokio_mpsc::channel::<PaneEvent>(16);
+        let (ctrl_tx, _ctrl_rx) = tokio_mpsc::channel::<thegn_svc::provider::ExecControl>(8);
+        let mut panes = Panes::new(pane_tx);
+        panes.table.insert(
+            9,
+            crate::pane::PtyPane::test_stream(ctrl_tx.clone(), 24, 80),
+        );
+        panes
+            .table
+            .insert(10, crate::pane::PtyPane::test_stream(ctrl_tx, 24, 80));
+        let mut model = FrameModel::default();
+        let mut degraded_at = std::collections::HashMap::new();
+        let visible = std::collections::HashSet::from([9, 10]);
+        let mut dirty_panes = std::collections::HashSet::new();
+        let mut dirty = false;
+        let discarded_flags = [(9, true), (10, false)];
+
+        for &(id, _) in &discarded_flags {
+            crate::handlers::daemon_lifecycle::apply_session_fallback(
+                &mut degraded_at,
+                &mut panes,
+                &mut model,
+                &visible,
+                &mut dirty_panes,
+                &mut dirty,
+                id,
+            );
+        }
+        let discarded_clipboard = discarded_flags.iter().any(|(_, discarded)| *discarded);
+        note_discarded_clipboard_after_fallbacks(&mut model, &mut dirty, discarded_clipboard);
+
+        assert!(model.status.contains("opened a fresh shell"));
+        assert_eq!(model.status.matches(PANE_CLIPBOARD_DISCARDED).count(), 1);
     }
 }
 

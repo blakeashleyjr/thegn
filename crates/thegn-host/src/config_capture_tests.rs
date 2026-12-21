@@ -63,6 +63,56 @@ fn load_empty(
     seed.load_with(sources, || Ok(StateHostCapture::Absent))
 }
 
+#[cfg(unix)]
+#[test]
+fn host_capture_resolves_captured_home_binding_before_overlay_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let captured_home = cwd.join("captured-home");
+    let checkout = captured_home.join("foo");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let keys = crate::platform::config_file_capture::native_path_keys();
+    let vars: BTreeMap<String, OsString> = [
+        (keys.home.to_owned(), captured_home.clone().into_os_string()),
+        (keys.config.to_owned(), cwd.join("config").into_os_string()),
+        (keys.state.to_owned(), cwd.join("state").into_os_string()),
+        ("THEGN_DIR".to_owned(), cwd.join("app").into_os_string()),
+    ]
+    .into_iter()
+    .collect();
+    let seed = ConfigCaptureSeed::capture_with(
+        CapturedCliInputs {
+            config: None,
+            profile: None,
+            profile_paths: None,
+            overrides: &[],
+        },
+        cwd,
+        |key| vars.get(key).cloned(),
+        || {
+            let mut cfg = Config::default();
+            cfg.workspace.entry("foo".into()).or_default().repo_path = Some("~/foo".into());
+            cfg
+        },
+    )
+    .unwrap();
+
+    let admitted = load_empty(&seed, &Sources::empty()).unwrap();
+    let cfg = admitted.config();
+    assert_eq!(
+        cfg.workspace["foo"].repo_path_normalized.as_deref(),
+        Some(checkout.as_path())
+    );
+    assert_eq!(
+        cfg.workspace["foo"].repo_identity.as_deref(),
+        Some(checkout.canonicalize().unwrap().as_path())
+    );
+    assert!(matches!(
+        cfg.workspace_overlay(&checkout),
+        thegn_core::workspace_overlay::WorkspaceOverlay::Selected { key: "foo", .. }
+    ));
+}
+
 #[test]
 fn frozen_profile_environment_paths_and_cli_are_not_reread() {
     let cwd = std::env::temp_dir().join("thegn-capture-frozen-cwd");

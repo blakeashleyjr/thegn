@@ -205,6 +205,7 @@ mod tests {
 
     fn ctx<'a>(model: &'a FrameModel, ui: &'a PanelUi, width: usize) -> SectionCtx<'a> {
         SectionCtx {
+            pipeline_lane: None,
             model,
             ui,
             cols: width,
@@ -263,6 +264,7 @@ mod tests {
                 hl_start: 0,
                 hl_len: 8,
                 section: Some("Navigation".into()),
+                section_ordinal: None,
             }),
         }];
         let rendered = text(&content(&ctx(&model, &ui, 39)));

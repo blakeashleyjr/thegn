@@ -415,6 +415,37 @@ fn expired_claim_recovers_after_owner_writes_active_status() {
 }
 
 #[test]
+fn admission_recovers_claim_at_the_exact_expiry_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    let old = db.admit_merge_claim(&request()).unwrap().unwrap();
+    db.replace_merge_status_claimed(&old, "folding", &MergeStatusFields::default())
+        .unwrap();
+
+    let now = 1_000_000_000;
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET claim_lease_until_ms=?1 WHERE worktree=?2",
+            params![now, WT],
+        )
+        .unwrap();
+    let mut next = request();
+    next.lease_until_ms = now + 60_000;
+    let recovered = db
+        .admit_merge_claim_tx_at(
+            &next,
+            "boundary-owner",
+            ClaimIdentity::Registered,
+            Some(now),
+        )
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(recovered.generation, old.generation + 1);
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "folding");
+}
+
+#[test]
 fn agent_blocked_rows_are_admissible() {
     let dir = tempfile::tempdir().unwrap();
     let db = fixture(&dir.path().join("claims.sqlite"));
@@ -577,6 +608,23 @@ fn claim_aware_del_worktree_keeps_a_claimed_row() {
     assert!(db.admit_merge_claim(&request()).unwrap().is_some());
 
     db.del_worktree(WT).unwrap();
+
+    assert!(!db.worktrees().unwrap().iter().any(|row| row.worktree == WT));
+    assert!(
+        db.list_merge_queue()
+            .unwrap()
+            .iter()
+            .any(|row| row.worktree == WT)
+    );
+}
+
+#[test]
+fn del_worktree_for_tab_keeps_a_claimed_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    assert!(db.admit_merge_claim(&request()).unwrap().is_some());
+
+    db.del_worktree_for_tab("/private/repo", "feature").unwrap();
 
     assert!(!db.worktrees().unwrap().iter().any(|row| row.worktree == WT));
     assert!(
@@ -858,6 +906,33 @@ fn expired_claim_on_a_landed_row_does_not_survive_worktree_deletion() {
     db.del_worktree(WT).unwrap();
 
     assert!(db.list_merge_queue().unwrap().is_empty());
+}
+
+#[test]
+fn reenqueue_reap_rolls_back_with_a_failed_upsert() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = fixture(&dir.path().join("claims.sqlite"));
+    land_and_expire(&db, true);
+    // The reap never sets `status`; only the upsert does. Failing the upsert
+    // must also undo the reap, since both are one enqueue.
+    db.conn()
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_enqueue BEFORE UPDATE OF status ON merge_queue \
+             BEGIN SELECT RAISE(ABORT, 'injected enqueue failure'); END;",
+        )
+        .unwrap();
+
+    let enqueue = db.enqueue_merge(WT, "feature", "main");
+    assert!(
+        matches!(&enqueue, Err(error) if error.to_string().contains("injected enqueue failure"))
+    );
+    assert!(db.conn().is_autocommit(), "no transaction left open");
+    let view = db.observe_merge_claim(WT).unwrap().unwrap();
+    assert_ne!(
+        view.phase, "unclaimed",
+        "the reap must not commit without its upsert"
+    );
+    assert_eq!(db.list_merge_queue().unwrap()[0].status, "landed");
 }
 
 #[test]

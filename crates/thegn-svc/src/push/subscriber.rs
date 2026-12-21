@@ -26,6 +26,7 @@ use tokio::sync::{Notify, mpsc};
 /// Reconnect backoff bounds (design: "caps at minutes").
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const MAX_LINE_BYTES: usize = 1_048_576;
 
 /// One decoded ntfy stream line we care about: a delivered message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +51,7 @@ struct RawLine {
 /// `message` event carrying a body; `open`/`keepalive`/`poll_request` control
 /// lines and blank lines return `None`.
 pub fn parse_ntfy_line(line: &str) -> Option<NtfyMessage> {
-    let line = line.trim();
-    if line.is_empty() {
-        return None;
-    }
-    let raw: RawLine = serde_json::from_str(line).ok()?;
+    let raw = parse_raw(line)?;
     if raw.event != "message" {
         return None;
     }
@@ -63,6 +60,57 @@ pub fn parse_ntfy_line(line: &str) -> Option<NtfyMessage> {
         message,
         time: raw.time.unwrap_or(0),
     })
+}
+
+fn parse_raw(line: &str) -> Option<RawLine> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
+    }
+    serde_json::from_str(line).ok()
+}
+
+/// Decode one complete line at `offset` without moving the unconsumed bytes.
+/// The length check happens before decoding so a huge frame cannot bypass the
+/// limit by including its newline in the same network chunk.
+fn complete_line(buf: &[u8], offset: usize) -> Result<Option<(usize, String)>, ()> {
+    let Some(relative_end) = buf[offset..].iter().position(|&byte| byte == b'\n') else {
+        return Ok(None);
+    };
+    let end = offset + relative_end + 1;
+    if end - offset > MAX_LINE_BYTES {
+        return Err(());
+    }
+    Ok(Some((
+        end,
+        String::from_utf8_lossy(&buf[offset..end]).into_owned(),
+    )))
+}
+
+/// Apply one stream line to the resume point and return a delivered message
+/// body. A message advances `since`; the connection's `open` event seeds it
+/// when no message has arrived yet, so a reconnect still resumes from the
+/// first connection instead of silently skipping what was published while
+/// the stream was down.
+fn apply_line(line: &str, since: &mut Option<i64>) -> Option<String> {
+    let raw = parse_raw(line)?;
+    let time = raw.time.unwrap_or(0);
+    match raw.event.as_str() {
+        "open" => {
+            if since.is_none() && time > 0 {
+                *since = Some(time);
+            }
+            None
+        }
+        "message" => {
+            let message = raw.message?;
+            if time > 0 {
+                *since = Some(time);
+            }
+            Some(message)
+        }
+        _ => None,
+    }
 }
 
 /// A long-lived subscription to an ntfy command topic.
@@ -150,7 +198,7 @@ impl NtfySubscriber {
         shutdown: &Arc<Notify>,
     ) -> ConsumeEnd {
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         loop {
             let chunk = tokio::select! {
                 _ = shutdown.notified() => return ConsumeEnd::Shutdown,
@@ -162,25 +210,37 @@ impl NtfySubscriber {
             let Ok(bytes) = chunk else {
                 return ConsumeEnd::Ended; // read error
             };
-            buf.push_str(&String::from_utf8_lossy(&bytes));
-            // Emit each complete line; keep the trailing partial in `buf`.
-            while let Some(nl) = buf.find('\n') {
-                let line: String = buf.drain(..=nl).collect();
-                if let Some(msg) = parse_ntfy_line(&line) {
-                    // Resume just after this message on the next reconnect.
-                    if msg.time > 0 {
-                        *since = Some(msg.time);
+            buf.extend_from_slice(&bytes);
+            // Scan by offset, sending each frame before reading another one so
+            // channel backpressure applies without allocating a batch of lines.
+            let mut consumed = 0;
+            loop {
+                let framed = match complete_line(&buf, consumed) {
+                    Ok(Some(framed)) => framed,
+                    Ok(None) => break,
+                    Err(()) => {
+                        tracing::warn!(target: "thegn::push", "inbox stream line exceeded 1 MiB; resetting connection");
+                        return ConsumeEnd::Ended;
                     }
-                    if tx.send(msg.message).await.is_err() {
-                        // The inbox loop is gone — nothing left to feed.
-                        return ConsumeEnd::Shutdown;
-                    }
+                };
+                let (end, line) = framed;
+                consumed = end;
+                if let Some(message) = apply_line(&line, since)
+                    && tx.send(message).await.is_err()
+                {
+                    // The inbox loop is gone — nothing left to feed.
+                    return ConsumeEnd::Shutdown;
                 }
             }
-            // Guard against an endless line (a hostile server never sending \n).
-            if buf.len() > 1_048_576 {
+            // Keep a partial frame for the next chunk, compacting only once.
+            if buf.len() - consumed > MAX_LINE_BYTES {
                 tracing::warn!(target: "thegn::push", "inbox stream line exceeded 1 MiB; resetting connection");
                 return ConsumeEnd::Ended;
+            }
+            if consumed > 0 {
+                let remaining = buf.len() - consumed;
+                buf.copy_within(consumed.., 0);
+                buf.truncate(remaining);
             }
         }
     }
@@ -209,6 +269,66 @@ mod tests {
     }
 
     #[test]
+    fn utf8_split_across_chunks_is_not_corrupted() {
+        let line = "{\"event\":\"message\",\"time\":5,\"message\":\"caf\u{e9} \u{754c}\"}\n";
+        let bytes = line.as_bytes();
+        // Split inside the two-byte `é`.
+        let split = line.find('\u{e9}').unwrap() + 1;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&bytes[..split]);
+        assert_eq!(
+            complete_line(&buf, 0).unwrap(),
+            None,
+            "no complete line yet"
+        );
+        buf.extend_from_slice(&bytes[split..]);
+        let (end, decoded) = complete_line(&buf, 0).unwrap().unwrap();
+        assert_eq!(end, buf.len());
+        assert_eq!(
+            parse_ntfy_line(&decoded).unwrap().message,
+            "caf\u{e9} \u{754c}"
+        );
+    }
+
+    #[test]
+    fn frames_multiple_lines_and_keeps_partial_tail_without_front_draining() {
+        let mut buf = b"{\"event\":\"open\"}\n{\"event\":\"message\"}\npartial".to_vec();
+        let (first_end, first) = complete_line(&buf, 0).unwrap().unwrap();
+        let (second_end, second) = complete_line(&buf, first_end).unwrap().unwrap();
+        assert_eq!(first, "{\"event\":\"open\"}\n");
+        assert_eq!(second, "{\"event\":\"message\"}\n");
+        assert_eq!(&buf[second_end..], b"partial");
+        buf.extend_from_slice(b"\n");
+        let (tail_end, tail) = complete_line(&buf, second_end).unwrap().unwrap();
+        assert_eq!(tail_end, buf.len());
+        assert_eq!(tail, "partial\n");
+    }
+
+    #[test]
+    fn rejects_oversized_line_when_next_chunk_completes_it() {
+        let mut buf = vec![b'x'; MAX_LINE_BYTES];
+        assert_eq!(complete_line(&buf, 0).unwrap(), None);
+        buf.push(b'\n');
+        assert!(complete_line(&buf, 0).is_err());
+    }
+
+    #[test]
+    fn open_event_seeds_resume_point_before_any_message() {
+        let mut since = None;
+        let open = r#"{"id":"x","time":100,"event":"open","topic":"t"}"#;
+        assert_eq!(apply_line(open, &mut since), None);
+        assert_eq!(since, Some(100), "a reconnect must resume from the open");
+        let msg = r#"{"id":"z","time":102,"event":"message","topic":"t","message":"m"}"#;
+        assert_eq!(apply_line(msg, &mut since).as_deref(), Some("m"));
+        assert_eq!(since, Some(102));
+        // A later connection's open never moves the resume point forward past
+        // messages published while the stream was down.
+        let reopen = r#"{"id":"y","time":200,"event":"open","topic":"t"}"#;
+        assert_eq!(apply_line(reopen, &mut since), None);
+        assert_eq!(since, Some(102));
+    }
+
+    #[test]
     fn stream_url_appends_since() {
         let s = NtfySubscriber::new("https://ntfy.sh/", "cmd", None);
         assert_eq!(s.stream_url(None), "https://ntfy.sh/cmd/json");
@@ -216,5 +336,86 @@ mod tests {
             s.stream_url(Some(123)),
             "https://ntfy.sh/cmd/json?since=123"
         );
+    }
+
+    #[tokio::test]
+    async fn run_resumes_after_open_and_delivers_utf8_split_cached_message() {
+        use axum::body::Body;
+        use axum::extract::Request;
+        use axum::http::Response;
+        use axum::routing::get;
+        use futures_util::stream;
+        use std::convert::Infallible;
+        use std::sync::Mutex;
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen_requests = Arc::clone(&requests);
+        let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_connections = Arc::clone(&connections);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/t/json",
+                    get(move |request: Request| {
+                        let attempt =
+                            seen_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        seen_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.uri().query().unwrap_or_default().to_owned());
+                        async move {
+                            let chunks = if attempt == 0 {
+                                vec![Ok::<_, Infallible>(axum::body::Bytes::from_static(
+                                    b"{\"event\":\"open\",\"time\":100}\n",
+                                ))]
+                            } else {
+                                let line = r#"{"event":"message","time":101,"message":"café"}"#;
+                                let split = line.find('é').unwrap() + 1;
+                                vec![
+                                    Ok(axum::body::Bytes::copy_from_slice(
+                                        &line.as_bytes()[..split],
+                                    )),
+                                    Ok(axum::body::Bytes::from(
+                                        [&line.as_bytes()[split..], b"\n"].concat(),
+                                    )),
+                                ]
+                            };
+                            Response::builder()
+                                .status(axum::http::StatusCode::OK)
+                                .body(Body::from_stream(stream::iter(chunks)))
+                                .unwrap()
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let subscriber = NtfySubscriber::new(&format!("http://{address}"), "t", None);
+        let (tx, mut rx) = mpsc::channel(2);
+        let shutdown = Arc::new(Notify::new());
+        let task = tokio::spawn({
+            let shutdown = Arc::clone(&shutdown);
+            async move { subscriber.run(tx, shutdown).await }
+        });
+
+        let delivered = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("subscriber should deliver cached message")
+            .expect("channel stays open until shutdown");
+        assert_eq!(delivered, "café");
+        assert_eq!(
+            requests.lock().unwrap().as_slice(),
+            &[String::new(), "since=100".to_owned()]
+        );
+        shutdown.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .expect("subscriber shuts down")
+            .unwrap();
+        server.abort();
     }
 }

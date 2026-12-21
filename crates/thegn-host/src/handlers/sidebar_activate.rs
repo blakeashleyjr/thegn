@@ -88,6 +88,7 @@ pub(crate) fn activate_row_target(
     // change and warrant the heavyweight `persist_session_layout`; a plain
     // tab/worktree activation is a pure focus move and persists cheaply.
     let mut structural = false;
+    let mut pane_request_id = None;
     // Set on the pure-focus arms (only the active pointer moved): the model
     // refresh below can then take the light patch path instead of a full
     // sidebar rebuild — see `handlers::switch` for the contract.
@@ -98,6 +99,9 @@ pub(crate) fn activate_row_target(
                 return Activation::Failed;
             }
             session.switch_to_tab(gi, ti);
+            let request_id = crate::perf_timing::PaneRequestId::next();
+            crate::perf_timing::pane_request_phase(request_id, "gesture_sidebar_activate", None);
+            pane_request_id = Some(request_id);
             pure_focus = true;
         }
         // A terminal row uses the sentinel repo_path "terminal" when its group
@@ -176,9 +180,16 @@ pub(crate) fn activate_row_target(
                                 }
                             });
                         }
+                        let request_id = crate::perf_timing::PaneRequestId::next();
+                        crate::perf_timing::pane_request_phase(
+                            request_id,
+                            "gesture_sidebar_activate",
+                            None,
+                        );
                         crate::handlers::terminal::request_restore(
                             session.id.clone(),
                             name.clone(),
+                            request_id,
                             tx.clone(),
                             waker.clone(),
                         );
@@ -208,10 +219,19 @@ pub(crate) fn activate_row_target(
                 clear_on_next_frame,
             ) {
                 SwitchStart::NeedsCold => {
+                    let request_id = crate::perf_timing::PaneRequestId::next();
+                    crate::perf_timing::pane_request_phase(
+                        request_id,
+                        "gesture_sidebar_activate",
+                        None,
+                    );
                     return Activation::Pending(crate::workspace_switch_prep::SwitchRequestSpec {
                         target: repo_path,
                         group,
-                        after: crate::workspace_switch_prep::AfterSwitch::default(),
+                        after: crate::workspace_switch_prep::AfterSwitch {
+                            pane_request_id: Some(request_id),
+                            ..Default::default()
+                        },
                     });
                 }
                 SwitchStart::Switched => {}
@@ -220,6 +240,16 @@ pub(crate) fn activate_row_target(
             // only the active pointer, so it survives a restart.
             structural = session.id == repo_path && session.worktrees.len() != groups_before;
             workspace_switched = true;
+            let request_id = crate::perf_timing::PaneRequestId::next();
+            crate::perf_timing::pane_request_phase(request_id, "gesture_sidebar_activate", None);
+            pane_request_id = Some(request_id);
+        }
+    }
+    if let Some(request_id) = pane_request_id
+        && let Some(tab) = session.active_tab()
+    {
+        for leaf in panes.missing_leaves(tab) {
+            panes.leaf_request_ids.insert(leaf, request_id);
         }
     }
     // The tab keeps the pane you left focused — and, when it is zoomed, the
@@ -236,7 +266,10 @@ pub(crate) fn activate_row_target(
         refresh_tab_model(model, session, sb);
     }
     if let Some(dir) = crate::run::active_cwd(session) {
-        drawer_runtime.reconcile(cfg, &dir, panes, center);
+        let identity = session
+            .active_group()
+            .and_then(|group| group.git_identity.as_ref());
+        drawer_runtime.reconcile_with_identity(cfg, &dir, identity, panes, center);
     }
     // Persist the new active worktree/tab so it survives a non-graceful exit.
     // Only a structural change (the terminal-materialize arm, which pushes a

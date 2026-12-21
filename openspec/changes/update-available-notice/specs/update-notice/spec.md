@@ -54,6 +54,26 @@ last check found no applicable release or failed with a request error.
 - **WHEN** a stable build checks a release list containing only prereleases
 - **THEN** it reports no applicable release
 
+#### Scenario: Shared cache preserves GitHub channel classification
+
+- **WHEN** a prerelease build caches a tag GitHub marks as a prerelease, even
+  when the tag has no prerelease suffix, and a stable build reads that cache
+- **THEN** the stable build does not select the tag as a stable release
+
+#### Scenario: Shared cache preserves each channel's latest check outcome
+
+- **WHEN** stable and prerelease builds read a shared cache after checks with
+  different outcomes
+- **THEN** doctor reports the latest outcome for the running build's channel,
+  even when a previous valid version remains available for an upgrade notice
+
+#### Scenario: Unchanged malformed release list keeps its error outcome
+
+- **WHEN** a stable release-list response contains a malformed eligible stable
+  tag and a valid prerelease, then the same ETag receives `304 Not Modified`
+- **THEN** the refreshed cache preserves the stable channel's request-error
+  outcome and the prerelease selection
+
 #### Scenario: Draft is listed
 
 - **WHEN** a release list contains a draft with a higher version

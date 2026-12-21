@@ -168,7 +168,10 @@ pub(crate) fn weather_sections(
         // rows collapse on their own — no explicit shedding needed.
         for d in snap.forecast.iter().take(wx.forecast_days) {
             rows.push(vec![
-                Cell::Text(d.date.format("%a").to_string(), Tok::Slot(S::Dim)),
+                Cell::Text(
+                    crate::i18n_surface::calendar_weekday(d.date.weekday().num_days_from_monday()),
+                    Tok::Slot(S::Dim),
+                ),
                 Cell::Text(
                     weather::sky_glyph(d.sky, glyphs).to_string(),
                     Tok::Slot(S::Text),
@@ -267,20 +270,19 @@ fn month_section(st: &CalState) -> MonthGridSection {
         })
         .unwrap_or_default();
 
-    let dow = thegn_core::calendar::weekday_headers(
-        st.ui.week_start,
-        thegn_core::calendar::WeekdayStyle::Two,
-    )
-    .map(String::from);
+    let first = st.ui.week_start.num_days_from_monday();
+    let dow = std::array::from_fn(|offset| {
+        crate::i18n_surface::calendar_weekday_header((first + offset as u32) % 7)
+    });
 
     MonthGridSection {
-        title: format!("{} {}", month_name(m), y),
+        title: format!("{} {}", crate::i18n_surface::calendar_month(m), y),
         // Never a bare Unicode separator: the frame is composed in Unicode and
         // degraded at the draw sites, so this has to go through `caps` too.
         today_chip: format!(
             "today {} {}",
             crate::caps::active_glyphs().middot,
-            st.today.format("%a %-d %b")
+            short_date(st.today)
         ),
         dow,
         status: month_status(st),
@@ -299,7 +301,7 @@ fn agenda_heading(st: &CalState) -> super::super::Section {
         label: format!(
             "AGENDA {} {}",
             crate::caps::active_glyphs().middot,
-            sel.format("%a %-d %b")
+            short_date(sel)
         ),
         note: Some(agenda_note(st, n)),
     }
@@ -476,16 +478,12 @@ fn clocks_table(st: &CalState) -> super::super::Section {
             let date = if r.show_date {
                 r.local.format("%Y-%m-%d").to_string()
             } else {
-                r.local.format("%a").to_string()
+                crate::i18n_surface::calendar_weekday(r.local.weekday().num_days_from_monday())
             };
-            let day_delta = if r.show_date {
+            let day_delta = if r.show_date || r.day_delta == 0 {
                 String::new()
             } else {
-                match r.day_delta {
-                    1 => "+1d".into(),
-                    -1 => "-1d".into(),
-                    _ => String::new(),
-                }
+                format!("{:+}d", r.day_delta)
             };
             vec![
                 Cell::Text(
@@ -523,25 +521,13 @@ fn clocks_table(st: &CalState) -> super::super::Section {
     })
 }
 
-fn month_name(m: u32) -> &'static str {
-    const NAMES: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    NAMES
-        .get((m as usize).saturating_sub(1))
-        .copied()
-        .unwrap_or("")
+fn short_date(date: NaiveDate) -> String {
+    format!(
+        "{} {} {}",
+        crate::i18n_surface::calendar_weekday(date.weekday().num_days_from_monday()),
+        date.day(),
+        crate::i18n_surface::calendar_month_short(date.month())
+    )
 }
 
 /// Paint the whole popup: build the sections and stack them, exactly as
@@ -574,12 +560,15 @@ pub(crate) fn draw_month_grid(
     // better than truncating the title the user navigates by. A status word
     // takes the slot ahead of the chip: "which month am I looking at, and is
     // it real" beats "what is today's date", and it is much shorter.
-    let today_chip = match (&g.status, w >= layout::TODAY_CHIP_MIN_COLS) {
-        (Some(status), _) => status.as_str(),
-        (None, true) => g.today_chip.as_str(),
-        (None, false) => "",
-    };
-    let today_w = seg::cells(today_chip);
+    let candidate_chip = g.status.as_deref().unwrap_or(&g.today_chip);
+    let chip_width = layout::header_chip_width(
+        w,
+        title_w,
+        seg::cells(candidate_chip),
+        g.status.is_some(),
+    );
+    let today_chip = if chip_width == 0 { "" } else { candidate_chip };
+    let today_w = chip_width;
     let chip_tone = if g.status.is_some() {
         Tok::Slot(S::Accent)
     } else {

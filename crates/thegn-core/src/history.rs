@@ -41,6 +41,11 @@ enum AnsiState {
 pub struct AnsiStripper {
     state: AnsiState,
     param: u32,
+    /// First CSI parameter, once a `;` separator has closed it.
+    first_param: Option<u32>,
+    /// Whether any `;`-closed parameter of the current CSI was an
+    /// alt-screen private mode (47/1047/1049).
+    alt_mode_seen: bool,
     private: bool,
     cr_pending: bool,
     rewind: usize,
@@ -52,10 +57,16 @@ enum AnsiEvent {
     Byte(u8),
     Spaces(usize),
     CursorUp(usize),
+    CursorDown(usize),
     EraseLine,
     CarriageReturn,
     Newline,
     Alt(bool),
+}
+
+/// DEC private modes that switch to/from the alternate screen.
+fn is_alt_screen_mode(param: u32) -> bool {
+    matches!(param, 47 | 1047 | 1049)
 }
 
 /// Length of `bytes` minus an incomplete trailing UTF-8 sequence (at most 3 bytes).
@@ -84,6 +95,16 @@ fn utf8_flush_cut(bytes: &[u8]) -> usize {
 }
 
 impl AnsiStripper {
+    /// Stable history position of the row currently being written.
+    pub fn current_line_position(&self, buf: &HistoryBuffer) -> u64 {
+        if self.rewind > 0 {
+            buf.line_position_from_end(self.rewind)
+                .unwrap_or_else(|| buf.next_line_position())
+        } else {
+            buf.next_line_position()
+        }
+    }
+
     /// Strip ANSI escape sequences from `input`, appending visible bytes to
     /// `out`. Call repeatedly with successive chunks; state carries over.
     pub fn strip_into(&mut self, input: &[u8], out: &mut Vec<u8>) {
@@ -100,6 +121,13 @@ impl AnsiStripper {
                 }
             }
         }
+    }
+
+    fn reset_csi(&mut self) {
+        self.param = 0;
+        self.first_param = None;
+        self.alt_mode_seen = false;
+        self.private = false;
     }
 
     fn consume_byte(&mut self, b: u8) -> Option<AnsiEvent> {
@@ -121,8 +149,7 @@ impl AnsiStripper {
             }
             AnsiState::Esc => match b {
                 b'[' => {
-                    self.param = 0;
-                    self.private = false;
+                    self.reset_csi();
                     self.state = AnsiState::Csi;
                     None
                 }
@@ -157,22 +184,26 @@ impl AnsiStripper {
                         .min(9999);
                 } else if b == b'?' {
                     self.private = true;
+                } else if b == b';' {
+                    // Parameter separator: close the current parameter.
+                    self.alt_mode_seen |= is_alt_screen_mode(self.param);
+                    self.first_param.get_or_insert(self.param);
+                    self.param = 0;
                 } else if (0x40..=0x7e).contains(&b) {
-                    let param = self.param;
+                    let last = self.param;
+                    // Cursor/erase sequences take their count from the first parameter.
+                    let param = self.first_param.unwrap_or(last);
+                    let alt_mode = self.alt_mode_seen || is_alt_screen_mode(last);
                     let private = self.private;
                     self.state = AnsiState::Normal;
-                    self.param = 0;
-                    self.private = false;
+                    self.reset_csi();
                     return match b {
                         b'C' => Some(AnsiEvent::Spaces(param.clamp(1, 256) as usize)),
                         b'A' => Some(AnsiEvent::CursorUp(param.max(1) as usize)),
+                        b'B' => Some(AnsiEvent::CursorDown(param.max(1) as usize)),
                         b'K' if param == 2 => Some(AnsiEvent::EraseLine),
-                        b'h' if private && matches!(param, 47 | 1047 | 1049) => {
-                            Some(AnsiEvent::Alt(true))
-                        }
-                        b'l' if private && matches!(param, 47 | 1047 | 1049) => {
-                            Some(AnsiEvent::Alt(false))
-                        }
+                        b'h' if private && alt_mode => Some(AnsiEvent::Alt(true)),
+                        b'l' if private && alt_mode => Some(AnsiEvent::Alt(false)),
                         _ => None,
                     };
                 }
@@ -229,6 +260,17 @@ impl AnsiStripper {
                     self.rewind = self.rewind.saturating_add(count).min(buf.len()).min(64);
                     partial.clear();
                     self.cr_pending = false;
+                }
+                AnsiEvent::CursorDown(count) => {
+                    // Moving back down past redrawn rows returns the cursor
+                    // toward the live bottom line: the rows skipped over are
+                    // no longer pending replacement, so later output appends
+                    // instead of overwriting older history.
+                    if self.rewind > 0 {
+                        self.rewind = self.rewind.saturating_sub(count);
+                        partial.clear();
+                        self.cr_pending = false;
+                    }
                 }
                 AnsiEvent::EraseLine => {
                     partial.clear();
@@ -327,6 +369,7 @@ pub struct HistoryBuffer {
     capacity: usize,
     /// Monotonically increasing count of all lines ever pushed (even after eviction).
     total: u64,
+    next_line_position: u64,
 }
 
 impl HistoryBuffer {
@@ -337,6 +380,7 @@ impl HistoryBuffer {
             line_times: VecDeque::with_capacity(cap.min(4096)),
             capacity: cap,
             total: 0,
+            next_line_position: 0,
         }
     }
 
@@ -355,6 +399,7 @@ impl HistoryBuffer {
             self.line_times.pop_front();
         }
         self.lines.push_back(line.into());
+        self.next_line_position += 1;
         self.line_times.push_back(captured_at);
         self.total += 1;
     }
@@ -402,6 +447,26 @@ impl HistoryBuffer {
     /// survives ring eviction.
     pub fn total_pushed(&self) -> u64 {
         self.total
+    }
+
+    /// Absolute position that will be assigned to the next appended line.
+    /// Replacements do not advance this position.
+    pub fn next_line_position(&self) -> u64 {
+        self.next_line_position
+    }
+
+    /// Absolute position of the oldest retained line, or the next position
+    /// when the buffer is empty.
+    pub fn oldest_line_position(&self) -> u64 {
+        self.next_line_position.saturating_sub(self.lines.len() as u64)
+    }
+
+    /// Return the stable position of the `k`-th retained line from the end.
+    pub(crate) fn line_position_from_end(&self, k: usize) -> Option<u64> {
+        if k == 0 || k > self.lines.len() {
+            return None;
+        }
+        Some(self.next_line_position - k as u64)
     }
 
     /// The `idx`-th stored line (0 = oldest surviving). Returns `None` if out
@@ -615,6 +680,21 @@ mod tests {
     }
 
     #[test]
+    fn line_positions_advance_on_append_and_survive_replacement() {
+        let mut buf = HistoryBuffer::new(2);
+        assert_eq!(buf.next_line_position(), 0);
+        buf.push_line("first");
+        buf.push_line("second");
+        assert_eq!(buf.oldest_line_position(), 0);
+        assert_eq!(buf.next_line_position(), 2);
+        assert!(buf.replace_from_end(1, "rewritten"));
+        assert_eq!(buf.next_line_position(), 2);
+        buf.push_line("third");
+        assert_eq!(buf.oldest_line_position(), 1);
+        assert_eq!(buf.next_line_position(), 3);
+    }
+
+    #[test]
     fn capture_times_follow_eviction_and_replacement() {
         use std::time::Duration;
 
@@ -775,6 +855,45 @@ mod tests {
         assert_eq!(buf.iter().collect::<Vec<_>>(), ["a2", "b2"]);
     }
 
+    /// Regression: a progress renderer (docker pull, multi-bar pip) moves up,
+    /// redraws a row in place without a newline, then moves back down. The
+    /// cursor-down must cancel the pending rewind; before the fix the next
+    /// real line overwrote an older history line instead of appending.
+    #[test]
+    fn cursor_down_cancels_pending_rewind() {
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "a\nb\n\x1b[2A\r\x1b[2Ka-redrawn\r\x1b[2Bdone\n",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["a", "b", "done"]);
+
+        // A partial move back down leaves the remaining rows pending.
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "a\nb\nc\n\x1b[3A\x1b[1Bb2\nc2\nd\n",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["a", "b2", "c2", "d"]);
+    }
+
+    #[test]
+    fn clamped_cursor_down_preserves_live_partial_text() {
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str("prefix\x1b[Bsuffix\r\n", &mut buf, &mut partial, &mut st);
+        assert_eq!(buf.iter().collect::<Vec<_>>(), ["prefixsuffix"]);
+    }
+
     #[test]
     fn erase_line_clears_partial_output() {
         let mut buf = make_buf(10);
@@ -797,5 +916,30 @@ mod tests {
         );
         assert!(buf.is_empty());
         assert!(partial.is_empty());
+    }
+
+    #[test]
+    fn csi_parameters_are_separated_by_semicolons() {
+        // Alt-screen mode combined with another private mode must still be seen.
+        let mut buf = make_buf(10);
+        let mut partial = Vec::new();
+        let mut st = AnsiStripper::default();
+        feed_str(
+            "\x1b[?1049;1halt-screen line\nsecond\x1b[?1;1049l",
+            &mut buf,
+            &mut partial,
+            &mut st,
+        );
+        assert!(buf.is_empty(), "alt-screen output leaked into history");
+        feed_str("after\n", &mut buf, &mut partial, &mut st);
+        assert_eq!(buf.get(0), Some("after"));
+
+        // `ESC[1;2A` moves the cursor up by the first parameter (1), not 12.
+        let mut st = AnsiStripper::default();
+        let events: Vec<_> = b"\x1b[1;2A"
+            .iter()
+            .filter_map(|&b| st.consume_byte(b))
+            .collect();
+        assert!(matches!(events.as_slice(), [AnsiEvent::CursorUp(1)]));
     }
 }

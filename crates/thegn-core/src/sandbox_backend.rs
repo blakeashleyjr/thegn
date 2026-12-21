@@ -68,6 +68,18 @@ fn pick_backend_with_notice(
     pick_backend_with_notice_on(cfg, placement, mode, missing, host_os(), available)
 }
 
+/// Resolve through the normal backend picker using a supplied availability probe.
+/// The injected probe is useful to callers that must compose selection with a
+/// separately injected launch preflight.
+pub fn pick_backend_with_probe(
+    cfg: &SandboxConfig,
+    placement: &Placement,
+    mode: Fallthrough,
+    probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
+) -> Option<Backend> {
+    pick_backend_with_notice_on(cfg, placement, mode, on_missing, host_os(), probe)
+}
+
 /// [`pick_backend_with_notice`] with the host OS and the runtime probe injected,
 /// so a test can resolve "as a Mac would" and count probes.
 fn pick_backend_with_notice_on(
@@ -390,21 +402,34 @@ fn on_missing(cfg: &SandboxConfig, what: &str) {
     }
 }
 
-/// Did `placement`'s control transport reach the host while probing the runtime
-/// backends in `chain`? A local placement is always reachable; a remote one is
-/// reachable if any suitable-backend probe returned a definite `Present`/`Absent`
-/// (not `Unreachable`). A placement that probed nothing (no suitable backend in
-/// the chain) is treated as reachable — absence of evidence isn't "down". Rides
-/// the probe cache, so it's cheap once `pick_backend_with` has already probed. Used to
+/// Did `placement`'s control transport reach the host while probing the
+/// explicit backend and configured chain? A local placement is always
+/// reachable; a remote one is reachable if any suitable-backend probe returned
+/// a definite `Present`/`Absent` (not `Unreachable`). A placement that probed
+/// nothing is treated as reachable — absence of evidence isn't "down". Rides
+/// the probe cache, so it's cheap once resolution has already probed. Used to
 /// choose "host unreachable" vs "no runtime" in a `SandboxHalt` message.
-pub fn placement_reachable(placement: &Placement, chain: &[String]) -> bool {
+pub fn placement_reachable(
+    placement: &Placement,
+    explicit_backend: Option<Backend>,
+    chain: &[String],
+) -> bool {
+    placement_reachable_with(placement, explicit_backend, chain, available)
+}
+
+fn placement_reachable_with(
+    placement: &Placement,
+    explicit_backend: Option<Backend>,
+    chain: &[String],
+    mut probe: impl FnMut(&Placement, Backend) -> RuntimeProbe,
+) -> bool {
     if placement.is_local() {
         return true;
     }
     let mut probed_any = false;
-    for b in chain
-        .iter()
-        .filter_map(|n| Backend::parse(n))
+    for b in explicit_backend
+        .into_iter()
+        .chain(chain.iter().filter_map(|n| Backend::parse(n)))
         // Same suitability gate as `pick_backend_with`: never probe a host-toolchain
         // backend (bwrap, …) over a non-local transport — it can't run there, so
         // its `Unreachable` answer is noise that would both mislabel reachability
@@ -412,7 +437,7 @@ pub fn placement_reachable(placement: &Placement, chain: &[String]) -> bool {
         .filter(|b| *b != Backend::None && backend_suitable(*b, placement))
     {
         probed_any = true;
-        if available(placement, b) != RuntimeProbe::Unreachable {
+        if probe(placement, b) != RuntimeProbe::Unreachable {
             return true;
         }
     }
@@ -424,6 +449,45 @@ thread_local! {
     /// while a pass guard is live; keyed like the global cache.
     static PASS_MEMO: std::cell::RefCell<Option<std::collections::HashMap<(String, Backend), RuntimeProbe>>> =
         const { std::cell::RefCell::new(None) };
+    static PASS_EPOCH: std::cell::Cell<i64> = const { std::cell::Cell::new(i64::MIN) };
+}
+
+static OBSERVED_RECHECK_EPOCH: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Publish an epoch read from the shared state database before backend use.
+/// A pass on another worker clears its thread-local memo at its next probe.
+pub fn observe_recheck_epoch(epoch: i64) -> bool {
+    let previous = OBSERVED_RECHECK_EPOCH.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel);
+    if previous < epoch {
+        clear_probe_cache();
+        true
+    } else {
+        sync_pass_epoch();
+        false
+    }
+}
+
+fn sync_pass_epoch() {
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    PASS_EPOCH.with(|seen| {
+        if seen.get() != epoch {
+            PASS_MEMO.with(|memo| {
+                if let Some(entries) = memo.borrow_mut().as_mut() {
+                    entries.clear();
+                }
+            });
+            seen.set(epoch);
+        }
+    });
+}
+
+fn memo_epoch_is(epoch: i64) -> bool {
+    OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+}
+
+/// The latest shared recheck epoch observed by this process.
+pub fn observed_recheck_epoch() -> i64 {
+    OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Scope a **probe pass**: while the returned guard is alive, `available`
@@ -438,6 +502,7 @@ thread_local! {
 /// safe; only the outermost guard installs and clears the memo.
 #[must_use]
 pub fn probe_pass_guard() -> ProbePass {
+    sync_pass_epoch();
     let outermost = PASS_MEMO.with(|m| {
         let mut slot = m.borrow_mut();
         if slot.is_none() {
@@ -492,7 +557,121 @@ pub fn clear_probe_cache() {
             map.clear();
         }
     });
+    PASS_EPOCH.with(|seen| {
+        seen.set(OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire));
+    });
     crate::sandbox_userns::clear_status_cache();
+}
+
+/// Forget one backend's availability answer after a launch-time failure proves
+/// that the selected runtime is no longer usable.
+pub fn invalidate_probe(placement: &Placement, backend: Backend) {
+    let key = (format!("{placement:?}"), backend);
+    if let Some(cache) = avail_cache().get() {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&key);
+    }
+    PASS_MEMO.with(|memo| {
+        if let Some(entries) = memo.borrow_mut().as_mut() {
+            entries.remove(&key);
+        }
+    });
+    if backend == Backend::Bwrap {
+        crate::sandbox_userns::clear_status_cache();
+    }
+}
+
+/// Re-probe one backend immediately before launch.
+pub fn recheck_available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    sync_pass_epoch();
+    let key = (format!("{placement:?}"), backend);
+    let cache =
+        avail_cache().get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    invalidate_probe(placement, backend);
+    recheck_available_with(cache, &key, || available_probe(placement, backend))
+}
+
+fn recheck_available_with(
+    cache: &AvailCache,
+    key: &(String, Backend),
+    probe: impl FnOnce() -> RuntimeProbe,
+) -> RuntimeProbe {
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    // The probe must not go through `available`: its memo can otherwise return a
+    // stale answer, and a concurrent `available` can refill the entry between a
+    // clear and that lookup. Do not retain a failed result for launch preflight.
+    cache.lock().unwrap().remove(key);
+    let result = probe();
+    if result == RuntimeProbe::Present {
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.insert(key.clone(), (result, std::time::Instant::now()));
+        }
+    } else {
+        // A concurrent normal availability lookup may have repopulated the old
+        // answer while the uncached subprocess was running. A confirmed failure
+        // always wins for this backend.
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.remove(key);
+        }
+    }
+    PASS_MEMO.with(|memo| {
+        if let Some(entries) = memo.borrow_mut().as_mut() {
+            entries.remove(key);
+        }
+    });
+    result
+}
+
+/// Result of checking the selected backend's actual launch prerequisite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchProbe {
+    Present,
+    Unavailable(String),
+    Indeterminate(String),
+}
+
+/// Probe the backend and daemon target represented by this resolved spec.
+pub fn preflight_launch(spec: &crate::sandbox::SandboxSpec) -> LaunchProbe {
+    if spec.backend.is_oci() {
+        let argv = oci_preflight_argv(spec);
+        let result = output_and_stderr_with_timeout(&argv, crate::sandbox::PROBE_TIMEOUT);
+        return oci_launch_probe_result(result);
+    }
+    if spec.backend == Backend::Bwrap {
+        return match crate::sandbox_userns::launch_status(
+            spec.network.resolved() == crate::config::Network::None,
+        ) {
+            crate::sandbox_userns::UsernsStatus::Available
+            | crate::sandbox_userns::UsernsStatus::SetuidBwrap => LaunchProbe::Present,
+            crate::sandbox_userns::UsernsStatus::Unknown(reason) => {
+                LaunchProbe::Indeterminate(reason)
+            }
+            status => LaunchProbe::Unavailable(format!("namespace creation is denied: {status:?}")),
+        };
+    }
+    LaunchProbe::Present
+}
+
+fn oci_preflight_argv(spec: &crate::sandbox::SandboxSpec) -> Vec<String> {
+    let mut argv = crate::sandbox::oci_prefix(spec);
+    argv.push("version".to_string());
+    argv
+}
+
+fn oci_launch_probe_result(result: Option<(bool, String, String)>) -> LaunchProbe {
+    match result {
+        Some((true, _, _)) => LaunchProbe::Present,
+        Some((false, _, stderr)) => LaunchProbe::Unavailable(if stderr.trim().is_empty() {
+            "configured OCI daemon did not answer the version probe".into()
+        } else {
+            stderr
+        }),
+        None => LaunchProbe::Indeterminate("OCI daemon probe could not start or timed out".into()),
+    }
 }
 
 fn pass_memo_get(key: &(String, Backend)) -> Option<RuntimeProbe> {
@@ -519,19 +698,27 @@ fn pass_memo_put(key: &(String, Backend), v: RuntimeProbe) {
 /// even `Unreachable` is memoized so one wedged transport isn't re-probed for
 /// every candidate in the pass.
 pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe {
+    sync_pass_epoch();
+    let epoch = OBSERVED_RECHECK_EPOCH.load(std::sync::atomic::Ordering::Acquire);
     let cache =
         avail_cache().get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = (format!("{placement:?}"), backend);
     // Pass memo first: freshest within a resolve pass, and the only place an
     // `Unreachable` is remembered (dedupes the per-candidate probe storm).
     if let Some(v) = pass_memo_get(&key) {
-        return v;
+        if memo_epoch_is(epoch) {
+            return v;
+        }
+        sync_pass_epoch();
     }
     if let Some(&(v, at)) = cache.lock().unwrap().get(&key)
         && cache_is_fresh(v, at, placement.is_local(), backend)
     {
-        pass_memo_put(&key, v);
-        return v;
+        if memo_epoch_is(epoch) {
+            pass_memo_put(&key, v);
+            return v;
+        }
+        sync_pass_epoch();
     }
     // A remote probe rides ssh: retry an `Unreachable` answer through a short
     // backoff before believing it — a one-off transport flap must not abort a
@@ -565,14 +752,16 @@ pub(crate) fn available(placement: &Placement, backend: Backend) -> RuntimeProbe
         v
     };
     if avail_cacheable(v) {
-        cache
-            .lock()
-            .unwrap()
-            .insert(key.clone(), (v, std::time::Instant::now()));
+        let mut cache = cache.lock().unwrap();
+        if memo_epoch_is(epoch) {
+            cache.insert(key.clone(), (v, std::time::Instant::now()));
+        }
     }
     // Always record in the pass memo (incl. `Unreachable`) so this pass doesn't
     // re-probe the same (placement, backend). No-op when no pass is active.
-    pass_memo_put(&key, v);
+    if memo_epoch_is(epoch) {
+        pass_memo_put(&key, v);
+    }
     v
 }
 
@@ -804,8 +993,104 @@ pub fn backend_installed_locally(backend: Backend) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn explicit_backend_probe_counts_for_remote_reachability() {
+        use crate::placement::{SshPlacement, TransportKind};
+
+        let placement = Placement::Ssh(SshPlacement::plain(
+            "build-host-1".into(),
+            22,
+            true,
+            TransportKind::Ssh,
+        ));
+        let chain = vec!["bwrap".into(), "host".into()];
+        let mut probed = Vec::new();
+        let reachable =
+            placement_reachable_with(&placement, Some(Backend::Podman), &chain, |_, backend| {
+                probed.push(backend);
+                RuntimeProbe::Unreachable
+            });
+
+        assert!(
+            !reachable,
+            "an unreachable explicit probe must remain a halt"
+        );
+        assert_eq!(probed, vec![Backend::Podman]);
+    }
+
     fn empty_cache() -> AvailCache {
         std::sync::Mutex::new(std::collections::HashMap::new())
+    }
+
+    #[test]
+    fn launch_recheck_bypasses_stale_present_and_preserves_other_cache_entries() {
+        let cache = empty_cache();
+        let key = (format!("{:?}", Placement::Local), Backend::Docker);
+        let unrelated = (format!("{:?}", Placement::Local), Backend::Podman);
+        {
+            let mut entries = cache.lock().unwrap();
+            entries.insert(
+                key.clone(),
+                (RuntimeProbe::Present, std::time::Instant::now()),
+            );
+            entries.insert(
+                unrelated.clone(),
+                (RuntimeProbe::Present, std::time::Instant::now()),
+            );
+        }
+
+        assert_eq!(
+            recheck_available_with(&cache, &key, || RuntimeProbe::Absent),
+            RuntimeProbe::Absent
+        );
+        {
+            let entries = cache.lock().unwrap();
+            assert!(!entries.contains_key(&key));
+            assert!(entries.contains_key(&unrelated));
+        }
+
+        assert_eq!(
+            recheck_available_with(&cache, &key, || RuntimeProbe::Present),
+            RuntimeProbe::Present
+        );
+        assert_eq!(
+            cache.lock().unwrap().get(&key).map(|(probe, _)| *probe),
+            Some(RuntimeProbe::Present)
+        );
+        assert!(cache.lock().unwrap().contains_key(&unrelated));
+    }
+
+    #[test]
+    fn oci_launch_probe_uses_the_specified_daemon_and_preserves_indeterminate_results() {
+        let local = crate::sandbox::SandboxSpec {
+            backend: Backend::Docker,
+            ..Default::default()
+        };
+        let configured = crate::sandbox::SandboxSpec {
+            oci_host: Some("tcp://example-host:2376".into()),
+            ..local.clone()
+        };
+        assert_eq!(
+            oci_preflight_argv(&local),
+            vec![Backend::Docker.binary().to_string(), "version".to_string()]
+        );
+        assert_eq!(
+            oci_preflight_argv(&configured),
+            vec![
+                Backend::Docker.binary().to_string(),
+                "-H".to_string(),
+                "tcp://example-host:2376".to_string(),
+                "version".to_string()
+            ]
+        );
+        assert!(matches!(
+            oci_launch_probe_result(None),
+            LaunchProbe::Indeterminate(_)
+        ));
+        assert!(matches!(
+            oci_launch_probe_result(Some((false, String::new(), "daemon stopped".into()))),
+            LaunchProbe::Unavailable(_)
+        ));
     }
 
     #[test]

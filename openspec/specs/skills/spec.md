@@ -13,6 +13,9 @@ The system SHALL expose an offline registry containing the embedded `mq`,
 `[skills].user_dirs`. User packages MUST be immediate, regular, non-symlink
 `<name>/SKILL.md` children; built-ins MUST win duplicate names; and malformed,
 oversized, or unsafe packages MUST be skipped with diagnostics.
+Configured TOML directory strings MUST be used literally, including leading
+or trailing whitespace; whitespace-only entries are invalid. The comma-
+delimited environment variable parser trims its own entries.
 
 #### Scenario: A user package is discovered safely
 

@@ -11,25 +11,34 @@ pub(crate) struct ExposureInput<'a> {
 
 fn mount_host(spec: &str, home: &Path) -> PathBuf {
     let host = spec.split(':').next().unwrap_or(spec);
-    match host.strip_prefix('~') {
-        Some(rest) if !home.as_os_str().is_empty() => {
-            home.join(rest.strip_prefix('/').unwrap_or(rest))
-        }
-        _ => PathBuf::from(host),
+    if home.as_os_str().is_empty() {
+        return PathBuf::from(host);
     }
+    // Same expansion as the sandbox mount parser: only `~` and `~/...`;
+    // `~user/...` stays literal.
+    PathBuf::from(thegn_core::util::expand_tilde_in(host, home))
 }
 
 fn covers_login_runtime_dir(path: &Path) -> bool {
     Path::new("/run/user").starts_with(path) || path.starts_with("/run/user")
 }
 
+/// The sandbox binds the host path as the kernel resolves it, so a symlinked
+/// host (`/var/run` → `/run`) exposes whatever it points at: check the
+/// resolved path too.
 fn covers_mounts<'a>(input: &ExposureInput<'a>) -> Vec<(&'a str, &'a str)> {
     input
         .mounts
         .iter()
         .filter_map(|(table, spec)| {
-            covers_login_runtime_dir(&mount_host(spec, input.home))
-                .then_some((table.as_str(), spec.as_str()))
+            let host = mount_host(spec, input.home);
+            // The sandbox parser rejects relative hosts, so they expose nothing.
+            if !host.is_absolute() {
+                return None;
+            }
+            let covers = covers_login_runtime_dir(&host)
+                || std::fs::canonicalize(&host).is_ok_and(|real| covers_login_runtime_dir(&real));
+            covers.then_some((table.as_str(), spec.as_str()))
         })
         .collect()
 }
@@ -41,8 +50,10 @@ pub(crate) fn warnings(input: &ExposureInput<'_>) -> Vec<String> {
         && let Some((table, spec)) = covers_mounts(input).into_iter().next()
     {
         warnings.push(format!(
-            "sandboxes mask the bus, systemd, podman and thegn control sockets only under XDG_RUNTIME_DIR={}; mount {table}:{spec} exposes the login runtime dir unmasked (start this instance without overriding XDG_RUNTIME_DIR)",
-            runtime_dir.display()
+            "sandboxes mask the bus, systemd, podman and thegn control sockets only under XDG_RUNTIME_DIR={}; mount {}:{} exposes the login runtime dir unmasked (start this instance without overriding XDG_RUNTIME_DIR)",
+            thegn_core::terminal_text::display_text(&runtime_dir.display().to_string()),
+            thegn_core::terminal_text::display_text(table),
+            thegn_core::terminal_text::display_text(spec),
         ));
     }
     if let Some(runtime_dir) = input.runtime_dir
@@ -51,7 +62,7 @@ pub(crate) fn warnings(input: &ExposureInput<'_>) -> Vec<String> {
     {
         warnings.push(format!(
             "this daemon's control socket lives under $HOME ({}); sandboxes of other instances that bind $HOME can reach it",
-            runtime_dir.display()
+            thegn_core::terminal_text::display_text(&runtime_dir.display().to_string()),
         ));
     }
     warnings
@@ -175,6 +186,47 @@ mod tests {
         assert!(warnings[0].contains("$HOME (/home/me/.local/run)"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exposure_resolves_a_symlinked_mount_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("rootlink");
+        crate::platform::symlink_dir_for_test(Path::new("/"), &link).unwrap();
+        let spec = format!("{}:/host", link.display());
+        let mounts = vec![("sandbox".to_string(), spec.clone())];
+        let warnings = warnings(&input(Some("/tmp/rt"), "/home/me", &mounts));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains(&format!("mount sandbox:{spec}")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exposure_rejects_relative_mount_and_accepts_absolute_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("runtime-link");
+        crate::platform::symlink_dir_for_test(Path::new("/"), &link).unwrap();
+        let mounts = vec![
+            ("sandbox".into(), ".:/host".into()),
+            ("env.dev".into(), format!("{}:/runtime", link.display())),
+        ];
+        let warnings = warnings(&input(Some("/tmp/runtime"), "/home/me", &mounts));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mount env.dev:"));
+    }
+
+    #[test]
+    fn exposure_warning_sanitizes_mount_table_spec_and_runtime_path() {
+        let mounts = vec![(
+            "env\nmalicious".into(),
+            "/run/user:/host\u{1b}unsafe".into(),
+        )];
+        let warnings = warnings(&input(Some("/tmp/rt\nmalicious"), "/home/me", &mounts));
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains('\n'));
+        assert!(!warnings[0].contains('\u{1b}'));
+        assert!(warnings[0].contains('\u{fffd}'));
+    }
+
     #[test]
     fn exposure_expands_tilde_and_ignores_unrelated_mounts() {
         let mounts = vec![
@@ -184,5 +236,18 @@ mod tests {
         let warnings = warnings(&input(Some("/tmp/runtime"), "/run/user/1000", &mounts));
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("mount env.dev:~/run:/run"));
+    }
+
+    #[test]
+    fn exposure_leaves_tilde_user_mounts_literal_like_the_sandbox_parser() {
+        let home = Path::new("/run");
+        assert_eq!(
+            mount_host("~user/1000:/x", home),
+            PathBuf::from("~user/1000")
+        );
+        assert_eq!(mount_host("~:/x", home), PathBuf::from("/run"));
+        assert_eq!(mount_host("~/user:/x", home), PathBuf::from("/run/user"));
+        let mounts = vec![("sandbox".into(), "~user/1000:/x".into())];
+        assert!(warnings(&input(Some("/tmp/rt"), "/run", &mounts)).is_empty());
     }
 }

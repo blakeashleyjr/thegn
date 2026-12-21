@@ -31,17 +31,40 @@ continue unchanged; mutating operations are warned about, not blocked.
 - **THEN** the background fetch skips that repo, and setting
   `auto_fetch_colocated = true` restores it
 
+### Requirement: Background fetch respects the selected local ssh program
+
+Local background fetches MUST preserve a non-empty `GIT_SSH` program when
+neither `GIT_SSH_COMMAND` nor `core.sshCommand` selects the ssh program.
+Background fetches MUST terminate within their internal deadline,
+including when the selected `GIT_SSH` program stalls, so the repo's in-flight
+claim is released through the normal failure path.
+
+#### Scenario: GIT_SSH is the selected local program
+
+- **WHEN** local `[git] auto_fetch` runs with `GIT_SSH` set and neither
+  `GIT_SSH_COMMAND` nor `core.sshCommand` configured
+- **THEN** the fetch uses the selected `GIT_SSH` program and enforces its
+  process deadline
+
+#### Scenario: A selected ssh program stalls
+
+- **WHEN** the selected local `GIT_SSH` program does not exit before the
+  background fetch deadline
+- **THEN** the fetch process group is terminated, the fetch reports failure,
+  and the repo's in-flight claim is released
+
 ### Requirement: Git workflow keys resolve per workspace
 
-thegn SHALL support a `[workspace.<slug>.git]` overlay in the trusted user
-configuration, resolved by a single `Config::repo_git(root)` accessor that
+thegn SHALL support a `[project.<slug>.git]` overlay in the trusted user
+configuration (`workspace` is a serde alias), resolved by a single
+`Config::repo_git(root)` accessor that
 every repo-scoped `[git]` consumer uses (mirroring `repo_merge_queue`), so
 signing, fetch, and diff-view policy can differ per repository. The untrusted
 repo-root `.thegn.*` overlay MUST NOT be able to set `[git]` keys.
 
 #### Scenario: One repo overrides its git policy
 
-- **WHEN** the user config carries `[workspace.acme.git] structural_diff = "difft"`
+- **WHEN** the user config carries `[project.acme.git] structural_diff = "difft"`
 - **THEN** the acme workspace resolves that value while other workspaces keep
   the global one
 
@@ -59,7 +82,10 @@ floor (git ≥ 2.38), jj colocation per workspace, whether the repo declares
 custom `.gitattributes` merge drivers, and — only when `[merge_queue]
 sign_commits` is enabled — whether a commit can be signed non-interactively
 under the active identity. The posture checks MUST be cheap and local (no
-network), and `--json` output MUST carry the same facts.
+network), and `--json` output MUST carry the same facts. The custom merge-driver
+probe MUST have a three-second deadline and bounded output; a timeout reports an
+empty driver list, and output that exceeds the cap is reported as an incomplete
+probe rather than as a complete list.
 
 #### Scenario: Old git fails the fold floor
 

@@ -9,20 +9,21 @@
 //! table was also built from the unfitted list, so clicks landed on the wrong
 //! item.
 //!
-//! [`fit`] is the single pass every consumer runs (painter, hit-test, ←/→
+//! `fit` is the single pass every consumer runs (painter, hit-test, ←/→
 //! navigation, Enter): it first clips the free-text `status` widget to a
 //! budget, then sheds whole items lowest-priority-first until the cluster fits,
-//! never touching the items marked [`KEEP`].
+//! never dropping the items marked `KEEP`.
 
 use crate::chrome::{BarBadge, BarItemId};
 use crate::seg::{Seg, seg_width};
+use thegn_ui_core::statusbar_fit::{Item, ItemKind, TextMeasure};
 
 /// Cells the `status` widget may keep when the cluster overflows (it is the
 /// one free-text item; everything else is a fixed-width chip).
 const STATUS_MIN_COLS: usize = 16;
 
 /// Shed order — lower sheds first. Badges the user can least afford to miss
-/// are last; [`KEEP`] never sheds.
+/// are last; `KEEP` never sheds.
 const KEEP: u8 = u8::MAX;
 
 fn priority(id: &BarItemId) -> u8 {
@@ -70,16 +71,17 @@ fn priority(id: &BarItemId) -> u8 {
 }
 
 /// Width of the cluster exactly as `chrome::statusbar_right_layout` lays it
-/// out: ` │ ` between two adjacent widgets, one space before each badge, one
-/// trailing space.
+/// out: ` │ ` between two adjacent widgets, one space before each badge and
+/// before a widget that follows a badge, one trailing space.
 fn cluster_width(items: &[(BarItemId, Vec<Seg>)]) -> usize {
     let mut w = 1; // trailing space
     let mut prev_widget = false;
-    for (id, segs) in items {
+    for (idx, (id, segs)) in items.iter().enumerate() {
         let is_widget = matches!(id, BarItemId::Widget(_));
         w += match (is_widget, prev_widget) {
             (true, true) => 3,
-            (true, false) => 0,
+            // A widget after a badge gets the badges' one-space gap.
+            (true, false) => usize::from(idx > 0),
             (false, _) => 1,
         };
         w += seg_width(segs);
@@ -88,37 +90,71 @@ fn cluster_width(items: &[(BarItemId, Vec<Seg>)]) -> usize {
     w
 }
 
+/// Terminal cell measurement and clipping stay at the renderer boundary.
+struct TerminalTextMeasure;
+
+impl TextMeasure<Vec<Seg>> for TerminalTextMeasure {
+    fn measure(&self, content: &Vec<Seg>) -> usize {
+        seg_width(content)
+    }
+
+    fn truncate(&self, content: &Vec<Seg>, max: usize) -> Vec<Seg> {
+        let mut clipped = crate::seg::cut(content, max);
+        // A space at the cutoff belongs to the discarded continuation,
+        // not to the ellipsis that replaces it.
+        let ellipsis = crate::caps::active_glyphs().ellipsis;
+        if let Some(ellipsis_idx) = clipped.len().checked_sub(1)
+            && clipped[ellipsis_idx].text == ellipsis
+            && ellipsis_idx > 0
+        {
+            let body = &mut clipped[ellipsis_idx - 1].text;
+            body.truncate(body.trim_end_matches(' ').len());
+        }
+        clipped
+    }
+}
+
 /// Fit `items` into `avail` cells. Returns the surviving items in their
 /// original order — the list the painter, the hit-tester and the keyboard
 /// cursor all share.
-pub fn fit(mut items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemId, Vec<Seg>)> {
-    if cluster_width(&items) <= avail {
-        return items;
-    }
-    // 1. Clip the free-text status widget.
-    let excess = cluster_width(&items).saturating_sub(avail);
-    if excess > 0
-        && let Some(pos) = items
+pub fn fit(items: Vec<(BarItemId, Vec<Seg>)>, avail: usize) -> Vec<(BarItemId, Vec<Seg>)> {
+    let semantic = items
+        .into_iter()
+        .map(|(id, content)| {
+            let is_widget = matches!(&id, BarItemId::Widget(_));
+            let clip_to_fit = matches!(&id, BarItemId::Widget(widget) if widget == "status");
+            let rank = priority(&id);
+            Item {
+                id,
+                content,
+                kind: if is_widget {
+                    ItemKind::Widget
+                } else {
+                    ItemKind::Badge
+                },
+                shed_priority: (rank != KEEP).then_some(rank),
+                clip_to_fit,
+            }
+        })
+        .collect();
+    let mut items: Vec<(BarItemId, Vec<Seg>)> =
+        thegn_ui_core::statusbar_fit::fit(semantic, avail, STATUS_MIN_COLS, &TerminalTextMeasure)
+            .into_iter()
+            .map(|item| (item.id, item.content))
+            .collect();
+    // At the smallest useful widths keep both persistent affordances visible:
+    // shorten LOCKED to its lock glyph while retaining its padded chip.
+    if cluster_width(&items) > avail
+        && items
             .iter()
-            .position(|(id, _)| matches!(id, BarItemId::Widget(w) if w == "status"))
+            .any(|(id, _)| *id == BarItemId::Badge(BarBadge::Persist))
+        && let Some((_, segs)) = items
+            .iter_mut()
+            .find(|(id, _)| *id == BarItemId::Badge(BarBadge::Lock))
+        && let Some(lock) = segs.first_mut()
+        && let Some(glyph) = lock.text.trim().chars().next()
     {
-        let cur = seg_width(&items[pos].1);
-        let target = cur.saturating_sub(excess).max(STATUS_MIN_COLS.min(cur));
-        if target < cur {
-            items[pos].1 = crate::seg::cut(&items[pos].1, target);
-        }
-    }
-    // 2. Shed whole items, lowest priority first, until the cluster fits.
-    while cluster_width(&items) > avail {
-        let Some((pos, _)) = items
-            .iter()
-            .enumerate()
-            .filter(|(_, (id, _))| priority(id) != KEEP)
-            .min_by_key(|(_, (id, _))| priority(id))
-        else {
-            break;
-        };
-        items.remove(pos);
+        lock.text = format!(" {glyph} ");
     }
     items
 }
@@ -142,6 +178,17 @@ mod tests {
     }
     fn ids(v: &[(BarItemId, Vec<Seg>)]) -> Vec<BarItemId> {
         v.iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Regression: a widget pushed after a badge (the `update` chip) was laid
+    /// out flush against it; the fitter must count the gap the painter adds.
+    #[test]
+    fn cluster_width_matches_the_painted_layout_for_a_widget_after_a_badge() {
+        let items = vec![badge(BarBadge::Attention, " a "), widget("update", " u ")];
+        let (segs, _) = crate::chrome::statusbar_right_layout(&items, None);
+        assert_eq!(cluster_width(&items), seg_width(&segs));
+        // " " + " a " + " " + " u " + trailing " "
+        assert_eq!(cluster_width(&items), 9);
     }
 
     #[test]
@@ -181,6 +228,60 @@ mod tests {
         let pos = |b| out.iter().position(|i| *i == BarItemId::Badge(b)).unwrap();
         assert!(pos(BarBadge::Attention) < pos(BarBadge::Lock));
         assert!(pos(BarBadge::Lock) < pos(BarBadge::Persist));
+    }
+
+    #[test]
+    fn statusbar_drops_lowest_priority_first() {
+        let items = vec![
+            badge(BarBadge::Attention, "A"),
+            widget("tests", "T"),
+            badge(BarBadge::Ci, "C"),
+            widget("loc", "L"),
+            badge(BarBadge::Persist, "D"),
+            badge(BarBadge::Lock, "K"),
+        ];
+        let one_less_budget = cluster_width(&items) - 1;
+        let fitted = fit(items, one_less_budget);
+        assert!(cluster_width(&fitted) <= one_less_budget);
+        let out = ids(&fitted);
+        assert_eq!(
+            out,
+            [
+                BarItemId::Badge(BarBadge::Attention),
+                BarItemId::Widget("tests".into()),
+                BarItemId::Badge(BarBadge::Ci),
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+            ]
+        );
+
+        let reversed = vec![
+            badge(BarBadge::Persist, "D"),
+            badge(BarBadge::Lock, "K"),
+            widget("loc", "L"),
+            badge(BarBadge::Attention, "A"),
+            badge(BarBadge::Ci, "C"),
+            widget("tests", "T"),
+        ];
+        let at_ten = ids(&fit(reversed.clone(), 10));
+        assert_eq!(
+            at_ten,
+            [
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+                BarItemId::Badge(BarBadge::Attention),
+                BarItemId::Badge(BarBadge::Ci),
+            ]
+        );
+        let at_eight = ids(&fit(reversed, 8));
+        assert_eq!(
+            at_eight,
+            [
+                BarItemId::Badge(BarBadge::Persist),
+                BarItemId::Badge(BarBadge::Lock),
+                BarItemId::Badge(BarBadge::Attention),
+            ]
+        );
     }
 
     #[test]
@@ -295,6 +396,30 @@ mod tests {
         }
     }
 
+    /// THE-3477: bars help once listed the attention `✋` chip among the
+    /// chips that are "never the ones to go", while its priority sheds it
+    /// (last). Every chip that sentence names must really be a keeper.
+    #[test]
+    fn help_never_shed_sentence_names_only_keepers() {
+        let doc = include_str!("../../../docs/help/bars.md").replace('\n', " ");
+        let end = doc
+            .find("are never the ones to go")
+            .expect("bars help documents the never-shed chips");
+        let sentence = doc[..end].rsplit(['.', '—', ';']).next().unwrap_or("");
+        for (mention, id) in [
+            ("✋", BarItemId::Badge(BarBadge::Attention)),
+            ("LOCKED", BarItemId::Badge(BarBadge::Lock)),
+            ("help", BarItemId::Help),
+            ("daemon", BarItemId::Badge(BarBadge::Persist)),
+        ] {
+            if sentence.contains(mention) {
+                assert_eq!(priority(&id), KEEP, "{mention} in {sentence:?}");
+            }
+        }
+        assert!(sentence.contains("LOCKED"), "{sentence:?}");
+        assert_ne!(priority(&BarItemId::Badge(BarBadge::Attention)), KEEP);
+    }
+
     #[test]
     fn keepers_alone_may_still_overflow_but_are_never_dropped() {
         let items = vec![
@@ -303,5 +428,46 @@ mod tests {
         ];
         let out = fit(items.clone(), 3);
         assert_eq!(ids(&out), ids(&items));
+    }
+
+    #[test]
+    fn status_ellipsis_drops_padding_and_never_splits_a_wide_glyph() {
+        crate::caps::test_override::with_unicode(
+            thegn_core::termcaps::UnicodeLevel::Full,
+            || {
+                let text = "123456789012345678界 你好后续文本";
+                let status_at_23 = fit(vec![widget("status", text)], 23);
+                let rendered: String = status_at_23[0]
+                    .1
+                    .iter()
+                    .map(|seg| seg.text.as_str())
+                    .collect();
+                assert_eq!(rendered, "123456789012345678界…");
+
+                let status_at_21 = fit(vec![widget("status", text)], 21);
+                let rendered: String = status_at_21[0]
+                    .1
+                    .iter()
+                    .map(|seg| seg.text.as_str())
+                    .collect();
+                assert_eq!(rendered, "123456789012345678…");
+            },
+        );
+    }
+
+    #[test]
+    fn narrow_fit_keeps_compact_lock_and_daemon_badges() {
+        let items = vec![
+            widget("loc", "12.3k LOC"),
+            badge(BarBadge::Lock, " ⌁ LOCKED "),
+            badge(BarBadge::Persist, " ◆ "),
+        ];
+        let fitted = fit(items, 9);
+        assert_eq!(
+            ids(&fitted),
+            [BarItemId::Badge(BarBadge::Lock), BarItemId::Badge(BarBadge::Persist)]
+        );
+        assert_eq!(fitted[0].1[0].text, " ⌁ ");
+        assert_eq!(cluster_width(&fitted), 9);
     }
 }

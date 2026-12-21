@@ -40,6 +40,8 @@ pub struct SshShim {
     pub ip: String,
     pub user: String,
     pub key_path: PathBuf,
+    /// Full provider identity used to isolate the known-hosts pin when known.
+    pub scope: Option<registry::ScopedKey>,
 }
 
 /// A remote command result whose output retains only the tail of each stream.
@@ -93,13 +95,90 @@ async fn read_tail_capped<R: AsyncRead + Unpin>(
     Ok((tail.make_contiguous().to_vec(), dropped))
 }
 
+/// Retained stderr of a bounded file read (for its error message only).
+const READ_STDERR_CAP: usize = 64 * 1024;
+
+/// Read `reader` to its end unless it holds more than `max` bytes: `Some(bytes)`
+/// when it fits, `None` as soon as byte `max + 1` arrives (nothing past it is
+/// read or buffered).
+pub(crate) async fn read_head_limited<R: AsyncRead + Unpin>(
+    reader: R,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
+    let mut bytes = Vec::new();
+    reader.take(limit).read_to_end(&mut bytes).await?;
+    Ok((bytes.len() <= max).then_some(bytes))
+}
+
+/// Exit status and the separate output streams of one stdin-fed script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawOutput {
+    code: i32,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+impl RawOutput {
+    /// Both streams, stdout first, for diagnostics.
+    fn combined(&self) -> String {
+        let mut bytes = self.stdout.clone();
+        bytes.extend_from_slice(&self.stderr);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+/// Spawn `argv` and stream `script` to its stdin, collecting stdout and stderr
+/// separately (file reads return stdout alone; stderr is diagnostics only).
+async fn run_script(argv: &[String], script: &str) -> Result<RawOutput> {
+    let (program, args) = argv
+        .split_first()
+        .ok_or_else(|| anyhow!("ssh: empty command"))?;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("spawn ssh")?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
+    let payload = script.as_bytes().to_vec();
+    // Feed stdin concurrently with output collection (a large script must
+    // not deadlock against a filling stdout pipe).
+    let feeder = tokio::spawn(async move {
+        let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early; wait_with_output reports it
+        let _ = stdin.shutdown().await; // best-effort: same
+    });
+    let out = child.wait_with_output().await.context("ssh wait")?;
+    let _ = feeder.await; // best-effort: feeder has no panic path worth surfacing here
+    Ok(RawOutput {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+/// A remote `cat`'s result as file bytes: stdout only, so a warning on stderr
+/// can never be appended to the file contents.
+fn read_result(path: &str, raw: RawOutput) -> Result<Vec<u8>> {
+    if raw.code == 0 {
+        Ok(raw.stdout)
+    } else {
+        Err(anyhow!("read {path}: exit {}", raw.code))
+    }
+}
+
 /// Normalize a provider-exec argv into one shell script. The provisioning
 /// pipeline always sends `["/bin/sh", "-lc", script]`; anything else is
-/// quote-joined verbatim. Pure (unit-tested).
+/// quote-joined verbatim. Only a program named exactly `sh` is unwrapped: the
+/// script then runs under the remote `/bin/sh -s`, so unwrapping `bash -c`
+/// (or `zsh`, `fish`, `ssh`, ...) would run it under the wrong interpreter.
+/// Pure (unit-tested).
 pub fn script_from_argv(argv: &[String]) -> String {
     match argv {
         [sh, flag, script]
-            if (sh.ends_with("sh") || sh == "sh") && (flag == "-lc" || flag == "-c") =>
+            if (sh == "sh" || sh.ends_with("/sh")) && (flag == "-lc" || flag == "-c") =>
         {
             script.clone()
         }
@@ -158,12 +237,15 @@ impl SshShim {
     /// The shared ssh option set (control plane): batch, safe multiplexing,
     /// pinned per-instance host key, quiet. Pure over `self` (unit-tested).
     pub fn base_argv(&self) -> Result<Vec<String>> {
-        let control = control_socket_path_for(&self.key_path);
+        let control = control_socket_path_for_scoped(&self.key_path, self.scope.as_ref());
         self.base_argv_with(control.as_deref())
     }
 
     fn base_argv_with(&self, control: Option<&std::path::Path>) -> Result<Vec<String>> {
-        let kh = registry::known_hosts_path(&self.name)?;
+        let kh = match &self.scope {
+            Some(scope) => registry::scoped_known_hosts_path(scope)?,
+            None => registry::known_hosts_path(&self.name)?,
+        };
         // The identity is part of the multiplexing namespace. This is
         // load-bearing for managed-key rotation: a connection made with the
         // old key must never satisfy the replacement-key connectivity proof by
@@ -228,35 +310,13 @@ impl SshShim {
     /// loses its operand). File writes embed their payload *inside* the script as
     /// base64 (see [`write`](Self::write)), so there is never a second stdin
     /// channel to multiplex.
-    async fn run_raw(&self, full_script: &str) -> Result<(i32, Vec<u8>)> {
+    async fn run_raw(&self, full_script: &str) -> Result<RawOutput> {
         self.prepare_known_hosts()?;
         let mut argv = self.base_argv()?;
         argv.push("--".into());
         argv.push("/bin/sh".into());
         argv.push("-s".into());
-        let mut child = tokio::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .context("spawn ssh")?;
-        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
-        let payload = full_script.as_bytes().to_vec();
-        // Feed stdin concurrently with output collection (a large script must
-        // not deadlock against a filling stdout pipe).
-        let feeder = tokio::spawn(async move {
-            let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early; wait_with_output reports it
-            let _ = stdin.shutdown().await; // best-effort: same
-        });
-        let out = child.wait_with_output().await.context("ssh wait")?;
-        let _ = feeder.await; // best-effort: feeder has no panic path worth surfacing here
-        let mut combined = out.stdout;
-        if !out.stderr.is_empty() {
-            combined.extend_from_slice(&out.stderr);
-        }
-        Ok((out.status.code().unwrap_or(-1), combined))
+        run_script(&argv, full_script).await
     }
 
     /// One-shot exec: `(exit_code, combined output)` — the pipeline's
@@ -334,9 +394,57 @@ impl SshShim {
     /// contract: a missing marker must be an error, not empty bytes).
     pub async fn read(&self, path: &str) -> Result<Vec<u8>> {
         let p = thegn_core::util::sh_quote(path);
-        let (code, out) = self.run_raw(&format!("cat {p}\n")).await?;
+        let raw = self.run_raw(&format!("cat {p}\n")).await?;
+        read_result(path, raw)
+    }
+
+    /// Read a remote file's bytes, refusing one larger than `max` bytes. The
+    /// file streams from `cat` and the read stops (killing ssh) as soon as it
+    /// passes `max`, so a file that grows after it was sized cannot make the
+    /// host buffer more than `max + 1` bytes.
+    pub async fn read_limited(&self, path: &str, max: usize) -> Result<Vec<u8>> {
+        let p = thegn_core::util::sh_quote(path);
+        self.prepare_known_hosts()?;
+        let mut argv = self.base_argv()?;
+        argv.push("--".into());
+        argv.push("/bin/sh".into());
+        argv.push("-s".into());
+        let mut child = tokio::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .context("spawn ssh")?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("ssh stdin"))?;
+        let stdout = child.stdout.take().ok_or_else(|| anyhow!("ssh stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("ssh stderr"))?;
+        let payload = format!("cat -- {p}\n").into_bytes();
+        let feeder = tokio::spawn(async move {
+            let _ = stdin.write_all(&payload).await; // best-effort: ssh may have exited early
+            let _ = stdin.shutdown().await; // best-effort: same
+        });
+        let stderr_reader = tokio::spawn(read_tail_capped(stderr, READ_STDERR_CAP));
+        let head = read_head_limited(stdout, max).await;
+        let over = !matches!(head, Ok(Some(_)));
+        if over {
+            // Past the limit (or a broken pipe): stop the transfer now rather
+            // than waiting for the remote side to finish sending.
+            let _ = child.start_kill(); // best-effort: it may already have exited
+        }
+        let status = child.wait().await.context("ssh wait")?;
+        match feeder.await {
+            Ok(()) => {}
+            Err(error) => tracing::debug!(%error, "ssh stdin feeder task failed"),
+        }
+        drop(stderr_reader.await);
+        let Some(bytes) = head.context("read ssh stdout")? else {
+            anyhow::bail!("read {path}: the file exceeds the {max}-byte limit");
+        };
+        let code = status.code().unwrap_or(-1);
         if code == 0 {
-            Ok(out)
+            Ok(bytes)
         } else {
             Err(anyhow!("read {path}: exit {code}"))
         }
@@ -347,26 +455,15 @@ impl SshShim {
     /// it rides the single stdin channel to `sh -s` — binary-safe, and never on
     /// argv (which ssh would space-join + re-split).
     pub async fn write(&self, path: &str, data: &[u8], mode: &str) -> Result<()> {
-        use base64::Engine;
-        let p = thegn_core::util::sh_quote(path);
-        let dir = thegn_core::util::sh_quote(
-            std::path::Path::new(path)
-                .parent()
-                .map(|d| d.to_string_lossy().into_owned())
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| ".".into())
-                .as_str(),
-        );
-        let b64 = base64::engine::general_purpose::STANDARD.encode(data);
-        let script =
-            format!("mkdir -p {dir} && printf %s {b64} | base64 -d > {p} && chmod {mode} {p}");
-        let (code, out) = self.run_raw(&script).await?;
-        if code == 0 {
+        let script = write_script(path, data, mode);
+        let raw = self.run_raw(&script).await?;
+        if raw.code == 0 {
             Ok(())
         } else {
             Err(anyhow!(
-                "write {path}: exit {code}: {}",
-                String::from_utf8_lossy(&out)
+                "write {path}: exit {}: {}",
+                raw.code,
+                raw.combined()
             ))
         }
     }
@@ -374,27 +471,45 @@ impl SshShim {
     /// List a remote directory (GNU `find`, one level).
     pub async fn list_dir(&self, path: &str) -> Result<Vec<crate::provider::FileEntry>> {
         let p = thegn_core::util::sh_quote(path);
-        let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\n'");
-        let (code, out) = self.run_raw(&format!("{script}\n")).await?;
-        if code != 0 {
-            return Err(anyhow!("list {path}: exit {code}"));
+        let script = format!("find {p} -maxdepth 1 -mindepth 1 -printf '%y\\t%s\\t%f\\0'");
+        let raw = self.run_raw(&format!("{script}\n")).await?;
+        if raw.code != 0 {
+            return Err(anyhow!("list {path}: exit {}", raw.code));
         }
-        Ok(parse_find_listing(&String::from_utf8_lossy(&out)))
+        Ok(parse_find_listing(&String::from_utf8_lossy(&raw.stdout)))
     }
 
     /// Delete a remote path recursively (idempotent).
     pub async fn delete(&self, path: &str) -> Result<()> {
         let p = thegn_core::util::sh_quote(path);
-        let (code, out) = self.run_raw(&format!("rm -rf {p}\n")).await?;
-        if code == 0 {
+        let raw = self.run_raw(&format!("rm -rf {p}\n")).await?;
+        if raw.code == 0 {
             Ok(())
         } else {
             Err(anyhow!(
-                "delete {path}: exit {code}: {}",
-                String::from_utf8_lossy(&out)
+                "delete {path}: exit {}: {}",
+                raw.code,
+                raw.combined()
             ))
         }
     }
+}
+
+fn write_script(path: &str, data: &[u8], mode: &str) -> String {
+    use base64::Engine;
+
+    let p = thegn_core::util::sh_quote(path);
+    let directory = std::path::Path::new(path)
+        .parent()
+        .map(|d| d.to_string_lossy().into_owned())
+        .filter(|d| !d.is_empty())
+        .unwrap_or_else(|| ".".into());
+    let dir = thegn_core::util::sh_quote(&directory);
+    let template = thegn_core::util::sh_quote(&format!("{directory}/.thegn-write.XXXXXXXXXX"));
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    format!(
+        "mkdir -p {dir} && tmp=$(mktemp {template}) && {{ trap 'rm -f -- \"$tmp\"' EXIT; printf %s {b64} | base64 -d > \"$tmp\" && chmod {mode} \"$tmp\" && mv -fT -- \"$tmp\" {p}; }}"
+    )
 }
 
 /// The ControlMaster multiplex socket template (`…/cm-%C`, `%C` = OpenSSH's
@@ -417,6 +532,26 @@ pub fn control_socket_path() -> Option<PathBuf> {
 /// riding an old key's existing master connection.
 pub fn control_socket_path_for(key_path: &std::path::Path) -> Option<PathBuf> {
     control_socket_path_for_on(thegn_core::sandbox_backend::host_os(), key_path)
+}
+
+fn control_socket_path_for_scoped(
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    if scope.is_none() {
+        return control_socket_path_for(key_path);
+    }
+    if thegn_core::sandbox_backend::host_os() == thegn_core::sandbox_backend::HostOs::Windows {
+        return None;
+    }
+    let dir = control_dir_candidate(
+        std::env::var_os("XDG_RUNTIME_DIR"),
+        std::env::temp_dir(),
+        std::env::var_os("HOME"),
+        crate::ipc::effective_uid(),
+        std::path::Path::new("/tmp"),
+    );
+    control_socket_path_in_scoped(&dir, key_path, scope)
 }
 
 /// [`control_socket_path_for`] with the host OS explicit: Win32-OpenSSH has no
@@ -519,6 +654,24 @@ pub fn control_socket_path_in(
     Some(template)
 }
 
+fn control_socket_path_in_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: Option<&registry::ScopedKey>,
+) -> Option<PathBuf> {
+    let Some(scope) = scope else {
+        return control_socket_path_in(dir, key_path);
+    };
+    if let Err(error) = thegn_core::fsperm::ensure_private_dir(dir) {
+        static WARN_ONCE: std::sync::Once = std::sync::Once::new();
+        WARN_ONCE.call_once(|| {
+            tracing::warn!(target: "thegn::ssh", dir = %dir.display(), error = %error, "ControlMaster directory refused; connecting without multiplexing");
+        });
+        return None;
+    }
+    control_template_scoped(dir, key_path, scope)
+}
+
 fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option<PathBuf> {
     let template = dir.join(format!("cm-{}-%C", control_identity(key_path)));
     if template.as_os_str().len() - 2 + 40 > 100 {
@@ -527,9 +680,27 @@ fn control_template(dir: &std::path::Path, key_path: &std::path::Path) -> Option
     Some(template)
 }
 
-/// Parse `find -printf '%y\t%s\t%f\n'` output into entries. Pure (unit-tested).
+fn control_template_scoped(
+    dir: &std::path::Path,
+    key_path: &std::path::Path,
+    scope: &registry::ScopedKey,
+) -> Option<PathBuf> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"thegn/ssh-control-scoped-identity/v1\0");
+    hasher.update(key_path.as_os_str().as_encoded_bytes());
+    hasher.update(serde_json::to_vec(scope).ok()?);
+    let digest = hasher.finalize()[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let template = dir.join(format!("cm-{digest}-%C"));
+    (template.as_os_str().len() - 2 + 40 <= 100).then_some(template)
+}
+
+/// Parse NUL-delimited `find -printf '%y\t%s\t%f\0'` output into entries. Pure (unit-tested).
 pub fn parse_find_listing(out: &str) -> Vec<crate::provider::FileEntry> {
-    out.lines()
+    out.split('\0')
+        .filter(|entry| !entry.is_empty())
         .filter_map(|l| {
             let mut it = l.splitn(3, '\t');
             let ty = it.next()?;
@@ -548,6 +719,69 @@ pub fn parse_find_listing(out: &str) -> Vec<crate::provider::FileEntry> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    struct FakeSsh {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _dir: tempfile::TempDir,
+        original_path: Option<std::ffi::OsString>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeSsh {
+        fn drop(&mut self) {
+            // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+            unsafe {
+                if let Some(path) = self.original_path.take() {
+                    std::env::set_var("PATH", path);
+                } else {
+                    std::env::remove_var("PATH");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    static FAKE_SSH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    fn fake_ssh() -> FakeSsh {
+        use std::os::unix::fs::PermissionsExt;
+
+        let lock = FAKE_SSH_LOCK.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ssh");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\nscript=$(cat)\ncase \"$script\" in\n  cat\\ *) printf 'file-bytes'; printf 'read warning\\n' >&2 ;;\n  find\\ *) case \"$script\" in *\"-printf '%y\\\\t%s\\\\t%f\\\\0'\"*) printf 'f\\t3\\tfoo\\000'; printf 'f\\t99\\tfrom-stderr\\000' >&2 ;; *) exit 97 ;; esac ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let original_path = std::env::var_os("PATH");
+        let mut path = dir.path().as_os_str().to_os_string();
+        path.push(":");
+        if let Some(original) = &original_path {
+            path.push(original);
+        }
+        // SAFETY: tests using the fake ssh are serialized by FAKE_SSH_LOCK.
+        unsafe { std::env::set_var("PATH", path) };
+        FakeSsh {
+            _lock: lock,
+            _dir: dir,
+            original_path,
+        }
+    }
+
+    #[cfg(unix)]
+    fn fake_shim() -> SshShim {
+        SshShim {
+            name: "fake-ssh-public-ops".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/tmp/fake-ssh-key".into(),
+            scope: None,
+        }
+    }
+
     #[test]
     fn ssh_shim_windows_returns_none() {
         assert_eq!(
@@ -556,6 +790,32 @@ mod tests {
                 std::path::Path::new("managed"),
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn read_head_limited_stops_an_endless_stream_past_the_limit() {
+        // A remote file that keeps growing (sandbox code appending to it) must
+        // not be buffered past the limit: the read stops at byte `max + 1`.
+        let endless = tokio::io::repeat(b'x');
+        let head = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            read_head_limited(endless, 64 * 1024),
+        )
+        .await
+        .expect("a bounded read must finish on an endless stream")
+        .unwrap();
+        assert_eq!(head, None);
+
+        assert_eq!(
+            read_head_limited(&b"0123"[..], 4).await.unwrap(),
+            Some(b"0123".to_vec()),
+            "a file of exactly the limit fits"
+        );
+        assert_eq!(read_head_limited(&b"01234"[..], 4).await.unwrap(), None);
+        assert_eq!(
+            read_head_limited(&b""[..], 0).await.unwrap(),
+            Some(Vec::new())
         );
     }
 
@@ -598,6 +858,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.prepare_known_hosts().is_err());
@@ -616,6 +877,90 @@ mod tests {
         // Anything else is quote-joined so spaces survive.
         let argv = vec!["git".to_string(), "log".to_string(), "a b".to_string()];
         assert_eq!(script_from_argv(&argv), "git log 'a b'");
+    }
+
+    #[test]
+    fn script_from_argv_runs_non_sh_shells_under_their_own_interpreter() {
+        for shell in [
+            "bash",
+            "/bin/bash",
+            "zsh",
+            "/usr/bin/fish",
+            "ssh",
+            "dash-ish",
+        ] {
+            let argv = vec![
+                shell.to_string(),
+                "-c".to_string(),
+                "[[ -n x ]]".to_string(),
+            ];
+            assert_eq!(
+                script_from_argv(&argv),
+                format!("{} -c '[[ -n x ]]'", thegn_core::util::sh_quote(shell)),
+                "{shell} must not be unwrapped into /bin/sh"
+            );
+        }
+        let argv = vec![
+            "/usr/bin/sh".to_string(),
+            "-c".to_string(),
+            "true".to_string(),
+        ];
+        assert_eq!(script_from_argv(&argv), "true");
+    }
+
+    #[test]
+    fn read_returns_stdout_only_and_never_appends_stderr() {
+        let raw = RawOutput {
+            code: 0,
+            stdout: b"{\"marker\":1}".to_vec(),
+            stderr: b"bash: warning: setlocale: LC_ALL\n".to_vec(),
+        };
+        assert_eq!(read_result("/m", raw).unwrap(), b"{\"marker\":1}");
+        let missing = RawOutput {
+            code: 1,
+            stdout: Vec::new(),
+            stderr: b"cat: /m: No such file\n".to_vec(),
+        };
+        assert!(read_result("/m", missing).is_err());
+    }
+
+    #[tokio::test]
+    async fn run_script_keeps_stdout_and_stderr_apart() {
+        if !cfg!(unix) || !std::path::Path::new("/bin/sh").exists() {
+            return;
+        }
+        let argv = vec!["/bin/sh".to_string(), "-s".to_string()];
+        let raw = run_script(&argv, "printf FILE; printf WARN >&2; exit 0\n")
+            .await
+            .unwrap();
+        assert_eq!(raw.code, 0);
+        assert_eq!(raw.stdout, b"FILE");
+        assert_eq!(raw.stderr, b"WARN");
+        assert_eq!(read_result("/f", raw.clone()).unwrap(), b"FILE");
+        assert_eq!(raw.combined(), "FILEWARN");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_read_returns_only_fake_ssh_stdout() {
+        let _fake_ssh = fake_ssh();
+        let bytes = fake_shim().read("/remote/file").await.unwrap();
+        assert_eq!(bytes, b"file-bytes");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn public_list_dir_ignores_fake_ssh_stderr() {
+        let _fake_ssh = fake_ssh();
+        let entries = fake_shim().list_dir("/remote").await.unwrap();
+        assert_eq!(
+            entries,
+            vec![crate::provider::FileEntry {
+                name: "foo".into(),
+                is_dir: false,
+                size: 3,
+            }]
+        );
     }
 
     #[test]
@@ -745,6 +1090,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/sprite_ed25519".into(),
+            scope: None,
         };
         let control = control_template(std::path::Path::new("/r/tg-ssh"), &shim.key_path).unwrap();
         let argv = shim.base_argv_with(Some(&control)).unwrap();
@@ -772,6 +1118,63 @@ mod tests {
             "per-instance known_hosts pinned: {expected:?}"
         );
         assert_eq!(argv.last().unwrap(), "root@203.0.113.7");
+    }
+
+    #[test]
+    fn scoped_provider_accounts_use_distinct_known_hosts_pins() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let first = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-a",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let second = registry::ScopedKey::new(
+            "hetzner",
+            "https://api.hetzner.cloud:443",
+            "acct1-account-b",
+            "controller-a",
+            "same-name",
+        )
+        .unwrap();
+        let first_pin = registry::scoped_known_hosts_path(&first).unwrap();
+        let second_pin = registry::scoped_known_hosts_path(&second).unwrap();
+        assert_ne!(first_pin, second_pin);
+
+        let shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(first),
+        };
+        let argv = shim.base_argv().unwrap();
+        let expected = thegn_core::hostkey::host_key_args(
+            thegn_core::hostkey::HostKeyClass::ManagedFresh,
+            &thegn_core::hostkey::HostKeyContext {
+                known_hosts: Some(first_pin.display().to_string()),
+                ..Default::default()
+            },
+        );
+        for token in expected {
+            assert!(
+                argv.contains(&token),
+                "missing scoped host pin {token}: {argv:?}"
+            );
+        }
+        let second_shim = SshShim {
+            name: "same-name".into(),
+            ip: "192.0.2.1".into(),
+            user: "root".into(),
+            key_path: "/state/account-a".into(),
+            scope: Some(second),
+        };
+        assert_ne!(
+            control_socket_path_for_scoped(&shim.key_path, shim.scope.as_ref()),
+            control_socket_path_for_scoped(&second_shim.key_path, second_shim.scope.as_ref()),
+        );
     }
 
     #[test]
@@ -812,6 +1215,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(
@@ -833,6 +1237,7 @@ mod tests {
             ip: "203.0.113.7".into(),
             user: "root".into(),
             key_path: "/state/ssh/key".into(),
+            scope: None,
         };
 
         assert!(shim.base_argv_with(None).is_err());
@@ -1030,7 +1435,7 @@ mod tests {
 
     #[test]
     fn find_listing_parses_types_sizes_names() {
-        let out = "d\t4096\tsrc\nf\t120\tmain.rs\nl\t10\tlink\nbogus\n";
+        let out = "d\t4096\tsrc\0f\t120\tmain.rs\0l\t10\tlink\0bogus\0";
         let entries = parse_find_listing(out);
         assert_eq!(entries.len(), 3);
         assert!(entries[0].is_dir);
@@ -1039,5 +1444,114 @@ mod tests {
         assert_eq!(entries[1].size, 120);
         assert!(!entries[2].is_dir, "symlink is not a dir");
         assert!(parse_find_listing("").is_empty());
+    }
+
+    #[test]
+    fn find_listing_keeps_newlines_inside_names() {
+        let entries = parse_find_listing("f\t2\ta\nb\0f\t1\tlast\0");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "a\nb");
+        assert_eq!(entries[0].size, 2);
+        assert_eq!(entries[1].name, "last");
+    }
+
+    #[test]
+    fn write_script_decodes_and_chmods_a_same_directory_temporary_before_rename() {
+        let script = write_script("/remote dir/script", b"echo safe", "700");
+        assert!(
+            script.contains("mktemp '/remote dir/.thegn-write.XXXXXXXXXX'"),
+            "{script}"
+        );
+        assert!(script.contains("trap 'rm -f -- \"$tmp\"' EXIT"));
+        assert!(script.contains("base64 -d > \"$tmp\" && chmod 700 \"$tmp\""));
+        assert!(script.contains("&& mv -fT -- \"$tmp\" '/remote dir/script'"));
+        assert!(!script.contains(" > '/remote dir/script'"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_replaces_the_target_after_decode_and_chmod() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("sub dir").join("script");
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"echo safe\n",
+                "700",
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"echo safe\n");
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::read_dir(target.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_handles_a_long_destination_basename() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("n".repeat(240));
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"long name\n",
+                "600",
+            ))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"long name\n");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_script_fails_for_a_directory_destination_without_staging_inside_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"must not appear",
+                "600",
+            ))
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_keeps_the_existing_target_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("script");
+        std::fs::write(&target, b"previous script\n").unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(write_script(
+                target.to_str().unwrap(),
+                b"partial replacement\n",
+                "invalid-mode",
+            ))
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), b"previous script\n");
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 }

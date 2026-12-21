@@ -7,8 +7,9 @@
 thegn SHALL read a remote sandbox's live health with one short read-only exec
 inside it, reporting CPU load and cores, memory used against the limit (the
 cgroup v2 limit when set, else the VM's total) with memory pressure, disk use
-of `/`, uptime, boot id, kernel OOM kills in the current boot, and the time
-left before the env's `max_lifetime_secs`. A fact the sandbox cannot report
+of `/` including available space, uptime, boot id, kernel OOM kills in the
+current boot, and the time left before the env's `max_lifetime_secs`. A fact
+the sandbox cannot report
 MUST be shown as unknown, never invented. When the probe cannot run or prints
 output that is not a probe's, the health MUST be `unknown` with the reason.
 
@@ -17,6 +18,13 @@ output that is not a probe's, the health MUST be `unknown` with the reason.
 - **WHEN** the user runs `thegn fleet inspect <sprite> --env <S> --probe`
 - **THEN** the report adds health, uptime, boot id, CPU load, memory, disk and
   lifetime left, and `--json` carries the same as a `health` object
+
+#### Scenario: An adopted sprite's lifetime counts from adoption
+
+- **WHEN** the probed sprite was created long ago and adopted recently, and
+  this scope's ledger record carries the adoption time
+- **THEN** lifetime left is aged from the later of the API `created_at` and the
+  record's `created_at`, as `env reap` and the lifetime reaper age it
 
 #### Scenario: The probe cannot run
 
@@ -50,6 +58,13 @@ transport symptom such as a stream ending.
 - **WHEN** both samples of the same boot carry the same OOM-kill lines
 - **THEN** no warning is raised
 
+#### Scenario: Identical kills are told apart by pid
+
+- **WHEN** the previous sample's kept kill lines are five `rustc` kills and the
+  current sample's window has shifted by one further `rustc` kill
+- **THEN** the new kill is reported, because kills are matched by pid as well
+  as process name and resident size
+
 ### Requirement: Health is summarised as a level
 
 thegn SHALL summarise a sample as `ok`, `warn` (memory or disk at 90% or
@@ -61,12 +76,38 @@ sandbox's lifetime has less than an hour left.
 - **WHEN** a sample's memory is at 95% of its limit
 - **THEN** its level is `warn`
 
+### Requirement: The Remotes table grades disks and provider states honestly
+
+The Remotes table SHALL mark a filesystem critical for low free space (under
+1 GiB) only when it is larger than four times that floor; smaller filesystems,
+such as a cloud image's `/boot/efi`, SHALL be graded by used percent alone. It
+SHALL show a remote as running only for a known running state word
+(`running`, `started`, `active`); provider failure words (`error`, `failed`,
+`build_failed`, …) SHALL show as `failed` and count as a warning. Stopped
+states such as `stopped` SHALL show as asleep, and transitional states such as
+`starting` SHALL show as booting. Only an unrecognised state word SHALL show as
+unknown.
+
+#### Scenario: Small EFI partition
+
+- **WHEN** a sample has a 100 MB `/boot/efi` mount that is 6% used
+- **THEN** that mount does not make the row critical
+
+#### Scenario: Provider reports a failure
+
+- **WHEN** the provider lists a remote as `build_failed`
+- **THEN** its state reads `failed`, it is not counted as up, and its figures
+  are greyed
+
 ### Requirement: A background sampler watches running sandboxes
 
 thegn SHALL probe each running remote worktree sandbox about once every five
 minutes while a client is attached, store the latest and previous reading in
 the state DB, and MUST NOT probe a sandbox the provider reports cold, warm,
-stopped or of unknown state. A probe that fails or times out MUST store no
+stopped, failed, aborted or of unknown state. Failed and aborted sessions are
+terminal states, not evidence of idle sleep; when a later running session has
+a new boot id, the restart cause SHALL remain unknown unless other evidence
+identifies it. A probe that fails or times out MUST store no
 sample and back that sandbox off for 5 minutes. Restart and OOM events, and a
 lifetime under one hour, SHALL each raise one notification and one
 `remote_events` journal row
@@ -79,6 +120,13 @@ sandbox cold between samples, lifetime expiry when it is past
 
 - **WHEN** the provider reports a sandbox cold
 - **THEN** the sampler runs no exec in it and stores no sample
+
+#### Scenario: A terminal Vercel session is skipped without an idle clue
+
+- **WHEN** a Vercel sandbox reports `failed` or `aborted` between health
+  samples
+- **THEN** the sampler runs no probe for that session, does not mark it as
+  idle, and reports a later new boot id with unknown cause absent other evidence
 
 #### Scenario: An event is raised once
 
@@ -97,6 +145,18 @@ exit status`.
 
 - **WHEN** a sprite exec stream drops and the probe shows a new boot id
 - **THEN** the line printed is the classified warning, not the bare message
+
+The stream-end probe MUST NOT store its reading, journal an event or raise a
+notification: it does not know the owning worktree. The background sampler
+stays the only writer, so its next visit still sees the boot change and raises
+the restart for the owning worktree.
+
+#### Scenario: The sampler still raises the restart after a stream-end probe
+
+- **WHEN** a stream-end probe has explained a reboot
+- **THEN** the stored reading still carries the previous boot id, and the
+  sampler's next visit journals the restart and raises its notification on the
+  owning worktree, never on an empty worktree path
 
 ### Requirement: The current worktree's sandbox health is readable on every surface
 

@@ -28,3 +28,27 @@ block parking. A stop signal or idle timer alone MUST NOT establish safety.
 - **WHEN** persistence is disabled, the native ID is absent, native resume is
   unsupported, or the checkpoint is unverified
 - **THEN** the park policy returns the corresponding blocker
+
+### Requirement: Codex park support is qualified per launch mode
+
+Thegn SHALL treat Codex TUI, Codex exec, and Codex app-server park/wake as
+unsupported independently until each mode has launch-bound native identity,
+safe input admission and drain, exact native resume, and a passing pinned
+recovery qualification. Transcript matches by cwd or timestamps SHALL NOT
+establish ownership. An uncertain or ambiguous match SHALL require an explicit
+user selection. A shared app-server SHALL remain available to other owners
+unless all owners are independently known to be quiescent and eligible to
+stop it.
+
+#### Scenario: A Codex mode lacks exact ownership evidence
+
+- **WHEN** a Codex TUI, exec process, or app-server thread cannot be bound to
+  its exact native identity and turn
+- **THEN** that mode remains unsupported for parking and its session stays
+  available for explicit user selection
+
+#### Scenario: A shared Codex app-server has another owner
+
+- **WHEN** a Codex app-server owner considers stopping the shared server while
+  another owner is active or unknown
+- **THEN** the server remains available and the owner is not parked
