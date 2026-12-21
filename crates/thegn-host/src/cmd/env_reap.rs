@@ -1348,10 +1348,23 @@ mod sprites {
     }
 
     fn safe_adopt_name(name: &str) -> bool {
-        (1..=63).contains(&name.len())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        let bytes = name.as_bytes();
+        (1..=63).contains(&bytes.len())
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+    }
+
+    /// A configured env key safe to print unquoted in a pasteable command.
+    fn safe_adopt_env(name: &str) -> bool {
+        let bytes = name.as_bytes();
+        !bytes.is_empty()
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes.iter().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(*byte, b'.' | b'_' | b'-')
+            })
     }
 
     fn render_unrecorded(report: &SpritesReport) -> String {
@@ -1391,16 +1404,18 @@ mod sprites {
             out.push("The Sprites API reports no size; 30-day usage is shown instead.".into());
             out.push("To let thegn manage one (env down / env reap can then remove it):".into());
             let first_env = account.envs.first().map(String::as_str).unwrap_or("?");
+            let paste_env = safe_adopt_env(first_env).then_some(first_env);
             for entry in &account.entries {
-                if safe_adopt_name(&entry.name) {
-                    out.push(format!(
-                        "  thegn env adopt {} --env {}",
-                        entry.name,
-                        cell(first_env)
-                    ));
-                } else {
+                if !safe_adopt_name(&entry.name) {
                     out.push(format!(
                         "  {}: unusual name, adopt by hand",
+                        cell(&entry.name)
+                    ));
+                } else if let Some(env) = paste_env {
+                    out.push(format!("  thegn env adopt {} --env {env}", entry.name));
+                } else {
+                    out.push(format!(
+                        "  {}: unusual env name, adopt by hand",
                         cell(&entry.name)
                     ));
                 }
@@ -2179,6 +2194,60 @@ mod sprites {
                 "{text}"
             );
             assert!(!text.contains("thegn env adopt Unsafe/name"), "{text}");
+        }
+
+        #[test]
+        fn unrecorded_render_never_suggests_an_option_like_name() {
+            let _state = crate::testenv::IsolatedState::new();
+            let fake = fake(Listing::Complete(vec![
+                row("--yes", Some(NOW_MS - HOUR_MS)),
+                row("-leading", Some(NOW_MS - 2 * HOUR_MS)),
+                row("trailing-", Some(NOW_MS - 3 * HOUR_MS)),
+            ]));
+            let report = unrecorded_report(&fake, false);
+            let text = render(&report);
+            for name in ["--yes", "-leading", "trailing-"] {
+                assert!(
+                    text.contains(&format!("  {name}: unusual name, adopt by hand")),
+                    "{text}"
+                );
+                assert!(!text.contains(&format!("thegn env adopt {name}")), "{text}");
+            }
+        }
+
+        #[test]
+        fn unrecorded_render_never_suggests_an_unsafe_env_argument() {
+            let _state = crate::testenv::IsolatedState::new();
+            let long = "a".repeat(70);
+            for env_name in ["prod east", "prod;rm", "prod$()", long.as_str()] {
+                let api_fake = fake(Listing::Complete(vec![row(
+                    "safe-name-1",
+                    Some(NOW_MS - HOUR_MS),
+                )]));
+                let sprites_envs = vec![SpritesEnv {
+                    name: env_name.into(),
+                    api: Some(Box::new(api_fake.clone()) as Box<dyn SpritesReapApi>),
+                    max_lifetime_secs: 3600,
+                }];
+                let mut report = reap(
+                    &sprites_envs,
+                    DRY,
+                    &mut no_tty,
+                    &crate::sprites_reaper::BoundSet::default(),
+                    NOW_MS,
+                )
+                .unwrap();
+                prepare_unrecorded(&mut report, &sprites_envs);
+                let text = render(&report);
+                assert!(
+                    !text.contains("thegn env adopt safe-name-1"),
+                    "{env_name}: {text}"
+                );
+                assert!(
+                    text.contains("safe-name-1: unusual env name, adopt by hand"),
+                    "{env_name}: {text}"
+                );
+            }
         }
 
         #[test]
