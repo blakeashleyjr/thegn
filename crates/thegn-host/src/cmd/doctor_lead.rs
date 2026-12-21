@@ -2,7 +2,7 @@
 //! locally; never writes. Every check is a pure fn over an input struct (so
 //! tests build inputs without touching the host); [`inspect`] gathers them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thegn_core::config::Config;
 use thegn_core::outln;
@@ -633,10 +633,19 @@ pub(crate) fn offending(
     masks: &[PathBuf],
     reexposed: impl FnOnce() -> Vec<PathBuf>,
 ) -> Vec<String> {
+    offending_with(bins, masks, reexposed, |p| std::fs::canonicalize(p).ok())
+}
+
+fn offending_with(
+    bins: &[PathBuf],
+    masks: &[PathBuf],
+    reexposed: impl FnOnce() -> Vec<PathBuf>,
+    mut resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Vec<String> {
     let masked: Vec<(&PathBuf, PathBuf)> = bins
         .iter()
         .filter_map(|b| {
-            let canon = std::fs::canonicalize(b).unwrap_or_else(|_| b.clone());
+            let canon = resolve(b).unwrap_or_else(|| b.clone());
             masks
                 .iter()
                 .any(|r| canon.starts_with(r) || b.starts_with(r))
@@ -661,6 +670,13 @@ pub(crate) fn offending(
 /// Registered repo and local worktree roots, resolved on disk. Each distinct
 /// path is resolved once (every worktree row repeats its repo root).
 fn reexposed_roots(db: &thegn_core::db::Db) -> Vec<PathBuf> {
+    reexposed_roots_with(db, |p| std::fs::canonicalize(p).ok())
+}
+
+fn reexposed_roots_with(
+    db: &thegn_core::db::Db,
+    mut resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
     use thegn_core::store::WorkspaceStore;
     let mut raw: std::collections::BTreeSet<PathBuf> = db
         .workspaces()
@@ -675,17 +691,40 @@ fn reexposed_roots(db: &thegn_core::db::Db) -> Vec<PathBuf> {
             .filter(|w| w.location.trim().is_empty())
             .flat_map(|w| [PathBuf::from(w.worktree), PathBuf::from(w.repo_root)]),
     );
-    raw.into_iter()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect()
+    raw.into_iter().filter_map(|p| resolve(&p)).collect()
 }
 
-/// Whether to ask the daemon for its producer status. `lead_probe` is the
-/// Lead block's own daemon probe (`None` when it did not run): a daemon that
-/// just failed to answer is not asked again, so a hung socket costs one
-/// timeout, not two.
-fn ask_producers(daemon_enabled: bool, lead_probe: Option<bool>) -> bool {
-    daemon_enabled && lead_probe != Some(false)
+/// The daemon diagnostics gathered together once the other checks have run.
+struct DaemonSnapshot {
+    /// `Some(None)` for an older daemon that reports no channel, `Some(Some(ch))`
+    /// when it answers, `None` when the channel was not probed or did not answer.
+    channel: Option<Option<String>>,
+    producers: Option<thegn_core::producer_status::ProducersStatusReply>,
+}
+
+/// Run the other checks first, then gather the daemon channel (when a Lead
+/// block has a daemon row) and the producer status together. Probing after
+/// those checks means a daemon that starts answering mid-doctor is still seen;
+/// a failed probe skips the producer RPC, so a hung socket costs one timeout.
+fn gather_daemon(
+    daemon_enabled: bool,
+    want_channel: bool,
+    checks: impl FnOnce(),
+    probe_channel: impl FnOnce() -> Option<Option<String>>,
+    fetch_producers: impl FnOnce() -> Option<thegn_core::producer_status::ProducersStatusReply>,
+) -> DaemonSnapshot {
+    checks();
+    let channel = if daemon_enabled && want_channel {
+        probe_channel()
+    } else {
+        None
+    };
+    let producers = if daemon_enabled && (!want_channel || channel.is_some()) {
+        fetch_producers()
+    } else {
+        None
+    };
+    DaemonSnapshot { channel, producers }
 }
 
 /// Inspect the Lead's readiness.
@@ -703,7 +742,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         };
     }
     let mut checks = Vec::new();
-    let mut lead_probe = None;
+    let mut daemon_slot = None;
     let clamped = thegn_host_clamped();
     checks.push(check_channel(clamped));
     if let Some(lead) = &cfg.lead {
@@ -719,20 +758,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         if let Some(keychain) = check_macos_keychain(std::env::consts::OS, lead.macos_keychain) {
             checks.push(keychain);
         }
-        let probe = if cfg.daemon.enabled {
-            super::doctor::probe_daemon_channel(cfg)
-        } else {
-            None
-        };
-        if cfg.daemon.enabled {
-            lead_probe = Some(probe.is_some());
-        }
-        checks.push(check_daemon(&DaemonFacts {
-            enabled: cfg.daemon.enabled,
-            answers: probe.is_some(),
-            channel: probe.flatten(),
-            preview: cfg.lead.as_ref().is_some_and(|l| l.preview),
-        }));
+        // The daemon row keeps this position; its facts are gathered after
+        // the slow checks below.
+        daemon_slot = Some(checks.len());
         let state = thegn_core::util::xdg_state_home();
         let addr_path = state
             .join(crate::lead::mcp::CONTROL_DIR_REL)
@@ -792,65 +820,83 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
             members,
         }));
     }
-    if let Some(db) = &db {
-        use thegn_core::store::WorkspaceStore;
-        let roots: Vec<String> = db
-            .workspaces()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|w| w.kind == "repo")
-            .map(|w| w.repo_path)
-            .take(REPO_CAP)
-            .collect();
-        for root in roots {
-            checks.push(check_workers(&worker_facts(cfg, &root)));
-        }
+    let snapshot = gather_daemon(
+        cfg.daemon.enabled,
+        daemon_slot.is_some(),
+        || {
+            if let Some(db) = &db {
+                use thegn_core::store::WorkspaceStore;
+                let roots: Vec<String> = db
+                    .workspaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|w| w.kind == "repo")
+                    .map(|w| w.repo_path)
+                    .take(REPO_CAP)
+                    .collect();
+                for root in roots {
+                    checks.push(check_workers(&worker_facts(cfg, &root)));
+                }
+            }
+            let missing_tasks: Vec<String> = cfg
+                .pipeline
+                .stages
+                .iter()
+                .flat_map(|s| s.validate_tasks())
+                .filter(|t| !cfg.tasks.iter().any(|task| task.name == *t))
+                .map(str::to_owned)
+                .collect();
+            checks.push(check_supervisor(&SupervisorFacts {
+                enabled: cfg.pipeline.supervisor.enabled,
+                stages: cfg.pipeline.stages.len(),
+                missing_tasks,
+                test_timeout_secs: cfg.limits.test_timeout_secs,
+            }));
+            let mq = &cfg.merge_queue;
+            checks.push(check_merge(&MergeFacts {
+                gate_on: mq.gate_on,
+                gate_command_set: !mq.gate_command.trim().is_empty(),
+                gate_timeout_secs: mq.gate_timeout_secs,
+                gate_sandbox: if mq.gate_sandbox == thegn_core::config::GateSandbox::Sealed {
+                    "sealed"
+                } else {
+                    "off"
+                }
+                .to_owned(),
+                sealed: mq.gate_sandbox == thegn_core::config::GateSandbox::Sealed,
+            }));
+            let auto = cfg.effective_automations();
+            let paused = db
+                .as_ref()
+                .is_some_and(|d| thegn_core::automation_control::paused(d));
+            checks.push(check_automations(&AutomationFacts {
+                enabled: auto.enabled,
+                config_rules: auto.rules.len(),
+                lead_rules: lead_rules.len(),
+                max_concurrent_lanes: auto.max_concurrent_lanes,
+                max_spawns_per_day: auto.max_spawns_per_day,
+                paused,
+            }));
+            checks.push(check_push(&push_facts(&cfg.notifications.push)));
+        },
+        || super::doctor::probe_daemon_channel(cfg),
+        || super::inbox::daemon_producers_status(cfg),
+    );
+    let DaemonSnapshot { channel, producers } = snapshot;
+    let answers = channel.is_some();
+    let channel = channel.flatten();
+    if let Some(slot) = daemon_slot {
+        checks.insert(
+            slot,
+            check_daemon(&DaemonFacts {
+                enabled: cfg.daemon.enabled,
+                answers,
+                channel,
+                preview: cfg.lead.as_ref().is_some_and(|l| l.preview),
+            }),
+        );
     }
-    let missing_tasks: Vec<String> = cfg
-        .pipeline
-        .stages
-        .iter()
-        .flat_map(|s| s.validate_tasks())
-        .filter(|t| !cfg.tasks.iter().any(|task| task.name == *t))
-        .map(str::to_owned)
-        .collect();
-    checks.push(check_supervisor(&SupervisorFacts {
-        enabled: cfg.pipeline.supervisor.enabled,
-        stages: cfg.pipeline.stages.len(),
-        missing_tasks,
-        test_timeout_secs: cfg.limits.test_timeout_secs,
-    }));
-    let mq = &cfg.merge_queue;
-    checks.push(check_merge(&MergeFacts {
-        gate_on: mq.gate_on,
-        gate_command_set: !mq.gate_command.trim().is_empty(),
-        gate_timeout_secs: mq.gate_timeout_secs,
-        gate_sandbox: if mq.gate_sandbox == thegn_core::config::GateSandbox::Sealed {
-            "sealed"
-        } else {
-            "off"
-        }
-        .to_owned(),
-        sealed: mq.gate_sandbox == thegn_core::config::GateSandbox::Sealed,
-    }));
-    let auto = cfg.effective_automations();
-    let paused = db
-        .as_ref()
-        .is_some_and(|d| thegn_core::automation_control::paused(d));
-    checks.push(check_automations(&AutomationFacts {
-        enabled: auto.enabled,
-        config_rules: auto.rules.len(),
-        lead_rules: lead_rules.len(),
-        max_concurrent_lanes: auto.max_concurrent_lanes,
-        max_spawns_per_day: auto.max_spawns_per_day,
-        paused,
-    }));
-    checks.push(check_push(&push_facts(&cfg.notifications.push)));
-    let reply = if ask_producers(cfg.daemon.enabled, lead_probe) {
-        super::inbox::daemon_producers_status(cfg)
-    } else {
-        None
-    };
+    let reply = producers;
     checks.push(check_producers(&match &reply {
         Some(r) => ProducerFacts::from_reply(r),
         None => producer_facts(cfg, db.as_ref()),
@@ -1230,12 +1276,130 @@ mod tests {
     }
 
     #[test]
-    fn producers_are_not_asked_of_a_daemon_that_just_failed_to_answer() {
-        assert!(!ask_producers(true, Some(false)));
-        assert!(ask_producers(true, Some(true)));
-        // No Lead block ran the probe: the producers call does its own.
-        assert!(ask_producers(true, None));
-        assert!(!ask_producers(false, None));
+    fn offending_resolves_each_distinct_root_and_binary_once() {
+        use thegn_core::store::WorkspaceStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repos/one", "one", "repo").unwrap();
+        // Every worktree repeats the same repo root; the worktrees themselves
+        // are distinct local paths.
+        db.put_worktree("tab/a", "/repos/one", "/worktrees/a", "main", None, None)
+            .unwrap();
+        db.put_worktree("tab/b", "/repos/one", "/worktrees/b", "feat", None, None)
+            .unwrap();
+        db.put_worktree("tab/c", "/repos/one", "/worktrees/c", "fix", None, None)
+            .unwrap();
+
+        let masks = vec![PathBuf::from("/m")];
+        let bins = vec![PathBuf::from("/m/wt/bin"), PathBuf::from("/m/other/bin")];
+        let resolved = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            Some(if path == Path::new("/worktrees/a") {
+                PathBuf::from("/m/wt")
+            } else {
+                path.to_path_buf()
+            })
+        };
+        let offenders = offending_with(
+            &bins,
+            &masks,
+            || reexposed_roots_with(&db, &resolve),
+            &resolve,
+        );
+        // The first binary is under the re-exposed canonical root and stays
+        // exempt; the second is still reported.
+        assert_eq!(offenders, vec!["/m/other/bin".to_owned()]);
+        let calls = resolved.borrow();
+        let count = |path: &str| {
+            calls
+                .iter()
+                .filter(|called| called.as_path() == Path::new(path))
+                .count()
+        };
+        assert_eq!(count("/repos/one"), 1);
+        assert_eq!(count("/worktrees/a"), 1);
+        assert_eq!(count("/worktrees/b"), 1);
+        assert_eq!(count("/worktrees/c"), 1);
+        assert_eq!(count("/m/wt/bin"), 1);
+        assert_eq!(count("/m/other/bin"), 1);
+        assert_eq!(calls.len(), 6);
+    }
+
+    #[test]
+    fn gather_daemon_probes_once_after_other_checks() {
+        use thegn_core::producer_status::{ProducerKindStatus, ProducersStatusReply};
+
+        let available = std::cell::Cell::new(false);
+        let channel_probes = std::cell::Cell::new(0);
+        let producer_calls = std::cell::Cell::new(0);
+        let reply = ProducersStatusReply {
+            installed: true,
+            headless: true,
+            kinds: vec![ProducerKindStatus {
+                kind: "inbox".into(),
+                armed: true,
+                holder: Some("daemon".into()),
+                ..Default::default()
+            }],
+            inbox: vec![],
+        };
+        // The daemon becomes available while the expensive checks run.
+        let snapshot = gather_daemon(
+            true,
+            true,
+            || available.set(true),
+            || {
+                channel_probes.set(channel_probes.get() + 1);
+                if available.get() {
+                    Some(Some("dev".into()))
+                } else {
+                    None
+                }
+            },
+            || {
+                producer_calls.set(producer_calls.get() + 1);
+                Some(reply.clone())
+            },
+        );
+        assert_eq!(channel_probes.get(), 1);
+        assert_eq!(producer_calls.get(), 1);
+        assert_eq!(snapshot.channel, Some(Some("dev".into())));
+        assert_eq!(snapshot.producers.as_ref(), Some(&reply));
+
+        // A daemon that stays down costs one probe and no producer RPC.
+        let down = gather_daemon(
+            true,
+            true,
+            || {},
+            || {
+                channel_probes.set(channel_probes.get() + 1);
+                None
+            },
+            || {
+                producer_calls.set(producer_calls.get() + 1);
+                None
+            },
+        );
+        assert_eq!(channel_probes.get(), 2);
+        assert_eq!(producer_calls.get(), 1);
+        assert_eq!(down.channel, None);
+        assert!(down.producers.is_none());
+
+        // No Lead block needs the channel: the producer RPC runs directly.
+        let no_lead = gather_daemon(
+            true,
+            false,
+            || {},
+            || panic!("channel probe must not run without a Lead block"),
+            || {
+                producer_calls.set(producer_calls.get() + 1);
+                Some(reply.clone())
+            },
+        );
+        assert_eq!(producer_calls.get(), 2);
+        assert_eq!(no_lead.channel, None);
+        assert_eq!(no_lead.producers, Some(reply));
     }
 
     #[test]

@@ -120,17 +120,14 @@ fn config_input(cfg: &Config) -> (Option<PathBuf>, PathBuf, Vec<(String, String)
     (runtime_dir, home, mounts)
 }
 
-pub(crate) fn json(cfg: &Config) -> serde_json::Value {
-    let (runtime_dir, home, mounts) = config_input(cfg);
-    let input = ExposureInput {
-        runtime_dir: runtime_dir.as_deref(),
-        home: &home,
-        mounts: &mounts,
-    };
-    let runtime_dir_text = runtime_dir.as_ref().map(|path| path.display().to_string());
+fn json_for<'a>(
+    input: &ExposureInput<'a>,
+    resolve: impl FnMut(&Path) -> Option<PathBuf>,
+) -> serde_json::Value {
+    let runtime_dir_text = input.runtime_dir.map(|path| path.display().to_string());
     // Resolved once: the warning names the first of these same mounts.
-    let covering = covers_mounts(&input, real_path).collect::<Vec<_>>();
-    let warnings = warnings_given(&input, || covering.first().copied());
+    let covering = covers_mounts(input, resolve).collect::<Vec<_>>();
+    let warnings = warnings_given(input, || covering.first().copied());
     let run_user_mounts = covering
         .iter()
         .map(|(table, mount)| serde_json::json!({ "table": table, "mount": mount }))
@@ -140,6 +137,16 @@ pub(crate) fn json(cfg: &Config) -> serde_json::Value {
         "run_user_mounts": run_user_mounts,
         "warnings": warnings,
     })
+}
+
+pub(crate) fn json(cfg: &Config) -> serde_json::Value {
+    let (runtime_dir, home, mounts) = config_input(cfg);
+    let input = ExposureInput {
+        runtime_dir: runtime_dir.as_deref(),
+        home: &home,
+        mounts: &mounts,
+    };
+    json_for(&input, real_path)
 }
 
 pub(crate) fn report(cfg: &Config) {
@@ -195,6 +202,53 @@ mod tests {
     fn exposure_is_quiet_on_the_login_runtime_dir() {
         let mounts = vec![("sandbox".into(), "/run:/run".into())];
         assert!(warnings(&input(Some("/run/user/1000"), "/home/me", &mounts)).is_empty());
+    }
+
+    #[test]
+    fn exposure_json_scans_each_eligible_mount_once_and_lists_covering_in_order() {
+        let mounts = vec![
+            ("sandbox".to_string(), "/data/a:/x".to_string()),
+            ("env.one".to_string(), "/data/b:/x".to_string()),
+            ("sandbox".to_string(), "/data/c:/x".to_string()),
+            ("env.two".to_string(), "/data/d:/x".to_string()),
+            ("sandbox".to_string(), ".:/x".to_string()),
+        ];
+        let resolved = std::cell::RefCell::new(Vec::<PathBuf>::new());
+        // `/data/b` and `/data/d` are symlinks to `/`.
+        let resolve = |path: &Path| {
+            resolved.borrow_mut().push(path.to_path_buf());
+            Some(if path.ends_with("b") || path.ends_with("d") {
+                PathBuf::from("/")
+            } else {
+                path.to_path_buf()
+            })
+        };
+        let input = input(Some("/tmp/rt"), "/home/me", &mounts);
+        let value = json_for(&input, resolve);
+        assert_eq!(
+            *resolved.borrow(),
+            [
+                PathBuf::from("/data/a"),
+                PathBuf::from("/data/b"),
+                PathBuf::from("/data/c"),
+                PathBuf::from("/data/d"),
+            ]
+        );
+        assert_eq!(
+            value["run_user_mounts"],
+            serde_json::json!([
+                { "table": "env.one", "mount": "/data/b:/x" },
+                { "table": "env.two", "mount": "/data/d:/x" },
+            ])
+        );
+        let warnings = value["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0]
+                .as_str()
+                .unwrap()
+                .contains("mount env.one:/data/b:/x")
+        );
     }
 
     #[test]
