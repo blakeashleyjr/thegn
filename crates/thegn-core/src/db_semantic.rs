@@ -33,6 +33,12 @@ fn parse_span(s: &str) -> (u32, u32) {
     (start, end)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PATH_IDENTITY_RESOLUTIONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Move all incident edges from an obsolete entity ID to its replacement.
 fn remap_semantic_edges(
     tx: &rusqlite::Transaction<'_>,
@@ -113,18 +119,20 @@ impl SemanticStore for Db {
             let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        {
+        let vanished_ids: Vec<String> = vanished_ids
+            .into_iter()
+            .filter(|id| !retained_ids.contains(id.as_str()))
+            .collect();
+        if !vanished_ids.is_empty() {
             let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
             let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
             for id in vanished_ids {
-                if !retained_ids.contains(id.as_str()) {
-                    delete_src.execute(params![id])?;
-                    delete_dst.execute(params![id])?;
-                }
+                delete_src.execute(params![id])?;
+                delete_dst.execute(params![id])?;
             }
         }
         tx.execute("DELETE FROM sem_entity WHERE file=?1", params![file])?;
-        {
+        if !entities.is_empty() {
             let mut insert = tx.prepare(
                 r#"INSERT OR REPLACE INTO sem_entity
                      (id, file, name, kind, span, source_hash)
@@ -185,7 +193,7 @@ impl SemanticStore for Db {
             let rows = stmt.query_map(params![file], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-        {
+        if !vanished_ids.is_empty() {
             let mut delete_src = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1")?;
             let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
             for id in vanished_ids {
@@ -229,13 +237,13 @@ impl SemanticStore for Db {
 
     fn replace_edges_for_dsts(&self, dst_ids: &[String], edges: &[SemEdgeRow]) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        {
+        if !dst_ids.is_empty() {
             let mut delete_dst = tx.prepare("DELETE FROM sem_edge WHERE dst_id=?1")?;
             for dst in dst_ids {
                 delete_dst.execute(params![dst])?;
             }
         }
-        {
+        if !edges.is_empty() {
             let mut insert = tx.prepare(
                 r#"INSERT OR REPLACE INTO sem_edge (src_id, dst_id, kind)
                    VALUES(?1,?2,?3)"#,
@@ -272,9 +280,8 @@ impl SemanticStore for Db {
 
     fn delete_edges(&self, edges: &[(String, String)]) -> Result<()> {
         let tx = self.conn().unchecked_transaction()?;
-        {
-            let mut delete =
-                tx.prepare("DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2")?;
+        if !edges.is_empty() {
+            let mut delete = tx.prepare("DELETE FROM sem_edge WHERE src_id=?1 AND dst_id=?2")?;
             for (src, dst) in edges {
                 delete.execute(params![src, dst])?;
             }
@@ -412,27 +419,31 @@ impl Db {
             .iter()
             .map(|path| path_identity(Path::new(path)))
             .collect();
-        let registered_roots: Vec<std::path::PathBuf> = roots
-            .iter()
-            .map(|registered| path_identity(Path::new(trim_root(registered))))
-            .collect();
-        let stale: Vec<String> = files
-            .into_iter()
-            .filter(|file| {
-                let identity = path_identity(Path::new(file));
-                if !identity.starts_with(&root_identity)
-                    || listed.contains(&identity)
-                    || !file_is_gone(Path::new(file))
-                {
-                    return false;
-                }
-                registered_roots
+        let mut registered_roots: Option<Vec<std::path::PathBuf>> = None;
+        let mut stale = Vec::new();
+        for file in files {
+            let identity = path_identity(Path::new(&file));
+            if !identity.starts_with(&root_identity)
+                || listed.contains(&identity)
+                || !file_is_gone(Path::new(&file))
+            {
+                continue;
+            }
+            let owners = registered_roots.get_or_insert_with(|| {
+                roots
                     .iter()
-                    .filter(|registered| identity.starts_with(registered))
-                    .max_by_key(|registered| registered.as_os_str().len())
-                    .is_none_or(|owner| owner == &root_identity)
-            })
-            .collect();
+                    .map(|registered| path_identity(Path::new(trim_root(registered))))
+                    .collect()
+            });
+            if owners
+                .iter()
+                .filter(|registered| identity.starts_with(registered))
+                .max_by_key(|registered| registered.as_os_str().len())
+                .is_none_or(|owner| owner == &root_identity)
+            {
+                stale.push(file);
+            }
+        }
         if stale.is_empty() {
             return Ok(0);
         }
@@ -549,6 +560,8 @@ fn file_is_gone(path: &Path) -> bool {
 /// Resolve existing ancestors so absent files reached through a symlink share
 /// the canonical identity of their worktree root.
 fn path_identity(path: &Path) -> std::path::PathBuf {
+    #[cfg(test)]
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
     let mut ancestor = path;
     let mut suffix = Vec::new();
     loop {
@@ -575,6 +588,16 @@ fn path_identity(path: &Path) -> std::path::PathBuf {
     identity
 }
 
+#[cfg(test)]
+fn reset_path_identity_resolutions() {
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn path_identity_resolutions() -> usize {
+    PATH_IDENTITY_RESOLUTIONS.with(|count| count.get())
+}
+
 /// A worktree root without trailing separators, so `/wt/` and `/wt` select and
 /// own the same files. The filesystem root `/` trims to `""`, whose prefix
 /// bounds still anchor on it.
@@ -593,6 +616,48 @@ fn path_prefix_bounds(root: &str) -> (String, String) {
 mod tests {
     use super::*;
     use crate::semantic_graph::entity_id;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    fn count_auth(
+        db: &mut Db,
+        classify: for<'a> fn(AuthAction<'a>) -> Option<&'static str>,
+    ) -> Arc<Mutex<BTreeMap<&'static str, usize>>> {
+        let counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let log = Arc::clone(&counts);
+        db.conn_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let Some(key) = classify(ctx.action) {
+                    *log.lock().unwrap().entry(key).or_default() += 1;
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        counts
+    }
+
+    fn auth_count(counts: &Arc<Mutex<BTreeMap<&'static str, usize>>>, key: &str) -> usize {
+        counts.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+
+    fn classify_semantic<'a>(action: AuthAction<'a>) -> Option<&'static str> {
+        match action {
+            AuthAction::Insert {
+                table_name: "sem_entity",
+            } => Some("entity_insert"),
+            AuthAction::Insert {
+                table_name: "sem_edge",
+            } => Some("edge_insert"),
+            AuthAction::Delete {
+                table_name: "sem_edge",
+            } => Some("edge_delete"),
+            AuthAction::Delete {
+                table_name: "sem_entity",
+            } => Some("entity_delete"),
+            _ => None,
+        }
+    }
 
     fn row(id: &str, file: &str, name: &str, kind: EntityKind, hash: &str) -> SemEntityRow {
         SemEntityRow {
@@ -1477,67 +1542,32 @@ mod tests {
 
     #[test]
     fn semantic_batch_prepares_entity_insert_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let mut db = Db::open_memory().unwrap();
-        let inserts = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&inserts);
-        db.conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Insert {
-                    table_name: "sem_entity",
-                } = ctx.action
-                {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
+        let entities = [
+            row("a", "/wt/a.rs", "a", EntityKind::Function, "h"),
+            row("b", "/wt/a.rs", "b", EntityKind::Function, "h"),
+            row("c", "/wt/a.rs", "c", EntityKind::Function, "h"),
+        ];
 
-        db.replace_file_entities(
-            "/wt/a.rs",
-            &[
-                row("a", "/wt/a.rs", "a", EntityKind::Function, "h"),
-                row("b", "/wt/a.rs", "b", EntityKind::Function, "h"),
-                row("c", "/wt/a.rs", "c", EntityKind::Function, "h"),
-            ],
-        )
-        .unwrap();
+        db.replace_file_entities("/wt/a.rs", &entities).unwrap();
+        assert_eq!(auth_count(&counts, "entity_insert"), 1);
         assert_eq!(
-            inserts.load(Ordering::SeqCst),
-            1,
-            "entity insert should be prepared once per file"
+            auth_count(&counts, "edge_delete"),
+            0,
+            "a fresh file must not prepare unused edge deletes"
         );
+
+        // Replacing a file whose entity IDs all survive prepares no edge deletes.
+        db.replace_file_entities("/wt/a.rs", &entities).unwrap();
+        assert_eq!(auth_count(&counts, "entity_insert"), 2);
+        assert_eq!(auth_count(&counts, "edge_delete"), 0);
     }
 
     #[test]
     fn semantic_edge_rewrites_prepare_statements_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let mut db = Db::open_memory().unwrap();
-        let inserts = Arc::new(AtomicUsize::new(0));
-        let deletes = Arc::new(AtomicUsize::new(0));
-        let insert_counter = Arc::clone(&inserts);
-        let delete_counter = Arc::clone(&deletes);
-        db.conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                match ctx.action {
-                    AuthAction::Insert {
-                        table_name: "sem_edge",
-                    } => insert_counter.fetch_add(1, Ordering::SeqCst),
-                    AuthAction::Delete {
-                        table_name: "sem_edge",
-                    } => delete_counter.fetch_add(1, Ordering::SeqCst),
-                    _ => 0,
-                };
-                Authorization::Allow
-            }))
-            .unwrap();
-
+        let counts = count_auth(&mut db, classify_semantic);
         let edge = |src: &str, dst: &str| SemEdgeRow {
             src_id: src.to_string(),
             dst_id: dst.to_string(),
@@ -1549,24 +1579,26 @@ mod tests {
             &[edge("s", "d1"), edge("s", "d2"), edge("s", "d3")],
         )
         .unwrap();
-        assert_eq!(inserts.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_count(&counts, "edge_insert"), 1);
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
 
-        deletes.store(0, Ordering::SeqCst);
+        counts.lock().unwrap().clear();
         db.replace_edges_for_dsts(&dsts, &[]).unwrap();
-        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
+        assert_eq!(
+            auth_count(&counts, "edge_insert"),
+            0,
+            "an empty edge batch must not prepare an INSERT"
+        );
 
-        deletes.store(0, Ordering::SeqCst);
+        counts.lock().unwrap().clear();
         db.delete_edges(&[("s".into(), "d1".into()), ("s".into(), "d2".into())])
             .unwrap();
-        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_count(&counts, "edge_delete"), 1);
     }
 
     #[test]
     fn replace_file_without_entities_prepares_edge_deletes_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let mut db = Db::open_memory().unwrap();
         db.conn()
             .execute(
@@ -1576,34 +1608,148 @@ mod tests {
                 [],
             )
             .unwrap();
-        let deletes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&deletes);
-        db.conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Delete {
-                    table_name: "sem_edge",
-                } = ctx.action
-                {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
 
         db.replace_file_without_entities("/wt/a.rs", "h").unwrap();
         assert_eq!(
-            deletes.load(Ordering::SeqCst),
+            auth_count(&counts, "edge_delete"),
             2,
             "both edge deletes should be prepared once, not once per row"
+        );
+
+        counts.lock().unwrap().clear();
+        db.replace_file_without_entities("/wt/empty.rs", "h").unwrap();
+        assert_eq!(
+            auth_count(&counts, "edge_delete"),
+            0,
+            "a file with no old entities must not prepare edge deletes"
         );
     }
 
     #[test]
-    fn prune_unlisted_prepares_delete_statements_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+    fn repeated_edge_remaps_prepare_each_statement_once() {
+        let mut db = Db::open_memory().unwrap();
+        db.conn()
+            .execute_batch(
+                "INSERT INTO sem_entity(id,file,name,kind,span,source_hash) VALUES
+                   ('old-a','/wt/a.rs','a','function','1-1','h'),
+                   ('old-b','/wt/a.rs','b','function','2-2','h'),
+                   ('x','/wt/x.rs','x','function','1-1','h'),
+                   ('y','/wt/y.rs','y','function','1-1','h');
+                 INSERT INTO sem_edge(src_id,dst_id,kind) VALUES
+                   ('x','old-a','call'),
+                   ('old-a','old-b','call'),
+                   ('old-b','y','call');",
+            )
+            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
 
+        db.upsert_entity(&row("new-a", "/wt/a.rs", "a", EntityKind::Function, "h"))
+            .unwrap();
+        db.upsert_entity(&row("new-b", "/wt/a.rs", "b", EntityKind::Function, "h"))
+            .unwrap();
+        assert_eq!(auth_count(&counts, "edge_insert"), 2);
+        assert_eq!(auth_count(&counts, "edge_delete"), 2);
+
+        let edges: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM sem_edge WHERE (src_id,dst_id) IN
+                   (VALUES('x','new-a'),('new-a','new-b'),('new-b','y'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edges, 3);
+        let total: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM sem_edge", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn prune_unlisted_resolves_registered_roots_lazily_once() {
+        use crate::store::WorkspaceStore;
+        use std::fs;
+
+        let mut db = Db::open_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        db.put_worktree("root", &root_s, &root_s, "main", None, None)
+            .unwrap();
+        for index in 0..2 {
+            let other = tempfile::tempdir().unwrap();
+            let other_s = other.path().to_string_lossy().into_owned();
+            db.put_worktree(
+                &format!("other{index}"),
+                &other_s,
+                &other_s,
+                "main",
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let present = root.join("present.rs");
+        fs::write(&present, "fn present() {}\n").unwrap();
+        let present_s = present.to_string_lossy().into_owned();
+        db.upsert_entity(&row(
+            "present",
+            &present_s,
+            "present",
+            EntityKind::Function,
+            "h",
+        ))
+        .unwrap();
+
+        // No stale candidate: only the root and file identities resolve.
+        reset_path_identity_resolutions();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            0
+        );
+        assert_eq!(path_identity_resolutions(), 2);
+
+        // A missing file that is still listed skips the ownership check too.
+        let listed_s = root.join("listed.rs").to_string_lossy().into_owned();
+        db.upsert_entity(&row(
+            "listed",
+            &listed_s,
+            "listed",
+            EntityKind::Function,
+            "h",
+        ))
+        .unwrap();
+        reset_path_identity_resolutions();
+        let listed = HashSet::from([listed_s]);
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &listed)
+                .unwrap(),
+            0
+        );
+        assert_eq!(path_identity_resolutions(), 4);
+
+        // Multiple stale candidates resolve the registered roots once per prune.
+        for name in ["a.rs", "b.rs"] {
+            let file = root.join(name).to_string_lossy().into_owned();
+            db.upsert_entity(&row(name, &file, name, EntityKind::Function, "h"))
+                .unwrap();
+        }
+        reset_path_identity_resolutions();
+        assert_eq!(
+            db.prune_unlisted_semantic_files(&root_s, &HashSet::new())
+                .unwrap(),
+            3
+        );
+        // Root (1) + four files (4) + three registered roots resolved once (3).
+        assert_eq!(path_identity_resolutions(), 8);
+    }
+
+    #[test]
+    fn prune_unlisted_prepares_delete_statements_once() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("gone");
         let file_a = root.join("a.rs").to_string_lossy().into_owned();
@@ -1617,19 +1763,7 @@ mod tests {
                 params![file_a, file_b],
             )
             .unwrap();
-        let deletes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&deletes);
-        db.conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Delete {
-                    table_name: "sem_entity",
-                } = ctx.action
-                {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
 
         let root_s = root.to_string_lossy().into_owned();
         assert_eq!(
@@ -1637,15 +1771,11 @@ mod tests {
                 .unwrap(),
             2
         );
-        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_count(&counts, "entity_delete"), 1);
     }
 
     #[test]
     fn prune_missing_prepares_delete_statements_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let dir = tempfile::tempdir().unwrap();
         let gone = dir.path().join("gone");
         let file_a = gone.join("a.rs").to_string_lossy().into_owned();
@@ -1659,22 +1789,10 @@ mod tests {
                 params![file_a, file_b],
             )
             .unwrap();
-        let deletes = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&deletes);
-        db.conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Delete {
-                    table_name: "sem_entity",
-                } = ctx.action
-                {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
+        let counts = count_auth(&mut db, classify_semantic);
 
         let (scanned, _) = db.prune_missing_semantic_files(0, 10).unwrap();
         assert_eq!(scanned, 2);
-        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(auth_count(&counts, "entity_delete"), 1);
     }
 }

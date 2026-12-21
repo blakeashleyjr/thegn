@@ -85,13 +85,6 @@ impl SessionMigrationStore for Db {
             .map(MigrationWorktree::from);
         let groups = session_groups(self, active_session)?;
         let tabs = session_tabs(self, active_session)?;
-        let mut tabs_by_group: BTreeMap<&str, Vec<_>> = BTreeMap::new();
-        for tab in &tabs {
-            tabs_by_group
-                .entry(tab.group_name.as_str())
-                .or_default()
-                .push(migration_tab(active_session, tab.clone()));
-        }
         let all_groups: Vec<MigrationGroup> = groups
             .iter()
             .map(|group| MigrationGroup {
@@ -101,9 +94,11 @@ impl SessionMigrationStore for Db {
                 worktree: group.worktree.clone(),
                 ordinal: group.ordinal,
                 active_tab: group.active_tab,
-                tabs: tabs_by_group
-                    .remove(group.name.as_str())
-                    .unwrap_or_default(),
+                tabs: tabs
+                    .iter()
+                    .filter(|tab| tab.group_name == group.name)
+                    .map(|tab| migration_tab(active_session, tab.clone()))
+                    .collect(),
             })
             .collect();
         // Keep every sidebar row in the target snapshot. The pure planner
@@ -187,50 +182,48 @@ impl SessionMigrationStore for Db {
             if let Some(worktree) = &bundle.worktree {
                 result.counts.worktrees = insert_worktree(db, worktree)?;
             }
-            let conn = db.conn();
-            let mut insert_group = conn.prepare(
-                "INSERT OR IGNORE INTO tab_groups
-                   (session_name,name,kind,worktree,ordinal,active_tab)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-            )?;
-            let mut insert_tab = conn.prepare(
-                "INSERT OR IGNORE INTO group_tabs
-                   (session_name,group_name,ordinal,title,pane_tree,focused_pane,
-                    pane_cwds,pane_cmds,pane_sessions,scrollback_snapshot)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULLIF(?9,''),?10)",
-            )?;
             for group in &imported.groups {
                 let row = persisted_group(group);
-                result.counts.tab_groups += insert_group.execute(params![
-                    group.session_name,
-                    row.name,
-                    row.kind,
-                    row.worktree,
-                    row.ordinal,
-                    row.active_tab,
-                ])?;
+                result.counts.tab_groups += db.conn().execute(
+                    "INSERT OR IGNORE INTO tab_groups
+                       (session_name,name,kind,worktree,ordinal,active_tab)
+                     VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![
+                        group.session_name,
+                        row.name,
+                        row.kind,
+                        row.worktree,
+                        row.ordinal,
+                        row.active_tab,
+                    ],
+                )?;
                 for tab in &group.tabs {
                     let row = persisted_tab(tab);
-                    result.counts.group_tabs += insert_tab.execute(params![
-                        tab.session_name,
-                        row.group_name,
-                        row.ordinal,
-                        row.title,
-                        row.pane_tree,
-                        row.focused_pane,
-                        row.pane_cwds,
-                        row.pane_cmds,
-                        "",
-                        row.scrollback_snapshot,
-                    ])?;
+                    result.counts.group_tabs += db.conn().execute(
+                        "INSERT OR IGNORE INTO group_tabs
+                           (session_name,group_name,ordinal,title,pane_tree,focused_pane,
+                            pane_cwds,pane_cmds,pane_sessions,scrollback_snapshot)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,NULLIF(?9,''),?10)",
+                        params![
+                            tab.session_name,
+                            row.group_name,
+                            row.ordinal,
+                            row.title,
+                            row.pane_tree,
+                            row.focused_pane,
+                            row.pane_cwds,
+                            row.pane_cmds,
+                            "",
+                            row.scrollback_snapshot,
+                        ],
+                    )?;
                 }
             }
-            let mut insert_ui = conn.prepare(
-                "INSERT OR IGNORE INTO ui_state(scope,key,value) VALUES (?1,?2,?3)",
-            )?;
             for row in &bundle.ui_state {
-                result.counts.ui_state +=
-                    insert_ui.execute(params![row.scope, row.key, row.value])?;
+                result.counts.ui_state += db.conn().execute(
+                    "INSERT OR IGNORE INTO ui_state(scope,key,value) VALUES (?1,?2,?3)",
+                    params![row.scope, row.key, row.value],
+                )?;
             }
             if let Some(pin) = &bundle.pin_state {
                 db.conn().execute(
@@ -240,39 +233,36 @@ impl SessionMigrationStore for Db {
                     params![bundle.session_name, pin, bundle.pin_updated_at],
                 )?;
             }
-            let mut insert_dispatch = conn.prepare(
-                "INSERT INTO agent_dispatches
-                   (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,
-                    parent_id,session_id,artifact_path,note,chunk_path,report,chunk_scope,
-                    dispatch_kind)
-                 VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,?7,?8,?9,?10,?11,?12)",
-            )?;
             for (dispatch, row) in bundle.dispatches.iter().zip(&imported.dispatches) {
-                insert_dispatch.execute(params![
-                    dispatch.issue_id,
-                    dispatch.worktree_path,
-                    dispatch.agent_name,
-                    dispatch.dispatched_at_ms,
-                    row.status,
-                    row.stage,
-                    row.artifact_path,
-                    row.note,
-                    row.chunk_path,
-                    row.report,
-                    row.chunk_scope,
-                    crate::pipeline_run::classify_dispatch_kind(
-                        row.stage.as_deref(),
-                        row.artifact_path.as_deref(),
-                    ),
-                ])?;
+                db.conn().execute(
+                    "INSERT INTO agent_dispatches
+                       (issue_id,worktree_path,agent_name,dispatched_at_ms,status,stage,
+                        parent_id,session_id,artifact_path,note,chunk_path,report,chunk_scope,
+                        dispatch_kind)
+                     VALUES (?1,?2,?3,?4,?5,?6,NULL,NULL,?7,?8,?9,?10,?11,?12)",
+                    params![
+                        dispatch.issue_id,
+                        dispatch.worktree_path,
+                        dispatch.agent_name,
+                        dispatch.dispatched_at_ms,
+                        row.status,
+                        row.stage,
+                        row.artifact_path,
+                        row.note,
+                        row.chunk_path,
+                        row.report,
+                        row.chunk_scope,
+                        crate::pipeline_run::classify_dispatch_kind(
+                            row.stage.as_deref(),
+                            row.artifact_path.as_deref(),
+                        ),
+                    ],
+                )?;
                 result
                     .dispatch_id_map
-                    .insert(dispatch.source_id, conn.last_insert_rowid());
+                    .insert(dispatch.source_id, db.conn().last_insert_rowid());
                 result.counts.dispatches += 1;
             }
-            let mut update_parent = conn.prepare(
-                "UPDATE agent_dispatches SET parent_id=?1,session_id=NULL WHERE id=?2",
-            )?;
             for dispatch in &bundle.dispatches {
                 let Some(target_id) = result.dispatch_id_map.get(&dispatch.source_id) else {
                     continue;
@@ -280,17 +270,20 @@ impl SessionMigrationStore for Db {
                 let parent = dispatch
                     .parent_id
                     .and_then(|id| result.dispatch_id_map.get(&id).copied());
-                update_parent.execute(params![parent, target_id])?;
+                db.conn().execute(
+                    "UPDATE agent_dispatches SET parent_id=?1,session_id=NULL WHERE id=?2",
+                    params![parent, target_id],
+                )?;
             }
-            let mut insert_note = conn.prepare(
-                "INSERT INTO agent_dispatch_notes(dispatch_id,created_at_ms,text)
-                 VALUES (?1,?2,?3)",
-            )?;
             for note in &imported.notes {
                 let Some(dispatch_id) = result.dispatch_id_map.get(&note.dispatch_id) else {
                     continue;
                 };
-                insert_note.execute(params![dispatch_id, note.created_at_ms, note.text])?;
+                db.conn().execute(
+                    "INSERT INTO agent_dispatch_notes(dispatch_id,created_at_ms,text)
+                     VALUES (?1,?2,?3)",
+                    params![dispatch_id, note.created_at_ms, note.text],
+                )?;
                 result.counts.dispatch_notes += 1;
             }
             Ok(())
@@ -340,56 +333,38 @@ impl SessionMigrationStore for Db {
             if current != *bundle {
                 anyhow::bail!("source migration state changed after preflight; refusing cleanup");
             }
-            let conn = db.conn();
             let group_names: Vec<&str> = bundle
                 .groups
                 .iter()
                 .map(|group| group.name.as_str())
                 .collect();
-            {
-                let mut delete_tabs = conn.prepare(
+            for name in group_names {
+                result.counts.group_tabs += db.conn().execute(
                     "DELETE FROM group_tabs WHERE session_name=?1 AND group_name=?2",
+                    params![bundle.session_name, name],
                 )?;
-                let mut delete_groups = conn.prepare(
+                result.counts.tab_groups += db.conn().execute(
                     "DELETE FROM tab_groups WHERE session_name=?1 AND name=?2 AND worktree=?3",
+                    params![bundle.session_name, name, bundle.worktree_path],
                 )?;
-                for name in group_names {
-                    result.counts.group_tabs +=
-                        delete_tabs.execute(params![bundle.session_name, name])?;
-                    result.counts.tab_groups += delete_groups.execute(params![
-                        bundle.session_name,
-                        name,
-                        bundle.worktree_path
-                    ])?;
-                }
             }
-            {
-                let mut delete_ui =
-                    conn.prepare("DELETE FROM ui_state WHERE scope=?1 AND key=?2")?;
-                for row in &bundle.ui_state {
-                    result.counts.ui_state +=
-                        delete_ui.execute(params![row.scope, row.key])?;
-                }
+            for row in &bundle.ui_state {
+                result.counts.ui_state += db.conn().execute(
+                    "DELETE FROM ui_state WHERE scope=?1 AND key=?2",
+                    params![row.scope, row.key],
+                )?;
             }
-            {
-                let mut delete_note = conn.prepare(
+            for note in &bundle.notes {
+                result.counts.dispatch_notes += db.conn().execute(
                     "DELETE FROM agent_dispatch_notes WHERE id=?1 AND dispatch_id=?2",
+                    params![note.source_id, note.dispatch_id],
                 )?;
-                for note in &bundle.notes {
-                    result.counts.dispatch_notes +=
-                        delete_note.execute(params![note.source_id, note.dispatch_id])?;
-                }
             }
-            {
-                let mut delete_dispatch = conn.prepare(
+            for dispatch in &bundle.dispatches {
+                result.counts.dispatches += db.conn().execute(
                     "DELETE FROM agent_dispatches WHERE id=?1 AND worktree_path=?2",
+                    params![dispatch.source_id, bundle.worktree_path],
                 )?;
-                for dispatch in &bundle.dispatches {
-                    result.counts.dispatches += delete_dispatch.execute(params![
-                        dispatch.source_id,
-                        bundle.worktree_path
-                    ])?;
-                }
             }
             result.counts.attention = db.conn().execute(
                 "DELETE FROM session_attention WHERE worktree_path=?1",
@@ -1692,64 +1667,6 @@ mod tests {
         assert_eq!(kind.as_deref(), Some("plain"));
     }
 
-    fn multi_row_source() -> (Db, MigrationBundle) {
-        let source = Db::open_memory().unwrap();
-        source
-            .conn()
-            .execute(
-                "INSERT INTO worktrees(worktree,session_name,tab_name,repo_path,branch,agent,created_at,location,position)
-                 VALUES('/history','source','tab','/repo','feature','agent',1,'',3)",
-                [],
-            )
-            .unwrap();
-        for index in 0..2 {
-            source
-                .conn()
-                .execute(
-                    "INSERT INTO tab_groups(session_name,name,kind,worktree,ordinal,active_tab)
-                     VALUES('source',?1,'branch','/history',?2,0)",
-                    params![format!("g{index}"), index],
-                )
-                .unwrap();
-            source
-                .conn()
-                .execute(
-                    "INSERT INTO group_tabs(session_name,group_name,ordinal,title,pane_tree,pane_cwds,pane_cmds,scrollback_snapshot)
-                     VALUES('source',?1,0,'tab','{}','{}','cmd','')",
-                    params![format!("g{index}")],
-                )
-                .unwrap();
-            source
-                .conn()
-                .execute(
-                    "INSERT INTO agent_dispatches(issue_id,worktree_path,agent_name,dispatched_at_ms,status,note,report)
-                     VALUES(?1,'/history','agent',1,'running','note','report')",
-                    params![format!("THE-{index}")],
-                )
-                .unwrap();
-            let dispatch_id = source.conn().last_insert_rowid();
-            source
-                .conn()
-                .execute(
-                    "INSERT INTO agent_dispatch_notes(dispatch_id,created_at_ms,text)
-                     VALUES(?1,2,'progress')",
-                    params![dispatch_id],
-                )
-                .unwrap();
-            source
-                .conn()
-                .execute(
-                    "INSERT INTO ui_state(scope,key,value) VALUES('sidebar',?1,'true')",
-                    params![format!("collapse:g{index}")],
-                )
-                .unwrap();
-        }
-        let bundle = source
-            .migration_snapshot("source", "target", "source", "/history")
-            .unwrap();
-        (source, bundle)
-    }
-
     #[test]
     fn notes_for_dispatches_prepares_query_once() {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
@@ -1798,110 +1715,5 @@ mod tests {
             1,
             "notes query should be prepared once for all dispatches"
         );
-    }
-
-    #[test]
-    fn import_migration_prepares_row_inserts_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-
-        let (_source, bundle) = multi_row_source();
-        let mut target = Db::open_memory().unwrap();
-        let plan = plan_migration(
-            bundle,
-            target
-                .migration_target_snapshot("source", "/history")
-                .unwrap(),
-            HistoryPolicy::Include,
-        )
-        .unwrap();
-        let counts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let log = Arc::clone(&counts);
-        target
-            .conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Insert { table_name } = ctx.action
-                    && matches!(
-                        table_name,
-                        "tab_groups"
-                            | "group_tabs"
-                            | "ui_state"
-                            | "agent_dispatches"
-                            | "agent_dispatch_notes"
-                    )
-                {
-                    *log.lock().unwrap().entry(table_name.to_string()).or_default() += 1;
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
-
-        target.import_migration(&plan).unwrap();
-        let counts = counts.lock().unwrap();
-        for table in [
-            "tab_groups",
-            "group_tabs",
-            "ui_state",
-            "agent_dispatches",
-            "agent_dispatch_notes",
-        ] {
-            assert_eq!(
-                counts.get(table).copied(),
-                Some(1),
-                "{table} insert should be prepared once per import"
-            );
-        }
-        let snapshot = target
-            .migration_target_snapshot("source", "/history")
-            .unwrap();
-        assert_eq!(snapshot.groups.len(), 2);
-        assert!(snapshot.groups.iter().all(|group| group.tabs.len() == 1));
-    }
-
-    #[test]
-    fn cleanup_migration_prepares_row_deletes_once() {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex};
-
-        let (mut source, bundle) = multi_row_source();
-        let counts = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
-        let log = Arc::clone(&counts);
-        source
-            .conn_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Delete { table_name } = ctx.action
-                    && matches!(
-                        table_name,
-                        "tab_groups"
-                            | "group_tabs"
-                            | "ui_state"
-                            | "agent_dispatches"
-                            | "agent_dispatch_notes"
-                    )
-                {
-                    *log.lock().unwrap().entry(table_name.to_string()).or_default() += 1;
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
-
-        let cleaned = source.cleanup_migration(&bundle).unwrap();
-        assert!(cleaned.source_deleted);
-        let counts = counts.lock().unwrap();
-        for table in [
-            "tab_groups",
-            "group_tabs",
-            "ui_state",
-            "agent_dispatches",
-            "agent_dispatch_notes",
-        ] {
-            assert_eq!(
-                counts.get(table).copied(),
-                Some(1),
-                "{table} delete should be prepared once per cleanup"
-            );
-        }
     }
 }
