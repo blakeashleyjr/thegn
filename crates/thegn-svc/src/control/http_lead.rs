@@ -48,9 +48,11 @@ fn lead_target(verb: Verb, body: &Value) -> String {
 }
 
 /// The user-level view topic whose data a Lead-surface verb returns, if any.
-/// `notifications.list` is the inbox itself and `overview.get` folds the same
-/// rows into its attention list, so a pairing needs the `notifications` topic
-/// for either, exactly as `views.get notifications` does.
+/// For an ordinary pairing, `notifications.list` is the inbox itself and
+/// `overview.get` folds the same rows into its attention list, so the pairing
+/// needs the `notifications` topic for either, exactly as
+/// `views.get notifications` does. A paired device's filtered `overview.get`
+/// is exempt (see `inbox_refused`); its `notifications.list` is not.
 const INBOX_TOPIC: &str = "notifications";
 
 /// Whether `ctx` may not call `verb` because it would read the notification
