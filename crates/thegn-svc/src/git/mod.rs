@@ -1175,14 +1175,33 @@ pub(super) fn run_text_strict(loc: &GitLoc, args: &[&str]) -> Result<String> {
 /// bridge when one is connected, so these no longer pay a per-op `sprite exec` /
 /// `ssh` process spawn — the bridge's `exec` already carries the exit code.
 fn run_status(loc: &GitLoc, args: &[&str]) -> Result<(i32, String)> {
+    run_status_with_env(loc, &[], args)
+}
+
+/// Like `run_status`, but adds explicit environment entries to both the bridge
+/// and CLI command paths so the override reaches the actual git process.
+fn run_status_with_env(
+    loc: &GitLoc,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> Result<(i32, String)> {
     if let Some(b) = crate::bridge::for_loc(loc) {
         let argv = bridge_git_argv(loc, args);
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let r = b.exec_read(&refs, None, &[])?; // read: no-upstream/absent-ref probes
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        let r = b.exec_read(&refs, None, &envs)?; // read: no-upstream/absent-ref probes
         return Ok((r.exit, decode_strict(r.stdout_bytes()?, args)?));
     }
     let guarded_args = read_argv(loc, args);
-    let out = output_bounded(loc.git_command(&guarded_args), args)
+    let command = if envs.is_empty() {
+        loc.git_command(&guarded_args)
+    } else {
+        loc.git_command_env(envs, &guarded_args)
+    };
+    let out = output_bounded(command, args)
         .with_context(|| format!("git {}", args.join(" ")))?;
     Ok((
         out.status.code().unwrap_or(-1),
