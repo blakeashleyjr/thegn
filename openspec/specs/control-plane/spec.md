@@ -682,6 +682,23 @@ absent; unsupported fields on strict query routes SHALL be retained for handler
 validation, including when their value is null. Other `POST` parameters SHALL
 remain in the JSON body.
 
+### Requirement: Security-relevant OpenSpec fields need a daemon honoured echo
+
+A client open request that sets a security-relevant `OpenSpec` field SHALL be
+accepted only when the daemon's `SessionInfo` reply echoes that field in
+`honoured`. On a missing echo, every client path that opens a session —
+including `thegn api call sessions.open`, MCP generic dispatch, and
+`ControlClient::call_raw` — SHALL kill the freshly opened session and refuse
+with `daemon-skew` naming the missing fields rather than report the session as
+established.
+
+#### Scenario: Generic sessions.open against an older daemon
+
+- **WHEN** `thegn api call sessions.open` sends `secret_env_file_path` to a
+  daemon whose open reply has no matching `honoured` entry
+- **THEN** the client kills the new session and returns `daemon-skew` naming
+  `secret_env_file_path`
+
 ### Requirement: The control wire schema is pinned
 
 The control API's wire types SHALL derive a JSON schema emitted to `docs/api/control-v1.json`, and a snapshot test SHALL fail on any wire change that does not regenerate the file (`THEGN_UPDATE_SNAPSHOTS=1`).
