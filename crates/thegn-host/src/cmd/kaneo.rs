@@ -507,7 +507,7 @@ fn kaneo_instance_fence(base: &str) -> Result<std::fs::File> {
 fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
     let base = resolve_base(cfg, base_url)?;
     outln!("Instance: {base}");
-    let has_api_key = api_key_configured(&cfg.issues.kaneo.api_key);
+    let has_api_key = api_key_configured(&configured_api_key(cfg, &base));
     let stored = thegn_core::db::Db::open()
         .ok()
         .and_then(|db| db.get_kaneo_token(&base).ok().flatten());
@@ -520,6 +520,23 @@ fn status(cfg: &Config, base_url: Option<String>) -> Result<()> {
         None => outln!("Device token: none (run `thegn kaneo login`)"),
     }
     Ok(())
+}
+
+/// The API key reference configured for the instance at `base`: the token of
+/// the active Kaneo account with that `base_url`, else the legacy
+/// `[issues.kaneo].api_key`. `status` resolves the instance from the accounts
+/// first, so reading only the legacy key reported "not set" for a named
+/// account that has a token.
+fn configured_api_key(cfg: &Config, base: &str) -> String {
+    cfg.issues
+        .active_accounts()
+        .into_iter()
+        .find(|a| {
+            a.provider == thegn_core::config::IssueProviderKind::Kaneo
+                && a.base_url.trim_end_matches('/') == base
+                && !a.token.trim().is_empty()
+        })
+        .map_or_else(|| cfg.issues.kaneo.api_key.clone(), |a| a.token)
 }
 
 /// Whether the configured Kaneo `api_key` resolves to a usable value. It uses
@@ -582,6 +599,43 @@ mod tests {
         assert!(!api_key_configured("keyring:"));
         assert!(api_key_configured("kaneo_literal_key"));
         assert!(!api_key_configured(""));
+    }
+
+    /// `status` names the instance of the first active Kaneo account, so the
+    /// key it reports must be that account's token. It read only the legacy
+    /// `[issues.kaneo].api_key` and said "not set" for a named account.
+    #[test]
+    fn status_reads_the_api_key_of_the_account_it_names() {
+        let mut cfg = Config::default();
+        cfg.issues
+            .issue_accounts
+            .push(thegn_core::config::IssueAccount {
+                name: "work".into(),
+                provider: thegn_core::config::IssueProviderKind::Kaneo,
+                enabled: true,
+                token: "kaneo_account_key".into(),
+                base_url: "https://kaneo.example/".into(),
+                ..Default::default()
+            });
+        let base = resolve_base(&cfg, None).unwrap();
+        assert_eq!(base, "https://kaneo.example");
+        assert_eq!(configured_api_key(&cfg, &base), "kaneo_account_key");
+        assert!(api_key_configured(&configured_api_key(&cfg, &base)));
+        // Another instance (`--base-url`) does not borrow that account's key.
+        assert_eq!(
+            configured_api_key(&cfg, "https://other.example"),
+            cfg.issues.kaneo.api_key
+        );
+        assert_ne!(cfg.issues.kaneo.api_key, "kaneo_account_key");
+
+        // The legacy sub-table still answers when no account carries a key.
+        let mut legacy = Config::default();
+        legacy.issues.kaneo.base_url = "https://kaneo.example".into();
+        legacy.issues.kaneo.api_key = "kaneo_legacy_key".into();
+        assert_eq!(
+            configured_api_key(&legacy, "https://kaneo.example"),
+            "kaneo_legacy_key"
+        );
     }
 
     use thegn_core::db::Db;
