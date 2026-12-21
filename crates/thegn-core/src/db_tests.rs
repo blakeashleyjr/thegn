@@ -43,6 +43,51 @@ fn read_only_handle_yields_a_read_only_peer() {
 }
 
 #[test]
+fn immutable_read_only_handle_keeps_an_immutable_peer_without_sidecars() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("immutable-peer.db");
+    let writer = Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE marker(value TEXT NOT NULL);
+             INSERT INTO marker(value) VALUES ('checkpointed');
+             PRAGMA wal_checkpoint(TRUNCATE);",
+        )
+        .unwrap();
+    drop(writer);
+    let wal = wal_sidecar(&path);
+    let shm = shm_sidecar(&path);
+    for sidecar in [&wal, &shm] {
+        if sidecar.exists() {
+            std::fs::remove_file(sidecar).unwrap();
+        }
+    }
+
+    let reader = Db::open_read_only_at(&path).unwrap().unwrap();
+    let peer = reader.open_peer().unwrap();
+    assert!(peer.conn().is_readonly("main").unwrap());
+    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
+    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    let error = peer
+        .conn()
+        .execute("CREATE TABLE peer_must_not_write(value TEXT)", [])
+        .expect_err("a peer of an immutable read-only handle must not gain write access");
+    assert!(
+        matches!(
+            error,
+            rusqlite::Error::SqliteFailure(code, _)
+                if code.code == rusqlite::ErrorCode::ReadOnly
+        ),
+        "expected a read-only refusal, got {error}"
+    );
+    assert!(!wal.exists(), "immutable peer must not create a WAL sidecar");
+    assert!(!shm.exists(), "immutable peer must not create a SHM sidecar");
+    drop(peer);
+    drop(reader);
+}
+
+#[test]
 fn current_version_open_rejects_lanes_without_attempt_uniqueness() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("missing-lane-key.db");
@@ -1200,7 +1245,14 @@ fn explicit_db_open_restricts_created_state_to_owner() {
 fn tolerant_explicit_db_open_restricts_created_state_to_owner() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("profile/state/thegn");
+    std::fs::create_dir_all(&state).unwrap();
     let path = state.join("thegn.db");
+    #[cfg(unix)]
+    {
+        crate::fsperm::set_mode_for_test(&state, 0o755).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    }
     drop(Db::open_at_allowing_older_build(&path).unwrap());
 
     if let Some(mode) = crate::fsperm::mode_bits(&state).unwrap() {
@@ -1215,31 +1267,73 @@ fn tolerant_explicit_db_open_restricts_created_state_to_owner() {
 fn explicit_db_open_restricts_wal_and_shm_to_owner() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("profile/state/thegn/thegn.db");
-    let db = Db::open_at(&path).unwrap();
-    db.set_ui_state("test", "key", "value").unwrap();
+    let writer = Db::open_at(&path).unwrap();
+    writer.set_ui_state("test", "key", "value").unwrap();
+    let wal = wal_sidecar(&path);
+    let shm = shm_sidecar(&path);
+    #[cfg(unix)]
+    {
+        assert!(wal.exists(), "live WAL sidecar must exist");
+        assert!(shm.exists(), "live SHM sidecar must exist");
+        for file in [&path, &wal, &shm] {
+            crate::fsperm::set_mode_for_test(file, 0o644).unwrap();
+        }
+    }
 
+    let db = Db::open_at(&path).unwrap();
+    db.set_ui_state("test", "key", "value-2").unwrap();
+    #[cfg(unix)]
+    {
+        assert!(wal.exists(), "live WAL sidecar must exist");
+        assert!(shm.exists(), "live SHM sidecar must exist");
+    }
     for (label, file) in [
         ("database", path.clone()),
-        ("wal", wal_sidecar(&path)),
-        ("shm", shm_sidecar(&path)),
+        ("wal", wal.clone()),
+        ("shm", shm.clone()),
     ] {
-        if !file.exists() {
-            continue;
-        }
         if let Some(mode) = crate::fsperm::mode_bits(&file).unwrap() {
             assert_eq!(mode, 0o600, "{label} mode");
         }
     }
     drop(db);
+    drop(writer);
+}
+
+#[test]
+fn existing_write_and_compatible_opens_tighten_wide_database_files() {
+    let (_dir, path) = compatible_v66_fixture();
+    #[cfg(unix)]
+    crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    let existing = Db::open_existing_write_at(&path).unwrap().unwrap();
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600, "existing write open database mode");
+    }
+    drop(existing);
+    #[cfg(unix)]
+    crate::fsperm::set_mode_for_test(&path, 0o644).unwrap();
+    let compatible = Db::open_compatible_at(&path, SchemaOperation::LandLifecycleBookkeeping)
+        .unwrap()
+        .unwrap();
+    if let Some(mode) = crate::fsperm::mode_bits(&path).unwrap() {
+        assert_eq!(mode, 0o600, "read-write compatible open database mode");
+    }
+    drop(compatible);
 }
 
 #[test]
 fn schema_lock_is_owner_only() {
     let dir = tempfile::tempdir().unwrap();
     let database = dir.path().join("thegn.db");
+    let lock_path = schema_lock_path(&database);
+    #[cfg(unix)]
+    {
+        std::fs::write(&lock_path, b"").unwrap();
+        crate::fsperm::set_mode_for_test(&lock_path, 0o644).unwrap();
+    }
     let lock = open_schema_lock(&database).unwrap();
 
-    if let Some(mode) = crate::fsperm::mode_bits(&schema_lock_path(&database)).unwrap() {
+    if let Some(mode) = crate::fsperm::mode_bits(&lock_path).unwrap() {
         assert_eq!(mode, 0o600);
     }
     drop(lock);
