@@ -333,10 +333,14 @@ occurrence limit.
 
 Week numbers MUST count weeks starting on the rule's week start, with week 1
 being the first week that has at least four days in the year. A set-position
-selection MUST apply to each interval of the rule's frequency. When BYSETPOS is
-present on a secondly, minutely or hourly rule that uses BYMINUTE/BYSECOND
-expansion, the expander MUST return a typed refusal until it can select from
-the resulting candidate set.
+selection MUST apply to each interval of the rule's frequency. Within a
+secondly, minutely or hourly interval, BYMINUTE (hourly) and BYSECOND (hourly
+and minutely) MUST expand the interval into one candidate per listed value,
+defaulting to the start's own minute or second, while coarser parts limit; a
+set-position selection then chooses from that expanded candidate set.
+`BYSECOND=60` names a leap second, which cannot be represented: a sub-daily rule
+listing 60 MUST return an unsupported-recurrence refusal rather than dropping
+that candidate from the set.
 
 YEARLY rules SHALL support BYDAY across the whole year when BYMONTH is absent,
 and BYMONTHDAY across every month when BYMONTH is absent. BYYEARDAY SHALL
@@ -383,10 +387,21 @@ no more than one with an end.
 - **THEN** week 1 is the Sunday-start week containing January 4th, not the
   ISO week 1
 
+#### Scenario: An hourly rule with several minutes
+
+- **WHEN** an hourly rule starting at 09:00 lists minutes 0 and 30
+- **THEN** each hour produces an occurrence at :00 and at :30
+
 #### Scenario: A set position on an hourly rule
 
 - **WHEN** an hourly rule limited to some hours selects set position 2
 - **THEN** no occurrence is produced, because each hour holds one candidate
+
+#### Scenario: A sub-daily leap-second BYSECOND
+
+- **WHEN** a minutely rule lists `BYSECOND=0,60` and selects set position 2
+- **THEN** expansion returns an unsupported-recurrence refusal instead of
+  selecting from a set with the leap second omitted
 
 #### Scenario: Additional dates without a rule
 
