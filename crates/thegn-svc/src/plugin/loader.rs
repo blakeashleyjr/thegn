@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 use thegn_core::plugin_api::{
     API_VERSION, CadenceHint, Capability, ExtensionPoint, HOST_EXTENSION_SUPPORT, HostContract,
-    NegotiatedManifest, PluginSpec, SupportState, WorktreeFieldCaps,
+    NegotiatedManifest, PluginSpec, RejectionKind, SupportState, WorktreeFieldCaps,
 };
 
 pub use thegn_core::plugin_api::MAX_PLUGIN_TIMEOUT_SECS;
@@ -121,6 +121,8 @@ pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
 pub struct SpecProblem {
     pub plugin: String,
     pub problem: String,
+    /// Stable negotiation classification when the problem came from a rejected contribution.
+    pub rejection_kind: Option<RejectionKind>,
 }
 
 /// Admission decision for one discovered plugin specification.
@@ -265,6 +267,7 @@ pub fn admit_with_backend(
                                 rejected.contribution.id.as_str(),
                                 rejected.reason
                             ),
+                            rejection_kind: Some(rejected.kind),
                         }
                     }));
                     if problems.is_empty() {
@@ -277,6 +280,7 @@ pub fn admit_with_backend(
                     problems.push(SpecProblem {
                         plugin: id,
                         problem,
+                        rejection_kind: None,
                     });
                     PluginDecision::Invalid(problems)
                 }
@@ -350,7 +354,12 @@ fn read_manifest(path: &Path) -> Result<(String, String), String> {
 
 impl std::fmt::Display for SpecProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.plugin, self.problem)
+        if let Some(RejectionKind::Unsupported { state }) = self.rejection_kind {
+            let state = state.map_or("unknown", SupportState::as_str);
+            write!(f, "{}: unsupported ({state}): {}", self.plugin, self.problem)
+        } else {
+            write!(f, "{}: {}", self.plugin, self.problem)
+        }
     }
 }
 
@@ -389,6 +398,7 @@ fn discover_with_digests(
                 problems.push(SpecProblem {
                     plugin: plugin.spec.manifest.id.as_str().to_string(),
                     problem: format!("could not digest [[plugins]] entry: {error}"),
+                    rejection_kind: None,
                 });
                 source_digests.push(String::new());
             }
@@ -523,6 +533,7 @@ fn discovery_problem(path: &Path, problem: String) -> SpecProblem {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string()),
         problem,
+        rejection_kind: None,
     }
 }
 
@@ -615,6 +626,7 @@ fn duplicate_id_problems<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<SpecProb
                 } else {
                     format!("duplicate plugin id (differs only by case from {first:?})")
                 },
+                rejection_kind: None,
             });
         } else {
             seen.insert(canonical, id.to_string());
@@ -637,6 +649,7 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
         Err(e) => out.push(SpecProblem {
             plugin: p.spec.manifest.id.as_str().to_string(),
             problem: e,
+            rejection_kind: None,
         }),
         Ok(neg) => {
             for rejected in &neg.rejected_contributions {
@@ -647,6 +660,7 @@ pub fn check_spec(p: &LoadedPlugin) -> Vec<SpecProblem> {
                         rejected.contribution.id.as_str(),
                         rejected.reason
                     ),
+                    rejection_kind: Some(rejected.kind),
                 });
             }
         }
@@ -661,6 +675,7 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
         out.push(SpecProblem {
             plugin: id.clone(),
             problem,
+            rejection_kind: None,
         })
     };
     if let Some(problem) = directory_cwd_problem(p) {
@@ -874,6 +889,7 @@ pub fn native_trust_refusal_with(
     Some(SpecProblem {
         plugin: plugin.spec.manifest.id.as_str().to_string(),
         problem,
+        rejection_kind: None,
     })
 }
 
@@ -1769,6 +1785,9 @@ cadence = { kind = "interval", millis = 250 }
         let contract = host_contract();
         let developer_guide = include_str!("../../../../docs/extending/plugin.md");
         let help = include_str!("../../../../docs/help/plugins.md");
+        assert!(help.contains("../extending/plugin.md#current-host-support-api-06"));
+        assert!(!help.contains("are reserved wire vocabulary"));
+        assert!(!help.contains("are deferred wire vocabulary"));
         for row in HOST_EXTENSION_SUPPORT {
             let name = row.extension_point.wire_name();
             assert!(
@@ -1845,6 +1864,14 @@ cadence = { kind = "interval", millis = 250 }
             if disposition.host_call_scopes.is_empty() {
                 assert_eq!(row[4], "none", "unexpected host-call scopes for {name}");
             }
+            assert_eq!(
+                row[6], disposition.lifecycle_and_resources,
+                "wrong lifecycle and resource boundary for {name}"
+            );
+            assert_eq!(
+                row[7], disposition.trust_boundary,
+                "wrong trust boundary for {name}"
+            );
             assert!(help.contains(name), "plugin help omits {name}");
         }
 
@@ -1898,6 +1925,28 @@ cadence = { kind = "interval", millis = 250 }
                 "{name}"
             );
 
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = Config {
+                plugins: vec![plugin_spec.clone()],
+                ..Default::default()
+            };
+            let admitted = admit(&cfg, tmp.path());
+            let admitted_problems = admitted.problems();
+            assert_eq!(
+                admitted_problems[0].rejection_kind,
+                Some(RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                }),
+                "admission must preserve the unsupported type for {name}"
+            );
+            assert!(
+                admitted_problems[0]
+                    .to_string()
+                    .contains("unsupported (reserved):"),
+                "plugin check output must expose a stable unsupported result: {admitted_problems:?}"
+            );
+            assert!(admitted.startable().is_err(), "{name} must not start");
+
             let problems = check_spec(&LoadedPlugin {
                 spec: plugin_spec,
                 dir: None,
@@ -1909,7 +1958,71 @@ cadence = { kind = "interval", millis = 250 }
                     .contains(&format!("unsupported extension point {name}: reserved"))),
                 "plugin check must report {name} unsupported: {problems:?}"
             );
+            assert_eq!(
+                problems[0].rejection_kind,
+                Some(RejectionKind::Unsupported {
+                    state: Some(SupportState::Reserved)
+                }),
+                "standalone check must preserve the unsupported type for {name}"
+            );
         }
+    }
+
+    #[test]
+    fn mixed_manifest_with_deferred_adapter_is_typed_and_non_startable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut plugin_spec = spec("mixed-adapter", vec!["true".into()]);
+        plugin_spec.mode = PluginMode::Resident;
+        plugin_spec
+            .manifest
+            .capabilities
+            .extend([
+                Capability::new("surface", "statusbar"),
+                Capability::new("surface", "provider"),
+            ]);
+        plugin_spec
+            .manifest
+            .contributions
+            .push(interval_contribution("mixed-adapter.status", 1_000));
+        plugin_spec.manifest.contributions.push(Contribution {
+            id: thegn_core::plugin_api::ContributionId::new("mixed-adapter.ci"),
+            extension_point: ExtensionPoint::CiProvider,
+            label: "CI".into(),
+            surface: Some(thegn_core::plugin_api::SurfaceId::new("mixed-adapter.ci")),
+            cadence: CadenceHint::OnDemand,
+            metadata: Default::default(),
+            caps: serde_json::Value::Null,
+            chord: None,
+        });
+        let cfg = Config {
+            plugins: vec![plugin_spec],
+            ..Default::default()
+        };
+        let negotiated = negotiate(&cfg.plugins[0]).unwrap();
+        assert_eq!(negotiated.accepted_contributions.len(), 1);
+        assert_eq!(negotiated.rejected_contributions.len(), 1);
+
+        let admitted = admit(&cfg, tmp.path());
+        assert_eq!(
+            admitted.plugins[0]
+                .plugin
+                .spec
+                .manifest
+                .contributions
+                .len(),
+            2
+        );
+        let PluginDecision::Invalid(problems) = &admitted.plugins[0].decision else {
+            panic!("a rejected deferred adapter must invalidate the whole plugin");
+        };
+        assert_eq!(problems.len(), 1);
+        assert_eq!(
+            problems[0].rejection_kind,
+            Some(RejectionKind::Unsupported {
+                state: Some(SupportState::Reserved)
+            })
+        );
+        assert!(admitted.startable().is_err());
     }
 
     #[test]

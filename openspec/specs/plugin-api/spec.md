@@ -111,6 +111,11 @@ mark that surface supported.
 - **WHEN** help calls a reserved extension point wired
 - **THEN** the contract drift test fails naming that extension point
 
+The typed rejection kind and support state SHALL flow through the shared
+admission result consumed by `plugin check`. A rejected contribution makes its
+enabled plugin non-startable, including when its manifest also contains an
+otherwise accepted contribution.
+
 ### Requirement: Non-UI adapter vocabulary stays explicitly deferred
 
 `Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`, and

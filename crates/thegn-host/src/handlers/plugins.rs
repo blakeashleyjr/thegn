@@ -4441,6 +4441,7 @@ mod tests {
             thegn_svc::plugin::loader::SpecProblem {
                 plugin: "p".into(),
                 problem: "old".into(),
+                rejection_kind: None,
             },
         ]))
         .unwrap();
@@ -6520,10 +6521,12 @@ mod tests {
                     plugin: "untrusted-plugin".into(),
                     problem: "refused: declares network:example.com; add trusted_native = true"
                         .into(),
+                    rejection_kind: None,
                 },
                 thegn_svc::plugin::loader::SpecProblem {
                     plugin: "second-plugin".into(),
                     problem: "refused: declares run:git; add trusted_native = true".into(),
+                    rejection_kind: None,
                 },
             ]),
         );

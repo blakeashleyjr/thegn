@@ -832,6 +832,7 @@ pub fn resolve_launch_in(
         return Err(SpecProblem {
             plugin: plugin.spec.manifest.id.as_str().to_string(),
             problem: format!("refused: {problem}; plugin not started"),
+            rejection_kind: None,
         });
     }
     let env = super::resolve_launch_env(plugin, state_anchor)?;
@@ -856,6 +857,7 @@ pub fn resolve_launch_in(
             "refused: {why}; plugin not started (set trusted_native = true in its [[plugins]] \
              entry to run it unsandboxed with your full user authority)"
         ),
+        rejection_kind: None,
     };
     if let Some(dir) = &cwd
         && !dir.is_dir()

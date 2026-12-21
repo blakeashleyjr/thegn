@@ -2696,7 +2696,7 @@ pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
         capability: "surface:automation",
         host_call_scopes: &[],
         reason: "The native automation engine owns rule evaluation; a plugin trigger and authority model is not defined.",
-        lifecycle_and_resources: "No adapter callback or adapter-specific resources; other accepted contributions may share the plugin process.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or adapter-specific resources are created.",
         trust_boundary: "No plugin grants or execution authority are inferred from the contribution.",
     },
     AdapterDisposition {
@@ -2706,7 +2706,7 @@ pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
         capability: "surface:harness",
         host_call_scopes: &[],
         reason: "THE-117 established the harness seam, but the runtime registry remains closed to plugins.",
-        lifecycle_and_resources: "No adapter callback or harness/session resources; other accepted contributions may share the plugin process.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or harness/session resources are created.",
         trust_boundary: "Plugin scope checks do not contain native subprocesses; future adapters need an explicit trust policy.",
     },
     AdapterDisposition {
@@ -2716,7 +2716,7 @@ pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
         capability: "surface:program",
         host_call_scopes: &[],
         reason: "No plugin-facing program selection or lifecycle contract is defined.",
-        lifecycle_and_resources: "No adapter callback or program process resources; other accepted contributions may share the plugin process.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no adapter callback or program process resources are created.",
         trust_boundary: "`surface:program` grants no process-launch authority.",
     },
     AdapterDisposition {
@@ -2726,7 +2726,7 @@ pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
         capability: "surface:provider",
         host_call_scopes: &[],
         reason: "The current CI selector is closed and cannot select dynamic plugin providers; the CI adapter has no production construction path.",
-        lifecycle_and_resources: "No provider callback or CI resources; other accepted contributions may share the plugin process.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no provider callback or CI resources are created.",
         trust_boundary: "`surface:provider` grants no network access and does not contain plugin code.",
     },
     AdapterDisposition {
@@ -2736,7 +2736,7 @@ pub static ADAPTER_DISPOSITIONS: &[AdapterDisposition] = &[
         capability: "surface:provider",
         host_call_scopes: &[],
         reason: "The current forge selector is closed and cannot select dynamic plugin providers.",
-        lifecycle_and_resources: "No provider callback or forge resources; other accepted contributions may share the plugin process.",
+        lifecycle_and_resources: "Any rejected contribution refuses the enabled plugin before startup; no provider callback or forge resources are created.",
         trust_boundary: "`surface:provider` grants no network access and does not contain plugin code.",
     },
 ];
@@ -4758,6 +4758,10 @@ timeout_secs = 5
                 .reason
                 .contains("AppTab requires a surface")
         );
+        assert_eq!(
+            no_surface.rejected_contributions[0].kind,
+            RejectionKind::MissingSurface
+        );
     }
 
     #[test]
@@ -5291,6 +5295,10 @@ timeout_secs = 5
             neg.rejected_contributions[0].reason,
             "extension point StatusBarSegment requires declared capability surface:statusbar"
         );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::MissingCapability
+        );
 
         let reserved = support_spec(
             ExtensionPoint::PanelSection,
@@ -5301,6 +5309,12 @@ timeout_secs = 5
         assert_eq!(
             neg.rejected_contributions[0].reason,
             "unsupported extension point PanelSection: reserved by THE-108"
+        );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::Unsupported {
+                state: Some(SupportState::Reserved)
+            }
         );
 
         let one_shot_provider = support_spec(
@@ -5318,6 +5332,10 @@ timeout_secs = 5
             neg.rejected_contributions[0]
                 .reason
                 .contains("does not support mode one_shot")
+        );
+        assert_eq!(
+            neg.rejected_contributions[0].kind,
+            RejectionKind::ModeOrCadence
         );
     }
 
@@ -5337,6 +5355,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("requires API 0.2.0")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::RequiresNewerApi
         );
     }
 
@@ -5358,6 +5380,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("duplicate contribution id support-test.row")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::Duplicate
         );
     }
 
@@ -5388,6 +5414,10 @@ timeout_secs = 5
             negotiated.rejected_contributions[0]
                 .reason
                 .contains("duplicate surface support-test.surface")
+        );
+        assert_eq!(
+            negotiated.rejected_contributions[0].kind,
+            RejectionKind::Duplicate
         );
     }
 

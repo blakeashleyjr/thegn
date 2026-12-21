@@ -167,12 +167,8 @@ dropped.
 It requires `surface:rowfield`; its `caps.field` name uses
 `[a-z0-9_-]{1,32}`, and each `update` replaces the field's row values.
 
-The general compositor host accepts `WorktreeField`, `AppTab`,
-`StatusBarSegment`, `NotificationSource`, `PaletteAction`, and `IssueProvider`
-extension points. `PanelSection`, `SidebarTab`,
-`Theme`, `Automation`, `HarnessAdapter`, `ProgramAdapter`, `CiProvider`,
-`ForgeProvider`, and `DebugAdapter` are wire vocabulary only there:
-`thegn plugin check` rejects them until their host runtime lands. `DataSource`
+The generated [plugin support and disposition matrix](../extending/plugin.md#current-host-support-api-06)
+lists the support state for every extension point and host verb. `DataSource`
 has a separate, calendar-account-specific command adapter; it is not a general
 UI contribution. Native theme files and configured drawer tools are not runtime
 plugin surfaces.
@@ -267,19 +263,13 @@ existing issue JSON shapes and maps an RPC `unsupported` reply to the same
 typed unsupported behavior. Unanswered calls time out at the plugin's
 `timeout_secs` (clamped to 1–3600 seconds with a warning) and surface like any
 provider error. Re-invoking a running one-shot reports that the contribution
-is already running. `CiProvider`/`ForgeProvider`
-are reserved wire vocabulary for the same pattern.
+is already running. The support and disposition matrix records the CI and
+forge provider decisions.
 
-`Automation`, `HarnessAdapter`, and `ProgramAdapter` are also deferred wire
-vocabulary. The native automation engine owns rule evaluation; the harness
-registry is not open to plugins; and the program selector has no plugin
-lifecycle contract. `CiProvider` and `ForgeProvider` remain unsupported because
-their selectors cannot choose dynamic plugin providers. All five are rejected
-before adapter activation, allocate no adapter-specific resources, and gain no
-execution or network authority from their surface capability. An independently
-accepted contribution may still use the same plugin process. Each needs an owned
-implementation issue, a defined lifecycle/resource/trust contract, and
-conformance fixtures before host support can change.
+Any rejected contribution makes the whole enabled plugin invalid, so a
+manifest that combines a deferred adapter with an otherwise accepted
+contribution cannot start. The generated matrix is the canonical list of
+adapter decisions, lifecycle and resource boundaries, and trust limits.
 
 A manifest that is a symlink, or that lists the same capability twice, is
 refused. An issue plugin's update reply is checked against the requested
