@@ -7,6 +7,7 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 
+use thegn_core::git_operand as op;
 use thegn_core::remote::GitLoc;
 use thegn_core::submodule::{
     AncestorFacts, SubmoduleConflict, SubmoduleDiff, SubmoduleDiffKind, SubmoduleDirection,
@@ -318,6 +319,9 @@ pub(crate) fn dirty_from_outputs(submodule_output: &str, ordinary_output: &str) 
 }
 
 pub(crate) fn diffs(loc: &GitLoc, base: &str) -> Result<Vec<SubmoduleDiff>> {
+    // `base` sits in an option-parsing position: an option-shaped value such
+    // as `--output=<file>` would make this read write a file.
+    let base = op::revision(base)?;
     let mut args = vec!["-c", "core.quotePath=false", "diff"];
     if base == "HEAD" {
         // For the current worktree, compare only the index with HEAD. Gitlink
@@ -357,6 +361,8 @@ pub(crate) fn summary(
     new: &str,
     limit: usize,
 ) -> Result<SubmoduleSummary> {
+    // Both ids reach `merge-base` and `log` in option-parsing positions.
+    let (old, new) = (op::revision(old)?, op::revision(new)?);
     if old == new {
         return Ok(SubmoduleSummary::bounded(
             SubmoduleDirection::Unknown,
@@ -556,6 +562,11 @@ pub(crate) fn conflicts(
             "conflict paths too large for submodule enrichment: {total_bytes} > {MAX_CONFLICT_PATH_BYTES} bytes"
         );
     }
+    // The trees precede `--` in the `ls-tree` argv, so refuse option shapes.
+    if let Some(tree) = base {
+        op::revision(tree)?;
+    }
+    let (ours, theirs) = (op::revision(ours)?, op::revision(theirs)?);
     let deadline = std::time::Instant::now() + ENRICH_DEADLINE;
     let mut unique: Vec<&str> = Vec::with_capacity(paths.len());
     let mut seen = std::collections::HashSet::new();
@@ -781,6 +792,40 @@ mod tests {
                 .downcast_ref::<RecursiveSubmoduleInitRefused>()
                 .is_some()
         );
+    }
+
+    /// An option-shaped base must be refused before git runs: `git diff
+    /// --output=<file>` would otherwise create the named file from a read.
+    #[test]
+    fn diffs_refuse_an_option_shaped_base_without_writing_a_file() {
+        let repo = TestRepo::new("submodule-diffs-option-base");
+        let planted = repo.dir.join("planted-by-diff");
+        let base = format!("--output={}", planted.display());
+        assert!(diffs(&repo.loc(), &base).is_err());
+        assert!(!planted.exists(), "git diff wrote {planted:?}");
+    }
+
+    #[test]
+    fn summary_and_conflicts_refuse_option_shaped_revisions() {
+        let repo = TestRepo::new("submodule-option-revisions");
+        let loc = repo.loc();
+        let refused = |error: anyhow::Error| {
+            error
+                .downcast_ref::<thegn_core::git_operand::OperandError>()
+                .is_some()
+        };
+        assert!(refused(summary(&loc, "--all", "HEAD", 5).unwrap_err()));
+        assert!(refused(summary(&loc, "HEAD", "--all", 5).unwrap_err()));
+        let paths = vec!["vendor/lib".to_string()];
+        assert!(refused(
+            conflicts(&loc, &paths, None, "--name-only", "HEAD").unwrap_err()
+        ));
+        assert!(refused(
+            conflicts(&loc, &paths, None, "HEAD", "--name-only").unwrap_err()
+        ));
+        assert!(refused(
+            conflicts(&loc, &paths, Some("--name-only"), "HEAD", "HEAD").unwrap_err()
+        ));
     }
 
     #[test]

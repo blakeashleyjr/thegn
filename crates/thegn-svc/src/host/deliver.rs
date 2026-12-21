@@ -48,7 +48,9 @@ fn checked_offset(stdout: &str) -> Result<u64, String> {
         .map_err(|_| format!("offset query: unparsable size {answer:?}"))
 }
 
-/// Remote staging directory for in-flight archives.
+/// Remote staging directory for in-flight archives. The commands that create
+/// it and the archive run under `umask 077`: the local cache is owner-only, so
+/// the copy on a shared host must not be readable by its other users.
 const REMOTE_STAGE_DIR: &str = "$HOME/.cache/thegn/oci";
 /// No byte progress for this long ⇒ the transfer is stalled: kill + retryable.
 const STALL_LIMIT: Duration = Duration::from_secs(120);
@@ -239,7 +241,7 @@ pub(super) fn ssh_stream(
                     // || echo 0` turned that rejection into a silent offset of
                     // 0 — which re-appends a file that was already complete.
                     &format!(
-                        "mkdir -p -- {} && \
+                        "umask 077 && mkdir -p -- {} && \
                          if [ -f {} ]; then size=$(wc -c < {}) || exit $?; \
                          printf '%s\\n' \"$size\"; else printf '0\\n'; fi",
                         remote_parent_expr(&remote_partial),
@@ -341,8 +343,10 @@ fn cat_append_with_limit(
     stall_limit: Duration,
 ) -> Result<(), ClassifiedErr> {
     use std::process::{Command, Stdio};
-    let argv =
-        runner.control_shell_argv(&format!("cat -- >> {}", remote_path_expr(remote_partial)));
+    let argv = runner.control_shell_argv(&format!(
+        "umask 077 && cat -- >> {}",
+        remote_path_expr(remote_partial)
+    ));
     let mut command = Command::new(&argv[0]);
     command
         .args(&argv[1..])
@@ -1021,7 +1025,7 @@ pub fn stream_archive_over_ssh(
     let out = runner
         .exec(
             &format!(
-                "mkdir -p -- {parent_expr} && \
+                "umask 077 && mkdir -p -- {parent_expr} && \
                  if [ -f {path_expr} ]; then size=$(wc -c < {path_expr}) || exit $?; \
                  printf 'present\\n%s\\n' \"$size\"; \
                  else printf 'missing\\n0\\n'; fi"
@@ -2035,6 +2039,33 @@ mod tests {
 
         assert_eq!(std::fs::read(&dst).unwrap(), payload);
         assert_eq!(std::fs::read(&neighbor).unwrap(), b"keep me".to_vec());
+    }
+
+    /// The staged copy lands on a host other users may share: neither the
+    /// staging directory nor the archive may be group/world accessible.
+    #[cfg(unix)]
+    #[test]
+    fn stream_archive_over_ssh_creates_owner_only_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("private-destination");
+        let src = dir.join("src.bin");
+        std::fs::write(&src, b"archive bytes").unwrap();
+        let stage = dir.join("stage");
+        let dst = stage.join("archive.tar");
+
+        stream_archive_over_ssh(
+            &local_runner(),
+            &src,
+            &dst.to_string_lossy(),
+            &mut |_, _| {},
+        )
+        .expect("fresh destination is streamed");
+
+        assert_eq!(std::fs::read(&dst).unwrap(), b"archive bytes".to_vec());
+        for path in [&stage, &dst] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{path:?} has mode {mode:o}");
+        }
     }
 
     #[test]
