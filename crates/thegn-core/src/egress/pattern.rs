@@ -358,16 +358,24 @@ impl HostRules {
     /// Whether `host` on `port` passes the rules. `default_ports` is the
     /// policy's own `ports` list, used by entries without a port suffix.
     pub fn allows(&self, host: &str, port: u16, default_ports: &[u16]) -> bool {
-        // Canonicalise the query once (trim, lowercase, IDNA) rather than once
-        // per pattern: `HostPattern::matches` would redo it for every entry of
-        // both lists. `None` is a malformed name, which only `*` matches.
-        let canonical = normalize_query(host);
-        let hit = |pattern: &HostPattern, ports: &[u16]| {
-            pattern.ports.allows(port, ports)
-                && (pattern.kind == PatternKind::Any
-                    || canonical
-                        .as_deref()
-                        .is_some_and(|host| pattern.matches_canonical(host)))
+        // Canonicalise the query lazily, at most once (trim, lowercase, IDNA)
+        // rather than once per pattern: `HostPattern::matches` would redo it
+        // for every entry of both lists. The outer `None` means "not computed
+        // yet"; `Some(None)` caches a malformed name, which only `*` matches.
+        // Ports (and `*`) are checked before the name so paths that never need
+        // the canonical form do no work.
+        let mut canonical: Option<Option<String>> = None;
+        let mut hit = |pattern: &HostPattern, ports: &[u16]| {
+            if !pattern.ports.allows(port, ports) {
+                return false;
+            }
+            if pattern.kind == PatternKind::Any {
+                return true;
+            }
+            canonical
+                .get_or_insert_with(|| normalize_query(host))
+                .as_deref()
+                .is_some_and(|host| pattern.matches_canonical(host))
         };
         // A block entry without a port suffix blocks every port: the policy's
         // default ports only narrow what an allow entry grants, never a deny.
@@ -682,6 +690,30 @@ mod tests {
         // `*` still matches a malformed name, on both sides.
         assert!(!rules(&["example.com"], &["*"]).allows("a..b", 443, &[]));
         assert!(rules(&["*"], &[]).allows("a..b", 443, &[]));
+    }
+
+    #[test]
+    fn allows_skips_normalisation_when_no_pattern_needs_the_name() {
+        let cases: [(HostRules, &str, u16, bool); 4] = [
+            (rules(&[], &[]), "B\u{fc}cher.de", 443, true),
+            (rules(&["example.com"], &["*"]), "B\u{fc}cher.de", 443, false),
+            (rules(&["*"], &[]), "B\u{fc}cher.de", 443, true),
+            (
+                rules(&["a.example:8443"], &["b.example:9443"]),
+                "B\u{fc}cher.de",
+                443,
+                false,
+            ),
+        ];
+        for (set, host, port, expected) in cases {
+            NORMALIZE_QUERY_CALLS.with(|calls| calls.set(0));
+            assert_eq!(set.allows(host, port, &[]), expected, "{host:?}:{port}");
+            assert_eq!(
+                NORMALIZE_QUERY_CALLS.with(std::cell::Cell::get),
+                0,
+                "{host:?}:{port} normalised a query no pattern needed"
+            );
+        }
     }
 
     #[test]
