@@ -70,8 +70,7 @@ impl AmdSmuCollector {
             return Err(io::ErrorKind::NotFound);
         };
         let bytes = metrics_file.read_all().map_err(|error| error.kind())?;
-        let mut metrics = GpuMetrics::default();
-        let decoded = decode(bytes, &mut metrics);
+        let (decoded, metrics) = decode(bytes);
         Ok(AmdSmuCard {
             card: card.index,
             suspended: false,
@@ -333,6 +332,39 @@ mod tests {
         assert_eq!(
             frame.parts.amd_smu.cards[0].metrics.temperature_edge,
             Some(6500)
+        );
+    }
+
+    #[test]
+    fn active_sample_initializes_metrics_once_inside_decode() {
+        let collector_source = include_str!("amd_smu.rs");
+        assert_eq!(
+            collector_source
+                .matches(concat!("GpuMetrics", "::default()"))
+                .count(),
+            2,
+            "only the suspended and error paths may construct default metrics in the collector"
+        );
+        assert!(
+            !collector_source.contains(concat!("decode(bytes, ", "&mut metrics)")),
+            "active sampling must receive metrics from decode instead of pre-defaulting them"
+        );
+        let parser_source = include_str!("../parse/amd_gpu_metrics.rs");
+        let decode_source = parser_source
+            .split("pub fn decode(")
+            .nth(1)
+            .and_then(|rest| rest.split("\nfn ").next())
+            .expect("decode function exists");
+        assert_eq!(
+            decode_source
+                .matches(concat!("GpuMetrics", "::default()"))
+                .count(),
+            1,
+            "decode must initialize metrics exactly once"
+        );
+        assert!(
+            decode_source.contains(concat!("-> (Decoded, ", "GpuMetrics)")),
+            "decode must return the initialized metrics"
         );
     }
 

@@ -574,6 +574,7 @@ perf: bench bench-idle bench-micro
 perf-selftest: test-perf-flood-budget
     bash test/perf/pause-process-scan.sh
     bash test/perf/rss-sample.sh
+    bash test/perf/lib/test_macos_resources.sh
     bash test/perf/idle-cpu-selftest.sh
     bash test/perf/darwin-spawn-selftest.sh
     python3 -B test/perf/lib/spawn-trace.py --self-test

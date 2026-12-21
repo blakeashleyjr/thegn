@@ -232,16 +232,16 @@ fn rand_start() -> usize {
 
 /// The ordered lane list for one attempt pass over `route`, with upstream-account
 /// pinning and (optionally) usage-aware headroom ordering applied.
-fn attempt_lanes(
+fn attempt_lanes<'a>(
     state: &AppState,
-    route: &Route,
+    route: &'a Route,
     identity: &Identity,
     force_cost: bool,
-) -> Vec<Backend> {
+) -> Vec<&'a Backend> {
     let order = ordered_priority(route, rand_start(), &state.config.price_table, force_cost);
-    let mut lanes: Vec<Backend> = order
+    let mut lanes: Vec<&'a Backend> = order
         .into_iter()
-        .map(|i| route.priority[i].clone())
+        .map(|i| &route.priority[i])
         .collect();
 
     // Usage-aware ordering: deprioritize/skip lanes whose account is near its
@@ -249,32 +249,32 @@ fn attempt_lanes(
     if state.config.usage_aware {
         let used: Vec<Option<f32>> = lanes
             .iter()
-            .map(|b| state.provider_used_percent(provider_base(&b.name)))
+            .map(|b| state.provider_used_percent(provider_base(b.name.as_str())))
             .collect();
         let survivors = usage_order(&used, DEFAULT_WARN_PERCENT, DEFAULT_CRIT_PERCENT);
-        lanes = survivors.into_iter().map(|i| lanes[i].clone()).collect();
+        lanes = survivors.into_iter().map(|i| lanes[i]).collect();
     }
 
     // Upstream-account pinning: the bound provider's lanes lead (stable).
     if let Some(up) = identity.upstream.as_deref() {
-        lanes.sort_by_key(|b| provider_base(&b.name) != up);
+        lanes.sort_by_key(|b| provider_base(b.name.as_str()) != up);
     }
     lanes
 }
 
 /// The deduped union of every OTHER route's backends (skipping tried identities),
 /// for the last-resort tier.
-fn last_resort_lanes(
-    config: &ProxyConfig,
+fn last_resort_lanes<'a>(
+    config: &'a ProxyConfig,
     route_name: &str,
     tried: &HashSet<String>,
-) -> Vec<Backend> {
+) -> Vec<&'a Backend> {
     let mut seen: HashSet<String> = tried.clone();
     let mut out = Vec::new();
     for r in config.routes.iter().filter(|r| r.name != route_name) {
         for b in &r.priority {
             if seen.insert(b.identity()) {
-                out.push(b.clone());
+                out.push(b);
             }
         }
     }
@@ -341,14 +341,14 @@ async fn try_chain(
     identity: &Identity,
     protocol: &str,
     route: &Route,
-    lanes: &[Backend],
+    lanes: &[&Backend],
     body: &[u8],
     est_tokens: usize,
     started: Instant,
     tried: &mut HashSet<String>,
 ) -> Option<RouteResult> {
     let n = lanes.len();
-    for (pos, backend) in lanes.iter().enumerate() {
+    for (pos, &backend) in lanes.iter().enumerate() {
         let attempt_started = Instant::now();
         let is_last = pos + 1 == n;
         let now = now_ms();
@@ -555,7 +555,7 @@ async fn try_stream_chain(
     identity: &Identity,
     surface: Surface,
     route: &Route,
-    lanes: &[Backend],
+    lanes: &[&Backend],
     client_model: &str,
     body: &[u8],
     started: Instant,
@@ -565,7 +565,7 @@ async fn try_stream_chain(
     let cfg = state.config.relay;
     let n = lanes.len();
 
-    for (pos, backend) in lanes.iter().enumerate() {
+    for (pos, &backend) in lanes.iter().enumerate() {
         let attempt_started = Instant::now();
         let is_last = pos + 1 == n;
         let now = now_ms();
@@ -1679,6 +1679,71 @@ mod tests {
         t
     }
 
+    fn state_with_routes(routes: Vec<Route>, usage_aware: bool) -> SharedState {
+        let config = ProxyConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            routes,
+            relay: crate::relay::RelayConfig::default(),
+            aliases: Default::default(),
+            last_resort: false,
+            usage_aware,
+            auto_tiers: Vec::new(),
+            price_table: prices(),
+            budget: crate::model::BudgetSettings::default(),
+        };
+        let db = Arc::new(Mutex::new(Db::open_memory().unwrap()));
+        crate::state::AppState::new(config, db, 0)
+    }
+
+    #[test]
+    fn attempt_lanes_returns_references_to_configured_backends() {
+        let route = route_with(
+            vec![lane_model("openrouter", "pro"), lane_model("codex", "gpt")],
+            RoutingStrategy::CostAware,
+        );
+        let state = state_with_routes(vec![route], false);
+        let route = &state.config.routes[0];
+        let lanes = attempt_lanes(&state, route, &Identity::global(), false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[1]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[0]));
+    }
+
+    #[test]
+    fn attempt_lanes_usage_aware_survivors_refer_to_configured_backends() {
+        let route = route_with(
+            vec![
+                lane("alpha", "", None),
+                lane("beta", "", None),
+                lane("gamma", "", None),
+            ],
+            RoutingStrategy::Sequential,
+        );
+        let state = state_with_routes(vec![route], true);
+        state.set_usage_snapshot(
+            [
+                ("alpha".to_string(), 95.0),
+                ("beta".to_string(), 10.0),
+                ("gamma".to_string(), 80.0),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let route = &state.config.routes[0];
+
+        let lanes = attempt_lanes(&state, route, &Identity::global(), false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[1]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[2]));
+
+        let mut identity = Identity::global();
+        identity.upstream = Some("gamma".to_string());
+        let lanes = attempt_lanes(&state, route, &identity, false);
+        assert_eq!(lanes.len(), 2);
+        assert!(std::ptr::eq(lanes[0], &route.priority[2]));
+        assert!(std::ptr::eq(lanes[1], &route.priority[1]));
+    }
+
     #[test]
     fn sequential_keeps_natural_order() {
         let route = route_with(
@@ -1756,6 +1821,8 @@ mod tests {
         let lanes = last_resort_lanes(&cfg, "standard", &tried);
         let names: Vec<&str> = lanes.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(names, vec!["b", "c"]);
+        assert!(std::ptr::eq(lanes[0], &cfg.routes[1].priority[0]));
+        assert!(std::ptr::eq(lanes[1], &cfg.routes[2].priority[0]));
     }
 
     #[tokio::test]

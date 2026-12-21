@@ -47,33 +47,43 @@ fn same_set(a: &[String], b: &[String]) -> bool {
 /// changes never count. `had_cache` false (a cold baseline) yields nothing.
 /// Output follows `new` order, capped at [`MAX_ISSUE_EVENTS_PER_REFRESH`].
 pub fn matched_candidates<'a>(old: &[Issue], new: &'a [Issue], had_cache: bool) -> Vec<&'a Issue> {
-    if !had_cache {
-        return vec![];
-    }
-    all_candidates(old, new)
-        .take(MAX_ISSUE_EVENTS_PER_REFRESH)
-        .collect()
+    matched_candidates_with_overflow(old, new, had_cache).0
 }
 
-/// Every candidate in `new` order, uncapped. One `prior` map (last duplicate
-/// id wins) backs both [`matched_candidates`] and [`overflow_count`].
-fn all_candidates<'a>(old: &[Issue], new: &'a [Issue]) -> impl Iterator<Item = &'a Issue> {
+/// The capped candidates and the count of candidates beyond the cap (for
+/// logging), from one `prior` map (last duplicate old id wins) and one walk
+/// of `new`.
+pub fn matched_candidates_with_overflow<'a>(
+    old: &[Issue],
+    new: &'a [Issue],
+    had_cache: bool,
+) -> (Vec<&'a Issue>, usize) {
+    if !had_cache {
+        return (vec![], 0);
+    }
     let prior: HashMap<&str, &Issue> = old.iter().map(|i| (i.id.as_str(), i)).collect();
-    new.iter()
-        .filter(move |issue| match prior.get(issue.id.as_str()) {
+    let mut kept = Vec::new();
+    let mut overflow = 0;
+    for issue in new {
+        let candidate = match prior.get(issue.id.as_str()) {
             None => true,
             Some(before) => !same_structure(before, issue),
-        })
+        };
+        if !candidate {
+            continue;
+        }
+        if kept.len() < MAX_ISSUE_EVENTS_PER_REFRESH {
+            kept.push(issue);
+        } else {
+            overflow += 1;
+        }
+    }
+    (kept, overflow)
 }
 
 /// Count of candidates beyond the per-refresh cap (for logging).
 pub fn overflow_count(old: &[Issue], new: &[Issue], had_cache: bool) -> usize {
-    if !had_cache {
-        return 0;
-    }
-    all_candidates(old, new)
-        .count()
-        .saturating_sub(MAX_ISSUE_EVENTS_PER_REFRESH)
+    matched_candidates_with_overflow(old, new, had_cache).1
 }
 
 fn bound_bytes(s: &str) -> String {
@@ -252,7 +262,7 @@ mod tests {
             matched_candidates(&[], &new, true).len(),
             MAX_ISSUE_EVENTS_PER_REFRESH
         );
-        assert_eq!(overflow_count(&[], &new, true), 30);
+        assert_eq!(matched_candidates_with_overflow(&[], &new, true).1, 30);
     }
 
     #[test]
@@ -267,6 +277,37 @@ mod tests {
         assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
         assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
         assert_eq!(overflow_count(&old, &new, true), 0);
+    }
+
+    #[test]
+    fn combined_pass_agrees_with_candidates_on_duplicate_old_ids() {
+        // Duplicate ids in `old`: the last occurrence wins for both functions.
+        let old = vec![iss("linear:A-1", &["x"]), iss("linear:A-1", &["y"])];
+        let mut new = vec![iss("linear:A-1", &["y"])];
+        new.extend(
+            (0..MAX_ISSUE_EVENTS_PER_REFRESH).map(|n| iss(&format!("linear:B-{n}"), &[])),
+        );
+        let candidates = matched_candidates(&old, &new, true);
+        assert_eq!(candidates.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
+        assert!(candidates.iter().all(|i| i.id != "linear:A-1"));
+        assert_eq!(matched_candidates_with_overflow(&old, &new, true).1, 0);
+    }
+
+    #[test]
+    fn combined_pass_returns_ordered_capped_candidates_and_overflow() {
+        let old = vec![iss("linear:A-1", &[])];
+        let mut new = vec![iss("linear:A-1", &["x"]), iss("linear:A-2", &[])];
+        new.extend((0..MAX_ISSUE_EVENTS_PER_REFRESH + 3).map(|n| iss(&format!("linear:B-{n}"), &[])));
+        let (kept, overflow) = matched_candidates_with_overflow(&old, &new, true);
+        assert_eq!(overflow, 5);
+        assert_eq!(kept.len(), MAX_ISSUE_EVENTS_PER_REFRESH);
+        assert_eq!(kept[0].id, "linear:A-1");
+        assert_eq!(kept[1].id, "linear:A-2");
+        assert_eq!(kept[2].id, "linear:B-0");
+        assert_eq!(ids(kept), ids(matched_candidates(&old, &new, true)));
+        let (none, zero) = matched_candidates_with_overflow(&old, &new, false);
+        assert!(none.is_empty());
+        assert_eq!(zero, 0);
     }
 
     #[test]

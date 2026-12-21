@@ -19029,6 +19029,14 @@ async fn event_loop<T: Terminal>(
             dirty = true;
         }
 
+        // Expire private-forward leases on the shared loop deadline. These
+        // leases are not persisted as legacy forward rows and do not own the
+        // worktree/port keyed preview provider state.
+        for _ in forward_supervisor.expire_due(std::time::Instant::now()) {
+            model.forwards = current_forward_views(&forward_supervisor, &session);
+            dirty = true;
+        }
+
         // 2. Render if anything changed (diff-flush): damaged panes and/or chrome,
         //    cursor in the focused pane. `dirty` = chrome/overlay/geometry channel;
         //    `dirty_panes` = per-pane content; either (or `full_repaint`) → a frame.
@@ -20330,6 +20338,11 @@ async fn event_loop<T: Terminal>(
         let timeout = crate::idle_poll::fold_deadline(
             timeout,
             plugins_state.next_loop_deadline(),
+            std::time::Instant::now(),
+        );
+        let timeout = crate::idle_poll::fold_deadline(
+            timeout,
+            forward_supervisor.next_expiry(),
             std::time::Instant::now(),
         );
         let timeout =
