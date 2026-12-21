@@ -2429,6 +2429,21 @@ where
             // A refusal can also arrive as a Close frame (for example the
             // daemon's connection cap); keep its code and reason.
             Some(Ok(Message::Close(Some(frame)))) => {
+                // Reading the peer's Close only queues tungstenite's Close
+                // reply. Flush it under a bounded deadline so the daemon sees
+                // the closing handshake complete instead of a reset; a failed
+                // or timed-out flush must not replace the refusal diagnostic.
+                match tokio::time::timeout(HELLO_TIMEOUT, ws.flush()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply failed: {error}"
+                    ),
+                    Err(_) => tracing::debug!(
+                        target: "thegn::control",
+                        "attach close reply timed out"
+                    ),
+                }
                 return Err(anyhow!(
                     "attach refused: {}",
                     close_frame_description(&frame)
@@ -3085,12 +3100,14 @@ mod tests {
         );
     }
 
-    /// Serve one WebSocket that sends `close` as its first message.
+    /// Serve one WebSocket that sends `close` as its first message. The
+    /// server task reports whether the client answered with a Close frame
+    /// before the socket ended.
     async fn close_first_server(
         close: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>,
     ) -> (
         Ws<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<bool>,
     ) {
         use tokio_tungstenite::tungstenite::Message;
 
@@ -3100,8 +3117,19 @@ mod tests {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
             ws.send(Message::Close(close)).await.unwrap();
-            // Drain until the client completes the closing handshake.
-            while let Some(Ok(_)) = ws.next().await {}
+            // A close reply is the only success: EOF or a protocol error
+            // means the client dropped the socket with the reply queued.
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Message::Close(_))) => break true,
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => break false,
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false)
         });
         let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
             .await
@@ -3142,7 +3170,7 @@ mod tests {
             other => panic!("policy close must not be clean: {other:?}"),
         }
         assert!(!end.reconnects());
-        server.await.unwrap();
+        let _close_reply = server.await.unwrap();
     }
 
     #[tokio::test]
@@ -3151,6 +3179,11 @@ mod tests {
             None,
             Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
                 code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "".into(),
+            }),
+            Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code:
+                    tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Away,
                 reason: "".into(),
             }),
         ] {
@@ -3168,7 +3201,7 @@ mod tests {
             )
             .await;
             assert_eq!(end, StreamEnd::CleanClose);
-            server.await.unwrap();
+            let _close_reply = server.await.unwrap();
         }
     }
 
@@ -3205,7 +3238,10 @@ mod tests {
             message.contains("event stream connection limit reached"),
             "{message}"
         );
-        server.await.unwrap();
+        assert!(
+            server.await.unwrap(),
+            "the client must answer the refusal Close with its own Close frame"
+        );
     }
 
     #[tokio::test]
@@ -4866,6 +4902,8 @@ mod tests {
                 "HTTP/1.1 302 Found\r\nLocation: http://build-host-1/elsewhere\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            // best-effort: the redirect client may drop the body right after
+            // reading the headers, closing the socket mid-write.
             let _ = stream.write_all(response.as_bytes()).await;
         });
         let client = ControlClient::new(ControlAddr::HttpOrigin {
