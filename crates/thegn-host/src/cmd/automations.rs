@@ -707,6 +707,20 @@ mod tests {
         assert!(decode_runs(serde_json::json!({})).unwrap().is_empty());
         let err = decode_runs(serde_json::json!({"runs": "nope"})).unwrap_err();
         assert!(format!("{err:#}").contains("decode automation runs"));
+
+        let rule_id = "r1".repeat(1024);
+        let rule_id_ptr = rule_id.as_ptr();
+        let mut reply = serde_json::json!({
+            "runs": [{"rule_id": "", "outcome": "ok", "started_at": 5}]
+        });
+        *reply
+            .get_mut("runs")
+            .and_then(|runs| runs.get_mut(0))
+            .and_then(|run| run.get_mut("rule_id"))
+            .expect("rule_id slot") = serde_json::Value::String(rule_id);
+        let rows = decode_runs(reply).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rule_id.as_ptr(), rule_id_ptr);
     }
 
     #[test]

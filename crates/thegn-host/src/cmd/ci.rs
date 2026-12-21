@@ -172,12 +172,18 @@ fn run_interruptible_every<T: Send + 'static>(
 ) -> (T, bool) {
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let handle = thegn_core::thread_name::spawn_named("thegn-ci-mutate", move || {
+        crate::platform::qos::set_self(crate::platform::qos::Qos::Interactive);
         // Dropped when `op` returns or panics: that disconnect is the wake-up.
         let _done = done_tx;
-        crate::platform::qos::set_self(crate::platform::qos::Qos::Interactive);
         op()
     });
     let mut interrupted = false;
+    // Check before blocking: an interrupt recorded before the wait still wins
+    // even if the worker completes before the first poll.
+    if fired() {
+        cancel.store(true, Ordering::SeqCst);
+        interrupted = true;
+    }
     while matches!(
         done_rx.recv_timeout(poll),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -186,6 +192,11 @@ fn run_interruptible_every<T: Send + 'static>(
             cancel.store(true, Ordering::SeqCst);
             interrupted = true;
         }
+    }
+    // Completion can race with an interrupt during the final wait.
+    if !interrupted && fired() {
+        cancel.store(true, Ordering::SeqCst);
+        interrupted = true;
     }
     match handle.join() {
         Ok(value) => (value, interrupted),
@@ -1066,6 +1077,34 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_recorded_before_the_wait_is_reported_with_a_fast_worker() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = run_interruptible(&cancel, || true, || 7);
+
+        assert_eq!(result, (7, true));
+        assert!(cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn interrupt_arriving_during_the_final_wait_is_reported() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let checks = AtomicUsize::new(0);
+        let result = run_interruptible_every(
+            Duration::from_secs(5),
+            &cancel,
+            || checks.fetch_add(1, Ordering::SeqCst) > 0,
+            || {
+                std::thread::sleep(Duration::from_millis(20));
+                7
+            },
+        );
+
+        assert_eq!(result, (7, true));
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
     #[should_panic(expected = "ci mutation boom")]
     fn panicking_mutation_wakes_the_waiter_and_propagates() {
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1100,6 +1139,45 @@ mod tests {
 
         let (json, _) = run_cache_json(Vec::new(), 0, None);
         assert_eq!(ci::decode_run_cache(&json).unwrap().context, "");
+
+        let payload = "x".repeat(8 * 1024);
+        let large_runs = || {
+            (0..8)
+                .map(|index| CiRun {
+                    id: format!("{index}-{payload}"),
+                    name: payload.clone(),
+                    title: payload.clone(),
+                    event: payload.clone(),
+                    branch: payload.clone(),
+                    sha: payload.clone(),
+                    status_raw: payload.clone(),
+                    url: payload.clone(),
+                    started_at: Some(payload.clone()),
+                    finished_at: Some(payload.clone()),
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        let context = "github:example.test/o/r";
+        let baseline_cache = thegn_core::ci::CiRunCache {
+            runs: large_runs(),
+            discarded_rows: 0,
+            context: context.to_string(),
+        };
+        let (baseline_json, baseline) = crate::proc_workload_alloc::measure(|| {
+            serde_json::to_string(&baseline_cache).expect("baseline cache serializes")
+        });
+        drop(baseline_cache);
+        let ((json, returned), actual) =
+            crate::proc_workload_alloc::measure(|| run_cache_json(large_runs(), 0, Some(context)));
+        assert_eq!(returned, large_runs());
+        assert_eq!(json, baseline_json);
+        assert!(
+            actual.requested_bytes < baseline.requested_bytes + 16 * 1024,
+            "run_cache_json must not deep-clone the run list: baseline={} actual={}",
+            baseline.requested_bytes,
+            actual.requested_bytes
+        );
     }
 
     #[test]
@@ -1118,6 +1196,24 @@ mod tests {
         assert_eq!(expected, Some(2));
         assert!(rendered.ends_with(text));
         assert!(!render_log_output("all good\n", false, 20).contains("first failure"));
+
+        let mut large = String::from("##[error] boom\n");
+        while large.len() < 256 * 1024 {
+            large.push_str("ordinary log output without markers\n");
+        }
+        let (rendered, counts) =
+            crate::proc_workload_alloc::measure(|| render_log_output(&large, false, 20));
+        assert!(rendered.starts_with(">> first failure at line 1\n"));
+        assert!(rendered.ends_with(&large));
+        // The sanitizer allocates one buffer of text.len() and the returned
+        // output allocates text.len() + 128; a restored throwaway CiLog would
+        // add another text.len().
+        let budget = (large.len() * 2 + 1024) as u64;
+        assert!(
+            counts.requested_bytes <= budget,
+            "render_log_output must not copy the log text: {} bytes > {budget} ({counts:?})",
+            counts.requested_bytes
+        );
     }
 
     #[test]
@@ -1133,6 +1229,29 @@ mod tests {
         assert_eq!(value["logs"].as_array().map(Vec::len), Some(1));
         assert_eq!(value["logs"][0], serde_json::to_value(&entry).unwrap());
         assert_eq!(value["truncated"], true);
+
+        let large_entry = thegn_core::ci_log::CiLogEntry {
+            run_id: "1".into(),
+            job_id: "2".into(),
+            text: "line one\n".repeat(32 * 1024),
+            truncated: true,
+            ..Default::default()
+        };
+        let (value, counts) =
+            crate::proc_workload_alloc::measure(|| log_json(&large_entry, "cache", &[]));
+        assert_eq!(
+            value["logs"][0]["text"].as_str(),
+            Some(large_entry.text.as_str())
+        );
+        assert_eq!(value["truncated"], true);
+        // The serialized Value owns one copy of the text; a restored
+        // `entry.clone()` would allocate a second full copy.
+        let budget = (large_entry.text.len() + 32 * 1024) as u64;
+        assert!(
+            counts.requested_bytes <= budget,
+            "log_json must not clone the entry text: {} bytes > {budget} ({counts:?})",
+            counts.requested_bytes
+        );
     }
 
     #[test]
