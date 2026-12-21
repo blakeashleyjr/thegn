@@ -2494,7 +2494,7 @@ impl CiActionCtx<'_> {
         .map(|run| (*run).clone())
         {
             *overlay = Some(crate::detail::overlay_for_run(&run));
-            self.drill_ci_detail(run.clone(), overlay.as_mut());
+            self.drill_ci_detail(run, overlay.as_mut());
         }
     }
 
@@ -3029,6 +3029,24 @@ mod tests {
             Some(DetailAction::CiTrigger {
                 workflow: "build.yml".into()
             })
+        );
+    }
+
+    /// THE-3817: `open_view_at` hands the owned run to `drill_ci_detail`
+    /// instead of cloning it again after building the overlay from a borrow.
+    #[test]
+    fn open_view_at_moves_the_selected_ci_run_into_drill_ci_detail() {
+        let production = include_str!("actions.rs")
+            .split_once("\nmod tests {")
+            .map(|(production, _)| production)
+            .unwrap();
+        assert!(
+            production.contains("self.drill_ci_detail(run, overlay.as_mut())"),
+            "open_view_at should move the selected run into drill_ci_detail"
+        );
+        assert!(
+            !production.contains("self.drill_ci_detail(run.clone(), overlay.as_mut())"),
+            "open_view_at must not clone the selected run a second time"
         );
     }
 
