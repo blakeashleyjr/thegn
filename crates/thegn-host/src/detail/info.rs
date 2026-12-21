@@ -466,15 +466,8 @@ mod tests {
     /// one connection, dropped it, and opened another for the report.
     #[test]
     fn build_report_resolves_and_gathers_on_one_connection() {
-        use thegn_core::store::WorkspaceStore;
         let _state = crate::testenv::IsolatedState::new();
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().display().to_string();
-        let db = thegn_core::db::Db::open().unwrap();
-        db.put_workspace(&root, "demo", "repo").unwrap();
-        db.put_worktree("demo/feat", &root, &root, "feat", None, None)
-            .unwrap();
-        drop(db);
+        let (_dir, root) = crate::cmd::info::seed_worktree_fixture();
 
         let before = thegn_core::db_open_stats::total_opens();
         let report = build_report(

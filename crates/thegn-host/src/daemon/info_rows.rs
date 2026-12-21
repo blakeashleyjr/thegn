@@ -1,8 +1,8 @@
 //! `info.get`: the Info screen's report, built in the daemon.
 //!
 //! The report is the one `thegn info --json` prints and the TUI's Info popup
-//! renders ([`crate::cmd::info::gather_with_db`]); this module only resolves the
-//! target against the registry, hands `gather` the daemon's own live sessions,
+//! renders (`crate::cmd::info::gather_with_db`); this module only resolves the
+//! target against the registry, hands the report builder the daemon's own live sessions,
 //! and — for a caller that is not entitled to the whole report — applies
 //! [`thegn_core::info_model::redact_for_remote`]. Everything blocking (the
 //! database, git) runs on `spawn_blocking`.
