@@ -412,6 +412,28 @@ provider applies its payload bound. `telegram`,
 - **THEN** CommonMark HTML/entity syntax and Discord masked-link syntax remain
   escaped in the rendered `message`, including at the Discord payload limit
 
+### Requirement: Ntfy token refs fail closed
+
+An ntfy sink with a non-empty `token` SecretRef that cannot be resolved in the
+current environment SHALL fail closed: no provider is built, no unauthenticated
+POST is sent, and the sink's messages count as dead letters (logged by name,
+never by endpoint or secret value). An intentionally empty token SHALL remain a
+valid public topic for ordinary notifications, but MUST NOT carry approval
+nonces.
+
+#### Scenario: Unresolved ntfy token ref refuses delivery
+
+- **WHEN** an ntfy sink configures `token = "env:UNSET_TOKEN"` and the
+  environment variable is unset
+- **THEN** provider construction fails, no authorization-less notification is
+  sent, and phone approvals publish no nonce
+
+#### Scenario: Public topic remains usable for ordinary notifications
+
+- **WHEN** an ntfy sink has an empty token
+- **THEN** ordinary delivery still uses the public topic without an
+  Authorization header, while approval pushes skip it
+
 ### Requirement: Webhook endpoints remain secret
 
 Discord, Slack, and generic webhook endpoints SHALL be configured only through
@@ -699,7 +721,8 @@ completion slot, capability-catalog row, or SQLite state.
 An approval request SHALL be stored as an `agent_attention` notification row
 without a schema change. The Lead MUST NOT be able to resolve it.
 Phone approval pushes SHALL use only topics with `env:` or `file:` token
-references across both legacy push fields and named sinks. A public topic MAY
+references that resolve in the current environment, across both legacy push
+fields and named sinks. A public topic or an unresolved/refused token ref MAY
 remain configured for ordinary notifications, while `thegn doctor` warns that
 it cannot carry phone approvals.
 

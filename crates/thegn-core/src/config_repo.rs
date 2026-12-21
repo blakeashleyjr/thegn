@@ -333,13 +333,28 @@ pub fn repo_overlay_mount_warnings(body: &str, format: OverlayFormat) -> Vec<Str
 /// using the tolerant repo-overlay loader, while validation callers get all syntax,
 /// unknown-key, enum, and type diagnostics without format-specific branches.
 pub fn validate_repo_overlay(body: &str, format: OverlayFormat) -> Vec<RepoOverlayDiagnostic> {
+    if let Err(failure) = parse_repo_config_located(body, format)
+        && failure.kind == "syntax error"
+    {
+        return vec![RepoOverlayDiagnostic {
+            format,
+            path: String::new(),
+            message: failure.to_string(),
+        }];
+    }
     let value = match parse_overlay_value(body, format) {
         Ok(value) => value,
-        Err(error) => {
+        Err(_) => {
+            // `parse_repo_config_located` already caught syntax errors above;
+            // keep this fallback value-free and located too.
+            let failure = RepoParseFailure {
+                position: overlay_syntax_position(body, format),
+                kind: "syntax error",
+            };
             return vec![RepoOverlayDiagnostic {
                 format,
                 path: String::new(),
-                message: format!("syntax error: {error}"),
+                message: failure.to_string(),
             }];
         }
     };
@@ -807,8 +822,41 @@ mod tests {
             assert_eq!(errors.len(), 1, "{format}: {errors:?}");
             assert_eq!(errors[0].format, format);
             assert!(errors[0].path.is_empty());
-            assert!(errors[0].message.starts_with("syntax error:"));
+            assert!(errors[0].message.starts_with("syntax error"));
         }
+    }
+
+    #[test]
+    fn validation_does_not_echo_malformed_overlay_source_text() {
+        let body = "env = \"sprites\"\ntoken = \"OVERLAY_SENTINEL\" trailing\n";
+        let errors = validate_repo_overlay(body, OverlayFormat::Toml);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].path.is_empty());
+        assert!(
+            errors[0].message.contains("syntax error at line 2, column"),
+            "{errors:?}"
+        );
+        assert!(!errors[0].to_string().contains("OVERLAY_SENTINEL"), "{errors:?}");
+    }
+
+    #[test]
+    fn public_parse_error_does_not_echo_malformed_overlay_source_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".thegn.toml");
+        std::fs::write(
+            &path,
+            "env = \"sprites\"\ntoken = \"OVERLAY_SENTINEL\" trailing\n",
+        )
+        .unwrap();
+
+        let error = repo_overlay_parse_error(dir.path()).unwrap();
+        assert_eq!(error.path, path);
+        assert_eq!(error.selected_env, "sprites");
+        assert!(
+            error.error.contains("syntax error at line 2, column"),
+            "{error:?}"
+        );
+        assert!(!error.error.contains("OVERLAY_SENTINEL"), "{error:?}");
     }
 
     #[test]
