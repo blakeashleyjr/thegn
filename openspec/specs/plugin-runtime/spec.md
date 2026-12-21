@@ -473,6 +473,21 @@ only the generation it owns.
 - **THEN** the bounded output drain routes the reply to its originating bridge
 - **AND** late responses cannot satisfy a replacement session's correlation id
 
+#### Scenario: Callback panics while cleanup drains buffered stdout
+
+- **WHEN** a resident session's callback panics while owned cleanup drains a
+  buffered stdout frame or a final partial frame at EOF
+- **THEN** the cleanup receipt reports `CallbackPanic` as its reason
+- **AND** cleanup stops invoking the callback while continuing owned
+  termination, pipe settlement and leader reaping
+
+#### Scenario: Unsettled cleanup diagnostics survive a retry
+
+- **WHEN** an owned cleanup attempt is unsettled and its process is retained
+  for a later cleanup retry
+- **THEN** the diagnostics from that attempt are carried on the held process
+- **AND** the retry receipt includes them alongside any retry diagnostics
+
 #### Scenario: Exit-readiness syscall is unavailable
 
 - **WHEN** Linux `pidfd_open` fails with ENOSYS, EINVAL or EPERM (an old kernel,

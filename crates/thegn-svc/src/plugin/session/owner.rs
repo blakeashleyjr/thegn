@@ -765,7 +765,7 @@ mod stderr_tests {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod cleanup_tests {
     use super::{
         CloseReason, Custody, Lines, SessionEvent, SessionOutcome, StderrCapture, TreeGuarantee,
@@ -774,6 +774,7 @@ mod cleanup_tests {
     use crate::plugin::platform::Prepared;
     use crate::plugin::session::admission::Shared;
     use std::process::{Command, Stdio};
+    use std::time::Duration;
 
     fn cleanup_reason_after_stdout(script: &str) -> CloseReason {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -791,7 +792,10 @@ mod cleanup_tests {
         drop(entered);
         let shared = Shared::new();
         runtime.block_on(async {
-            process.leader.wait_ready().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
             process.leader.reap().unwrap();
             cleanup(
                 &mut process,
@@ -812,6 +816,9 @@ mod cleanup_tests {
 
     #[test]
     fn callback_panic_while_draining_newline_frame_reports_callback_panic() {
+        if !cfg!(unix) {
+            return;
+        }
         assert_eq!(
             cleanup_reason_after_stdout(r"printf 'drained\n'"),
             CloseReason::CallbackPanic
@@ -820,6 +827,9 @@ mod cleanup_tests {
 
     #[test]
     fn callback_panic_on_eof_partial_frame_reports_callback_panic() {
+        if !cfg!(unix) {
+            return;
+        }
         assert_eq!(
             cleanup_reason_after_stdout(r"printf 'drained'"),
             CloseReason::CallbackPanic
@@ -828,6 +838,9 @@ mod cleanup_tests {
 
     #[test]
     fn unsettled_retry_retains_first_attempt_errors() {
+        if !cfg!(unix) {
+            return;
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -842,7 +855,10 @@ mod cleanup_tests {
         let mut process = Prepared::new().unwrap().spawn(command).unwrap();
         drop(entered);
         runtime.block_on(async {
-            process.leader.wait_ready().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
             process.leader.reap().unwrap();
         });
         let shared = Shared::new();
