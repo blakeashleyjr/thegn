@@ -120,3 +120,7 @@ git/submodule.rs
 # TEST-ONLY cfg (fint-12 lane merge): the wedged-master hygiene regression
 # fakes ssh with an executable /bin/sh script; production code is platform-free.
 host/retry.rs
+# log/tail.rs: TEST-ONLY `#[cfg(unix)]` filesystem fixtures (FIFO via libc::mkfifo,
+# symlinked device and private-file leaves) for the tail follower; production opens
+# through thegn_core::fsperm and carries no platform cfg.
+log/tail.rs
