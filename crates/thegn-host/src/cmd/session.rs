@@ -706,6 +706,29 @@ fn search_scope_worktree(
     Ok(resolved.to_string_lossy().into_owned())
 }
 
+/// Resolve a plain-open brief once before preflight and connect, scrubbing it
+/// through the outgoing privacy hook against the worktree the session will
+/// actually run in (the explicit `--worktree`, not the caller's current
+/// checkout).
+fn resolve_open_prompt(cfg: &Config, action: &SessionAction) -> Result<Option<String>> {
+    let SessionAction::Open {
+        prompt,
+        brief_file,
+        vars,
+        worktree,
+        ..
+    } = action
+    else {
+        return Ok(None);
+    };
+    let rendered =
+        crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
+    let worktree = crate::cmd::resolve_worktree(worktree.clone());
+    Ok(Some(crate::cmd::scrub::scrub_outgoing(
+        cfg, &worktree, "brief", &rendered,
+    )?))
+}
+
 async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     let json_mode = matches!(
         &action,
@@ -725,22 +748,7 @@ async fn run_async(cfg: &Config, action: SessionAction) -> Result<()> {
     // daemon-free) — see `open_preflight`. `--resume-work` carries its own
     // offline row checks (unknown row, non-pipeline row, unknown stage) in
     // `resume_preflight`, the same pre-`connect` slot.
-    let resolved_open_prompt = match &action {
-        SessionAction::Open {
-            prompt,
-            brief_file,
-            vars,
-            ..
-        } => {
-            let rendered =
-                crate::cmd::session_brief::resolve_brief(prompt, brief_file.as_deref(), vars)?;
-            let worktree = crate::cmd::resolve_worktree(None);
-            Some(crate::cmd::scrub::scrub_outgoing(
-                cfg, &worktree, "brief", &rendered,
-            )?)
-        }
-        _ => None,
-    };
+    let resolved_open_prompt = resolve_open_prompt(cfg, &action)?;
     match &action {
         SessionAction::Move { .. } => {
             // Migration is dispatched before `connect`: a cold source daemon
@@ -1366,6 +1374,41 @@ pub(crate) struct PlainOpen<'a> {
     pub widen_permissions: bool,
 }
 
+/// Publish the daemon session identity on a tracked reservation. Publishing
+/// can fail if the row was moved concurrently or no longer accepts a session;
+/// the opened process then has no roster owner, so tear it down and close the
+/// still-owned reservation, preserving any concurrent verdict.
+async fn publish_tracked_open(
+    db: &Db,
+    client: &ControlClient,
+    row_id: i64,
+    session_id: &str,
+) -> Result<()> {
+    let published = crate::cmd::session_track::publish_reserved(db, row_id, session_id);
+    let publish_error = match published {
+        Ok(()) => return Ok(()),
+        Err(error) => error,
+    };
+    let kill = client.kill(session_id).await;
+    let note = if kill.is_ok() {
+        "tracked session publish failed; launch was torn down"
+    } else {
+        "tracked session publish failed; launch teardown failed"
+    };
+    let teardown = match &kill {
+        Ok(()) => "session teardown succeeded".to_string(),
+        Err(error) => format!("session teardown failed: {error:#}"),
+    };
+    let row_detail = match fail_reserved_row(db, row_id, note) {
+        Ok(_) => "reservation reconciled".to_string(),
+        Err(error) => format!("row reconciliation failed: {error:#}"),
+    };
+    Err(publish_error.context(format!(
+        "tracked session {} could not be published on dispatch {row_id}: {teardown}; {row_detail}",
+        display_cell(session_id)
+    )))
+}
+
 /// A plain open (THE-57) — optionally with a stage layered over the agent:
 /// `--stage` without `--issue` applies that stage's `model`/`env`/
 /// `permissions` (THE-83) and defaults the agent to the stage's configured
@@ -1480,7 +1523,7 @@ pub(crate) async fn open_plain(
     };
     if let Some(row_id) = tracked_row {
         let db = Db::open()?;
-        crate::cmd::session_track::publish_reserved(&db, row_id, &info.id)?;
+        publish_tracked_open(&db, client, row_id, &info.id).await?;
     }
     // Preserve the daemon's returned identity before consulting its roster.
     // Native opens can briefly be absent from that snapshot; for tracked runs
@@ -1694,10 +1737,31 @@ fn resolve_lookup(
     }
 }
 
-/// Write the fetched issue to `<worktree>/.thegn/maintenance/issue.json`
-/// (always overwriting, atomically) so a worker can never read a stale
-/// snapshot. Refuses a symlinked `.thegn` or `.thegn/maintenance`.
-fn write_issue_snapshot(worktree: &Path, text: &str) -> Result<()> {
+/// A fully validated issue snapshot staged in a random temp file beside its
+/// destination. Publishing it is one rename, so a dispatch refused at admission
+/// leaves the previous snapshot untouched.
+struct PreparedIssueSnapshot {
+    tmp: tempfile::NamedTempFile,
+    path: std::path::PathBuf,
+}
+
+impl PreparedIssueSnapshot {
+    fn persist(self) -> Result<()> {
+        let Self { tmp, path } = self;
+        tmp.persist(&path).map(|_| ()).map_err(|e| {
+            anyhow::anyhow!(
+                "cannot write issue snapshot {}: {}",
+                path.display(),
+                e.error
+            )
+        })
+    }
+}
+
+/// Stage the fetched issue snapshot for `<worktree>/.thegn/maintenance/issue.json`
+/// without replacing the destination yet. Refuses a symlinked `.thegn` or
+/// `.thegn/maintenance`.
+fn prepare_issue_snapshot(worktree: &Path, text: &str) -> Result<PreparedIssueSnapshot> {
     let path = thegn_core::issue_snapshot::path_for(worktree);
     let dir = path
         .parent()
@@ -1770,13 +1834,14 @@ fn write_issue_snapshot(worktree: &Path, text: &str) -> Result<()> {
             .and_then(|()| tmp.flush())
             .map_err(|e| anyhow::anyhow!("cannot write issue snapshot {}: {e}", path.display()))?;
     }
-    tmp.persist(&path).map(|_| ()).map_err(|e| {
-        anyhow::anyhow!(
-            "cannot write issue snapshot {}: {}",
-            path.display(),
-            e.error
-        )
-    })
+    Ok(PreparedIssueSnapshot { tmp, path })
+}
+
+/// Write the fetched issue to `<worktree>/.thegn/maintenance/issue.json`
+/// (always overwriting, atomically) so a worker can never read a stale
+/// snapshot. Refuses a symlinked `.thegn` or `.thegn/maintenance`.
+fn write_issue_snapshot(worktree: &Path, text: &str) -> Result<()> {
+    prepare_issue_snapshot(worktree, text)?.persist()
 }
 
 /// The live branch a worktree is on. Empty is acceptable (detached, unborn,
@@ -1784,6 +1849,19 @@ fn write_issue_snapshot(worktree: &Path, text: &str) -> Result<()> {
 /// Factored out of `open_stage` so `--resume-work` resolves identically.
 fn resolve_branch(wt: &str) -> String {
     crate::worktree_snapshot::current_branch(Path::new(wt)).unwrap_or_default()
+}
+
+/// The roster's canonical spelling of a stage dispatch issue id, resolved the
+/// same way admission will store it (existing rows plus the parent row). The
+/// snapshot, launch and row must all name the same admitted issue.
+fn admitted_stage_issue_id(db: &Db, issue: &str, parent: Option<i64>) -> Result<String> {
+    let mut existing = db.pipeline_issue_spellings()?;
+    if let Some(parent_id) = parent
+        && let Some(parent_row) = db.get_dispatch(parent_id)?
+    {
+        existing.push(parent_row.issue_id);
+    }
+    thegn_core::pipeline_identity::admission_issue_id(issue, &existing).map_err(anyhow::Error::new)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2106,6 +2184,7 @@ pub(crate) async fn open_stage_dispatch(
     // 2. Canonical local worktree root — the agent launches here.
     let (issue, wt) = super::dispatch::dispatch_identity(d.issue, d.worktree)?;
     let db = Db::open()?;
+    let issue = admitted_stage_issue_id(&db, &issue, d.parent)?;
     // 3. Branch from live Git HEAD. Empty is acceptable for detached,
     //    unborn, or unavailable HEAD.
     let branch = resolve_branch(&wt);
@@ -2118,7 +2197,7 @@ pub(crate) async fn open_stage_dispatch(
     //    snapshot records `"fetched": false` so no stale file survives.
     let (facts, snap) = gather_issue_facts(client, stage, &issue, Some(&wt), true).await?;
     let snap = snap.ok_or_else(|| anyhow::anyhow!("issue snapshot was not produced"))?;
-    write_issue_snapshot(Path::new(&wt), &snap)?;
+    let prepared_snapshot = prepare_issue_snapshot(Path::new(&wt), &snap)?;
     // 5. Chunk scope is prepared before the DB lock by shared admission.
     // Session open deliberately has no scope override.
     // 6b. Insert the roster row BEFORE opening the session (D5).
@@ -2214,6 +2293,16 @@ pub(crate) async fn open_stage_dispatch(
             };
         }
     };
+    // Publish the staged snapshot only now that the row is admitted; a
+    // refused claim leaves the active worker's snapshot untouched.
+    if let Err(error) = prepared_snapshot.persist() {
+        return match fail_reserved_row(&db, row_id, "issue snapshot could not be published") {
+            Ok(_) => Err(error),
+            Err(close_error) => Err(error.context(format!(
+                "dispatch {row_id} failed; row reconciliation failed: {close_error:#}"
+            ))),
+        };
+    }
     // 8–11. Render, refuse an empty prompt, open. Any failure from here on
     //    must leave the row `failed`: a row stuck `queued` reads as "not yet
     //    driven", and the Lead would re-drive it forever.
@@ -2255,7 +2344,8 @@ pub(crate) async fn open_stage_dispatch(
             &parent_artifact,
             row_id,
         );
-        let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)?;
+        let prompt = crate::stage_prompt::render_stage(&stage.name, &stage.prompt, &vars)
+            .map_err(|error| stage_prompt_refusal(row_id, &stage.name, &error))?;
         let spec = OpenSpec {
             automation_origin: d.automation_origin.clone(),
             program: None,
@@ -2317,6 +2407,17 @@ pub(crate) async fn open_stage_dispatch(
     }
 }
 
+/// The safe refusal for a stage prompt that could not be rendered (for example
+/// a template that renders empty). Names the stage and dispatch row so the CLI
+/// shows the real configuration problem instead of the generic open refusal.
+fn stage_prompt_refusal(row_id: i64, stage: &str, error: &anyhow::Error) -> anyhow::Error {
+    crate::public_refusal(format!(
+        "dispatch {row_id} stage {} prompt could not be rendered: {}",
+        display_cell(stage),
+        display_cell(&error.to_string())
+    ))
+}
+
 /// Close the reserved row of a stage dispatch whose open failed, tear down any
 /// session the daemon bound to it, and build the caller's error. If teardown
 /// cannot be confirmed, the public refusal reports that its state may be
@@ -2336,7 +2437,10 @@ async fn reconcile_failed_stage_open(
         }
     };
     let Some(session) = session else {
-        return stage_open_public_refusal(row_id);
+        return match e.downcast::<crate::PublicRefusal>() {
+            Ok(refusal) => anyhow::Error::new(refusal),
+            Err(_) => stage_open_public_refusal(row_id),
+        };
     };
     match client.kill(&session).await {
         Ok(()) => stage_open_public_refusal(row_id),
@@ -4761,6 +4865,54 @@ mod fail_reserved_row_tests {
                 .any(|note| { note.text == "finisher prompt render failed" })
         );
     }
+
+    #[tokio::test]
+    async fn tracked_open_publish_failure_tears_down_the_opened_session() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        db.update_dispatch_status(row, AgentDispatchStatus::Abandoned)
+            .expect("simulate a concurrent verdict");
+        let (client, server) = scripted_daemon("200 OK", 1).await;
+
+        let error = super::publish_tracked_open(&db, &client, row, "s-orphan")
+            .await
+            .expect_err("publication against a retired row must fail");
+
+        assert!(error.to_string().contains("could not be published"), "{error:#}");
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("DELETE /v1/sessions/s-orphan "),
+            "{lines:?}"
+        );
+        assert_eq!(
+            db.get_dispatch(row).expect("read row").unwrap().status,
+            AgentDispatchStatus::Abandoned
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_open_preserves_a_prompt_render_refusal() {
+        let db = Db::open_memory().expect("memory db");
+        let row = staged_row(&db);
+        let (client, server) = scripted_daemon("200 OK", 0).await;
+        let refusal = super::stage_prompt_refusal(
+            row,
+            "code",
+            &anyhow::anyhow!("stage 'code' rendered an empty prompt"),
+        );
+
+        let error = reconcile_failed_stage_open(&db, &client, row, refusal).await;
+
+        assert!(error.downcast_ref::<crate::PublicRefusal>().is_some());
+        let message = error.to_string();
+        assert!(message.contains("stage 'code' rendered an empty prompt"), "{message}");
+        assert_eq!(
+            db.get_dispatch(row).expect("read row").unwrap().status,
+            AgentDispatchStatus::Failed
+        );
+        server.await.unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -5416,5 +5568,135 @@ mod hunt_host_36_tests {
         assert_eq!(snap["id"], "linear:THE-9");
         assert_eq!(snap["fetched"], false);
         assert_eq!(facts.number, "THE-9");
+    }
+}
+
+
+#[cfg(test)]
+mod hunt2_host_36_tests {
+    use super::{
+        SessionAction, StageOpenRequest, StageRefused, admitted_stage_issue_id, open_stage_dispatch,
+        prepare_issue_snapshot, resolve_open_prompt,
+    };
+    use thegn_core::config::Config;
+    use thegn_core::config_pipeline::PipelineStage;
+    use thegn_core::db::Db;
+    use thegn_core::issue::NewDispatch;
+    use thegn_core::store::NotificationStore as _;
+    use thegn_svc::control::client::{ControlAddr, ControlClient};
+
+    #[test]
+    fn admitted_stage_issue_uses_the_stored_alias_spelling() {
+        let db = Db::open_memory().unwrap();
+        db.put_agent_dispatch(NewDispatch {
+            stage: Some("code".into()),
+            ..NewDispatch::new("linear:THE-9", "/wt/alias", "claude")
+        })
+        .unwrap();
+
+        assert_eq!(
+            admitted_stage_issue_id(&db, "linear:the-9", None).unwrap(),
+            "linear:THE-9"
+        );
+    }
+
+    #[test]
+    fn prepared_issue_snapshot_does_not_replace_until_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = thegn_core::issue_snapshot::path_for(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "active").unwrap();
+
+        let prepared = prepare_issue_snapshot(dir.path(), "fresh").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "active");
+
+        prepared.persist().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fresh");
+    }
+
+    #[tokio::test]
+    async fn refused_stage_claim_leaves_the_active_issue_snapshot_untouched() {
+        let _state = crate::testenv::IsolatedState::new();
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        #[expect(clippy::disallowed_methods)]
+        let out = thegn_core::util::git_cmd(&repo)
+            .args(["-c", "commit.gpgsign=false", "init", "-q"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let wt = std::fs::canonicalize(&repo)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let snapshot = thegn_core::issue_snapshot::path_for(std::path::Path::new(&wt));
+        std::fs::create_dir_all(snapshot.parent().unwrap()).unwrap();
+        std::fs::write(&snapshot, "active-worker-task").unwrap();
+        let db = Db::open().unwrap();
+        db.put_agent_dispatch(NewDispatch {
+            stage: Some("code".into()),
+            ..NewDispatch::new("linear:THE-1", &wt, "claude")
+        })
+        .unwrap();
+        drop(db);
+        let mut cfg = Config::default();
+        cfg.pipeline.stages.push(PipelineStage {
+            name: "code".into(),
+            agent: "claude".into(),
+            prompt: "implement {issue_number}".into(),
+            ..Default::default()
+        });
+        let client = ControlClient::new(ControlAddr::Unix(t.path().join("absent.sock")));
+
+        let error = open_stage_dispatch(
+            &cfg,
+            &client,
+            StageOpenRequest::fresh("code", "linear:THE-1", &wt),
+        )
+        .await
+        .expect_err("a duplicate active dispatch must be refused");
+
+        assert!(error.downcast_ref::<StageRefused>().is_some(), "{error:#}");
+        assert_eq!(
+            std::fs::read_to_string(&snapshot).unwrap(),
+            "active-worker-task"
+        );
+    }
+
+    #[test]
+    fn brief_scrub_uses_the_explicit_worktree_root() {
+        let target = tempfile::tempdir().unwrap();
+        let target_path = target.path().join("wt").to_string_lossy().into_owned();
+        let mut cfg = Config::default();
+        cfg.worktrees_dir = "/nonexistent-worktrees-dir".into();
+        let action = SessionAction::Open {
+            agent: Some("claude".into()),
+            worktree: Some(target_path.clone()),
+            prompt: format!("edit {target_path}/src/lib.rs"),
+            brief_file: None,
+            vars: Vec::new(),
+            headless: false,
+            bind: false,
+            adopt: false,
+            track: None,
+            account: None,
+            stage: None,
+            permissions: Vec::new(),
+            widen_permissions: false,
+            issue: None,
+            parent: None,
+            parent_artifact: None,
+            chunk: None,
+            lease: None,
+            owner: None,
+            lease_gen: None,
+            resume_work: None,
+            json: false,
+        };
+
+        let rendered = resolve_open_prompt(&cfg, &action).unwrap().unwrap();
+
+        assert_eq!(rendered, "edit <worktree>/src/lib.rs");
     }
 }

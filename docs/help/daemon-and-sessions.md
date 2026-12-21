@@ -304,13 +304,14 @@ For an ad-hoc plain worker, add `--track <issue-id>` to `session open`.
 This requires `--worktree` and records a plain, running dispatch row bound to
 the opened session, so `dispatch list`, `dispatch wait`, `dispatch verify`,
 and the sidebar can see it. An issue that already has an active dispatch row
-is refused before the session is opened, so no worker is launched only to be
-killed; the row insert re-runs that gate after the open, and a duplicate
-admitted in that gap still kills the new session. A headless worker that exits
-before the row insert completes can outpace the daemon's bounded exit lookup;
-the row is then left for reconciliation. `--track` cannot be combined with
-`--issue` or `--resume-work`; `--stage` may still layer launch settings onto
-the plain open.
+is refused before the session is opened: the reservation is written first and
+the opened session identity is published onto it. If publication fails because
+the row moved concurrently or no longer accepts a session, the new session is
+torn down and the concurrent verdict is preserved. A headless worker that
+exits before publication completes can outpace the daemon's bounded exit
+lookup; the row is then left for reconciliation. `--track` cannot be combined
+with `--issue` or `--resume-work`; `--stage` may still layer launch settings
+onto the plain open.
 
 A plain `session open` can read its prompt from `--brief-file <path>`; repeat
 `--vars key=value` to render bindings (without bindings, braces in the file
