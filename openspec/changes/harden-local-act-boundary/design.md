@@ -1,16 +1,16 @@
 # Design
 
-`test/act_guard.py` is the admission point for `just act` and `just act-job`.
-It appends the OS null device as act's secret file on every run, so the
-runner's implicit `.secrets` lookup cannot expose a persistent file. The only
-admitted credential is a non-empty `NIX_GITHUB_TOKEN` passed through `--secret`
-on that invocation. File-based or actrc credentials are refused. Env files and
-injection of the host token through `--env` are refused as alternate paths.
+`test/act_guard.py` is the launch boundary for `just act` and `just act-job`.
+It refuses every execution before invoking act because no independent trusted
+launcher or admission record exists. In particular, a clean HEAD and a digest
+in the mutable checkout's `.actrc` cannot approve workflow/local-action source
+or the OCI identity. THE-413's bootstrap artifact authentication is not a local
+act OCI admission mechanism.
 
-Every effective runner image mapping must exactly match a digest-pinned mapping
-in the checked-in `.actrc`. `--reuse`, `--action-cache-path`, and
-`--action-offline-mode` are refused for anonymous and credentialed runs. All
-accepted executions add `--rm`.
-
-The clean-HEAD credential check still does not establish that HEAD is an
-approved revision. The container engine remains a local host trust boundary.
+The hold also prevents act from loading `.env`, querying `gh auth token`,
+mounting the host engine socket, using its default host action cache, local
+Actions cache server, shared `act-toolcache`, or retaining a workspace across
+revisions. Those paths need run-scoped disposable state and cleanup/quarantine
+after failure, interruption, and credentialed execution before admission can
+be enabled. Job listing is scoped to `.github/workflows/ci.yml` and
+`pull_request`.

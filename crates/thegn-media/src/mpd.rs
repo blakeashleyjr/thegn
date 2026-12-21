@@ -46,14 +46,12 @@ fn remaining(deadline: tokio::time::Instant) -> Duration {
     deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
-/// Peer text made safe for an error or log: control chars replaced, length capped.
+/// Peer text made safe for an error or log: terminal controls and invisible format
+/// characters removed, length capped.
 fn sanitize_diag(s: &str) -> String {
-    let mut out: String = s
-        .chars()
-        .take(MAX_DIAG_CHARS)
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect();
-    if s.chars().count() > MAX_DIAG_CHARS {
+    let normalized = crate::model::display_text(s);
+    let mut out: String = normalized.chars().take(MAX_DIAG_CHARS).collect();
+    if normalized.chars().count() > MAX_DIAG_CHARS {
         out.push_str("...");
     }
     out
@@ -136,6 +134,8 @@ pub enum MpdEndpointError {
     AmbiguousHost(String),
     /// Whitespace or control characters in the host.
     InvalidHost(String),
+    /// Control characters in the unix-socket path.
+    InvalidPath(String),
 }
 
 impl std::fmt::Display for MpdEndpointError {
@@ -159,6 +159,11 @@ impl std::fmt::Display for MpdEndpointError {
             Self::InvalidHost(h) => {
                 write!(f, "mpd endpoint has an invalid host {:?}", sanitize_diag(h))
             }
+            Self::InvalidPath(p) => write!(
+                f,
+                "mpd endpoint has an invalid socket path {:?}",
+                sanitize_diag(p)
+            ),
         }
     }
 }
@@ -179,6 +184,9 @@ impl MpdEndpoint {
             return Err(MpdEndpointError::Empty);
         }
         let kind = if trimmed.starts_with('/') {
+            if trimmed.chars().any(char::is_control) {
+                return Err(MpdEndpointError::InvalidPath(trimmed.to_string()));
+            }
             EndpointKind::Unix(trimmed.to_string())
         } else {
             parse_host_port(trimmed)?
@@ -256,7 +264,10 @@ impl MpdConn {
                     let s = tokio::net::TcpStream::connect((host.as_str(), *port))
                         .await
                         .map_err(|e| {
-                            MediaError::Unavailable(format!("mpd tcp {host}:{port}: {e}"))
+                            MediaError::Unavailable(format!(
+                                "mpd tcp {}:{port}: {e}",
+                                sanitize_diag(host)
+                            ))
                         })?;
                     Box::new(s)
                 }
@@ -291,10 +302,14 @@ impl MpdConn {
             )));
         }
         if let Some(pw) = &ep.password {
-            // Best-effort auth; a rejection surfaces on the first real command.
             let mut auth_command = zeroize::Zeroizing::new(String::from("password "));
             quote_into(&mut auth_command, pw.expose())?;
-            conn.command(&auth_command).await?;
+            // Never surface any failure text from the password exchange: an
+            // ACK, a malformed reply or a read error may all echo the
+            // credential, so every failure here is the one generic error.
+            conn.command(&auth_command)
+                .await
+                .map_err(|_| MediaError::Backend("mpd authentication failed".into()))?;
         }
         Ok(conn)
     }
@@ -412,10 +427,7 @@ impl MpdConn {
                 let parsed = if self.line_too_long {
                     None
                 } else {
-                    Some(
-                        String::from_utf8(std::mem::take(&mut self.line_buffer))
-                            .map_err(|_| "line is not valid UTF-8".to_string())?,
-                    )
+                    Some(decode_response_line(&self.line_buffer)?)
                 };
                 let line_bytes = self.line_wire_bytes + 1;
                 self.line_buffer.clear();
@@ -466,11 +478,30 @@ impl MpdConn {
     }
 }
 
+/// Decode MPD display tags lossily while keeping protocol and identity fields strict.
+fn decode_response_line(bytes: &[u8]) -> Result<String, String> {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => Ok(line.to_string()),
+        Err(_) => {
+            let key_end = bytes.iter().position(|byte| *byte == b':');
+            let is_display_tag = key_end.is_some_and(|end| {
+                let key = &bytes[..end];
+                key == b"Title" || key == b"Artist" || key == b"Album" || key == b"AlbumArtist"
+            });
+            if is_display_tag {
+                Ok(String::from_utf8_lossy(bytes).into_owned())
+            } else {
+                Err("line is not valid UTF-8".to_string())
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 async fn dial_unix(path: &str) -> Result<Box<dyn Duplex>, MediaError> {
     let s = tokio::net::UnixStream::connect(path)
         .await
-        .map_err(|e| MediaError::Unavailable(format!("mpd unix {path}: {e}")))?;
+        .map_err(|e| MediaError::Unavailable(format!("mpd unix {}: {e}", sanitize_diag(path))))?;
     Ok(Box::new(s))
 }
 #[cfg(not(unix))]
@@ -500,8 +531,10 @@ fn quote_into(out: &mut String, s: &str) -> Result<(), MediaError> {
             "mpd argument contains a forbidden control character".into(),
         ));
     }
-    if s.bytes()
-        .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
+    // An empty argument must still be present on the wire, as `""`.
+    if s.is_empty()
+        || s.bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'"' || b == b'\\')
     {
         out.push('"');
         for ch in s.chars() {
@@ -745,6 +778,10 @@ fn parse_volume(status: &[Pair]) -> Result<Option<u8>, MediaError> {
 
 /// Compute a relative volume target from an observed base. Pure.
 fn relative_volume(cur: u8, delta: f64) -> u8 {
+    // A NaN delta would clamp to NaN and saturate to 0 (mute); keep the volume.
+    if delta.is_nan() {
+        return cur;
+    }
     (f64::from(cur) + delta * 100.0).clamp(0.0, 100.0).round() as u8
 }
 
@@ -856,6 +893,9 @@ impl MediaBackend for Mpd {
     }
     fn volume_step(&self, delta: f64) -> BoxFuture<'_, Result<(), MediaError>> {
         Box::pin(async move {
+            if delta.is_nan() {
+                return Ok(());
+            }
             self.require_commands(&["status", "setvol"])?;
             // One connection: observe, then write. Never write from a guess.
             let mut c = self.conn().await?;
@@ -1035,6 +1075,43 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rejects_control_chars_in_unix_path() {
+        for bad in [
+            "/run/mpd/socket\nOK",
+            "/run/mpd/\u{1b}socket",
+            "/run/mpd/socket\0",
+        ] {
+            assert!(
+                matches!(
+                    MpdEndpoint::resolve(bad, None),
+                    Err(MpdEndpointError::InvalidPath(_))
+                ),
+                "path must be rejected: {bad:?}"
+            );
+        }
+        assert!(MpdEndpoint::resolve("/run/my mpd/socket", None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn dial_error_sanitizes_unix_socket_path() {
+        for path in [
+            "/nonexistent-thegn-mpd/\u{2028}socket",
+            "/nonexistent-thegn-mpd/\u{202e}socket",
+        ] {
+            let ep = MpdEndpoint::resolve(path, None).unwrap();
+            let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+            assert!(!err.contains('\u{2028}'), "{err:?}");
+            assert!(!err.contains('\u{202e}'), "{err:?}");
+            assert!(err.contains("mpd unix"), "{err:?}");
+            #[cfg(unix)]
+            {
+                let sanitized = sanitize_diag(path);
+                assert!(err.contains(sanitized.as_str()), "{err:?}");
+            }
+        }
+    }
+
+    #[test]
     fn quote_escapes_only_when_needed() {
         assert_eq!(quote("hunter2"), "hunter2");
         assert_eq!(quote("two words"), "\"two words\"");
@@ -1055,11 +1132,34 @@ mod tests {
     }
 
     #[test]
+    fn quote_into_emits_empty_argument_as_empty_quotes() {
+        let mut out = String::from("password ");
+        quote_into(&mut out, "").unwrap();
+        assert_eq!(out, "password \"\"");
+    }
+
+    #[test]
+    fn relative_volume_nan_delta_keeps_current_volume() {
+        assert_eq!(relative_volume(40, f64::NAN), 40);
+        assert_eq!(relative_volume(40, 0.1), 50);
+        assert_eq!(relative_volume(40, f64::NEG_INFINITY), 0);
+    }
+
+    #[test]
     fn sanitize_diag_caps_and_strips_controls() {
         let long = format!("a\x1b[31m{}", "b".repeat(500));
         let d = sanitize_diag(&long);
         assert!(!d.contains('\x1b'));
         assert!(d.chars().count() <= MAX_DIAG_CHARS + 3);
+    }
+
+    #[test]
+    fn sanitize_diag_drops_bidi_and_invisible_format_chars() {
+        assert_eq!(
+            sanitize_diag("a\u{202e}b\u{200b}c\u{e0041}d\u{feff}e"),
+            "abcde"
+        );
+        assert_eq!(sanitize_diag("line\nbreak"), "line break");
     }
 
     #[tokio::test]
@@ -1126,6 +1226,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn authentication_ack_is_not_echoed() {
+        let sentinel = "mpd-auth-secret-sentinel";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.expect("accept MPD client");
+            let (r, mut w) = tokio::io::split(sock);
+            w.write_all(b"OK MPD 0.23.0\n")
+                .await
+                .expect("write MPD greeting");
+            let mut r = BufReader::new(r);
+            let line = read_bounded_line(&mut r, 1024)
+                .await
+                .expect("read password command")
+                .expect("password command line present");
+            assert_eq!(line, format!("password {sentinel}"));
+            w.write_all(b"ACK [3@0] {password} incorrect password mpd-auth-secret-sentinel\n")
+                .await
+                .expect("write authentication ACK");
+        });
+        let ep = MpdEndpoint::resolve(
+            &format!("127.0.0.1:{port}"),
+            Some(crate::MpdPassword::new(sentinel.to_string())),
+        )
+        .unwrap();
+        let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+        assert!(err.contains("authentication failed"), "{err}");
+        assert!(!err.contains(sentinel), "{err}");
+        server.await.expect("fake MPD server task failed");
+    }
+
+    #[tokio::test]
     async fn endless_rows_hit_the_pair_cap() {
         let reply = "a: b\n".repeat(MAX_RESPONSE_PAIRS + 10).into_bytes();
         let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
@@ -1145,6 +1277,58 @@ mod tests {
         let rows = c.command("currentsong").await.unwrap();
         assert_eq!(mpd_parse::field(&rows, "Title"), Some("visible"));
         assert_eq!(rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn non_utf8_reply_line_is_decoded_lossily_and_command_succeeds() {
+        let reply = b"Title: caf\xff\nArtist: visible\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        let rows = c.command("currentsong").await.unwrap();
+        assert_eq!(mpd_parse::field(&rows, "Title"), Some("caf\u{fffd}"));
+        assert_eq!(mpd_parse::field(&rows, "Artist"), Some("visible"));
+    }
+
+    #[tokio::test]
+    async fn non_utf8_identity_line_is_rejected() {
+        let reply = b"songid: 1\xff\nOK\n".to_vec();
+        let ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        let mut c = MpdConn::dial(&ep).await.unwrap();
+        assert!(c.command("status").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn authentication_ack_does_not_echo_password() {
+        let sentinel = "mpd-auth-secret-sentinel";
+        let mut ep = fake_server(
+            b"OK MPD 0.23.0\n".to_vec(),
+            format!("ACK [5@0] {{password}} {sentinel}\n").into_bytes(),
+        )
+        .await;
+        ep.password = Some(crate::MpdPassword::new(sentinel.into()));
+        let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+        assert!(err.contains("authentication failed"), "{err}");
+        assert!(!err.contains(sentinel), "{err}");
+    }
+
+    /// Not only an ACK: any failed reply to the password command (here a
+    /// malformed line echoing the credential) surfaces only the generic error.
+    #[tokio::test]
+    async fn any_authentication_failure_is_redacted_not_only_ack() {
+        let sentinel = "mpd-auth-secret-sentinel";
+        let mut reply = format!("password: {sentinel}").into_bytes();
+        reply.extend_from_slice(b"\xff\n");
+        let mut ep = fake_server(b"OK MPD 0.23.0\n".to_vec(), reply).await;
+        ep.password = Some(crate::MpdPassword::new(sentinel.into()));
+        let err = MpdConn::dial(&ep).await.err().unwrap().to_string();
+        assert!(err.contains("authentication failed"), "{err}");
+        assert!(!err.contains(sentinel), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_utf8_greeting_is_still_rejected() {
+        let ep = fake_server(b"OK MPD 0.23\xff\n".to_vec(), Vec::new()).await;
+        assert!(MpdConn::dial(&ep).await.is_err());
     }
 
     #[tokio::test]
@@ -1751,6 +1935,20 @@ mod tests {
         m.volume_step(0.05).await.unwrap();
         let cmds = seen.lock().unwrap().clone();
         assert_eq!(cmds, vec!["status".to_string(), "setvol 45".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn volume_step_with_nan_does_not_write() {
+        let (ep, seen) = recording_server("volume: 40\nstate: play\nOK\n").await;
+        let m = Mpd {
+            ep,
+            caps: MediaCaps::default(),
+            commands: all_commands(),
+        };
+        m.volume_step(f64::NAN).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        assert!(cmds.iter().all(|cmd| cmd != "setvol 40"));
+        assert!(cmds.iter().all(|cmd| !cmd.starts_with("setvol ")));
     }
 
     #[tokio::test]

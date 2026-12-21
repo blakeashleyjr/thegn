@@ -5,12 +5,112 @@ mod vercel_mock_support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use thegn_core::vercel::api::LogLine;
-use thegn_svc::provider::EXEC_EXIT_STATUS_UNKNOWN;
+use thegn_core::vercel::api::{LogLine, Scope};
+use thegn_svc::provider::{EXEC_EXIT_STATUS_UNKNOWN, RemoteProvider};
 use thegn_svc::vercel::client::ExtendOutcome;
+use thegn_svc::vercel::{VercelProvider, VercelSpec, VercelToken};
 use vercel_mock_support::*;
 
 // --- control plane -----------------------------------------------------------
+
+#[test]
+fn authorization_custody_mismatch_diagnostic_redacts_values() {
+    let actual = "synthetic-actual-token-sentinel";
+    let expected = "synthetic-expected-token-sentinel";
+    let failure = std::panic::catch_unwind(|| assert_authorization(actual, expected))
+        .expect_err("deliberately mismatched Vercel authorization must fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("authorization assertion panic has a text payload");
+
+    assert!(
+        message.contains("Vercel request custody: authorization header"),
+        "Vercel authorization mismatch identifies the custody check"
+    );
+    assert!(
+        !message.contains(actual) && !message.contains(expected),
+        "Vercel authorization mismatch omits both authorization values"
+    );
+}
+
+#[test]
+fn error_custody_mismatch_diagnostic_redacts_synthetic_token() {
+    let token = "synthetic-error-token-sentinel";
+    let shown = format!("simulated provider error contains {token}");
+    let failure = std::panic::catch_unwind(|| assert_error_excludes_token(&shown, token))
+        .expect_err("deliberately leaked synthetic token must fail custody check");
+    let message = failure
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| failure.downcast_ref::<&str>().copied())
+        .expect("error custody assertion panic has a text payload");
+
+    assert!(
+        message.contains("Vercel error custody: rendered error excludes the token"),
+        "Vercel error custody mismatch identifies the redaction check"
+    );
+    assert!(
+        !message.contains(token),
+        "Vercel error custody mismatch omits the synthetic token"
+    );
+}
+
+#[test]
+
+fn configured_cap_refuses_create_before_http_or_ledger_reservation() {
+    let _state = thegn_core::testenv::IsolatedState::new();
+    let mock = Mock::start(|_| Reply::new("500 Internal Server Error", "text/plain", "unrouted"));
+    let provider = VercelProvider::new(VercelSpec {
+        api_base: mock.base.clone(),
+        token: VercelToken::new(TOKEN.into()),
+        credential_ref: "VERCEL_TOKEN".into(),
+        scope: Scope {
+            team_id: TEAM.into(),
+            project_id: PROJECT.into(),
+        },
+        name: "tg-new".into(),
+        vcpus: 1,
+        image: None,
+        region: None,
+        max_instances: 1,
+        max_lifetime_secs: 3600,
+        interactive_host_suffixes: Vec::new(),
+        model_credentials: thegn_core::config::ModelCredentials::None,
+        egress: Vec::new(),
+    })
+    .unwrap();
+    let account = provider.account().unwrap();
+    let ledger = thegn_svc::vps::registry::dir();
+    thegn_svc::vps::registry::write_at(
+        &ledger,
+        &thegn_svc::vps::registry::VpsRecord {
+            name: "tg-existing".into(),
+            provider: "vercel".into(),
+            state: "ready".into(),
+            instance_id: String::new(),
+            ip: String::new(),
+            created_at: thegn_core::util::now(),
+            intent_id: None,
+            owner: String::new(),
+            account,
+            worktree: String::new(),
+        },
+    )
+    .unwrap();
+
+    let error = rt().block_on(provider.create()).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("max_instances = 1"), "{message}");
+    assert!(mock.requests().is_empty(), "cap refusal sent HTTP requests");
+    assert!(
+        thegn_svc::vps::registry::read_checked_at(&ledger, "tg-new")
+            .unwrap()
+            .is_none(),
+        "cap refusal must not reserve a ledger record"
+    );
+}
 
 #[test]
 fn create_get_list_encode_method_path_scope_and_auth() {

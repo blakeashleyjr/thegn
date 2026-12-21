@@ -10,7 +10,7 @@
 //! you win by keeping the corpse.
 //!
 //! So the actor buries one of these before it signals anything, and the ordering
-//! is the whole fix — see the teardown in [`super::session`]. At no instant is a
+//! is the whole fix — see the teardown in `super::session`. At no instant is a
 //! session id absent from *both* the live table and the graveyard, so no
 //! observer can look between them and see nothing.
 //!
@@ -93,6 +93,7 @@ impl Tombstone {
                 recording: None,
                 error_active: false,
                 last_output_unix_secs: None,
+                ..Default::default()
             },
             None,
         );
@@ -120,10 +121,12 @@ pub(crate) mod tests {
             id: id.to_string(),
             worktree: Some("/wt/a".to_string()),
             program: "claude".to_string(),
+            agent_launch: false,
             cwd: Some("/wt/a".to_string()),
             created_at_ms: 0,
             pid: Some(4242),
             forked_from: None,
+            parent_session: None,
         }
     }
 

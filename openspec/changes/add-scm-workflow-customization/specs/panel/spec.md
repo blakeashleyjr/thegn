@@ -12,12 +12,17 @@ existing chokepoint), sized to the view's content width, and togglable back
 to the internal unified view with a bound key. The structural path MUST be
 read-only and best-effort: the tool runs off the event loop under byte/graph
 limits and a timeout, and any failure (tool missing, oversize input, parse
-error, non-zero exit) falls back to the internal unified view with a
-one-line notice. Stageable diffs (inline hunk previews, staging, `git
+error, non-zero exit) in the modal falls back to the internal unified view
+with a one-line notice. Stageable diffs (inline hunk previews, staging, `git
 apply` inputs) MUST continue to pin the sanitized internal diff
 (`--no-ext-diff`) regardless of this setting. With `structural_diff =
 "auto"` the structural view applies only when the tool resolves through the
-managed-tool tiers.
+configured-path or PATH tiers; managed acquisition remains unavailable until
+THE-182 supplies a reviewed release pin.
+
+The `thegn wt diff --structural` CLI flag forces structural mode even when
+`structural_diff = "off"`. An unresolved tool falls back to the internal diff,
+while failure of a resolved tool returns an error from the CLI.
 
 #### Scenario: Structural rendering in the diff view
 

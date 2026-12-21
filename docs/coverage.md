@@ -67,7 +67,7 @@ which checks that rendered text contains and excludes expected strings.
 | -------------- | --------------------------------------------------------------------------------------- | ---------------- |
 | **inner loop** | `just quick [crate]` — clippy on lib/bin only (no tests/coverage)                       | on demand (fast) |
 | **pre-commit** | treefmt, shellcheck, yamllint                                                           | git-hook (fast)  |
-| **pre-push**   | clippy, `cargo test`, smoke                                                             | git-hook         |
+| **pre-push**   | unrelated-history guard, clippy, `cargo test`, smoke                                   | git-hook         |
 | **CI**         | `just ci` (fmt + lint + build + test + **coverage** + smoke + nix-build; no `just e2e`) | authoritative    |
 
 Coverage (`cargo llvm-cov`) is a **CI-only** gate — it is an instrumented full

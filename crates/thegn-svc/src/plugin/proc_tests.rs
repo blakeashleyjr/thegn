@@ -171,6 +171,50 @@ fn a_missing_program_is_a_spawn_error() {
 }
 
 #[test]
+fn a_missing_cwd_is_a_spawn_error_not_the_daemon_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-dir");
+    let err = spawn_ndjson(
+        &sh(r#"echo '{"method":"v","params":{}}'"#),
+        &BTreeMap::new(),
+        Some(&missing),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Spawn(why) => assert!(why.contains("cwd not found"), "got {why:?}"),
+        other => panic!("expected Spawn, got {other:?}"),
+    }
+    // A file is not a directory either.
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let err = spawn_ndjson(
+        &sh("true"),
+        &BTreeMap::new(),
+        Some(&file),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PluginError::Spawn(_)), "got {err:?}");
+    // An existing cwd is where the command runs.
+    let out = spawn_ndjson(
+        &sh(r#"printf '{"method":"v","params":{"pwd":"%s"}}\n' "$(pwd -P)""#),
+        &BTreeMap::new(),
+        Some(dir.path()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert_eq!(
+        out.messages[0].params["pwd"],
+        dir.path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .as_ref()
+    );
+}
+
+#[test]
 fn a_hung_plugin_is_killed_at_its_timeout() {
     let start = std::time::Instant::now();
     let err = spawn_ndjson(
@@ -328,6 +372,33 @@ fn an_empty_command_is_rejected() {
 }
 
 #[test]
+fn missing_executable_is_classified_before_spawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-plugin");
+    let err = spawn_ndjson(
+        &[missing.display().to_string()],
+        &BTreeMap::new(),
+        None,
+        Duration::from_secs(1),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        PluginError::Spawn(message) if message.starts_with(MISSING_EXECUTABLE_PREFIX)
+    ));
+}
+
+#[test]
+fn missing_path_program_is_classified_from_spawn_enoent() {
+    let program = format!("thegn-missing-plugin-{}", std::process::id());
+    let err = spawn_ndjson(&[program], &BTreeMap::new(), None, Duration::from_secs(1)).unwrap_err();
+    assert!(matches!(
+        err,
+        PluginError::Spawn(message) if message.starts_with(MISSING_EXECUTABLE_PREFIX)
+    ));
+}
+
+#[test]
 fn errors_render_readably() {
     assert!(PluginError::Timeout(20).to_string().contains("20s"));
     assert!(
@@ -348,4 +419,246 @@ fn errors_render_readably() {
             .to_string()
             .contains("protocol")
     );
+}
+
+/// THE-3341: a configured cwd that no longer exists is refused. Falling back
+/// to thegn's own cwd would let a relative program resolve somewhere else.
+#[test]
+fn a_missing_cwd_is_a_spawn_error_not_a_fallback_to_the_host_cwd() {
+    let root = tempfile::tempdir().unwrap();
+    let gone = root.path().join("gone");
+    let err = spawn_ndjson(
+        &sh(r#"echo '{"method":"ran","params":{}}'"#),
+        &BTreeMap::new(),
+        Some(&gone),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Spawn(why) => {
+            assert!(why.contains("does not exist"), "{why}");
+            assert!(why.contains("gone"), "{why}");
+        }
+        other => panic!("expected Spawn, got {other:?}"),
+    }
+    // A file is not a working directory either.
+    let file = root.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let err = spawn_ndjson(
+        &sh("true"),
+        &BTreeMap::new(),
+        Some(&file),
+        Duration::from_secs(5),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PluginError::Spawn(_)), "got {err:?}");
+    // An existing cwd is still honoured.
+    let out = spawn_ndjson(
+        &sh(r#"printf '{"method":"%s","params":{}}\n' "$(basename "$PWD")""#),
+        &BTreeMap::new(),
+        Some(root.path()),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let name = root.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(out.messages[0].method, name);
+}
+
+/// THE-3341: an exit status that could not be read without the run's deadline
+/// expiring is not a timeout.
+#[test]
+fn an_unobservable_exit_is_not_reported_as_a_timeout() {
+    let err = unobserved_exit_error(Some("No child processes (os error 10)"));
+    match &err {
+        PluginError::Protocol(why) => {
+            assert!(why.contains("could not observe plugin exit"), "{why}");
+            assert!(why.contains("os error 10"), "{why}");
+        }
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    assert!(!err.to_string().contains("timed out"), "{err}");
+    assert!(matches!(
+        unobserved_exit_error(None),
+        PluginError::Protocol(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_reports_an_exit_observation_error_as_protocol() {
+    inject_test_run_fault(TestRunFault::ObserveExit);
+    let err = run("exit 0").unwrap_err();
+    match err {
+        PluginError::Protocol(why) => {
+            assert!(why.contains("could not observe plugin exit"), "{why}");
+            assert!(why.contains("injected exit observation failure"), "{why}");
+        }
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+}
+
+/// THE-3341: a pipe reader that misses its receive margin is a timeout only
+/// when the run's own deadline expired.
+#[test]
+fn a_late_pipe_reader_is_a_timeout_only_after_a_real_deadline() {
+    use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+    let outcome = RunOutcome::default();
+    assert_eq!(
+        unfinished_reader_error(Timeout, false, true, 7, outcome, "pipe"),
+        PluginError::Timeout(7)
+    );
+    match unfinished_reader_error(Timeout, false, false, 7, outcome, "pipe") {
+        PluginError::Protocol(why) => assert!(why.contains("pipe reader"), "{why}"),
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+    assert_eq!(
+        unfinished_reader_error(Disconnected, false, false, 7, outcome, "stderr"),
+        PluginError::Protocol("plugin stderr reader failed".into())
+    );
+    for (error, timed_out) in [(Timeout, false), (Timeout, true), (Disconnected, false)] {
+        assert_eq!(
+            unfinished_reader_error(error, true, timed_out, 7, outcome, "pipe"),
+            PluginError::Cancelled
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn runner_reports_a_missed_pipe_receive_margin_as_protocol() {
+    inject_test_run_fault(TestRunFault::PipeReceive);
+    let err = run("exit 0").unwrap_err();
+    match err {
+        PluginError::Protocol(why) => assert!(why.contains("pipe reader"), "{why}"),
+        other => panic!("expected Protocol, got {other:?}"),
+    }
+}
+
+/// THE-3341: the documented stderr *tail* — a plugin that logs more than
+/// `MAX_STDERR` of progress and prints its fatal error last must surface it.
+#[test]
+fn a_nonzero_exit_keeps_the_last_stderr_bytes_not_the_first() {
+    let err = run(
+        r#"i=0; while [ $i -lt 2000 ]; do echo "progress line $i" >&2; i=$((i+1)); done; echo 'FATAL: the real reason' >&2; exit 4"#,
+    )
+    .unwrap_err();
+    match err {
+        PluginError::Exit { code, stderr } => {
+            assert_eq!(code, Some(4));
+            assert!(stderr.len() <= MAX_STDERR, "{}", stderr.len());
+            assert!(
+                stderr.trim_end().ends_with("FATAL: the real reason"),
+                "{stderr:?}"
+            );
+            assert!(!stderr.contains("progress line 0\n"), "head was kept");
+        }
+        other => panic!("expected Exit, got {other:?}"),
+    }
+}
+
+#[test]
+fn stderr_tail_is_bounded_and_starts_on_a_character_boundary() {
+    let mut tail = StderrTail::default();
+    tail.push(b"short");
+    assert_eq!(tail.into_string(), "short");
+
+    // Exactly MAX_STDERR in one chunk drops nothing.
+    let mut tail = StderrTail::default();
+    tail.push(&vec![b'a'; MAX_STDERR]);
+    assert!(!tail.dropped);
+    assert_eq!(tail.into_string().len(), MAX_STDERR);
+
+    // Many small chunks keep only the newest bytes.
+    let mut tail = StderrTail::default();
+    for i in 0..5000 {
+        tail.push(format!("{i:05}\n").as_bytes());
+    }
+    let text = tail.into_string();
+    assert_eq!(text.len(), MAX_STDERR);
+    assert!(text.ends_with("04999\n"), "{:?}", &text[text.len() - 12..]);
+
+    // A cut through a multi-byte character skips its continuation bytes.
+    let mut tail = StderrTail::default();
+    let mut bytes = "é".repeat(MAX_STDERR / 2).into_bytes();
+    bytes.push(b'!');
+    tail.push(&bytes);
+    let text = tail.into_string();
+    assert!(!text.starts_with('\u{fffd}'), "{:?}", &text[..8]);
+    assert!(text.starts_with('é'));
+    assert!(text.ends_with('!'));
+    assert!(text.len() < MAX_STDERR);
+}
+
+#[test]
+fn a_frame_of_exactly_max_line_bytes_is_accepted_with_its_newline() {
+    // The documented limit is 1 MiB per line; the `\n` terminator is not part
+    // of the line and must not push a maximal frame over it.
+    let prefix = r#"{"method":"ok","params":""#;
+    let suffix = r#""}"#;
+    let pad = MAX_LINE_BYTES - prefix.len() - suffix.len();
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {pad} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#
+    );
+    let out = run(&script).unwrap();
+    assert!(!out.truncated, "a maximal frame is not truncation");
+    assert_eq!(out.messages.len(), 1, "junk: {}", out.junk.len());
+    assert_eq!(out.messages[0].method, "ok");
+
+    // One byte more is still rejected as oversized.
+    let script = format!(
+        r#"printf '%s' '{prefix}'; head -c {} /dev/zero | tr '\000' a; printf '%s\n' '{suffix}'"#,
+        pad + 1
+    );
+    let out = run(&script).unwrap();
+    assert!(out.truncated);
+    assert!(out.messages.is_empty());
+}
+
+#[test]
+fn shared_framer_accepts_exact_crlf_limit_across_chunks_and_rejects_one_over() {
+    #[derive(Default)]
+    struct Lines(Vec<String>);
+
+    impl NdjsonSink for Lines {
+        fn line(&mut self, text: &str) -> bool {
+            self.0.push(text.to_owned());
+            true
+        }
+    }
+
+    let exact = vec![b'x'; MAX_LINE_BYTES];
+    let oversized = vec![b'y'; MAX_LINE_BYTES + 1];
+    let mut framer = OutputFramer::new(Lines::default());
+    framer.push(&exact);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    assert!(
+        framer.line.capacity() <= MAX_LINE_BYTES,
+        "the CRLF delimiter must not grow retained line capacity"
+    );
+    framer.push(&oversized);
+    framer.push(b"\r");
+    framer.push(b"\n");
+    framer.push(b"after\r");
+    framer.push(b"\n");
+
+    let (lines, truncated) = framer.finish(true);
+    assert_eq!(lines.0.len(), 2);
+    assert_eq!(lines.0[0], "x".repeat(MAX_LINE_BYTES));
+    assert_eq!(lines.0[1], "after");
+    assert!(truncated, "the one-byte-over CRLF record is truncated");
+}
+
+#[test]
+fn an_unbounded_timeout_does_not_overflow_the_deadline() {
+    // `Duration::MAX` is the conventional "no limit"; adding it to an
+    // `Instant` used to panic before the plugin was even observed.
+    let out = spawn_ndjson(
+        &sh(r#"echo '{"method":"ok","params":{}}'"#),
+        &BTreeMap::new(),
+        None,
+        Duration::MAX,
+    )
+    .unwrap();
+    assert_eq!(out.messages.len(), 1);
 }

@@ -3,6 +3,9 @@
 - [x] Add idempotent lane insertion and row reads.
 - [x] Add `fleet lanes add|list|show` and CLI documentation.
 - [x] Add pure policy, lane spec, and migration regression tests.
+- [x] THE-2967-S1: persist typed review verdicts and exact-head verifier claims, results, and bounded diagnostics.
+- [ ] THE-2967-S2-S1: materialize the claimed commit for remote verification jobs ([snapshot contract](../remote-worktree-command-snapshot/proposal.md)).
+- [x] THE-2967-S2-S2: admit the trusted verifier command and test scope through the exact-head builder contract.
 - [ ] Add the runner and start pacing.
 - [ ] Add drain, stop, resize, process placement, and config.
 - [ ] Add restart and daemon re-adoption.

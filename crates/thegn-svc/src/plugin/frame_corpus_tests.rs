@@ -212,7 +212,7 @@ fn response_frame_is_one_shot_junk_but_a_resident_response() {
 }
 
 #[test]
-fn line_cap_boundaries_accept_max_minus_one_and_reject_max_and_plus_one() {
+fn line_cap_boundaries_accept_max_minus_one_and_max_then_reject_plus_one() {
     // The fixed JSON prefix/suffix use 28 bytes, so each padded frame has the
     // requested content length before its newline.
     let argv = vec![
@@ -228,8 +228,8 @@ fn line_cap_boundaries_accept_max_minus_one_and_reject_max_and_plus_one() {
             .iter()
             .map(|message| message.method.as_str())
             .collect::<Vec<_>>(),
-        ["pad", "after", "after", "after"],
-        "MAX-1 valid JSON is accepted and each rejected boundary resumes at after"
+        ["pad", "after", "pad", "after", "after"],
+        "MAX-1 and MAX valid JSON are accepted; the rejected boundary resumes at after"
     );
     assert!(
         one_shot.junk.is_empty(),

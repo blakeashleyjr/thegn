@@ -65,7 +65,8 @@ Startup work needed only after launch SHALL not gate the first composed frame.
 The startup milestone and work deferred to it SHALL be triggered only after the
 terminal writer confirms a successful frame write. Help registry generation
 and optional host-cache binding SHALL proceed off the first-frame path; pane
-daemon routing checks SHALL be installed before pane launch.
+daemon routing checks SHALL be installed before pane launch. Group Git identity
+capture SHALL start only after that write and SHALL run outside the event loop.
 
 #### Scenario: The terminal writer is still pending
 
@@ -73,6 +74,13 @@ daemon routing checks SHALL be installed before pane launch.
 - **THEN** the compositor can queue its first frame without waiting for help,
   daemon probing, host-cache binding, or tracker results
 - **AND** deferred startup work does not start until a frame write succeeds
+
+#### Scenario: Group identity capture does not delay startup
+
+- **WHEN** startup restores groups whose drawer Git identities are not cached
+- **THEN** the first terminal frame is written without waiting for their Git
+  probes
+- **AND** the probes run in a blocking worker after that write succeeds
 
 #### Scenario: Help opens before its registry is ready
 
@@ -92,16 +100,63 @@ Blocking I/O — git, DB, or subprocess calls — SHALL NOT run on the event loo
 - **THEN** it is performed on a background thread and the result is delivered to
   the loop over a channel, never blocking the loop
 
-#### Scenario: Startup heal runs off-loop behind a bounded barrier
+#### Scenario: Startup discovery waits for a successful first write and heal
 
-- **WHEN** thegn launches, the startup git heal (stray `core.worktree` strip +
-  stale main-checkout resync over the launch dir, session worktree groups and
-  the canonical checkout) runs on a `Background`-QoS thread while the loop
-  proceeds to the first frame
-- **THEN** the first git-reading consumer (the initial model hydration) awaits
-  the heal's completion bounded by `startup_heal::BARRIER_TIMEOUT_MS`, and a
-  heal that changed anything delivers one `RefreshKind::Model` + TerminalWaker
-  pulse so the UI converges without ever blocking the loop
+- **WHEN** thegn launches and the first composed frame has not yet been
+  successfully written
+- **THEN** startup Git healing, registered-worktree discovery, and the merge,
+  rename, orphan-container, preview, and crash-report scans have not started
+- **WHEN** the frame writer confirms the first successful write
+- **THEN** the startup Git heal starts on a `Background`-QoS thread, and initial
+  model hydration waits off-loop for that heal before reading Git
+- **AND** a heal that changed repository state sends one `RefreshKind::Model`
+  and pulses the `TerminalWaker` so the UI refreshes repaired state
+
+#### Scenario: Fast provider failure reports health before respawn halt evaluation
+
+- **WHEN** a provider-backed pane exits quickly with a failure, including in an
+  inactive tab
+- **THEN** provider resolution and health reporting run on a blocking worker as
+  soon as the exit is observed
+- **AND** a matching respawn waits for that report before evaluating its halt
+  condition
+- **AND** a late report cannot replace a newer provider recovery report
+
+#### Scenario: Onboarding writes do not block input handling
+
+- **WHEN** a wizard key produces config, keychain, or agent-settings writes
+- **THEN** the write batch runs on a blocking worker and reports success or
+  failure through the refresh channel and TerminalWaker
+
+### Requirement: Diff watcher delivery preserves kicks and registration order
+
+The diff watcher SHALL retain throttled HEAD and remote-ref refresh requests
+and deliver them when their class windows reopen, even if no further filesystem
+event arrives. A watcher withdrawn before its initial publication SHALL remain
+available for refresh-only operation while a replacement is built. Watcher
+adoption SHALL be ordered by registration so a late result from an older
+registration cannot replace a newer watcher. A coverage claim SHALL be
+published only when the accounted watch plan covers the Git state paths
+required for change detection.
+
+#### Scenario: Throttled Git state changes are followed by silence
+
+- **WHEN** HEAD or remote refs change again inside that class's throttle window
+  and no more filesystem events arrive
+- **THEN** the corresponding PR, CI, and PR queue requests remain pending and
+  are delivered when their throttle windows reopen
+
+#### Scenario: A newer watcher arrives before a withdrawn initial result
+
+- **WHEN** a newer watcher is submitted after the initial registration was
+  withdrawn, and the initial refresh-only result arrives later
+- **THEN** the loop keeps the newer watcher and its coverage claim
+
+#### Scenario: The watch plan omits Git state paths
+
+- **WHEN** ignore rules prune required Git paths from the worktree watch plan
+- **THEN** the watcher does not publish a coverage claim that would skip
+  periodic Git reads
 
 ### Requirement: The poll-timeout decision is pure and gated
 

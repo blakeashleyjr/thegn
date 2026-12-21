@@ -1,0 +1,52 @@
+[Unit]
+Description=iroh relay server (self-hosted, optional for thegn)
+Documentation=https://github.com/n0-computer/iroh
+After=network-online.target
+Wants=network-online.target
+ConditionFileNotEmpty=/etc/iroh-relay/config.toml
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/iroh-relay --config-path /etc/iroh-relay/config.toml
+# Optional secrets such as IROH_RELAY_ACCESS_TOKEN (mode 0600, root-owned).
+EnvironmentFile=-/etc/iroh-relay/env
+
+# Identity and state: a transient user owns /var/lib/iroh-relay (certs, ACME).
+DynamicUser=yes
+StateDirectory=iroh-relay
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/iroh-relay
+
+# Bind 80/443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadOnlyPaths=/
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+# If the relay crashes at start-up on an unusual crypto backend, check this key first.
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+UMask=0077
+
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

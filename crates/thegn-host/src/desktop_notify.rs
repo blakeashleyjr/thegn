@@ -15,6 +15,13 @@ use std::time::Duration;
 use thegn_core::event_bus::{DesktopNotification, NotificationUrgency};
 
 const ACTIVE_POLL: Duration = Duration::from_millis(25);
+/// Delay before attempting to terminate a notifier helper. A healthy
+/// `notify-send`/`osascript`/PowerShell toast returns in well under a second;
+/// one that hangs (unresponsive notification daemon, stuck DBus activation)
+/// would otherwise block every later desktop notification for the session.
+/// Termination still waits for the owned child, so a failed termination
+/// request can keep this dispatcher blocked while the helper remains live.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(15);
 static DISPATCHER_LIVE: AtomicBool = AtomicBool::new(false);
 
 type OwnedChild = crate::platform::DesktopChild;
@@ -133,7 +140,7 @@ fn run_dispatcher(
     min_urgency: NotificationUrgency,
     stop: Arc<AtomicBool>,
 ) -> bool {
-    run_dispatcher_with(rx, enabled, min_urgency, stop, deliver)
+    run_dispatcher_with(rx, enabled, min_urgency, stop, HELPER_TIMEOUT, deliver)
 }
 
 fn run_dispatcher_with<F>(
@@ -141,6 +148,7 @@ fn run_dispatcher_with<F>(
     enabled: bool,
     min_urgency: NotificationUrgency,
     stop: Arc<AtomicBool>,
+    helper_timeout: Duration,
     launch: F,
 ) -> bool
 where
@@ -151,11 +159,12 @@ where
         return true;
     }
 
-    let mut active: Option<OwnedChild> = None;
+    let mut active: Option<(OwnedChild, std::time::Instant)> = None;
     loop {
         if stop.load(Ordering::Acquire) {
-            if let Some(mut child) = active.take()
+            if let Some((mut child, _)) = active.take()
                 && let Err(error) = child.terminate_and_wait()
+                && !cleanup_failed_after_reap(&child, &error)
             {
                 drop(rx);
                 quarantine(child, error);
@@ -164,10 +173,22 @@ where
             return true;
         }
 
-        if let Some(mut child) = active.take() {
+        if let Some((mut child, started)) = active.take() {
             match child.poll_exit() {
+                Ok(false) if started.elapsed() >= helper_timeout => {
+                    tracing::debug!(
+                        target: "thegn::desktop_notify",
+                        "desktop helper deadline elapsed; attempting termination"
+                    );
+                    if let Err(error) = child.terminate_and_wait() {
+                        drop(rx);
+                        quarantine(child, error);
+                        return false;
+                    }
+                }
                 Ok(true) => match child.terminate_and_wait() {
                     Ok(()) => {}
+                    Err(error) if cleanup_failed_after_reap(&child, &error) => {}
                     Err(error) => {
                         drop(rx);
                         quarantine(child, error);
@@ -175,7 +196,7 @@ where
                     }
                 },
                 Ok(false) => {
-                    active = Some(child);
+                    active = Some((child, started));
                     std::thread::sleep(ACTIVE_POLL);
                 }
                 Err(error) => {
@@ -193,13 +214,24 @@ where
         match rx.recv() {
             Ok(notif) if !stop.load(Ordering::Acquire) => {
                 if notif.urgency.meets(min_urgency) {
-                    active = launch(&notif);
+                    active = launch(&notif).map(|child| (child, std::time::Instant::now()));
                 }
             }
             Ok(_) => {}
             Err(_) => return true,
         }
     }
+}
+
+/// A cleanup-signal error on a child whose wait already succeeded leaves no
+/// ownership doubt: the direct child is reaped, so log and keep dispatching.
+/// Only an error that left the wait uncertain warrants quarantine.
+fn cleanup_failed_after_reap(child: &OwnedChild, error: &std::io::Error) -> bool {
+    if !child.is_reaped() {
+        return false;
+    }
+    tracing::warn!(target: "thegn::desktop_notify", %error, "desktop helper reaped but group cleanup signal failed");
+    true
 }
 
 fn quarantine(mut child: OwnedChild, error: std::io::Error) {
@@ -502,6 +534,7 @@ mod tests {
                 true,
                 NotificationUrgency::Normal,
                 worker_stop,
+                HELPER_TIMEOUT,
                 move |_| {
                     worker_launches.fetch_add(1, Ordering::Relaxed);
                     let mut command = Command::new("/bin/sh");
@@ -543,13 +576,19 @@ mod tests {
         let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_launches = Arc::clone(&launches);
         let worker = std::thread::spawn(move || {
-            let result =
-                run_dispatcher_with(rx, true, NotificationUrgency::Low, worker_stop, move |_| {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                worker_stop,
+                HELPER_TIMEOUT,
+                move |_| {
                     worker_launches.fetch_add(1, Ordering::Relaxed);
                     let mut command = Command::new("/bin/sh");
                     command.args(["-c", "exit 0"]);
                     Some(crate::platform::DesktopChild::spawn(&mut command).unwrap())
-                });
+                },
+            );
             let _ = done_tx.send(result);
         });
         let notification = DesktopNotification {
@@ -562,6 +601,48 @@ mod tests {
         tx.send(notification).unwrap();
         drop(tx);
         assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        drop(worker);
+        assert_eq!(launches.load(Ordering::Relaxed), 2);
+    }
+
+    /// A group-signal failure after the helper was already reaped must not
+    /// quarantine the dispatcher: later notifications are still delivered and
+    /// the worker reports a healthy exit (so `DISPATCHER_LIVE` is released).
+    #[cfg(unix)]
+    #[test]
+    fn group_signal_failure_after_reap_keeps_dispatching() {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_launches = Arc::clone(&launches);
+        let worker = std::thread::spawn(move || {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                Arc::new(AtomicBool::new(false)),
+                HELPER_TIMEOUT,
+                move |_| {
+                    worker_launches.fetch_add(1, Ordering::Relaxed);
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", "exit 0"]);
+                    let mut child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
+                    child.inject_group_cleanup_error_for_test();
+                    Some(child)
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        let notification = DesktopNotification {
+            title: "group signal".into(),
+            body: "fails after reap".into(),
+            urgency: NotificationUrgency::Normal,
+            worktree: "/wt".into(),
+        };
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
+        drop(tx);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
         drop(worker);
         assert_eq!(launches.load(Ordering::Relaxed), 2);
     }
@@ -581,6 +662,7 @@ mod tests {
                 true,
                 NotificationUrgency::Low,
                 Arc::new(AtomicBool::new(false)),
+                HELPER_TIMEOUT,
                 move |_| {
                     let attempt = worker_attempts.fetch_add(1, Ordering::Relaxed);
                     if attempt == 0 {
@@ -607,6 +689,47 @@ mod tests {
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
     }
 
+    /// A hung helper is terminated after the helper deadline when the
+    /// termination request succeeds, allowing the next notification through.
+    #[cfg(unix)]
+    #[test]
+    fn hung_helper_is_terminated_after_deadline_and_next_delivery_launches() {
+        let (tx, rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let (launched_tx, launched_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_millis(100),
+                move |_| {
+                    let mut command = Command::new("/bin/sh");
+                    command.args(["-c", "sleep 30"]);
+                    let child = crate::platform::DesktopChild::spawn(&mut command).unwrap();
+                    let _ = launched_tx.send(());
+                    Some(child)
+                },
+            );
+            let _ = done_tx.send(result);
+        });
+        let notification = DesktopNotification {
+            title: "hung".into(),
+            body: "helper".into(),
+            urgency: NotificationUrgency::Normal,
+            worktree: "/wt".into(),
+        };
+        tx.send(notification.clone()).unwrap();
+        tx.send(notification).unwrap();
+        launched_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Without a deadline the first helper holds the slot for 30 s.
+        launched_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(tx);
+        assert!(done_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        drop(worker);
+    }
+
     /// A non-exiting private helper occupies the sole active slot; the next
     /// notification remains pending and shutdown terminates the owned group.
     #[cfg(unix)]
@@ -621,14 +744,20 @@ mod tests {
         let launches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_launches = Arc::clone(&launches);
         let worker = std::thread::spawn(move || {
-            let result =
-                run_dispatcher_with(rx, true, NotificationUrgency::Low, worker_stop, move |_| {
+            let result = run_dispatcher_with(
+                rx,
+                true,
+                NotificationUrgency::Low,
+                worker_stop,
+                HELPER_TIMEOUT,
+                move |_| {
                     worker_launches.fetch_add(1, Ordering::Relaxed);
                     let _ = started_tx.send(());
                     let mut command = Command::new("/bin/sh");
                     command.args(["-c", "sleep 30"]);
                     Some(crate::platform::DesktopChild::spawn(&mut command).unwrap())
-                });
+                },
+            );
             let _ = done_tx.send(result);
         });
         bus.publish_with_notification(&thegn_core::event_bus::Event::TestsFailed {

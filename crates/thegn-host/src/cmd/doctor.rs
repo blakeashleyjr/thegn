@@ -21,6 +21,7 @@ use thegn_core::seam::Kind as _;
 use thegn_core::store::HostStore;
 use thegn_core::tailnet::IdentityDetail;
 use thegn_core::termcaps::{ColorDepth, TermCaps, TermEnv, UnicodeLevel};
+use thegn_svc::worker::doctor::DoctorRow;
 
 use super::config_health::ConfigHealth;
 
@@ -264,13 +265,37 @@ fn isolation_json(report: &thegn_core::sandbox_floor::IsolationReport) -> serde_
         "resolved": {
             "backend": report.resolved.backend.label(),
             "class": report.resolved.class.as_str(),
+            "network": report.requested.network.resolved().as_str(),
         },
         "enforced": {
             "floor": report.enforced.floor.as_str(),
             "containment": report.enforced.containment.as_str(),
             "file_access": report.enforced.file_access,
+            "network": enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         },
     })
+}
+
+fn enforced_network_label(
+    requested: thegn_core::config::Network,
+    backend: thegn_core::sandbox::Backend,
+    class: thegn_core::capabilities::IsolationClass,
+) -> &'static str {
+    use thegn_core::config::Network;
+    use thegn_core::sandbox::Backend;
+    if class == thegn_core::capabilities::IsolationClass::ProviderManaged {
+        return "provider-managed (unverified)";
+    }
+    match (backend, requested.resolved()) {
+        (Backend::None, _) => "host",
+        (Backend::Apple, Network::None | Network::Host) => "nat (requested mode unsupported)",
+        (_, Network::Allowlist) => "none",
+        (_, network) => network.as_str(),
+    }
 }
 
 /// Token-level warning heuristic for harnesses that offer a full-access mode.
@@ -471,8 +496,7 @@ fn stage_worker_status(cfg: &Config) -> StageWorkerStatus {
         &worktree,
         &["rev-parse", "--path-format=absolute", "--git-common-dir"],
     )
-    .ok()
-    .filter(|p| p.as_path() != worktree.as_path() && !worktree.starts_with(p));
+    .ok();
     let callback_ok =
         thegn_core::util::self_exe_path().is_some() && !thegn_core::util::self_exe_is_stale();
     let linux_host = std::env::consts::OS == "linux";
@@ -930,15 +954,9 @@ fn preview_renderers_report() {
             report["bwrap"].as_str().unwrap_or("(unresolved)")
         );
     } else {
-        if std::env::consts::OS == "linux" {
-            outln!(
-                "  containment   unavailable: no usable bwrap; PDF and Mermaid previews are refused (source or note shown)"
-            );
-        } else {
-            outln!(
-                "  containment   unavailable: no usable bwrap; PDF previews run uncontained (marked)"
-            );
-        }
+        outln!(
+            "  containment   unavailable: no usable bwrap; PDF and Mermaid previews are refused (source or note shown)"
+        );
     }
     for row in report["renderers"].as_array().into_iter().flatten() {
         let program = row["program"].as_str().unwrap_or("unknown");
@@ -1020,32 +1038,39 @@ struct LiveSliceCaps {
     memory_high: Option<String>,
 }
 
-/// Read the live slice properties. `None` when there is no systemd user manager,
-/// no `systemctl`, or the unit does not exist — best-effort, never a failure:
-/// doctor reports what it can observe and stays silent about what it cannot.
+/// Read the live slice properties. `None` when the probe fails, the output is
+/// incomplete, or no usable properties are returned — best-effort, never a
+/// failure: doctor reports what it can observe and stays silent about what it cannot.
 // off-loop: doctor is a synchronous CLI verb
-#[expect(clippy::disallowed_methods)]
 fn live_slice_caps() -> Option<LiveSliceCaps> {
-    let out = std::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "show",
-            thegn_core::sandbox_cpucap::CPU_SLICE,
-            "-p",
-            "CPUQuotaPerSecUSec",
-            "-p",
-            "CPUWeight",
-            "-p",
-            "MemoryHigh",
-        ])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+    let mut command = std::process::Command::new("systemctl");
+    command.args([
+        "--user",
+        "show",
+        thegn_core::sandbox_cpucap::CPU_SLICE,
+        "-p",
+        "CPUQuotaPerSecUSec",
+        "-p",
+        "CPUWeight",
+        "-p",
+        "MemoryHigh",
+    ]);
+    live_slice_caps_from(command)
+}
+
+/// `live_slice_caps` with the `systemctl show` invocation injected. Runs it
+/// under the doctor probe bound: a user manager that stops answering D-Bus must
+/// cost doctor a few seconds and an "unreadable" line, not hang it.
+fn live_slice_caps_from(command: std::process::Command) -> Option<LiveSliceCaps> {
+    let run = doctor_probe(command);
+    if !(run.success()
+        && run.group == thegn_proc::GroupState::Drained
+        && run.stdout.eof
+        && !run.stdout.truncated)
+    {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&run.stdout.bytes);
     let get = |key: &str| -> Option<String> {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
@@ -1149,29 +1174,17 @@ fn providers_json(cfg: &Config, detail: IdentityDetail) -> serde_json::Value {
 }
 
 fn ci_credential_placement_rows(cfg: &Config) -> Vec<thegn_svc::ci_credential_report::Row> {
-    use thegn_core::config::CiProviderKind;
     use thegn_core::secretref::BareAs;
-    use thegn_svc::ci_credential_report::{self, CredentialMode, Placement, Provider};
+    use thegn_svc::ci_credential_report;
 
-    let (provider, mode) = match cfg.ci.provider {
-        CiProviderKind::Github => (Provider::Github, CredentialMode::GithubCliManaged),
-        CiProviderKind::Auto | CiProviderKind::Gitlab => (
-            Provider::Gitlab,
-            ci_credential_report::gitlab_mode(
-                &cfg.ci.gitlab.token,
-                &thegn_svc::secret::resolve_outcome(
-                    &cfg.ci.gitlab.token,
-                    BareAs::Literal,
-                    "ci:gitlab",
-                ),
-            ),
-        ),
-        _ => return Vec::new(),
-    };
-    Placement::ALL
-        .map(|placement| ci_credential_report::report(provider, mode, placement))
-        .into_iter()
-        .collect()
+    // `auto` yields both providers' rows: the resolver may pick either per
+    // worktree origin.
+    ci_credential_report::placement_rows(cfg.ci.provider, || {
+        ci_credential_report::gitlab_mode(
+            &cfg.ci.gitlab.token,
+            &thegn_svc::secret::resolve_outcome(&cfg.ci.gitlab.token, BareAs::Literal, "ci:gitlab"),
+        )
+    })
 }
 
 fn ci_credential_placement_report(cfg: &Config) {
@@ -1181,7 +1194,7 @@ fn ci_credential_placement_report(cfg: &Config) {
     }
     outln!("CI credential placement");
     for row in rows {
-        outln!("  {}", row.note);
+        outln!("  {}", row.note());
     }
 }
 
@@ -1397,6 +1410,23 @@ fn secrets_report(cfg: &Config) {
     for note in secret_hard_link_notes(&thegn_core::util::xdg_state_home().join("thegn")) {
         outln!("  note: {note}");
     }
+    if !crate::secret::keyring_available() {
+        match crate::secret::unsealed_file_entries() {
+            Ok(entries) if !entries.is_empty() => {
+                let hint = if cfg.secrets.key_source.is_some() {
+                    "run `thegn secret seal` to encrypt them"
+                } else {
+                    "configure [secrets].key_source, then run `thegn secret seal`"
+                };
+                outln!(
+                    "  finding: {} managed file secret(s) are unsealed and no OS keyring is available; {hint}",
+                    entries.len()
+                );
+            }
+            Err(error) => outln!("  note: could not inspect managed secret sealing state: {error}"),
+            _ => {}
+        }
+    }
 }
 
 /// The host-key policy table: the four connection classes → policy →
@@ -1409,6 +1439,34 @@ fn hostkey_report() {
         outln!("  {:<18} {}", class.label(), class.policy_summary());
         outln!("  {:<18}   ({})", "", class.justification());
     }
+}
+
+/// The `agent sock` wording for one sandbox tier. The socket is reachable only
+/// when BOTH the variable is passed through and its directory (`/run/user`) is
+/// mounted; either half alone is reported as such.
+fn agent_sock_exposure(seals: bool, sock_passed: bool, bus_mount: bool) -> &'static str {
+    match (seals, sock_passed, bus_mount) {
+        (true, _, _) => "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)",
+        (false, true, true) => "reachable (SSH_AUTH_SOCK + /run/user mounted)",
+        (false, true, false) => {
+            "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
+        }
+        (false, false, true) => {
+            "/run/user mounted, but SSH_AUTH_SOCK not passed (socket not advertised)"
+        }
+        (false, false, false) => "not exposed",
+    }
+}
+
+/// Whether a configured mount exposes a host `/run/user` path at a matching
+/// guest `/run/user` destination. Both sides must retain the path components.
+fn has_user_runtime_mount(mounts: &[String]) -> bool {
+    let runtime_dir = std::path::Path::new("/run/user");
+    mounts.iter().any(|spec| {
+        thegn_core::sandbox_mounts::parse_mount_paths(spec).is_some_and(|(source, destination)| {
+            source.starts_with(runtime_dir) && destination.starts_with(runtime_dir)
+        })
+    })
 }
 
 /// The per-tier secret-exposure listing: exactly which secret-bearing env vars,
@@ -1429,7 +1487,8 @@ fn exposure_report(cfg: &Config) {
                 || matches!(*k, "SSH_AUTH_SOCK" | "GH_TOKEN" | "GITHUB_TOKEN")
         })
         .collect();
-    let bus_mount = mounts.iter().any(|m| m.starts_with("/run/user"));
+    let bus_mount = has_user_runtime_mount(mounts);
+    let sock_passed = pass.iter().any(|k| k == "SSH_AUTH_SOCK");
     let gpg_mount = mounts.iter().find(|m| m.contains(".gnupg"));
     for tier in [
         SandboxProfile::Open,
@@ -1458,15 +1517,7 @@ fn exposure_report(cfg: &Config) {
         }
         outln!(
             "    agent sock  {}",
-            if seals {
-                "sealed (SSH_AUTH_SOCK dropped; /run/user not mounted)"
-            } else if bus_mount {
-                "reachable (SSH_AUTH_SOCK + /run/user mounted)"
-            } else if pass.iter().any(|k| k == "SSH_AUTH_SOCK") {
-                "SSH_AUTH_SOCK passed, but /run/user not mounted (socket unreachable)"
-            } else {
-                "not exposed"
-            }
+            agent_sock_exposure(seals, sock_passed, bus_mount)
         );
         match gpg_mount {
             Some(m) => outln!("    gpg home    {m}"),
@@ -1742,7 +1793,7 @@ fn channel_json() -> serde_json::Value {
 }
 
 /// Report the resolved release channel and which gated features it allows —
-/// the authoritative answer to "why is remote/AI/observe disabled?".
+/// the authoritative answer to "why is remote/AI/lead disabled?".
 /// The mcp-proxy hub section: the keyring credential backend, plus a live probe
 /// of each exposed upstream (spawn/handshake, exposed/hidden tool counts,
 /// scope). Skipped entirely when no `[mcp_servers.<name>.proxy]` opts in — the
@@ -1863,9 +1914,10 @@ fn channel_report(cfg: &Config) {
     }
 }
 
-/// One feature row's state text for the `doctor` release-channel table. The
-/// sandbox + remote programme features (WS00-P1-01) read "not yet implemented"
-/// until each owner item replaces the text.
+/// One feature row's state text for the `doctor` release-channel table. Stable
+/// graduated features report as enabled; only experimental features report as
+/// dev-only on stable. The sandbox programme row still notes that its future
+/// config-defined/plugin backends are not yet implemented.
 fn feature_state_line(
     feature: thegn_core::channel::Feature,
     channel: thegn_core::channel::Channel,
@@ -2582,9 +2634,28 @@ fn harness_report(cfg: &Config) {
             }
         }
     }
-    match crate::agent_run::headless_unsupported() {
-        Some(reason) => outln!("  headless agent handoff: UNSUPPORTED — {reason}"),
-        None => outln!("  headless agent handoff: supported"),
+    let capability = crate::agent_run::headless_capability();
+    if !capability.supported {
+        if let Some(reason) = capability.reason.as_deref() {
+            outln!("  headless agent handoff: UNSUPPORTED — {reason}");
+        } else {
+            outln!("  headless agent handoff: UNSUPPORTED");
+        }
+    } else {
+        outln!("  headless agent handoff: supported");
+    }
+    for row in capability.task_kinds {
+        let support = if row.supported {
+            "supported"
+        } else {
+            "unsupported"
+        };
+        let reason = row
+            .reason
+            .as_deref()
+            .map(|reason| format!(" — {reason}"))
+            .unwrap_or_default();
+        outln!("    {}: {support}{reason}", row.kind.as_str());
     }
 }
 
@@ -2695,6 +2766,12 @@ fn plugins_trust_report(cfg: &Config, config_path: &std::path::Path) {
             gated_by,
             row["source"].as_str().unwrap_or(""),
         );
+        if let Some(status) = row["status"].as_str().filter(|status| *status != "ok") {
+            let safe = thegn_core::msg::terminal_safe(status);
+            let single_line = safe.replace(['\n', '\r', '\t'], " ");
+            let bounded: String = single_line.chars().take(200).collect();
+            outln!("    finding: {bounded}");
+        }
     }
 }
 
@@ -2757,6 +2834,32 @@ fn plugins_trust_json_reports_native_trust_and_surface_refusal() {
     assert_eq!(rows[2]["containment"], containment);
 }
 
+#[cfg(test)]
+#[test]
+fn plugin_doctor_reports_a_missing_executable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-plugin");
+    let command = serde_json::to_string(&missing.display().to_string()).unwrap();
+    let spec = toml::from_str::<thegn_core::plugin_api::PluginSpec>(&format!(
+        "id = \"missing\"\nname = \"missing\"\nversion = \"1\"\napi = \"0.3.0\"\ncommand = [{command}]"
+    ))
+    .unwrap();
+    let cfg = Config {
+        plugins: vec![spec],
+        ..Default::default()
+    };
+    let rows = plugin_trust_rows_with(
+        &cfg,
+        &tmp.path().join("config.toml"),
+        &thegn_svc::plugin::sandbox::Backend::Missing("test backend".into()),
+    );
+    assert!(rows.iter().any(|row| {
+        row["status"]
+            .as_str()
+            .is_some_and(|status| status.contains("command not found"))
+    }));
+}
+
 /// The effective launch view of every `[[agents]]` entry (harness, model, env
 /// overlay keys, permissions) — `doctor --json`'s `agents`.
 fn agents_json(cfg: &Config) -> serde_json::Value {
@@ -2781,8 +2884,10 @@ fn agents_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Array(agents)
 }
 
-fn headless_handoff_json(reason: Option<&str>) -> serde_json::Value {
-    serde_json::json!({ "supported": reason.is_none(), "reason": reason })
+fn headless_handoff_json(
+    capability: &thegn_core::agent_task::HeadlessCapability,
+) -> serde_json::Value {
+    serde_json::json!(capability)
 }
 
 fn harness_json() -> serde_json::Value {
@@ -2853,6 +2958,7 @@ pub(crate) struct SinkInfo {
     pub path: std::path::PathBuf,
     pub size: Option<u64>,
     pub cap_mb: u64,
+    pub stale: Option<bool>,
 }
 
 /// The four log sinks doctor + the bundle know about, with their live sizes.
@@ -2881,10 +2987,54 @@ pub(crate) fn log_sinks(cfg: &Config) -> Vec<SinkInfo> {
     .map(|(name, path, cap_mb)| SinkInfo {
         name,
         size: size(&path),
+        stale: log_stale(&path),
         path,
         cap_mb,
     })
     .collect()
+}
+
+fn log_stale(path: &std::path::Path) -> Option<bool> {
+    let filename = path.file_name()?.to_string_lossy();
+    let prefix = format!("{filename}.writer-start.");
+    let mut started = None;
+    for entry in std::fs::read_dir(path.parent()?).ok()? {
+        let Ok(entry) = entry else { continue };
+        let entry_name = entry.file_name();
+        let Some(_pid) = entry_name
+            .to_string_lossy()
+            .strip_prefix(&prefix)
+            .and_then(|suffix| suffix.split('.').next())
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            continue;
+        }
+        let Ok(marker) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(entry.path())
+        else {
+            continue;
+        };
+        let live = match marker.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Ok(()) => false,
+            Err(std::fs::TryLockError::Error(_)) => false,
+        };
+        if live && let Ok(modified) = metadata.modified() {
+            started =
+                Some(started.map_or(modified, |old: std::time::SystemTime| old.min(modified)));
+        }
+    }
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let started = started?;
+    Some(modified < started)
 }
 
 /// Daemon liveness for the identification block: reachable (a live heartbeat),
@@ -2951,9 +3101,350 @@ fn daemon_schema_mismatch_state(endpoint_live: bool) -> &'static str {
     }
 }
 
-/// The state DB as `thegn doctor` may see it: opened read-only, and only when
+#[derive(Debug)]
+struct WorktreeCleanupReport {
+    mode: &'static str,
+    state_db: String,
+    candidates: Vec<String>,
+    dropped: Vec<String>,
+}
+
+impl WorktreeCleanupReport {
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode": self.mode,
+            "state_db": self.state_db,
+            "candidates": self.candidates,
+            "dropped": self.dropped,
+        })
+    }
+
+    fn report(&self) {
+        outln!("Worktree registry cleanup ({})", self.mode);
+        outln!("  state DB      {}", self.state_db);
+        outln!("  stale rows    {}", self.candidates.len());
+        for worktree in &self.candidates {
+            outln!("    {}", escape_path_display(worktree));
+        }
+        if self.mode == "applied" {
+            outln!("  dropped       {}", self.dropped.len());
+            for worktree in &self.dropped {
+                outln!("    {}", escape_path_display(worktree));
+            }
+        } else {
+            outln!("  run `thegn doctor --fix` to remove proven-stale rows");
+        }
+    }
+}
+
+fn worktree_cleanup_report(apply: bool) -> Result<WorktreeCleanupReport> {
+    use thegn_core::store::WorkspaceStore as _;
+
+    if apply {
+        let path = thegn_core::db::state_db_path();
+        if !path.is_file() {
+            return Ok(WorktreeCleanupReport {
+                mode: "applied",
+                state_db: "no database yet".into(),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            });
+        }
+        if thegn_core::db::on_disk_schema_version() != Some(thegn_core::db::SCHEMA_VERSION) {
+            return Ok(WorktreeCleanupReport {
+                mode: "unavailable",
+                state_db: "schema is not current".into(),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            });
+        }
+        let _lock = crate::db_maintain::maintenance_lock_within(std::time::Duration::from_secs(5))?;
+        let Some(db) = Db::open_existing_write_at(&path)? else {
+            return Ok(WorktreeCleanupReport {
+                mode: "applied",
+                state_db: "database disappeared before cleanup".into(),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            });
+        };
+        let candidates = stale_worktree_rows(&db)?;
+        let candidate_names: Vec<String> =
+            candidates.iter().map(|row| row.worktree.clone()).collect();
+        let mut dropped = Vec::new();
+        for row in candidates {
+            if db.forget_worktree_record_if_unchanged(&row)? {
+                dropped.push(row.worktree);
+            }
+        }
+        return Ok(WorktreeCleanupReport {
+            mode: "applied",
+            state_db: "ok".into(),
+            candidates: candidate_names,
+            dropped,
+        });
+    }
+
+    match doctor_db() {
+        DoctorDb::Ready(db) => match stale_worktree_rows(&db) {
+            Ok(rows) => Ok(WorktreeCleanupReport {
+                mode: "dry-run",
+                state_db: "ok".into(),
+                candidates: rows.into_iter().map(|row| row.worktree).collect(),
+                dropped: Vec::new(),
+            }),
+            Err(error) => Ok(WorktreeCleanupReport {
+                mode: "unavailable",
+                state_db: format!("unavailable: {error:#}"),
+                candidates: Vec::new(),
+                dropped: Vec::new(),
+            }),
+        },
+        other => Ok(WorktreeCleanupReport {
+            mode: "dry-run",
+            state_db: other.describe(),
+            candidates: Vec::new(),
+            dropped: Vec::new(),
+        }),
+    }
+}
+
+fn stale_worktree_rows(db: &Db) -> Result<Vec<thegn_core::models::WorktreeRow>> {
+    use thegn_core::store::WorkspaceStore as _;
+
+    let workspaces: std::collections::HashSet<std::path::PathBuf> = db
+        .workspaces()?
+        .into_iter()
+        .map(|workspace| cleanup_path_identity(&workspace.repo_path))
+        .collect();
+    let rows = db.worktrees()?;
+    let mut git_lists = std::collections::HashMap::new();
+    let mut stale = Vec::new();
+
+    let mut ambient_cache = std::collections::HashMap::new();
+    let config = thegn_core::config::Config::default();
+    for row in rows {
+        // Remote worktree paths are meaningful only on their remote host.
+        if crate::hydrate::row_is_remote_effective(
+            db,
+            &config,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient_cache,
+        ) {
+            continue;
+        }
+        let legacy_local = row.location == "local";
+        let repo_registered = !row.repo_root.is_empty()
+            && workspaces.contains(&cleanup_path_identity(&row.repo_root));
+        let owned = cleanup_path_identity(&row.worktree)
+            .starts_with(cleanup_path_identity(&config.worktrees_dir));
+        if !repo_registered && !owned {
+            stale.push(row);
+            continue;
+        }
+        let checkout_missing = match std::fs::metadata(&row.worktree) {
+            Ok(metadata) => !metadata.is_dir(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if !checkout_missing {
+            continue;
+        }
+        if row.repo_root.is_empty() || legacy_local {
+            stale.push(row);
+        } else {
+            let root = row.repo_root.clone();
+            let listed = git_lists
+                .entry(root.clone())
+                .or_insert_with(|| local_git_worktrees(std::path::Path::new(&root)).ok());
+            if let Some(listed) = listed {
+                let path = cleanup_path_identity(&row.worktree);
+                if !listed
+                    .iter()
+                    .any(|worktree| cleanup_path_identity(worktree) == path)
+                {
+                    stale.push(row);
+                }
+            }
+        }
+    }
+    Ok(stale)
+}
+
+fn local_git_worktrees(root: &std::path::Path) -> Result<Vec<String>> {
+    thegn_core::util::worktree_entries(root)
+        .map(|entries| entries.into_iter().map(|entry| entry.path).collect())
+        .ok_or_else(|| anyhow::anyhow!("git worktree list --porcelain -z failed or was malformed"))
+}
+
+fn lexical_cleanup_path(path: &str) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn cleanup_path_identity(path: &str) -> std::path::PathBuf {
+    let path = lexical_cleanup_path(path);
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    let mut ancestor = path.as_path();
+    while !ancestor.as_os_str().is_empty() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            let suffix = path
+                .strip_prefix(ancestor)
+                .unwrap_or(std::path::Path::new(""));
+            return canonical.join(suffix);
+        }
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        ancestor = parent;
+    }
+    path
+}
+
+#[cfg(test)]
+mod worktree_cleanup_tests {
+    use super::stale_worktree_rows;
+    use thegn_core::store::WorkspaceStore as _;
+
+    #[test]
+    fn cleanup_identifies_a_missing_legacy_row_without_a_repo_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-checkout");
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree("legacy/tab", "", missing.to_str().unwrap(), "", None, None)
+            .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert_eq!(
+            stale
+                .iter()
+                .map(|row| row.worktree.as_str())
+                .collect::<Vec<_>>(),
+            vec![missing.to_str().unwrap()]
+        );
+    }
+
+    #[test]
+    fn cleanup_drops_rows_owned_by_a_repo_outside_this_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("checkout");
+        std::fs::create_dir_all(&checkout).unwrap();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_worktree(
+            "foreign/tab",
+            "/other/instance/repo",
+            checkout.to_str().unwrap(),
+            "branch",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].worktree, checkout.to_string_lossy().into_owned());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs a bounded git init outside the event loop"
+    )]
+    #[test]
+    fn cleanup_drops_a_missing_path_omitted_by_a_successful_git_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = thegn_core::util::git_cmd(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(status.success(), "initialize repository fixture");
+
+        let missing = dir.path().join("removed-worktree");
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree(
+            "repo/removed",
+            &repo_path,
+            missing.to_str().unwrap(),
+            "removed",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].worktree, missing.to_string_lossy().into_owned());
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture runs bounded git commands outside the event loop"
+    )]
+    #[test]
+    fn cleanup_keeps_a_registered_newline_path_from_the_nul_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            thegn_core::util::git_cmd(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(run(&["init", "-q", "-b", "main"]).success());
+        assert!(run(&["config", "user.name", "Semantic Test"]).success());
+        assert!(run(&["config", "user.email", "semantic@example.invalid"]).success());
+        assert!(run(&["commit", "-q", "--allow-empty", "-m", "seed"]).success());
+
+        let linked = dir.path().join("registered\nworktree");
+        let linked_arg = linked.to_string_lossy().into_owned();
+        assert!(run(&["worktree", "add", "-q", "-b", "feature", &linked_arg]).success());
+        std::fs::remove_dir_all(&linked).unwrap();
+
+        let repo_path = repo.to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace(&repo_path, "repo", "repo").unwrap();
+        db.put_worktree(
+            "repo/feature",
+            &repo_path,
+            &linked_arg,
+            "feature",
+            None,
+            None,
+        )
+        .unwrap();
+
+        let stale = stale_worktree_rows(&db).unwrap();
+
+        assert!(
+            stale.is_empty(),
+            "the exact newline-bearing path is registered"
+        );
+    }
+}
+
+/// The state DB as the read-only diagnostic path in `thegn doctor` may see it: opened read-only, and only when
 /// its schema is this build's. Doctor never creates, migrates or prunes it.
-enum DoctorDb {
+pub(super) enum DoctorDb {
     Ready(Db),
     Absent,
     OtherSchema { on_disk: i64, build: i64 },
@@ -2961,7 +3452,7 @@ enum DoctorDb {
 }
 
 impl DoctorDb {
-    fn ready(self) -> Option<Db> {
+    pub(super) fn ready(self) -> Option<Db> {
         match self {
             Self::Ready(db) => Some(db),
             Self::Absent | Self::OtherSchema { .. } | Self::Unavailable(_) => None,
@@ -2983,7 +3474,7 @@ impl DoctorDb {
     }
 }
 
-fn doctor_db() -> DoctorDb {
+pub(super) fn doctor_db() -> DoctorDb {
     match Db::open_read_only_current() {
         Ok(None) => DoctorDb::Absent,
         Err(error) => DoctorDb::Unavailable(format!("{error:#}")),
@@ -3377,8 +3868,14 @@ fn identification_report_with_daemon(cfg: &Config, daemon: (&'static str, Option
             .size
             .map(|b| format!("{:.1} KiB", b as f64 / 1024.0))
             .unwrap_or_else(|| "(absent)".into());
+        let stale = match (s.name, s.stale) {
+            ("thegn.log" | "thegn-daemon.log", Some(true)) => " (stale: predates the live writer)",
+            ("thegn.log" | "thegn-daemon.log", Some(false)) => "",
+            ("thegn.log" | "thegn-daemon.log", None) => " (writer start unavailable)",
+            (_, _) => "",
+        };
         outln!(
-            "  {:<14} {size} (cap {} MiB)  {}",
+            "  {:<14} {size} (cap {} MiB){stale}  {}",
             s.name,
             s.cap_mb,
             s.path.display()
@@ -3425,6 +3922,8 @@ fn identification_json_with_daemon(
                 "path": s.path.display().to_string(),
                 "size_bytes": s.size,
                 "cap_mb": s.cap_mb,
+                "stale": s.stale,
+                "writer_start_available": s.stale.is_some(),
             })
         })
         .collect();
@@ -3600,6 +4099,7 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
             "ctrl_digits_reportable": probe.as_ref().and_then(|p| p.ctrl_digit_reportable()),
         },
         "sandbox": sandbox_json(cfg),
+        "execution_placement": super::doctor_placement::json(),
         "replay": {
             "enabled": cfg.replay.enabled,
             "max_bytes_per_pane": cfg.replay.max_bytes_per_pane,
@@ -3620,7 +4120,11 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "share_teardowns": super::doctor_share::json(),
         "remote_sandbox": remote_sandbox_json(cfg),
         "provider_cache": provider_cache_json(cfg),
+        "workers": worker_doctor_json(&worker_doctor(cfg)),
+        "codex_cloud_exec": thegn_svc::codex_cloud_probe::probe_codex_cloud_exec().to_json(),
+        "worker_readiness": worker_readiness_json(cfg),
         "remote_live": super::doctor_remote::json(cfg),
+        "builders": builder_status_json(cfg, &ssh_persistence),
         "warm_pool": warm_pool_json(cfg),
         "merge_gate_quarantines": crate::integrate::gate_quarantines().iter().map(|(path, reason)| serde_json::json!({
             "path": path.display().to_string(),
@@ -3642,15 +4146,14 @@ fn doctor_json_with_health_and_overrides_and_legacy_and_persistence(
         "source_control": source_control_json(cfg),
         "harnesses": harness_json(),
         "agents": agents_json(cfg),
-        "headless_agent_handoff": headless_handoff_json(
-            crate::agent_run::headless_unsupported().as_deref()
-        ),
+        "headless_agent_handoff": headless_handoff_json(&crate::agent_run::headless_capability()),
         "skills": super::skills_doctor::inspect(cfg, &super::resolve_worktree(None)),
         "lead_readiness": super::doctor_lead::json(&super::doctor_lead::inspect(cfg)),
         "mcp_serve": mcp_serve_scopes_json(cfg),
         "model_proxy": model_proxy_json(cfg),
         "local_control": local_control_security_json_with_legacy_state(cfg, legacy_state_override),
         "remote_control": remote_control_transport_json(cfg),
+        "headless_posture": super::doctor_posture::json(cfg),
         "lifecycle_hooks": lifecycle_hooks_json(cfg),
         "worktree_identity": worktree_identity_json(),
         "calendar_diagnostics": calendar_diagnostics_json(cfg),
@@ -3912,10 +4415,10 @@ fn model_proxy_report(cfg: &Config) {
             "  WARNING: non-loopback exposes metered spend"
         }
     );
-    outln!(
-        "  reachable     {}",
-        yn(crate::model_proxy_daemon::probe_up(mp))
-    );
+    match crate::model_proxy_daemon::probe_up(mp) {
+        Ok(reachable) => outln!("  reachable     {}", yn(reachable)),
+        Err(error) => outln!("  reachability error: {error:#}"),
+    }
     outln!("  routing       {}", mp.routing.as_str());
     outln!("  usage_aware   {}", yn(mp.usage_aware));
     outln!("  providers     {}", mp.providers.len());
@@ -4006,13 +4509,15 @@ fn model_proxy_json(cfg: &Config) -> serde_json::Value {
             "tgproxy_skipped": tgproxy_skipped,
         });
     }
+    let probe = crate::model_proxy_daemon::probe_up(mp);
     serde_json::json!({
         "enabled": true,
         "tgproxy": tgproxy,
         "tgproxy_skipped": tgproxy_skipped,
         "listen": mp.listen,
         "loopback": mp.listen_is_loopback(),
-        "reachable": crate::model_proxy_daemon::probe_up(mp),
+        "reachable": probe.as_ref().ok().copied(),
+        "reachability_error": probe.err().map(|error| format!("{error:#}")),
         "routing": mp.routing.as_str(),
         "usage_aware": mp.usage_aware,
         "providers": mp.providers.iter().map(|p| serde_json::json!({
@@ -4059,9 +4564,10 @@ fn reaper_hold_lines(holds: &[ReaperHold]) -> Vec<String> {
     }
     for (kind, age, message) in holds {
         out.push(format!(
-            "  {kind:<10} {:>4} ago  {}",
+            "  {:<10} {:>4} ago  {}",
+            thegn_core::terminal_text::display_text(kind),
             thegn_core::util::age_secs(*age),
-            message.replace(['\n', '\r'], " ")
+            thegn_core::terminal_text::display_text(message),
         ));
     }
     out
@@ -4090,15 +4596,21 @@ fn reaper_holds_json(holds: &[ReaperHold]) -> serde_json::Value {
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doctor CLI entry mirrors its flags; one caller"
+)]
 pub fn run(
     cfg: &Config,
     json: bool,
     strict: bool,
+    fix: bool,
     full: bool,
     config_path: std::path::PathBuf,
     repo_context: Option<std::path::PathBuf>,
     cli_overrides: &[String],
 ) -> Result<()> {
+    let worktree_cleanup = worktree_cleanup_report(fix)?;
     // `thegn doctor` may refresh the same daily cache; the request is bounded
     // and failures are intentionally silent. Pass the resolved switch into the
     // request function too, so no caller can accidentally bypass the opt-out.
@@ -4158,7 +4670,9 @@ pub fn run(
         report["worktree_sandbox_pins"] = pins::json(&pins::collect(cfg).0);
         report["stage_worker"] = stage_worker_json(cfg);
         report["reaper_holds"] = reaper_holds_json(&reaper_holds());
-        outln!("{}", serde_json::to_string_pretty(&report)?);
+        report["worktree_registry_cleanup"] = worktree_cleanup.json();
+        let json = serde_json::to_string_pretty(&report)?;
+        outln!("{}", thegn_core::pipeline_report::json_terminal_safe(&json));
         if strict_failed {
             strict_result(&report["strict"])?;
         }
@@ -4178,6 +4692,7 @@ pub fn run(
         outln!("  {k:<13} {}", v.map(String::as_str).unwrap_or("(unset)"));
     };
     ssh_persistence_report(&ssh_persistence);
+    worktree_cleanup.report();
     instance_report(cfg);
     let update_enabled = cfg
         .update
@@ -4332,6 +4847,9 @@ pub fn run(
     secrets_report(cfg);
 
     outln!("");
+    super::doctor_posture::report(cfg);
+
+    outln!("");
     hostkey_report();
 
     outln!("");
@@ -4431,14 +4949,17 @@ pub fn run(
     super::doctor_share::report();
 
     outln!("");
-    hosts_report(cfg);
+    hosts_report(cfg, &ssh_persistence);
 
     outln!("");
     remote_sandbox_report_with_persistence(cfg, &ssh_persistence);
 
     outln!("");
     provider_cache_report(cfg);
+    worker_readiness_report(cfg);
     super::doctor_remote::report(cfg);
+    worker_doctor_report(&worker_doctor(cfg));
+    codex_cloud_exec_report();
 
     outln!("");
     warm_pool_report(cfg);
@@ -4488,6 +5009,12 @@ pub fn run(
         strict_result(report)?;
     }
     Ok(())
+}
+
+fn codex_cloud_exec_report() {
+    let probe = thegn_svc::codex_cloud_probe::probe_codex_cloud_exec();
+    outln!("Codex Cloud exec resume");
+    outln!("  support       {}", probe.summary());
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4609,13 +5136,20 @@ fn ssh_persistence_report(report: &serde_json::Value) {
             row["mosh_server"].as_str().unwrap_or("unknown"),
         );
         if row["status"] == "not_persistent" {
-            let remedy = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let remedy = ssh_persistence_remedy(row["transport"] == "mosh");
             outln!("    next step: {remedy}");
         }
+    }
+}
+
+fn ssh_persistence_remedy(mosh_transport: bool) -> &'static str {
+    if mosh_transport {
+        concat!(
+            "install dtach on the remote host and ensure it is on the non-interactive SSH PATH, ",
+            "or install the local mosh client and remote mosh-server"
+        )
+    } else {
+        "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
     }
 }
 
@@ -4785,11 +5319,7 @@ fn strict_violations(
         if row["status"] == "not_persistent" {
             let name = row["name"].as_str().unwrap_or("unknown");
             let source = row["source"].as_str().unwrap_or("SSH target");
-            let next_step = if row["transport"] == "mosh" {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            };
+            let next_step = ssh_persistence_remedy(row["transport"] == "mosh");
             violations.push(StrictViolation {
                 check: "ssh_persistence",
                 detail: format!("SSH {source} `{name}` has no usable persistence path for its configured transport"),
@@ -4837,8 +5367,8 @@ fn strict_result(report: &serde_json::Value) -> Result<()> {
 /// Hosts-as-resources: every [host.*] (config + DB-added), its reach, recorded
 /// provisioning state, probe age, and the local-side delivery abilities the
 /// registry-less transfer depends on. Detection only.
-fn hosts_report(cfg: &Config) {
-    outln!("Hosts ([host.*] + `thegn host add`)");
+fn hosts_report(cfg: &Config, ssh_persistence: &serde_json::Value) {
+    outln!("Builder hosts ([host.*] + `thegn host add`)");
     if cfg.host.is_empty() {
         outln!("  (none — add one with `thegn host add user@box` or [host.<name>])");
         return;
@@ -4858,22 +5388,32 @@ fn hosts_report(cfg: &Config) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
         .unwrap_or(0);
-    for (name, hc) in &cfg.host {
-        let state = cfg
-            .host_binding(name)
-            .and_then(|b| db.as_ref().and_then(|db| db.host_get(&b.id).ok().flatten()))
-            .map(|row| {
-                let age = row
-                    .last_probe
-                    .map(|t| format!("probed {}s ago", now.saturating_sub(t)))
-                    .unwrap_or_else(|| "never probed".into());
-                format!(
-                    "{} · {age}",
-                    row.state.durable_tag().unwrap_or("provisioning")
-                )
-            })
-            .unwrap_or_else(|| "unprovisioned".into());
-        outln!("  {name:<16} {:<6} {state}", hc.reach.as_str());
+    for row in builder_status_rows(cfg, db.as_ref(), ssh_persistence, now) {
+        let reachable = match row["reachable"].as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        };
+        outln!(
+            "  {} · reachable {} · heartbeat {} · headroom {} · {} · effective image {} · saved checkpoint {} · {}",
+            row["name"].as_str().unwrap_or("unknown"),
+            reachable,
+            row["heartbeat"].as_str().unwrap_or("unknown"),
+            row["headroom"].as_str().unwrap_or("unavailable"),
+            row["headroom_age_secs"]
+                .as_i64()
+                .map(|age| format!("sampled {age}s ago"))
+                .unwrap_or_else(|| "never sampled".into()),
+            row["effective_image"]
+                .as_str()
+                .map(escape_terminal_controls)
+                .unwrap_or_else(|| "unknown".into()),
+            row["saved_checkpoint"].as_str().unwrap_or("unknown"),
+            row["probe_age_secs"]
+                .as_i64()
+                .map(|age| format!("probed {age}s ago"))
+                .unwrap_or_else(|| "never probed".into()),
+        );
     }
     // Local delivery abilities: what the default registry-less transfer can use.
     // `util::have` retains the existing core probe semantics: unlike shell
@@ -4887,6 +5427,81 @@ fn hosts_report(cfg: &Config) {
         yn(has("skopeo")),
         yn(has("rsync")),
     );
+}
+
+fn builder_status_json(cfg: &Config, ssh_persistence: &serde_json::Value) -> serde_json::Value {
+    let db = match doctor_db() {
+        DoctorDb::Ready(db) => Some(db),
+        _ => None,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| thegn_core::time_policy::saturating_i64(u128::from(d.as_secs())))
+        .unwrap_or(0);
+    serde_json::Value::Array(builder_status_rows(cfg, db.as_ref(), ssh_persistence, now))
+}
+
+fn builder_status_rows(
+    cfg: &Config,
+    db: Option<&Db>,
+    ssh_persistence: &serde_json::Value,
+    now: i64,
+) -> Vec<serde_json::Value> {
+    cfg.host
+        .keys()
+        .map(|name| {
+            let binding = cfg.host_binding(name);
+            let id = binding
+                .as_ref()
+                .map(|binding| binding.id.clone())
+                .unwrap_or_else(|| thegn_core::host::HostId::named(name));
+            let saved = db.and_then(|db| db.host_get(&id).ok().flatten());
+            let reachability = ssh_persistence
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["source"] == "host" && entry["name"] == name.as_str())
+                .and_then(|entry| entry["reachable"].as_bool());
+            builder_status_row(
+                name,
+                id.as_str(),
+                binding.map(|binding| binding.image.to_string()),
+                reachability,
+                saved.as_ref(),
+                now,
+            )
+        })
+        .collect()
+}
+
+fn builder_status_row(
+    name: &str,
+    host_id: &str,
+    effective_image: Option<String>,
+    reachable: Option<bool>,
+    saved: Option<&thegn_core::host_db::HostRow>,
+    now: i64,
+) -> serde_json::Value {
+    let age = |at: Option<i64>| at.map(|at| now.saturating_sub(at).max(0));
+    let heartbeat_age = saved.and_then(|row| age(row.heartbeat));
+    let headroom = saved.and_then(|row| row.headroom.as_ref());
+    serde_json::json!({
+        "name": name,
+        "reachable": reachable,
+        "heartbeat_age_secs": heartbeat_age,
+        "heartbeat": heartbeat_age.map(|secs| format!("{secs}s ago")),
+        "state": saved.and_then(|row| row.state.durable_tag()),
+        "probe_age_secs": saved.and_then(|row| age(row.last_probe)),
+        "headroom": headroom.map(crate::host_ui::headroom_line),
+        "headroom_age_secs": saved.and_then(|row| age(row.last_headroom)),
+        "host_id": host_id,
+        "effective_image": effective_image,
+        "saved_checkpoint": saved.and_then(|row| row.state.durable_tag()),
+    })
+}
+
+fn escape_terminal_controls(value: &str) -> String {
+    value.chars().flat_map(char::escape_default).collect()
 }
 
 fn probe_word(p: RuntimeProbe) -> &'static str {
@@ -5096,11 +5711,7 @@ fn ssh_env_lines(
         out.push("    refusing to start this ssh pane; no usable persistence path".into());
         out.push(format!(
             "    next step: {}",
-            if mosh_transport {
-                "install dtach, or install the local mosh client and remote mosh-server"
-            } else {
-                "install dtach on the remote host"
-            }
+            ssh_persistence_remedy(mosh_transport)
         ));
     }
     for (bin, probe) in runtimes {
@@ -5168,6 +5779,65 @@ fn ssh_env_report(cfg: &Config, persistence: &serde_json::Value) {
             outln!("{line}");
         }
     }
+    outln!("");
+    ssh_job_runner_report(cfg);
+}
+
+/// Probe each SSH environment with the bounded check used by the job runner.
+fn ssh_job_runner_report(cfg: &Config) {
+    let lines =
+        ssh_job_runner_lines_with(
+            cfg,
+            |spec| match thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone()) {
+                Ok(runner) => runner
+                    .with_builder_config(
+                        cfg.env
+                            .get(&spec.env)
+                            .map(|env| env.builder.clone().unwrap_or_default())
+                            .unwrap_or_default(),
+                    )
+                    .check()
+                    .line(&spec.env, &spec.target.host, spec.max_heavy),
+                Err(error) => format!("ssh runner {}: invalid: {error}", spec.env),
+            },
+        );
+    if lines.is_empty() {
+        return;
+    }
+    outln!("SSH job runners");
+    for line in lines {
+        outln!("  {line}");
+    }
+}
+
+fn ssh_job_runner_lines_with(
+    cfg: &Config,
+    mut check: impl FnMut(&thegn_svc::ssh_job::SshRunnerSpec) -> String,
+) -> Vec<String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = thegn_core::repo::main_worktree(&cwd).unwrap_or(cwd);
+    let project = crate::selected_runner::project_key(&root)
+        .unwrap_or_else(|| thegn_core::repo::repo_name_from_path(&root));
+    let mut envs = ssh_env_placements(cfg);
+    envs.sort_by(|left, right| left.0.cmp(&right.0));
+    envs.into_iter()
+        .map(|(name, _ssh, _)| {
+            let target =
+                crate::selected_runner::effective_ssh_target(cfg, &name, &cfg.env[&name], &project);
+            let target = match target {
+                Ok(target) => target,
+                Err(error) => return format!("ssh runner {name}: invalid: {error}"),
+            };
+            let spec = thegn_svc::ssh_job::SshRunnerSpec {
+                env: name,
+                project: project.clone(),
+                target,
+                max_heavy: 1,
+                root: root.clone(),
+            };
+            check(&spec)
+        })
+        .collect()
 }
 
 fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
@@ -5178,10 +5848,22 @@ fn runtime_probe_from_word(word: &str) -> RuntimeProbe {
     }
 }
 
+/// Status for `ssh -O check` (or a stand-in in tests), preserving timeouts as
+/// unknown rather than claiming that the socket is stale and will be cleared.
+fn control_master_check_status(command: std::process::Command) -> &'static str {
+    let run = doctor_probe(command);
+    if run.success() {
+        "  (ControlMaster alive)"
+    } else if matches!(&run.end, thegn_proc::End::TimedOut) {
+        "  (ControlMaster check timed out — status unknown)"
+    } else {
+        "  (ControlMaster socket STALE — cleared on next connect)"
+    }
+}
+
 /// One-word ControlMaster status for an ssh host: is a multiplex socket on
 /// disk, and does the master behind it answer `ssh -O check`?
 // off-loop: doctor is a synchronous CLI; `-O check` pings a local unix socket.
-#[expect(clippy::disallowed_methods)]
 fn master_status(placement: &thegn_core::placement::Placement) -> String {
     let thegn_core::placement::Placement::Ssh(p) = placement else {
         return String::new();
@@ -5195,21 +5877,12 @@ fn master_status(placement: &thegn_core::placement::Placement) -> String {
     if !sock.exists() {
         return "  (no ControlMaster socket)".into();
     }
-    let alive = std::process::Command::new("ssh")
+    let mut command = std::process::Command::new("ssh");
+    command
         .arg("-o")
         .arg(format!("ControlPath={}", sock.display()))
-        .args(["-O", "check", &p.host])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if alive {
-        "  (ControlMaster alive)".into()
-    } else {
-        "  (ControlMaster socket STALE — cleared on next connect)".into()
-    }
+        .args(["-O", "check", &p.host]);
+    control_master_check_status(command).into()
 }
 
 fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
@@ -5239,16 +5912,60 @@ fn remote_sandbox_json(cfg: &Config) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// Sorted names of every `[env.*]` that declares a provider.
+/// Sorted names of managed-sandbox `[env.*]` entries that declare a provider.
+/// Agent-only workers are reported separately and are not sandbox cache
+/// participants.
 fn provider_env_names(cfg: &Config) -> Vec<&String> {
     let mut names: Vec<&String> = cfg
         .env
         .iter()
-        .filter(|(_, e)| !e.provider.provider.trim().is_empty())
+        .filter(|(_, e)| {
+            e.placement != thegn_core::config::PlacementMode::AgentOnly
+                && !e.provider.provider.trim().is_empty()
+        })
         .map(|(n, _)| n)
         .collect();
     names.sort();
     names
+}
+
+/// Readiness facts for agent-only Claude Cloud environments. The worker
+/// adapter is not integrated yet, so these environments cannot run workers.
+fn worker_readiness_json(cfg: &Config) -> serde_json::Value {
+    serde_json::Value::Array(
+        cfg.env
+            .iter()
+            .filter(|(_, env)| {
+                env.placement == thegn_core::config::PlacementMode::AgentOnly
+                    && env.provider.provider.trim() == "claude-cloud"
+            })
+            .map(|(name, _)| {
+                serde_json::json!({
+                    "env": name,
+                    "provider": "claude-cloud",
+                    "ready": false,
+                    "reason": "Claude Cloud worker adapter is not integrated",
+                })
+            })
+            .collect(),
+    )
+}
+
+fn worker_readiness_report(cfg: &Config) {
+    let readiness = worker_readiness_json(cfg);
+    let Some(rows) = readiness.as_array() else {
+        return;
+    };
+    if rows.is_empty() {
+        return;
+    }
+    outln!("Cloud worker readiness");
+    for row in rows {
+        outln!(
+            "  {} unavailable — Claude Cloud worker adapter is not integrated",
+            row["env"].as_str().unwrap_or("agent-only env")
+        );
+    }
 }
 
 /// The flake devShell attr a sandbox for this env enters: the per-env
@@ -5280,21 +5997,33 @@ fn signer_line(
     match status {
         InstallKeyStatus::Present { name } => {
             format!(
-                "signer: {name} (per-installation key) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: {name} · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Missing => {
             format!(
-                "signer: none yet (created at the first host-cache provision) · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: none · admission: {} · store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
         InstallKeyStatus::Invalid(reason) => {
-            let reason = reason.chars().take(110).collect::<String>();
+            let reason = reason.chars().take(16).collect::<String>();
             format!(
-                "signer: INVALID ({reason}); sandboxes will not trust the host cache until it is fixed · scope: {} · require_sigs: {require_sigs}",
-                report.scope
+                "signer: INVALID ({reason}); admission: {}\n               store: {} · closure: {} · sharing: {} · verification: {} · require_sigs: {require_sigs}",
+                report.admission_state,
+                report.selected_store,
+                report.closure_scope,
+                report.sharing_scope,
+                report.verification
             )
         }
     }
@@ -5346,6 +6075,11 @@ fn provider_cache_report(cfg: &Config) {
             outln!("               {warning}");
         }
         if is_sprites(p) {
+            outln!(
+                "               API: Sprites {} · reachability: {}",
+                p.api_version.unwrap_or(1),
+                sprites_api_reachability(p)
+            );
             let ledger = sprites_ledger_counts(&thegn_svc::vps::registry::list());
             for line in sprites_report_lines(p, bridge.is_some(), ledger) {
                 outln!("               {line}");
@@ -5373,7 +6107,11 @@ fn provider_cache_report(cfg: &Config) {
                     "               {}",
                     signer_line(
                         status,
-                        crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge.is_some())
+                        crate::nix_signing::host_cache_plan_facts(
+                            p.host_cache,
+                            bridge.is_some(),
+                            !is_vercel(p),
+                        )
                     )
                 );
             }
@@ -5397,6 +6135,41 @@ fn is_sprites(pc: &thegn_core::config::EnvProviderConfig) -> bool {
         EnvProviderKind::of(pc.provider.trim()),
         EnvProviderKind::Sprites
     )
+}
+
+fn sprites_api_reachability(pc: &thegn_core::config::EnvProviderConfig) -> &'static str {
+    let provider = match crate::provider_factory::provider_for_inventory(pc) {
+        Ok(provider) => provider,
+        Err(error) if error.contains("could not be resolved") => return "token unresolved",
+        Err(_) => return "configuration unavailable",
+    };
+    match crate::agent::block_on_provider(|| async move {
+        tokio::time::timeout(std::time::Duration::from_secs(8), provider.list())
+            .await
+            .map_err(|_| anyhow::anyhow!("Sprites reachability probe timed out"))
+    }) {
+        Ok(Ok(_)) => "reachable",
+        Ok(Err(error)) => {
+            if error
+                .downcast_ref::<thegn_svc::provider::SpritesRateLimitError>()
+                .is_some()
+            {
+                return "reachable (rate limited)";
+            }
+            let error = format!("{error:#}").to_ascii_lowercase();
+            if error.contains("401")
+                || error.contains("403")
+                || error.contains("authentication expired")
+            {
+                "token rejected"
+            } else if error.contains("409") || error.contains("400") {
+                "API version rejected"
+            } else {
+                "network failure"
+            }
+        }
+        Err(_) => "network failure",
+    }
 }
 
 /// `(recorded, creating)` over the local ledger (no network): sprites records.
@@ -5528,6 +6301,129 @@ fn ignored_cli_bridge(pc: &thegn_core::config::EnvProviderConfig) -> Option<&'st
         )
 }
 
+/// One agent-only env's doctor result: `Err` when its rows could not be
+/// produced (provider unavailable on this channel, ledger unopenable).
+type WorkerDoctorEnv = (
+    crate::worker_reaper::WorkerEnv,
+    Result<Vec<DoctorRow>, String>,
+);
+
+/// The worker doctor framework's rows for every agent-only env (THE-2881).
+/// Empty when none is configured: the stable channel clamps agent-only envs
+/// away, so the section is hidden there rather than printed as unverified.
+fn worker_doctor(cfg: &Config) -> Vec<WorkerDoctorEnv> {
+    let envs = crate::worker_reaper::agent_only_envs(cfg);
+    if envs.is_empty() {
+        return Vec::new();
+    }
+    let ledger = match thegn_core::db::Db::open_read_only_current() {
+        Ok(Some(db)) => thegn_svc::worker::WorkerLedger::new(db),
+        Ok(None) => match thegn_core::db::Db::open_memory() {
+            Ok(db) => thegn_svc::worker::WorkerLedger::new(db),
+            Err(_) => {
+                return envs
+                    .into_iter()
+                    .map(|env| (env, Err("state database unreadable".to_string())))
+                    .collect();
+            }
+        },
+        Err(_) => {
+            return envs
+                .into_iter()
+                .map(|env| (env, Err("state database unreadable".to_string())))
+                .collect();
+        }
+    };
+    let all_rows = crate::agent::block_on_provider(|| ledger.list(None)).unwrap_or_default();
+    envs.into_iter()
+        .map(|env| {
+            let rows = match crate::worker_reaper::runtime_for(&env, ledger.clone()) {
+                None => {
+                    let scoped: Vec<_> = all_rows
+                        .iter()
+                        .filter(|row| {
+                            row.provider == env.provider
+                                && row.env == env.name
+                                && row.provider_account == env.account
+                        })
+                        .cloned()
+                        .collect();
+                    let mut rows = thegn_svc::worker::doctor::shared_rows(
+                        &thegn_svc::worker::doctor::SharedInputs {
+                            rows: &scoped,
+                            all_rows: &all_rows,
+                            unrecorded: None,
+                            inventory_complete: None,
+                            workers: &cfg.workers,
+                            billing: thegn_core::worker::BillingClass::Included,
+                        },
+                    );
+                    rows.extend(thegn_svc::worker::doctor::provider_rows(Err(
+                        "provider adapter unavailable".into(),
+                    )));
+                    Ok(rows)
+                }
+                Some(runtime) => crate::agent::block_on_provider(|| async {
+                    Ok(runtime
+                        .doctor_rows(&cfg.workers, thegn_svc::worker::doctor::DEFAULT_TIMEOUT)
+                        .await)
+                })
+                .map_err(|error| format!("{error:#}")),
+            };
+            (env, rows)
+        })
+        .collect()
+}
+
+fn worker_doctor_json(envs: &[WorkerDoctorEnv]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (env, rows) in envs {
+        let entry = match rows {
+            Ok(rows) => serde_json::json!({
+                "provider": env.provider,
+                "rows": rows,
+            }),
+            Err(error) => serde_json::json!({
+                "provider": env.provider,
+                "error": error,
+                "rows": [],
+            }),
+        };
+        map.insert(env.name.clone(), entry);
+    }
+    serde_json::Value::Object(map)
+}
+
+fn worker_doctor_lines(envs: &[WorkerDoctorEnv]) -> Vec<String> {
+    if envs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec!["Agent-only workers ([env.*] placement = \"agent-only\")".to_string()];
+    for (env, rows) in envs {
+        out.push(format!("  {:<12} {}", env.name, env.provider));
+        match rows {
+            Err(error) => out.push(format!("    WARNING: {error}")),
+            Ok(rows) => {
+                for row in rows {
+                    out.push(format!(
+                        "    {:<5} {:<22} {}",
+                        row.level.as_str(),
+                        row.check,
+                        row.detail
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn worker_doctor_report(envs: &[WorkerDoctorEnv]) {
+    for line in worker_doctor_lines(envs) {
+        outln!("{line}");
+    }
+}
+
 fn provider_cache_lifecycle_note(provider: &str) -> Option<&'static str> {
     let kind = EnvProviderKind::of(provider);
     if kind == EnvProviderKind::Vercel {
@@ -5617,7 +6513,7 @@ fn provider_cache_json_with(
         let kind = EnvProviderKind::of(p.provider.trim());
         let report = crate::nix_signing::cache_signing_report(
             signer.unwrap_or(&missing),
-            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present),
+            crate::nix_signing::host_cache_plan_facts(p.host_cache, bridge_present, !is_vercel(p)),
         );
         let mut vercel = serde_json::Value::Null;
         if is_vercel(p) {
@@ -5638,10 +6534,15 @@ fn provider_cache_json_with(
             "binary_cache_url": p.binary_cache_url.trim(),
             "host_cache": p.host_cache,
             "bridge_present": bridge_present,
-            "host_cache_effective": p.host_cache && bridge_present,
+            "host_cache_effective": report.admission_state == "configured and admitted",
+            "host_cache_admission_state": report.admission_state,
+            "selected_store": report.selected_store,
             "signer": report.signer,
             "signer_state": report.signer_state,
             "scope": report.scope,
+            "closure_scope": report.closure_scope,
+            "sharing_scope": report.sharing_scope,
+            "verification": report.verification,
             "require_sigs": report.require_sigs,
             "require_sigs_explicit": report.require_sigs_explicit,
         });
@@ -5656,6 +6557,8 @@ fn provider_cache_json_with(
             });
             entry["sprites_memory_limit_mb"] = serde_json::json!(sprites_memory_limit_mb(p));
             entry["sprites_hold_ceiling_secs"] = serde_json::json!(sprites_hold_ceiling_secs(p));
+            entry["sprites_api_version"] = serde_json::json!(p.api_version.unwrap_or(1));
+            entry["sprites_api_reachability"] = serde_json::json!(sprites_api_reachability(p));
         }
         map.insert(name.clone(), entry);
     }
@@ -5674,7 +6577,9 @@ fn warm_pool_rows_json(
                     "claimed, but no worktree is bound to it (its worktree was deleted or closed)"
                         .into()
                 }
-                "quarantined" => "quarantined (left for the operator)".into(),
+                "quarantined" => row.quarantine_reason.clone().unwrap_or_else(|| {
+                    "quarantined (left for the operator; cause not recorded)".into()
+                }),
                 state => format!("state {state}"),
             };
             serde_json::json!({
@@ -5736,12 +6641,31 @@ fn warm_pool_report(cfg: &Config) {
         let age = spare["age_secs"]
             .as_u64()
             .map_or_else(|| "?".to_string(), |seconds| seconds.to_string());
-        let reason = spare["reason"].as_str().unwrap_or("unknown reason");
+        let reason = spare["reason"]
+            .as_str()
+            .map(sanitize_warm_pool_reason)
+            .unwrap_or_else(|| "unknown reason".to_string());
         outln!("    {sandbox}  {state}  repo={repo} env={env} age={age}s  — {reason}");
     }
     outln!(
         "  resolve       thegn will not destroy these on its own; check each sandbox in its provider's console or CLI and destroy it there if nothing uses it"
     );
+}
+
+fn sanitize_warm_pool_reason(reason: &str) -> String {
+    let sanitized = crate::provision_recover::sanitize_detail(reason);
+    let mut redacted = String::with_capacity(sanitized.len());
+    let mut rest = sanitized.as_str();
+    while let Some(index) = rest.find("http://").or_else(|| rest.find("https://")) {
+        redacted.push_str(&rest[..index]);
+        let url_end = rest[index..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |offset| index + offset);
+        redacted.push_str("[URL redacted]");
+        rest = &rest[url_end..];
+    }
+    redacted.push_str(rest);
+    redacted.chars().take(200).collect()
 }
 
 const DOCTOR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -5797,10 +6721,17 @@ fn gh_authenticated() -> bool {
         .is_ok()
 }
 
-/// Report the core CLI dependencies every startup git read leans on: `git`
-/// (presence + version) and `gh` (presence + auth). These are best-effort at
-/// runtime, so a missing binary otherwise produces no message — doctor is where
-/// it surfaces. Detection only; never panics if git/gh are absent.
+/// The `(config key, value)` rows for the two root-directory settings in the
+/// Paths section, labelled with their canonical config keys (`projects_dir`,
+/// not its deprecated `workspaces_dir` alias), so a label copied into
+/// config.toml is accepted without a deprecation warning.
+fn root_path_settings(cfg: &Config) -> [(&'static str, &str); 2] {
+    [
+        ("worktrees_dir", cfg.worktrees_dir.as_str()),
+        ("projects_dir", cfg.workspaces_dir.as_str()),
+    ]
+}
+
 /// Where thegn resolves its paths, and whether they exist.
 ///
 /// Two different notions of "home" are in play and they normally coincide, so
@@ -5848,10 +6779,7 @@ fn paths_report(cfg: &Config) {
             mark(&path)
         );
     }
-    for (key, value) in [
-        ("worktrees_dir", cfg.worktrees_dir.as_str()),
-        ("workspaces_dir", cfg.workspaces_dir.as_str()),
-    ] {
+    for (key, value) in root_path_settings(cfg) {
         if thegn_core::config_validate::validate_path_setting(key, value).is_err() {
             outln!("  {key:<15} <invalid: control characters>");
             continue;
@@ -5877,6 +6805,10 @@ fn paths_report(cfg: &Config) {
     }
 }
 
+/// Report the core CLI dependencies every startup git read leans on: `git`
+/// (presence + version) and `gh` (presence + auth). These are best-effort at
+/// runtime, so a missing binary otherwise produces no message — doctor is where
+/// it surfaces. Detection only; never panics if git/gh are absent.
 fn core_deps_report() {
     outln!("Core dependencies");
     match thegn_core::util::which_path("git") {
@@ -6347,6 +7279,10 @@ fn merge_guard_report(cfg: &Config) {
                             "BROKEN — a framework shim is parked at .thegn-orig; \
                              invoked from there it fails migration mode"
                         }
+                        merge_guard::Fault::ChainedConflict => {
+                            "not installed — different foreign hooks are present at the slot and \
+                             .thegn-orig; neither was overwritten"
+                        }
                         merge_guard::Fault::NotInstalled => {
                             "not installed — a sandboxed merge here is unguarded"
                         }
@@ -6372,6 +7308,7 @@ fn merge_guard_json(cfg: &Config) -> serde_json::Value {
         "guard_runs": audit.map(|a| a.guard_runs()),
         "fault": audit.and_then(|a| a.fault()).map(|f| match f {
             thegn_core::merge_guard::Fault::ShimChained => "shim_chained",
+            thegn_core::merge_guard::Fault::ChainedConflict => "chained_conflict",
             thegn_core::merge_guard::Fault::NotInstalled => "not_installed",
         }),
     })
@@ -6404,18 +7341,41 @@ fn current_worktree_root() -> Option<std::path::PathBuf> {
 
 /// Names of custom `merge.<name>.driver` definitions in the repo's git config
 /// (the drivers a `.gitattributes merge=<name>` can route a fold into).
+/// Runs under the doctor probe bound, so a git config `include.path` on a hung
+/// filesystem cannot block doctor.
 // off-loop: doctor is a synchronous CLI verb.
-#[expect(clippy::disallowed_methods)]
-fn custom_merge_drivers() -> Vec<String> {
-    let out = thegn_core::util::git_cmd(std::path::Path::new("."))
-        .args(["config", "--get-regexp", r"^merge\..*\.driver$"])
-        .stdin(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return Vec::new() };
-    if !out.status.success() {
-        return Vec::new();
+fn custom_merge_drivers() -> MergeDriverProbe {
+    let mut command = thegn_core::util::git_cmd(std::path::Path::new("."));
+    command.args([
+        "config",
+        "--name-only",
+        "--get-regexp",
+        r"^merge\..*\.driver$",
+    ]);
+    merge_drivers_from(command)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct MergeDriverProbe {
+    drivers: Vec<String>,
+    incomplete: bool,
+}
+
+/// Parse `merge.<name>.driver` names from a bounded run of `command`.
+/// Timeout and failures keep the historical empty result; capped output is
+/// marked incomplete so its retained prefix is never presented as the list.
+fn merge_drivers_from(command: std::process::Command) -> MergeDriverProbe {
+    let run = doctor_probe(command);
+    if run.stdout.truncated {
+        return MergeDriverProbe {
+            drivers: Vec::new(),
+            incomplete: true,
+        };
     }
-    String::from_utf8_lossy(&out.stdout)
+    if !(run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof) {
+        return MergeDriverProbe::default();
+    }
+    let drivers = String::from_utf8_lossy(&run.stdout.bytes)
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         // `merge.<name>.driver` → `<name>`.
@@ -6424,7 +7384,11 @@ fn custom_merge_drivers() -> Vec<String> {
                 .and_then(|r| r.strip_suffix(".driver"))
         })
         .map(|s| s.to_string())
-        .collect()
+        .collect();
+    MergeDriverProbe {
+        drivers,
+        incomplete: false,
+    }
 }
 
 /// Cheap, non-interactive signing probe: sign a throwaway commit object over the
@@ -6509,12 +7473,14 @@ fn source_control_report(cfg: &Config) {
         None => outln!("  jj colocated  (not inside a repo)"),
     }
     let drivers = custom_merge_drivers();
-    if drivers.is_empty() {
+    if drivers.incomplete {
+        outln!("  merge drivers probe incomplete (output exceeded the doctor cap)");
+    } else if drivers.drivers.is_empty() {
         outln!("  merge drivers none declared");
     } else {
         outln!(
             "  merge drivers {} (refused by merge-queue folds; conflicts defer to a human)",
-            drivers.join(", ")
+            drivers.drivers.join(", ")
         );
     }
     outln!("  sign commits  {}", yn(mq.sign_commits));
@@ -6572,13 +7538,16 @@ fn source_control_json(cfg: &Config) -> serde_json::Value {
     } else {
         None
     };
+    let merge_drivers = custom_merge_drivers();
+    let merge_drivers_complete = !merge_drivers.incomplete;
     serde_json::json!({
         "git_version": ver.map(|(a, b, c)| format!("{a}.{b}.{c}")),
         "merge_tree_floor": format!("{}.{}", MERGE_TREE_FLOOR.0, MERGE_TREE_FLOOR.1),
         "merge_tree_ok": ver.map(|(a, b, _)| (a, b) >= MERGE_TREE_FLOOR),
         "land_strategy": mq.land_strategy.as_str(),
         "jj_colocated": root.as_ref().map(|r| thegn_core::jj::is_colocated(r)),
-        "custom_merge_drivers": custom_merge_drivers(),
+        "custom_merge_drivers": merge_drivers.drivers,
+        "custom_merge_drivers_complete": merge_drivers_complete,
         "sign_commits": mq.sign_commits,
         "signing": signing,
         "rerere": mq.rerere,
@@ -6629,6 +7598,16 @@ fn reserved_backend_lines<'a>(messages: impl Iterator<Item = &'a str>) -> Vec<St
         }
     }
     lines
+}
+
+/// The chain's first usable backend, before the isolation floor is applied.
+/// Labelled `first usable` (not `selected`) so it cannot read as a second,
+/// disagreeing selection next to the floor-aware `selected` row.
+fn first_usable_line(first: Option<&str>) -> String {
+    match first {
+        Some(name) => format!("  first usable  {name} (before the isolation floor)"),
+        None => "  first usable  (none usable)".to_owned(),
+    }
 }
 
 /// Print the resolved sandbox boundary honestly: which backend(s) would run, the
@@ -6731,10 +7710,12 @@ fn sandbox_report(cfg: &Config) {
         selected.label(),
         selected_class.as_str()
     );
-    match thegn_core::sandbox_support::first_ready(&report) {
-        Some(r) => outln!("  selected      {} (first usable in the chain)", r.name),
-        None => outln!("  selected      (none usable \u{2014} panes run on the host)"),
-    }
+    outln!(
+        "{}",
+        first_usable_line(
+            thegn_core::sandbox_support::first_ready(&report).map(|r| r.name.as_str())
+        )
+    );
     // Per-backend container-management ops (the Containers tab + `sandbox
     // gc/prune` surface). Reported for every usable OCI backend in the chain so
     // it's clear which ops each engine advertises (apple is list-only; podman/
@@ -6773,6 +7754,7 @@ fn sandbox_report(cfg: &Config) {
     );
     agent_exec_config_report();
     cpu_cap_report(cfg);
+    super::doctor_placement::report();
     if all_weak {
         outln!("  note          even the strongest preset here shares the host kernel; for a");
         outln!("                stronger boundary on agent code set [sandbox] oci_runtime to");
@@ -7466,12 +8448,13 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             thegn_core::sandbox_floor::file_access_str(report.requested.file_access),
         ),
         format!(
-            "  resolved      `{}` at `{}`",
+            "  resolved      `{}` at `{}`, network `{}`",
             report.resolved.backend.label(),
             report.resolved.class.as_str(),
+            report.requested.network.resolved().as_str(),
         ),
         format!(
-            "  enforced      floor: {}; containment: {}; file access: {}",
+            "  enforced      floor: {}; containment: {}; file access: {}; network: {}",
             report.enforced.floor.as_str(),
             report.enforced.containment.as_str(),
             if report.enforced.file_access {
@@ -7479,6 +8462,11 @@ fn isolation_lines(report: &thegn_core::sandbox_floor::IsolationReport) -> [Stri
             } else {
                 "NOT ENFORCED"
             },
+            enforced_network_label(
+                report.requested.network,
+                report.resolved.backend,
+                report.resolved.class,
+            ),
         ),
     ]
 }
@@ -7788,7 +8776,7 @@ fn memory_cap_summary(
 fn slice_live_report(configured_cpu: Option<&str>, configured_mem: Option<&str>) {
     let unit = thegn_core::sandbox_cpucap::CPU_SLICE;
     let Some(live) = live_slice_caps() else {
-        outln!("  slice live    (not readable — no systemd user manager)");
+        outln!("  slice live    (not readable — user manager or slice properties unavailable)");
         return;
     };
     let shown = |v: Option<&str>| v.unwrap_or("unset").to_string();
@@ -7957,6 +8945,10 @@ fn connectivity_str(c: thegn_core::connectivity::Connectivity) -> &'static str {
     }
 }
 
+fn offline_network_summary() -> &'static str {
+    "when offline  pause PR/CI/issue refreshes; MCPs may still need network (caches served stale)"
+}
+
 fn network_report(cfg: &Config) {
     // `cfg` is post-processed, so the forced mode is already installed into the
     // holder; `current()` reflects `[network] mode` here.
@@ -7974,7 +8966,7 @@ fn network_report(cfg: &Config) {
         "  recovery probe every {}s while offline",
         cfg.network.recovery_probe_secs
     );
-    outln!("  when offline  pause PR/CI/issue refreshes + skip network MCPs (caches served stale)");
+    outln!("  {}", offline_network_summary());
 }
 
 fn network_json(cfg: &Config) -> serde_json::Value {
@@ -7986,45 +8978,453 @@ fn network_json(cfg: &Config) -> serde_json::Value {
     })
 }
 
-/// Report user-declared MCP servers and their capability grants (detection
-/// only; grants gate acquisition in `thegn mcp install`).
+/// Report MCP servers from thegn config and pipeline Codex settings.
 fn mcp_servers_report(cfg: &Config) {
-    outln!("MCP servers ([mcp_servers])");
-    if cfg.mcp_servers.is_empty() {
+    outln!("MCP servers (thegn config + pipeline Codex settings)");
+    let servers = mcp_servers(cfg);
+    if servers.is_empty() {
         outln!("  (none declared)");
         return;
     }
-    for (name, srv) in &cfg.mcp_servers {
-        let cmd = thegn_core::mcp::config::launch_argv(srv).join(" ");
-        outln!("  {name:<12} {cmd}");
-        if srv.grants.is_empty() {
-            outln!("               grants: none (acquisition refused)");
+    for (source, name, argv, grants, path) in servers {
+        let cmd = argv.join(" ");
+        outln!("  {name:<12} {cmd} ({source})");
+        if let Some(status) =
+            mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref())
+        {
+            outln!("               binary: {status}");
+        }
+        if let Some(grants) = grants {
+            if grants.is_empty() {
+                outln!("               grants: none (acquisition refused)");
+            } else {
+                outln!("               grants: {}", grants.join(", "));
+            }
         } else {
-            let gs: Vec<String> = srv
-                .grants
-                .iter()
-                .map(|g| format!("{}={}", g.kind, g.scope))
-                .collect();
-            outln!("               grants: {}", gs.join(", "));
+            outln!("               settings: configured in Codex");
         }
     }
 }
 
 fn mcp_servers_json(cfg: &Config) -> serde_json::Value {
-    let servers: Vec<serde_json::Value> = cfg
+    serde_json::Value::Array(
+        mcp_servers(cfg)
+            .into_iter()
+            .map(|(source, name, argv, grants, path)| {
+                let binary_status =
+                    mcp_binary_status_in_path(argv.first().map(String::as_str), path.as_deref());
+                serde_json::json!({
+                    "source": source,
+                    "name": name,
+                    "command": argv,
+                    "binary_status": binary_status,
+                    "grants": grants,
+                })
+            })
+            .collect(),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+fn mcp_servers(
+    cfg: &Config,
+) -> Vec<(
+    String,
+    String,
+    Vec<String>,
+    Option<Vec<String>>,
+    Option<std::ffi::OsString>,
+)> {
+    let mut servers = cfg
         .mcp_servers
         .iter()
         .map(|(name, srv)| {
-            serde_json::json!({
-                "name": name,
-                "command": thegn_core::mcp::config::launch_argv(srv),
-                "grants": srv.grants.iter().map(|g| serde_json::json!({
-                    "kind": g.kind, "scope": g.scope,
-                })).collect::<Vec<_>>(),
-            })
+            (
+                "thegn config".to_string(),
+                name.clone(),
+                thegn_core::mcp::config::launch_argv(srv),
+                Some(
+                    srv.grants
+                        .iter()
+                        .map(|g| format!("{}={}", g.kind, g.scope))
+                        .collect(),
+                ),
+                srv.env
+                    .get("PATH")
+                    .map(|path| std::ffi::OsString::from(path.as_str())),
+            )
         })
-        .collect();
-    serde_json::Value::Array(servers)
+        .collect::<Vec<_>>();
+    for stage in &cfg.pipeline.stages {
+        let Ok(agent) =
+            thegn_core::agent_task::effective_agent(cfg, &stage.agent, Some(&stage.name))
+        else {
+            continue;
+        };
+        if agent.harness != "codex" {
+            continue;
+        }
+        let env = agent.expanded_env();
+        let stage_path = env
+            .iter()
+            .find(|(key, _)| key == "PATH")
+            .map(|(_, value)| std::ffi::OsString::from(value.as_str()));
+        let codex_home = env
+            .iter()
+            .find(|(key, _)| key == "CODEX_HOME")
+            .map(|(_, value)| value);
+        let settings = codex_home
+            .filter(|path| std::path::Path::new(path).is_absolute())
+            .map(|path| std::path::PathBuf::from(path.as_str()))
+            .unwrap_or_else(|| thegn_core::util::home().join(".codex"))
+            .join("config.toml");
+        let Ok(text) = std::fs::read_to_string(&settings) else {
+            continue;
+        };
+        let Ok(document) = toml::from_str::<toml::Value>(&text) else {
+            continue;
+        };
+        let Some(entries) = document.get("mcp_servers").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        for (name, value) in entries {
+            let command = value
+                .get("command")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned);
+            let args = value
+                .get("args")
+                .and_then(toml::Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned);
+            let argv = command.into_iter().chain(args).collect::<Vec<_>>();
+            let path = value
+                .get("env")
+                .and_then(|env| env.get("PATH"))
+                .and_then(toml::Value::as_str)
+                .map(std::ffi::OsString::from)
+                .or_else(|| stage_path.clone());
+            servers.push((
+                format!("pipeline `{}` Codex", stage.name),
+                name.clone(),
+                argv,
+                None,
+                path,
+            ));
+        }
+    }
+    servers
+}
+
+/// Inspect an MCP executable without starting the MCP server. Only a `thegn`
+/// binary in the running install prefix receives a bounded version probe.
+#[cfg(test)]
+fn mcp_binary_status(command: Option<&str>) -> Option<String> {
+    mcp_binary_status_in_path(command, None)
+}
+
+fn mcp_binary_status_in_path(
+    command: Option<&str>,
+    launch_path: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let Some(command) = command else {
+        return Some("missing (no command configured)".to_string());
+    };
+    let path = if command.contains('/') || command.contains('\\') {
+        std::path::PathBuf::from(command)
+    } else {
+        let system_path = std::env::var_os("PATH");
+        let Some(path) = executable_on_path(command, launch_path.or(system_path.as_deref())) else {
+            return Some(format!("missing ({command} is not on PATH)"));
+        };
+        path
+    };
+    if !mcp_executable(&path) {
+        return Some(format!("missing ({})", path.display()));
+    }
+    let resolved = std::fs::canonicalize(&path).ok();
+    if is_build_tree(&path) || resolved.as_deref().is_some_and(is_build_tree) {
+        return Some(format!(
+            "inside build tree ({})",
+            resolved.as_deref().unwrap_or(&path).display()
+        ));
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name == std::ffi::OsStr::new("thegn"))
+        && let Some(resolved) = resolved.as_deref()
+        && verified_thegn_install(resolved)
+    {
+        let mut probe = std::process::Command::new(resolved);
+        probe.arg("--version");
+        let run = doctor_probe(probe);
+        if run.success() && run.group == thegn_proc::GroupState::Drained && run.stdout.eof {
+            let version = String::from_utf8_lossy(&run.stdout.bytes)
+                .split_whitespace()
+                .find(|word| word.chars().next().is_some_and(|ch| ch.is_ascii_digit()))
+                .map(str::to_owned);
+            if let Some(found) = version
+                && let Some(message) = older_binary_diagnostic(&found)
+            {
+                return Some(message);
+            }
+        }
+    }
+    None
+}
+
+fn older_binary_diagnostic(found: &str) -> Option<String> {
+    version_is_older(found, env!("CARGO_PKG_VERSION")).then(|| {
+        format!(
+            "older than running thegn ({found} < {})",
+            env!("CARGO_PKG_VERSION")
+        )
+    })
+}
+
+fn verified_thegn_install(path: &std::path::Path) -> bool {
+    let Ok(running) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(candidate_prefix) = crate::completions_health::prefix_of(path) else {
+        return false;
+    };
+    let Some(running_prefix) = std::fs::canonicalize(running)
+        .ok()
+        .and_then(|exe| crate::completions_health::prefix_of(&exe))
+    else {
+        return false;
+    };
+    candidate_prefix == running_prefix
+}
+
+fn is_build_tree(path: &std::path::Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == std::ffi::OsStr::new("target"))
+}
+
+fn mcp_executable(path: &std::path::Path) -> bool {
+    path.metadata().is_ok_and(|metadata| {
+        metadata.is_file() && crate::platform::gate_path::executable_bit(&metadata) != Some(false)
+    })
+}
+
+fn executable_on_path(command: &str, path: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    std::env::split_paths(path?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(command))
+        .find(|candidate| mcp_executable(candidate))
+}
+
+/// Compare the numeric and prerelease parts of the SemVer versions thegn
+/// prints. Build metadata does not affect precedence.
+fn version_is_older(found: &str, running: &str) -> bool {
+    fn parse(version: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+        let version = version.split('+').next()?;
+        let (core, prerelease) = version
+            .split_once('-')
+            .map_or((version, None), |(core, pre)| (core, Some(pre)));
+        let core = core
+            .split('.')
+            .map(str::parse::<u64>)
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .ok()?;
+        let prerelease = prerelease.map(|pre| pre.split('.').map(str::to_owned).collect());
+        Some((core, prerelease))
+    }
+    fn prerelease_is_older(found: &[String], running: &[String]) -> bool {
+        for (found_part, running_part) in found.iter().zip(running) {
+            match (found_part.parse::<u64>(), running_part.parse::<u64>()) {
+                (Ok(found), Ok(running)) if found != running => return found < running,
+                (Ok(_), Err(_)) => return true,
+                (Err(_), Ok(_)) => return false,
+                (Err(_), Err(_)) if found_part != running_part => {
+                    return found_part < running_part;
+                }
+                _ => {}
+            }
+        }
+        found.len() < running.len()
+    }
+    let (Some((found_core, found_pre)), Some((running_core, running_pre))) =
+        (parse(found), parse(running))
+    else {
+        return false;
+    };
+    if found_core != running_core {
+        return found_core < running_core;
+    }
+    match (found_pre, running_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(found), Some(running)) => prerelease_is_older(&found, &running),
+        (None, None) => false,
+    }
+}
+
+#[cfg(test)]
+mod mcp_binary_status_tests {
+    use super::{mcp_binary_status, version_is_older};
+    use thegn_core::config::Config;
+
+    #[test]
+    fn version_check_detects_older_thegn_builds() {
+        assert!(version_is_older("0.1.0-alpha.156", "0.1.0-alpha.159"));
+        assert!(version_is_older("0.1.0-alpha.9", "0.1.0-alpha.10"));
+        assert!(version_is_older("0.1.0-alpha.159", "0.1.0"));
+        assert!(!version_is_older("0.1.0", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.0-alpha.159", "0.1.0-alpha.159"));
+        assert!(!version_is_older("0.1.invalid", "0.1.0"));
+    }
+
+    #[test]
+    fn doctor_flags_mcp_binary_paths_inside_build_trees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("repo/target/release/thegn");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "binary fixture").unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("inside build tree")));
+    }
+
+    #[test]
+    fn doctor_flags_missing_mcp_binary_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let binary = tmp.path().join("missing/thegn");
+
+        let status = mcp_binary_status(binary.to_str());
+        assert!(status.is_some_and(|status| status.contains("missing")));
+    }
+
+    #[test]
+    fn doctor_skips_non_executable_path_shadow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shadow = tmp.path().join("shadow");
+        let installed = tmp.path().join("installed");
+        std::fs::create_dir_all(&shadow).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(shadow.join("thegn"), "not executable").unwrap();
+        std::fs::write(installed.join("thegn"), "installed").unwrap();
+        crate::platform::make_shim_executable(&installed.join("thegn")).unwrap();
+        let path = std::env::join_paths([shadow, installed.clone()]).unwrap();
+
+        assert_eq!(
+            super::executable_on_path("thegn", Some(&path)),
+            Some(installed.join("thegn"))
+        );
+    }
+
+    #[test]
+    fn pipeline_codex_mcp_settings_follow_relocated_stage_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("codex-home");
+        let target = tmp.path().join("repo/target/debug/thegn");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[mcp_servers.build]\ncommand = {:?}\n\
+                 [mcp_servers.missing]\ncommand = {:?}\n\
+                 [mcp_servers.old]\ncommand = \"thegn\"\nargs = [\"mcp\", \"serve\"]\n",
+                target.to_string_lossy(),
+                tmp.path().join("absent/thegn").to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let cfg: Config = toml::from_str(&format!(
+            "[[agents]]\nname = \"codex-agent\"\ncommand = \"codex\"\nenv = {{ CODEX_HOME = {:?} }}\n\
+             [[pipeline.stages]]\nname = \"coder\"\nagent = \"codex-agent\"\n",
+            home.to_string_lossy(),
+        )).unwrap();
+        assert!(cfg.mcp_servers.is_empty());
+
+        let reported = super::mcp_servers(&cfg);
+        assert_eq!(reported.len(), 3);
+        assert!(
+            reported
+                .iter()
+                .all(|(source, _, _, _, _)| source == "pipeline `coder` Codex")
+        );
+        assert!(reported.iter().any(|(_, name, argv, _, _)| {
+            name == "old"
+                && argv.iter().map(String::as_str).collect::<Vec<_>>()
+                    == vec!["thegn", "mcp", "serve"]
+        }));
+        let json = super::mcp_servers_json(&cfg);
+        assert!(json.as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["source"] == "pipeline `coder` Codex"
+                    && entry["name"] == "old"
+                    && entry["command"] == serde_json::json!(["thegn", "mcp", "serve"])
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "build"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("inside build tree"))
+            }) && entries.iter().any(|entry| {
+                entry["name"] == "missing"
+                    && entry["binary_status"]
+                        .as_str()
+                        .is_some_and(|status| status.contains("missing"))
+            })
+        }));
+        assert!(
+            super::mcp_binary_status(Some(target.to_str().unwrap()))
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+        assert!(
+            super::mcp_binary_status(Some(tmp.path().join("absent/thegn").to_str().unwrap()))
+                .is_some_and(|status| status.contains("missing"))
+        );
+        assert!(
+            super::older_binary_diagnostic("0.1.0-alpha.156")
+                .is_some_and(|status| status.contains("older than running thegn"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_never_runs_an_untrusted_thegn_executable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("invoked");
+        let binary = tmp.path().join("thegn");
+        std::fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        crate::platform::make_shim_executable(&binary).unwrap();
+
+        let cfg: Config = toml::from_str(&format!(
+            "[mcp_servers.untrusted]\ncommand = [{:?}]\n",
+            binary.to_string_lossy(),
+        ))
+        .unwrap();
+        let report = super::mcp_servers_json(&cfg);
+        assert_eq!(report.as_array().map(Vec::len), Some(1));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_doctor_checks_build_tree_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("repo/target/release/thegn");
+        let link = tmp.path().join("external/thegn");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::fs::write(&target, "fixture").unwrap();
+        crate::platform::make_shim_executable(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(
+            super::mcp_binary_status(link.to_str())
+                .is_some_and(|status| status.contains("inside build tree"))
+        );
+    }
 }
 
 /// The label for a registry entry's key origin.
@@ -8177,6 +9577,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn log_stale_compares_log_mtime_with_live_writer_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn.log");
+        let marker = dir.path().join(format!(
+            "thegn.log.writer-start.{}.test",
+            std::process::id()
+        ));
+
+        std::fs::write(&path, b"old log").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let writer = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&marker)
+            .unwrap();
+        writer.try_lock().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(log_stale(&path), Some(true));
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(&path, b"current log").unwrap();
+        assert_eq!(log_stale(&path), Some(false));
+
+        drop(writer);
+        std::fs::remove_file(marker).unwrap();
+        assert_eq!(log_stale(&path), None);
+    }
+
+    #[test]
+    fn offline_diagnostic_does_not_claim_network_mcps_are_skipped() {
+        let diagnostic = offline_network_summary();
+        assert!(diagnostic.contains("MCPs may still need network"));
+        assert!(!diagnostic.contains("skip network MCPs"));
+    }
+
+    #[test]
     fn macos_doctor_reports_configured_memory_and_unenforced_matrix_cells() {
         let os = thegn_core::sandbox_backend::HostOs::MacOs;
         let summary = memory_cap_summary(Some("4g"), None, os).expect("configured memory summary");
@@ -8231,6 +9669,202 @@ mod tests {
     }
 
     #[test]
+    fn builder_status_row_reports_reachability_heartbeat_headroom_and_image() {
+        let row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::ImageReady,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: Some(90),
+            active_step: None,
+            last_probe: Some(95),
+            last_used: None,
+            updated_at: 95,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 8,
+                mem_total_kb: 16 * 1024 * 1024,
+                mem_available_kb: 8 * 1024 * 1024,
+                load1_milli: 1250,
+                load1_available: true,
+                disk_free_bytes: 10 * 1024 * 1024 * 1024,
+                containers_running: 2,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let status = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
+            Some(true),
+            Some(&row),
+            100,
+        );
+
+        assert_eq!(status["reachable"], true);
+        assert_eq!(status["heartbeat_age_secs"], 10);
+        assert_eq!(status["heartbeat"], "10s ago");
+        assert_eq!(status["headroom_age_secs"], 5);
+        assert_eq!(status["probe_age_secs"], 5);
+        assert!(status["headroom"].as_str().unwrap().contains("8 cpu"));
+        assert_eq!(status["host_id"], "host:build-host-1");
+        assert_eq!(status["effective_image"], "thegn-sandbox:latest");
+        assert_eq!(status["saved_checkpoint"], "image_ready");
+    }
+
+    #[test]
+    fn builder_status_without_probe_or_state_reports_unknowns() {
+        let status = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("thegn-sandbox:latest".into()),
+            None,
+            None,
+            100,
+        );
+
+        assert!(status["reachable"].is_null());
+        assert!(status["heartbeat"].is_null());
+        assert!(status["headroom"].is_null());
+        assert!(status["saved_checkpoint"].is_null());
+        assert!(status["probe_age_secs"].is_null());
+    }
+
+    #[test]
+    fn builder_status_rows_join_host_config_with_ssh_reachability() {
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"ssh\"\n\
+             [host.build-host-1.ssh]\nhost = \"build@builder.invalid\"\n",
+        )
+        .expect("SSH builder host config parses");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, None, &persistence, 100);
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["name"], "build-host-1");
+        assert_eq!(rows[0]["reachable"], true);
+        assert!(rows[0]["heartbeat"].is_null());
+        assert_eq!(rows[0]["saved_checkpoint"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn builder_status_uses_cloud_binding_identity_and_sandbox_image_fallback() {
+        use thegn_core::store::HostStore as _;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let cfg: Config = toml::from_str(
+            "[host.build-host-1]\nreach = \"cloud\"\n\n\
+             [host.build-host-1.cloud]\nprovider = \"sprites\"\ntemplate = \"base\"\n\n\
+             [sandbox]\nimage = \"registry.example/build-base:v3\"\n",
+        )
+        .expect("cloud builder config parses");
+        let binding = cfg.host_binding("build-host-1").expect("cloud binding");
+        let db = Db::open().expect("create isolated db");
+        db.host_checkpoint(
+            &binding.id,
+            "build-host-1",
+            "cloud",
+            &thegn_core::host_machine::HostState::Ready,
+            None,
+            90,
+        )
+        .expect("save cloud host checkpoint");
+        let persistence = serde_json::json!([{
+            "source": "host",
+            "name": "build-host-1",
+            "reachable": true,
+        }]);
+
+        let rows = builder_status_rows(&cfg, Some(&db), &persistence, 100);
+
+        assert_eq!(rows[0]["host_id"], "cloud:sprites/base");
+        assert_eq!(rows[0]["reachable"], true);
+        assert_eq!(rows[0]["effective_image"], "registry.example/build-base:v3");
+        assert_eq!(rows[0]["saved_checkpoint"], "ready");
+    }
+
+    #[test]
+    fn builder_status_headroom_projection_preserves_load_availability_and_age() {
+        let mut row = thegn_core::host_db::HostRow {
+            id: thegn_core::host::HostId::named("build-host-1"),
+            name: "build-host-1".into(),
+            reach_kind: "ssh".into(),
+            state: thegn_core::host_machine::HostState::Ready,
+            caps: None,
+            arch: None,
+            install_consent: None,
+            heartbeat: None,
+            active_step: None,
+            last_probe: None,
+            last_used: None,
+            updated_at: 100,
+            headroom: Some(thegn_core::host_probe::Headroom {
+                cpus: 4,
+                mem_total_kb: 8 * 1024 * 1024,
+                mem_available_kb: 4 * 1024 * 1024,
+                load1_milli: 0,
+                load1_available: false,
+                disk_free_bytes: 0,
+                containers_running: 0,
+            }),
+            last_headroom: Some(95),
+        };
+
+        let mut saved = row.clone();
+        let unavailable_load = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(
+            unavailable_load["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load unavailable")
+        );
+        assert_eq!(unavailable_load["headroom_age_secs"], 5);
+
+        row.headroom
+            .as_mut()
+            .expect("sample exists")
+            .load1_available = true;
+        saved = row;
+        let measured_zero = builder_status_row(
+            "build-host-1",
+            "host:build-host-1",
+            Some("debian:stable".into()),
+            None,
+            Some(&saved),
+            100,
+        );
+        assert!(
+            measured_zero["headroom"]
+                .as_str()
+                .unwrap()
+                .contains("load 0.0")
+        );
+    }
+
+    #[test]
+    fn doctor_image_text_escapes_terminal_control_characters() {
+        assert_eq!(
+            escape_terminal_controls("image\u{1b}[31m"),
+            "image\\u{1b}[31m"
+        );
+    }
+
+    #[test]
     fn ssh_env_lines_unreachable_stops_after_one_line() {
         let lines = ssh_env_lines(
             "box",
@@ -8243,6 +9877,40 @@ mod tests {
         );
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("reachable   NO"), "{lines:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_job_doctor_probes_each_inline_runner_and_reports_unreachable_builder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_ssh = dir.path().join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nexit 255\n").unwrap();
+        let mut permissions = std::fs::metadata(&fake_ssh).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_ssh, permissions).unwrap();
+
+        let mut cfg = Config::default();
+        for (name, host) in [("builder-a", "build-host-1"), ("builder-b", "example-host")] {
+            let mut env = thegn_core::config::EnvConfig {
+                placement: thegn_core::config::PlacementMode::Ssh,
+                ..Default::default()
+            };
+            env.ssh.host = host.into();
+            cfg.env.insert(name.into(), env);
+        }
+
+        let lines = ssh_job_runner_lines_with(&cfg, |spec| {
+            thegn_svc::ssh_job::SshSelectedRunner::new(spec.clone())
+                .unwrap()
+                .with_programs(fake_ssh.display().to_string(), "git")
+                .check()
+                .line(&spec.env, &spec.target.host, spec.max_heavy)
+        });
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("ssh runner builder-a (build-host-1): unreachable"));
+        assert!(lines[1].contains("ssh runner builder-b (example-host): unreachable"));
     }
 
     #[test]
@@ -8282,7 +9950,13 @@ mod tests {
         assert!(text.contains("dtach       absent"), "{text}");
         assert!(text.contains("refusing to start this ssh pane"), "{text}");
         assert!(
-            text.contains("install dtach, or install the local mosh client and remote mosh-server"),
+            text.contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("or install the local mosh client and remote mosh-server"),
             "{text}"
         );
 
@@ -8299,6 +9973,12 @@ mod tests {
             plain_ssh_with_mosh_server
                 .join("\n")
                 .contains("refusing to start this ssh pane"),
+            "{plain_ssh_with_mosh_server:?}"
+        );
+        assert!(
+            plain_ssh_with_mosh_server.join("\n").contains(
+                "install dtach on the remote host and ensure it is on the non-interactive SSH PATH"
+            ),
             "{plain_ssh_with_mosh_server:?}"
         );
 
@@ -8423,6 +10103,7 @@ mod tests {
     #[test]
     fn sprites_doctor_json_keys_only_for_sprites_envs() {
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
+        let _state = crate::testenv::IsolatedState::with_env_unset(&[], &["SPRITES_TOKEN"]);
         let mut cfg = Config::default();
         cfg.env.insert(
             "sprites".into(),
@@ -8448,9 +10129,73 @@ mod tests {
         let v = provider_cache_json(&cfg);
         assert_eq!(v["sprites"]["sprites_memory_limit_mb"], 2048);
         assert_eq!(v["sprites"]["sprites_hold_ceiling_secs"], 4 * 3600);
+        assert_eq!(v["sprites"]["sprites_api_version"], 1);
+        assert_eq!(v["sprites"]["sprites_api_reachability"], "token unresolved");
         assert!(v["sprites"]["sprites_ledger"]["recorded"].is_u64());
         assert!(v["vps"].get("sprites_ledger").is_none());
         assert!(v["vps"].get("sprites_hold_ceiling_secs").is_none());
+    }
+
+    #[test]
+    fn sprites_doctor_probes_the_selected_version_without_exposing_the_token() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use thegn_core::config::{EnvConfig, EnvProviderConfig};
+
+        let _state =
+            crate::testenv::IsolatedState::with_env(&[("SPRITES_TOKEN", "secret-test-token")]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let observed = Arc::new(Mutex::new(None));
+        let server_observed = Arc::clone(&observed);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or_default() == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if line
+                    .to_ascii_lowercase()
+                    .starts_with("sprites-api-version:")
+                {
+                    *server_observed.lock().unwrap() = Some(line.trim().to_string());
+                }
+            }
+            let body = r#"{"sprites":[],"has_more":false,"next_continuation_token":null}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut cfg = Config::default();
+        cfg.env.insert(
+            "sprites".into(),
+            EnvConfig {
+                provider: EnvProviderConfig {
+                    provider: "sprites".into(),
+                    api_base: format!("http://{address}/v1"),
+                    api_key_env: "SPRITES_TOKEN".into(),
+                    api_version: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let report = provider_cache_json(&cfg);
+        assert_eq!(report["sprites"]["sprites_api_version"], 2);
+        assert_eq!(report["sprites"]["sprites_api_reachability"], "reachable");
+        assert_eq!(
+            observed.lock().unwrap().as_deref(),
+            Some("sprites-api-version: 2026-12-01")
+        );
+        assert!(!report.to_string().contains("secret-test-token"));
     }
 
     #[test]
@@ -8592,6 +10337,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 0,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -8679,6 +10425,95 @@ mod tests {
     }
 
     #[test]
+    fn reaper_hold_text_and_json_are_terminal_safe_and_json_keeps_values() {
+        let holds: Vec<ReaperHold> = vec![(
+            "fly\u{9b}\u{202e}".into(),
+            60,
+            "kept \u{1b}]0;owned\u{7}box-1\u{1b}[2J\tand\nbox-2\u{9b}\u{2066}".into(),
+        )];
+        let lines = reaper_hold_lines(&holds);
+        assert!(
+            lines[1]
+                .chars()
+                .all(|ch| !thegn_core::terminal_text::is_terminal_sensitive(ch)),
+            "terminal-sensitive characters reached text output: {:?}",
+            lines[1]
+        );
+        assert!(lines[1].contains("box-1") && lines[1].contains("box-2"));
+
+        let rows = reaper_holds_json(&holds);
+        let raw_json = serde_json::to_string(&rows).expect("serialize JSON fixture");
+        let safe_json = thegn_core::pipeline_report::json_terminal_safe(&raw_json);
+        assert!(
+            safe_json
+                .chars()
+                .all(|ch| { !thegn_core::terminal_text::is_terminal_sensitive(ch) })
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&safe_json).expect("parse safe JSON"),
+            rows,
+            "JSON escaping must preserve decoded field values"
+        );
+    }
+
+    #[test]
+    fn control_master_probe_is_bounded_and_reports_a_hung_master_as_unknown() {
+        let Some(ok) = crate::platform::gate_test_shell("exit 0") else {
+            return;
+        };
+        assert_eq!(control_master_check_status(ok), "  (ControlMaster alive)");
+
+        let Some(hung) = crate::platform::gate_test_shell("sleep 60") else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        let status = control_master_check_status(hung);
+        assert!(status.contains("timed out") && status.contains("status unknown"));
+        assert!(!status.contains("cleared on next connect"));
+        assert!(
+            started.elapsed() < DOCTOR_PROBE_TIMEOUT + std::time::Duration::from_secs(5),
+            "ssh -O check probe was not bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn live_slice_caps_parse_systemctl_output_reject_incomplete_and_bound_hung_manager() {
+        let Some(ok) = crate::platform::gate_test_shell(
+            "printf 'CPUQuotaPerSecUSec=6s\\nCPUWeight=[not set]\\nMemoryHigh=60129542144\\n'",
+        ) else {
+            return;
+        };
+        let live = live_slice_caps_from(ok).expect("parsed");
+        assert_eq!(live.cpu_quota.as_deref(), Some("600%"));
+        assert_eq!(live.cpu_weight, None);
+        assert_eq!(live.memory_high.as_deref(), Some("56G"));
+
+        let Some(failed) = crate::platform::gate_test_shell("exit 1") else {
+            return;
+        };
+        assert!(live_slice_caps_from(failed).is_none());
+
+        let Some(capped) = crate::platform::gate_test_shell(
+            "printf 'CPUQuotaPerSecUSec=6s\\n'; printf '%5000s' x",
+        ) else {
+            return;
+        };
+        assert!(live_slice_caps_from(capped).is_none());
+
+        let Some(hung) = crate::platform::gate_test_shell("sleep 60") else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        assert!(live_slice_caps_from(hung).is_none());
+        assert!(
+            started.elapsed() < DOCTOR_PROBE_TIMEOUT + std::time::Duration::from_secs(5),
+            "systemctl show probe was not bounded: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
     fn reaper_holds_caps_at_ten_rows() {
         let now = 1_000_000;
         let rows: Vec<Notification> = (0..15)
@@ -8718,11 +10553,29 @@ mod tests {
             &cfg.ci.gitlab.token,
             &thegn_svc::secret::resolve_outcome(&cfg.ci.gitlab.token, BareAs::Literal, "ci:gitlab"),
         );
-        let expected = Placement::ALL
-            .map(|placement| ci_credential_report::report(Provider::Gitlab, mode, placement).note)
-            .into_iter()
-            .collect::<Vec<_>>();
+        // `auto` may resolve to either provider per worktree origin, so the
+        // GitHub rows show beside the GitLab ones (THE-3333).
+        let expected = [
+            (Provider::Github, CredentialMode::GithubCliManaged),
+            (Provider::Gitlab, mode),
+        ]
+        .into_iter()
+        .flat_map(|(provider, mode)| {
+            Placement::ALL.map(|placement| ci_credential_report::report(provider, mode, placement))
+        })
+        .map(|row| row.note())
+        .collect::<Vec<_>>();
         assert_eq!(notes, expected);
+        let json_providers = provider["credential_placements"]
+            .as_array()
+            .expect("auto credential placement JSON rows")
+            .iter()
+            .map(|row| row["provider"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            json_providers,
+            ["github", "github", "github", "gitlab", "gitlab", "gitlab"]
+        );
         assert!(
             notes
                 .iter()
@@ -8761,11 +10614,11 @@ mod tests {
             let rows = ci_credential_placement_rows(&cfg);
             assert_eq!(rows.len(), 3);
             for row in &rows {
-                assert!(row.note.contains("configured (not probed)"));
-                assert!(!row.note.contains("ready"));
-                assert!(!row.note.contains("OK"));
+                assert!(row.note().contains("configured (not probed)"));
+                assert!(!row.note().contains("ready"));
+                assert!(!row.note().contains("OK"));
                 if let Some(secret) = expected_secret {
-                    assert!(!row.note.contains(secret));
+                    assert!(!row.note().contains(secret));
                 }
             }
 
@@ -8862,6 +10715,26 @@ mod tests {
     }
 
     #[test]
+    fn model_proxy_json_reports_an_invalid_listen_address() {
+        let cfg = Config {
+            model_proxy: thegn_core::config_model_proxy::ModelProxyConfig {
+                enabled: true,
+                listen: "localhost:8383".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let value = model_proxy_json(&cfg);
+        assert!(value["reachable"].is_null());
+        assert!(
+            value["reachability_error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid [model_proxy] listen address"))
+        );
+    }
+
+    #[test]
     fn medium_word_maps_each_network_medium() {
         assert_eq!(medium_word(thegn_metrics::NetMedium::Ethernet), "ethernet");
         assert_eq!(medium_word(thegn_metrics::NetMedium::Wifi), "wifi");
@@ -8908,8 +10781,8 @@ mod tests {
             ("GITHUB_TOKEN", ""),
         ]);
         let cfg = Config::default();
-        assert!(run(&cfg, false, false, false, Config::path(), None, &[]).is_ok());
-        assert!(run(&cfg, true, false, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, false, false, false, false, Config::path(), None, &[]).is_ok());
+        assert!(run(&cfg, true, false, false, false, Config::path(), None, &[]).is_ok());
     }
 
     /// THE-70. The three states must read differently — "unknown" in
@@ -9004,20 +10877,30 @@ mod tests {
                 repo_path: "/repo".into(),
                 env_name: "sprites".into(),
                 state: "claimed".into(),
+                quarantine_reason: None,
                 checkpoint_id: Some("cp".into()),
                 lock_hash: Some("lock".into()),
                 created_at: 1_000,
                 updated_at: 1_000,
+                provider_scope: None,
+                attempt_id: None,
+                resource_generation: None,
+                row_version: 0,
             },
             thegn_core::db::PoolSpare {
                 sandbox_name: "quarantined-one".into(),
                 repo_path: "/repo".into(),
                 env_name: "gone".into(),
                 state: "quarantined".into(),
+                quarantine_reason: Some("Sprite absent from inventory".into()),
                 checkpoint_id: None,
                 lock_hash: None,
                 created_at: 2_000,
                 updated_at: 2_000,
+                provider_scope: None,
+                attempt_id: None,
+                resource_generation: None,
+                row_version: 0,
             },
         ];
 
@@ -9034,7 +10917,7 @@ mod tests {
             report[1]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("quarantined")
+                .contains("Sprite absent from inventory")
         );
         assert!(report[1]["age_secs"].is_null());
     }
@@ -9046,6 +10929,16 @@ mod tests {
         assert!(report.is_object());
         assert_eq!(report["state_db"], "no database yet");
         assert!(report["spares"].is_array());
+    }
+
+    #[test]
+    fn warm_pool_reason_redacts_terminal_controls_and_sensitive_urls() {
+        let reason = sanitize_warm_pool_reason(
+            "inventory failed at https://api.example.invalid/v1?token=secret\u{1b}[31m",
+        );
+        assert!(reason.contains("[URL redacted]"));
+        assert!(!reason.contains("secret"));
+        assert!(!reason.contains('\u{1b}'));
     }
 
     #[test]
@@ -9323,27 +11216,26 @@ agent = "unsafe"
 
     #[test]
     fn stage_worker_readiness_is_ready_for_bwrap_with_writable_worktree_and_git_dir() {
-        let mounts = [
+        let root = std::env::temp_dir().join("thegn-doctor-worker-readiness");
+        let worktree = root.join("worktree");
+        let git_common_dir = root.join("git-common");
+        let mount = |path: &std::path::Path, ro| {
+            let text = path.to_string_lossy().into_owned();
             thegn_core::sandbox::Mount {
-                host: "/w/t".into(),
-                dest: "/w/t".into(),
-                ro: false,
+                host: text.clone(),
+                dest: text,
+                ro,
                 cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: "/g/c".into(),
-                dest: "/g/c".into(),
-                ro: false,
-                cache: false,
-            },
-        ];
+            }
+        };
+        let mounts = [mount(&worktree, false), mount(&git_common_dir, false)];
         assert_eq!(
             stage_worker_readiness(
                 true,
                 Backend::Bwrap,
                 &mounts,
-                std::path::Path::new("/w/t"),
-                Some(std::path::Path::new("/g/c")),
+                &worktree,
+                Some(&git_common_dir),
                 (true, true),
                 (None, true),
             ),
@@ -9352,6 +11244,7 @@ agent = "unsafe"
     }
 
     #[test]
+    #[cfg(unix)]
     fn stage_worker_readiness_reports_a_read_only_git_dir_and_a_stale_callback() {
         let mounts = [
             thegn_core::sandbox::Mount {
@@ -9419,6 +11312,7 @@ agent = "unsafe"
     }
 
     #[test]
+    #[cfg(unix)]
     fn stage_provider_homes_follow_each_stages_effective_agent_env() {
         let cfg: Config = toml::from_str(
             r#"
@@ -9453,41 +11347,60 @@ agent = "plain-agent"
 
     #[test]
     fn stage_worker_readiness_reports_a_missing_provider_home_and_accepts_an_existing_one() {
-        let mounts = [
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let worktree = root.join("worktree");
+        let git_common_path = root.join("git-common");
+        let home = root.join("provider-home");
+        let mount = |path: &std::path::Path, ro| {
+            let text = path.to_string_lossy().into_owned();
             thegn_core::sandbox::Mount {
-                host: "/w/t".into(),
-                dest: "/w/t".into(),
-                ro: false,
+                host: text.clone(),
+                dest: text,
+                ro,
                 cache: false,
-            },
-            thegn_core::sandbox::Mount {
-                host: "/g/c".into(),
-                dest: "/g/c".into(),
-                ro: false,
-                cache: false,
-            },
-        ];
-        let worktree = std::path::Path::new("/w/t");
-        let git_common_dir = Some(std::path::Path::new("/g/c"));
-        let home = std::path::Path::new("/provider/home");
+            }
+        };
+        let mounts = [mount(&worktree, false), mount(&git_common_path, false)];
+        let git_common_dir = Some(git_common_path.as_path());
         let missing = stage_worker_readiness(
             true,
             Backend::Bwrap,
             &mounts,
-            worktree,
+            &worktree,
             git_common_dir,
             (true, true),
-            (Some(home), false),
+            (Some(&home), false),
         );
-        let carved = thegn_core::sandbox_worker_ready::with_provider_home_mount(&mounts, home);
+        std::fs::create_dir(&home).unwrap();
+        let carved = thegn_core::sandbox_worker_ready::with_provider_home_mount(&mounts, &home);
         let existing = stage_worker_readiness(
             true,
             Backend::Bwrap,
             &carved,
-            worktree,
+            &worktree,
             git_common_dir,
             (true, true),
-            (Some(home), true),
+            (Some(&home), true),
+        );
+
+        let readonly_home_mounts = [
+            mount(&worktree, false),
+            mount(&git_common_path, false),
+            mount(&home, true),
+        ];
+        let preserved = thegn_core::sandbox_worker_ready::with_provider_home_mount(
+            &readonly_home_mounts,
+            &home,
+        );
+        let existing_but_readonly = stage_worker_readiness(
+            true,
+            Backend::Bwrap,
+            &preserved,
+            &worktree,
+            git_common_dir,
+            (true, true),
+            (Some(&home), true),
         );
 
         assert_eq!(
@@ -9497,6 +11410,10 @@ agent = "plain-agent"
         assert_eq!(
             existing,
             thegn_core::sandbox_worker_ready::WorkerReadiness::Ready
+        );
+        assert_eq!(
+            existing_but_readonly,
+            thegn_core::sandbox_worker_ready::WorkerReadiness::ProviderHomeUnavailable
         );
     }
 
@@ -10081,12 +11998,97 @@ args = ["--verbose"]
     }
 
     #[test]
+    fn agent_only_envs_never_get_sandbox_lifecycle_or_unverified_text() {
+        let _state = crate::testenv::IsolatedState::new();
+        use thegn_core::config::{EnvConfig, EnvProviderConfig, PlacementMode};
+        let mut cfg = Config::default();
+        // Even a provider name whose sandbox kind is live-unverified stays out
+        // of the sandbox provider section once it is agent-only.
+        for (name, provider) in [("agents", "daytona"), ("fake", "fake-worker")] {
+            cfg.env.insert(
+                name.into(),
+                EnvConfig {
+                    placement: PlacementMode::AgentOnly,
+                    provider: EnvProviderConfig {
+                        provider: provider.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(provider_env_names(&cfg).is_empty());
+        assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+
+        use thegn_svc::worker::doctor::DoctorLevel;
+        let env = crate::worker_reaper::WorkerEnv {
+            name: "fake".into(),
+            provider: "fake-worker".into(),
+            account: "default".into(),
+        };
+        let rows = vec![
+            DoctorRow::new("slots", DoctorLevel::Ok, "0 of 4 in use"),
+            DoctorRow::new(
+                "provider.version",
+                DoctorLevel::Info,
+                "not checked by this provider",
+            ),
+        ];
+        let envs = vec![
+            (env.clone(), Ok(rows)),
+            (
+                crate::worker_reaper::WorkerEnv {
+                    name: "agents".into(),
+                    ..env
+                },
+                Err("worker provider \"daytona\" is not available on this release channel".into()),
+            ),
+        ];
+        let text = worker_doctor_lines(&envs).join("\n");
+        assert!(text.contains("ok    slots"), "{text}");
+        assert!(text.contains("info  provider.version"), "{text}");
+        assert!(!text.contains("experimental"), "{text}");
+        assert!(!text.contains("unverified"), "{text}");
+        let json = worker_doctor_json(&envs);
+        assert_eq!(json["fake"]["rows"][0]["check"], "slots");
+        assert_eq!(json["fake"]["rows"][0]["level"], "ok");
+        assert!(json["agents"]["error"].is_string());
+        // No agent-only env (the stable channel clamps them away): hidden.
+        assert!(worker_doctor(&Config::default()).is_empty());
+        assert!(worker_doctor_lines(&[]).is_empty());
+        assert_eq!(worker_doctor_json(&[]), serde_json::json!({}));
+    }
+
+    #[test]
     fn provider_cache_reports_env_devshell_and_bridge_relation() {
         let _state = crate::testenv::IsolatedState::new();
         // No provider envs by default → the surface is an empty object.
-        let cfg = Config::default();
+        let mut cfg = Config::default();
         assert!(provider_env_names(&cfg).is_empty());
         assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+
+        cfg.env.insert(
+            "cloud-worker".into(),
+            EnvConfig {
+                placement: thegn_core::config::PlacementMode::AgentOnly,
+                provider: EnvProviderConfig {
+                    provider: "claude-cloud".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(provider_env_names(&cfg).is_empty());
+        assert_eq!(provider_cache_json(&cfg), serde_json::json!({}));
+        assert_eq!(
+            worker_readiness_json(&cfg),
+            serde_json::json!([{
+                "env": "cloud-worker",
+                "provider": "claude-cloud",
+                "ready": false,
+                "reason": "Claude Cloud worker adapter is not integrated",
+            }])
+        );
 
         // A provider env with host_cache + a per-env devshell override is reported;
         // `host_cache_effective` is exactly `host_cache && bridge_present` (we don't
@@ -10152,6 +12154,9 @@ args = ["--verbose"]
         use crate::nix_signing::InstallKeyStatus;
         use thegn_core::config::{EnvConfig, EnvProviderConfig};
 
+        const PUBLIC_KEY: &str = "thegn-0123456789abcdef-1:cHVibGlj";
+        const SECRET_KEY: &str = "thegn-0123456789abcdef-1:c2VjcmV0";
+
         let cfg = Config {
             env: [
                 (
@@ -10159,6 +12164,17 @@ args = ["--verbose"]
                     EnvConfig {
                         provider: EnvProviderConfig {
                             provider: "sprites".into(),
+                            host_cache: true,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "vercel".to_string(),
+                    EnvConfig {
+                        provider: EnvProviderConfig {
+                            provider: "vercel".into(),
                             host_cache: true,
                             ..Default::default()
                         },
@@ -10180,18 +12196,64 @@ args = ["--verbose"]
             .collect(),
             ..Default::default()
         };
-        let present = InstallKeyStatus::Present {
-            name: "thegn-0123456789abcdef-1".into(),
-        };
+        let key_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(key_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &key_dir.path().join("secret-key"),
+            SECRET_KEY.as_bytes(),
+        )
+        .unwrap();
+        let present = crate::nix_signing::install_key_status_in(key_dir.path());
+        assert_eq!(present.name(), Some("thegn-0123456789abcdef-1"));
+        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
         let json = provider_cache_json_with(&cfg, Some(&present));
         assert_eq!(json["sprites"]["signer"], "thegn-0123456789abcdef-1");
         assert_eq!(json["sprites"]["signer_state"], "present");
+        // Scopes are reported only when the cache is effective (bridge present).
+        let scoped = |field: &str, needle: &str| {
+            let value = json["sprites"][field].as_str().unwrap();
+            if bridge {
+                assert!(value.contains(needle), "{field}: {value}");
+            } else {
+                assert_eq!(value, "disabled", "{field}");
+            }
+        };
+        scoped("scope", "installation-signed paths");
+        scoped("closure_scope", "no per-worktree");
+        scoped("sharing_scope", "checkpoints");
+        assert_eq!(
+            json["sprites"]["verification"],
+            if bridge {
+                "host cache serves installation-signed paths; Nix checks trusted signatures"
+            } else {
+                "Nix signatures required by default"
+            }
+        );
+        assert_eq!(json["sprites"]["host_cache_effective"], bridge);
+        assert_eq!(
+            json["sprites"]["host_cache_admission_state"],
+            if bridge {
+                "configured and admitted"
+            } else {
+                "unavailable"
+            }
+        );
         assert!(
-            json["sprites"]["scope"]
+            json["sprites"]["selected_store"]
                 .as_str()
                 .unwrap()
-                .contains("signed paths only")
+                .contains("/nix/store")
         );
+        assert_eq!(json["vercel"]["host_cache_effective"], false);
+        assert_eq!(json["vercel"]["host_cache_admission_state"], "unavailable");
+        let rendered = json.to_string();
+        assert!(!rendered.contains("cHVibGlj"), "public key material leaked");
+        assert!(!rendered.contains("c2VjcmV0"), "secret key material leaked");
         assert!(json["sprites"].get("require_sigs").is_some());
         assert!(json["vps"]["signer"].is_null());
         assert_eq!(json["vps"]["signer_state"], "unused");
@@ -10203,24 +12265,42 @@ args = ["--verbose"]
         assert!(json["sprites"]["signer"].is_null());
         assert_eq!(json["sprites"]["signer_state"], "missing");
 
-        let bridge = crate::bridge_sup::bridge_binary_path().is_some();
+        let invalid_dir = tempfile::tempdir().unwrap();
+        thegn_core::fsperm::ensure_private_dir(invalid_dir.path()).unwrap();
+        thegn_core::fsperm::write_owner_only_new(
+            &invalid_dir.path().join("public-key"),
+            PUBLIC_KEY.as_bytes(),
+        )
+        .unwrap();
+        let invalid_status = crate::nix_signing::install_key_status_in(invalid_dir.path());
+        assert!(matches!(invalid_status, InstallKeyStatus::Invalid(_)));
+        let invalid_json = provider_cache_json_with(&cfg, Some(&invalid_status)).to_string();
+        let invalid_text = signer_line(
+            &invalid_status,
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
+        );
+        assert!(!invalid_json.contains("cHVibGlj"));
+        assert!(!invalid_json.contains("c2VjcmV0"));
+        assert!(!invalid_text.contains("cHVibGlj"));
+        assert!(!invalid_text.contains("c2VjcmV0"));
+
         assert!(
             signer_line(
                 &present,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
             .contains("thegn-0123456789abcdef-1")
         );
         assert!(
             signer_line(
                 &InstallKeyStatus::Missing,
-                crate::nix_signing::host_cache_plan_facts(true, bridge)
+                crate::nix_signing::host_cache_plan_facts(true, bridge, true)
             )
-            .contains("none yet")
+            .contains("signer: none ")
         );
         let invalid = signer_line(
             &InstallKeyStatus::Invalid("x".repeat(500)),
-            crate::nix_signing::host_cache_plan_facts(true, bridge),
+            crate::nix_signing::host_cache_plan_facts(true, bridge, true),
         );
         assert!(invalid.len() <= 300);
         assert!(invalid.contains("INVALID"));
@@ -10257,12 +12337,14 @@ args = ["--verbose"]
                     .collect(),
                     ..Default::default()
                 };
-                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge);
+                let plan = crate::nix_signing::host_cache_plan_facts(host_cache, bridge, true);
                 let line = signer_line(status, plan);
-                assert!(line.contains(if host_cache {
-                    "scope: signed paths only"
+                // The closure scope follows the effective plan (cache on, bridge
+                // present), so a host without the bridge reports it disabled.
+                assert!(line.contains(if plan.effective {
+                    "closure: installation-signed paths"
                 } else {
-                    "scope: disabled"
+                    "closure: disabled"
                 }));
                 assert!(line.contains(if plan.require_sigs {
                     "require_sigs: yes (explicit)"
@@ -10273,10 +12355,13 @@ args = ["--verbose"]
                 let json = provider_cache_json_with(&cfg, Some(status));
                 let row = &json["sprites"];
                 assert!(row.get("scope").is_some());
+                assert!(row.get("closure_scope").is_some());
+                assert!(row.get("sharing_scope").is_some());
+                assert!(row.get("verification").is_some());
                 assert!(row.get("require_sigs").is_some());
                 assert_eq!(
                     row["scope"],
-                    if host_cache {
+                    if plan.effective {
                         crate::nix_signing::HOST_CACHE_SCOPE
                     } else {
                         "disabled"
@@ -10707,6 +12792,9 @@ args = ["--verbose"]
         assert_eq!(contained["requested"]["isolation_floor"], "shared-kernel");
         assert_eq!(contained["requested"]["isolation_floor_source"], "default");
         assert_eq!(contained["resolved"]["class"], "shared-kernel");
+        assert_eq!(contained["requested"]["network"], "nat");
+        assert_eq!(contained["resolved"]["network"], "nat");
+        assert_eq!(contained["enforced"]["network"], "nat");
         assert_eq!(contained["enforced"]["floor"], "met");
 
         let uncontained =
@@ -10714,12 +12802,17 @@ args = ["--verbose"]
                 .clone();
         assert_eq!(uncontained["enforced"]["floor"], "missed-refuse");
         assert_eq!(uncontained["enforced"]["containment"], "not-contained");
+        assert_eq!(uncontained["enforced"]["network"], "host");
 
         let provider =
             sandbox_json_with(&cfg, Backend::None, IsolationClass::ProviderManaged)["isolation"]
                 .clone();
         assert_eq!(
             provider["enforced"]["floor"],
+            "provider-managed (unverified)"
+        );
+        assert_eq!(
+            provider["enforced"]["network"],
             "provider-managed (unverified)"
         );
     }
@@ -10738,8 +12831,10 @@ args = ["--verbose"]
         assert!(lines[0].contains("floor `shared-kernel` (default, on miss: fail)"));
         assert!(lines[1].starts_with("  resolved"));
         assert!(lines[1].contains("`bwrap` at `shared-kernel`"));
+        assert!(lines[1].contains("network `nat`"));
         assert!(lines[2].starts_with("  enforced"));
         assert!(lines[2].contains("floor: met; containment: contained:shared-kernel"));
+        assert!(lines[2].contains("network: nat"));
 
         let uncontained = thegn_core::sandbox_floor::isolation_report(
             &cfg.sandbox,
@@ -10829,7 +12924,7 @@ args = ["--verbose"]
             assert_eq!(feature_state_line(f, Channel::Stable), "enabled", "{f}");
         }
         assert_eq!(
-            feature_state_line(Feature::Observe, Channel::Stable),
+            feature_state_line(Feature::Lead, Channel::Stable),
             "disabled (dev-only)"
         );
         assert_eq!(
@@ -10840,13 +12935,80 @@ args = ["--verbose"]
 
     #[test]
     fn headless_handoff_json_reports_support_and_reason() {
+        let supported = thegn_core::agent_task::HeadlessCapability::new(None);
         assert_eq!(
-            headless_handoff_json(None),
-            serde_json::json!({ "supported": true, "reason": null })
+            headless_handoff_json(&supported),
+            serde_json::json!({
+                "supported": true,
+                "reason": null,
+                "task_kinds": [
+                    {
+                        "kind": "merge_conflict",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "gate_failure",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_ci_failure",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_conflict",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "pr_review",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    },
+                    {
+                        "kind": "issue",
+                        "supported": true,
+                        "reason_code": null,
+                        "reason": null
+                    }
+                ]
+            })
         );
-        let unsupported = headless_handoff_json(Some("x (THE-235)"));
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let unsupported = headless_handoff_json(&crate::agent_run::headless_capability());
         assert!(!unsupported["supported"].as_bool().unwrap());
-        assert_eq!(unsupported["reason"], "x (THE-235)");
+        assert_eq!(
+            unsupported["reason"],
+            concat!(
+                "headless agent handoff is not supported on this platform (THE-235); ",
+                "held, no attempt spent"
+            )
+        );
+        let kinds = unsupported["task_kinds"].as_array().unwrap();
+        assert_eq!(
+            kinds.len(),
+            thegn_core::agent_task::HEADLESS_TASK_KINDS.len()
+        );
+        for (row, expected_id) in kinds.iter().zip([
+            "merge_conflict",
+            "gate_failure",
+            "pr_ci_failure",
+            "pr_conflict",
+            "pr_review",
+            "issue",
+        ]) {
+            assert_eq!(row["kind"], expected_id);
+            assert_eq!(row["supported"], false);
+            assert_eq!(row["reason_code"], "unsupported_headless_platform");
+            assert_eq!(row["reason"], unsupported["reason"]);
+        }
     }
 
     #[test]
@@ -11452,5 +13614,96 @@ args = ["--verbose"]
         env.ssh.host = "-oProxyCommand=id".into();
         cfg.env.insert("bad-target".into(), env);
         assert!(ssh_env_placements(&cfg).is_empty());
+    }
+
+    #[test]
+    fn paths_report_labels_projects_root_with_canonical_key() {
+        let cfg = Config {
+            workspaces_dir: "/srv/projects".into(),
+            ..Config::default()
+        };
+        let rows = root_path_settings(&cfg);
+        assert!(rows.iter().all(|(key, _)| *key != "workspaces_dir"));
+        assert!(rows.contains(&("projects_dir", "/srv/projects")));
+    }
+
+    #[test]
+    fn agent_sock_reachable_only_when_variable_passed_and_dir_mounted() {
+        // `/run/user` mounted but SSH_AUTH_SOCK not passed: not reachable.
+        let only_mount = agent_sock_exposure(false, false, true);
+        assert!(!only_mount.starts_with("reachable"), "{only_mount}");
+        assert!(only_mount.contains("not passed"), "{only_mount}");
+        assert!(agent_sock_exposure(false, true, true).starts_with("reachable"));
+        assert!(agent_sock_exposure(false, true, false).contains("not mounted"));
+        assert_eq!(agent_sock_exposure(false, false, false), "not exposed");
+        assert!(agent_sock_exposure(true, true, true).starts_with("sealed"));
+
+        let mut cfg = Config::default();
+        cfg.sandbox.mounts = vec!["/run/user/1000".into()];
+        assert!(has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/run/user-cache".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/run/user/1000:/runtime".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+        cfg.sandbox.mounts = vec!["/tmp/runtime:/run/user/1000".into()];
+        assert!(!has_user_runtime_mount(&cfg.sandbox.mounts));
+    }
+
+    #[test]
+    fn sandbox_report_first_usable_row_is_not_a_second_selected_row() {
+        let some = first_usable_line(Some("bwrap"));
+        assert!(some.trim_start().starts_with("first usable"), "{some}");
+        assert!(some.contains("bwrap"));
+        let none = first_usable_line(None);
+        assert_eq!(none, "  first usable  (none usable)");
+    }
+
+    #[test]
+    fn merge_driver_probe_is_bounded_and_timeout_means_no_drivers() {
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf 'merge.hung.driver cat\\n'; exec sleep 30"]);
+        let started = std::time::Instant::now();
+        let drivers = merge_drivers_from(command);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "probe was not bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(drivers.drivers.is_empty(), "{drivers:?}");
+        assert!(!drivers.incomplete);
+    }
+
+    #[test]
+    fn merge_driver_probe_parses_driver_names() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf 'merge.ours.driver true\\nmerge.union-x.driver cat %%A\\n'",
+        ]);
+        assert_eq!(
+            merge_drivers_from(command),
+            MergeDriverProbe {
+                drivers: vec!["ours".into(), "union-x".into()],
+                incomplete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn merge_driver_probe_marks_capped_long_value_incomplete() {
+        let mut command = std::process::Command::new("sh");
+        command.args([
+            "-c",
+            r#"printf 'merge.long.driver '
+head -c 5000 /dev/zero | tr '\0' x
+printf '\nmerge.after.driver cat\n'"#,
+        ]);
+        assert_eq!(
+            merge_drivers_from(command),
+            MergeDriverProbe {
+                drivers: Vec::new(),
+                incomplete: true,
+            }
+        );
     }
 }

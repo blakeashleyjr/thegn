@@ -244,6 +244,33 @@ fn fixed_half_hour_observance_resolves_and_unknown_rule_quarantines_locally() {
 }
 
 #[test]
+fn historical_vtimezone_offset_seconds_do_not_quarantine_modern_events() {
+    // Keep the vendor TZID opaque, and let the later fixed offset identify
+    // Asia/Kolkata through the preferred-zone matching path.
+    let definition = "BEGIN:VTIMEZONE\nTZID:Vendor/Opaque\nBEGIN:STANDARD\nDTSTART:18350101T000000\nTZOFFSETFROM:+001932\nTZOFFSETTO:+001932\nEND:STANDARD\nBEGIN:STANDARD\nDTSTART:20000101T000000\nTZOFFSETFROM:+0530\nTZOFFSETTO:+0530\nEND:STANDARD\nEND:VTIMEZONE\n";
+    let input = format!(
+        "BEGIN:VCALENDAR\n{}{}END:VCALENDAR",
+        event("modern", "TZID=Vendor/Opaque:20250115T090000"),
+        definition
+    );
+    let (events, report) = parse_reported_in(&input, "Asia/Kolkata");
+    assert_eq!(events.len(), 1, "{:?}", report.diagnostics());
+    assert_eq!(
+        start_instant(&events[0]),
+        Utc.with_ymd_and_hms(2025, 1, 15, 3, 30, 0).unwrap()
+    );
+    assert!(matches!(
+        &events[0].start,
+        EventTime::Zoned { zone, .. } if zone.as_str() == "Asia/Kolkata"
+    ));
+    assert!(
+        !report
+            .diagnostics()
+            .contains(&IcsDiagnostic::UnmappedTimeZone)
+    );
+}
+
+#[test]
 fn outlook_india_fixed_offset_with_1601_onset_resolves_for_modern_event() {
     let definition = "BEGIN:VTIMEZONE\nTZID:India Standard Time\nBEGIN:STANDARD\nDTSTART:16010101T000000\nTZOFFSETFROM:+0530\nTZOFFSETTO:+0530\nEND:STANDARD\nEND:VTIMEZONE\n";
     let input = format!(

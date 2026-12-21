@@ -75,6 +75,15 @@ impl CloudRunner {
         r
     }
 
+    /// The token's SecretRef: the configured `api_key_env`, else the
+    /// provider's documented default (Sprites: `SPRITES_TOKEN`).
+    fn token_ref(&self) -> String {
+        match (self.reach.api_key_env.trim(), self.kind) {
+            ("", ProviderKind::Sprites) => "SPRITES_TOKEN".to_string(),
+            (configured, _) => configured.to_string(),
+        }
+    }
+
     fn token(&self) -> Result<&str, String> {
         self.token
             .as_deref()
@@ -136,15 +145,6 @@ fn parse_names(v: &serde_json::Value, envelope: &str) -> Vec<String> {
         .collect()
 }
 
-/// Mirrors `provider.rs`'s private client builder: bound connection
-/// establishment so an unreachable control plane fails fast, never hangs.
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
 /// Drive one async call to completion on a fresh current-thread runtime. The
 /// runtime (and any client created inside `fut`) dies with the call, so no
 /// reactor/pool state ever leaks across the blocking runner methods.
@@ -160,7 +160,7 @@ fn block_on<T>(fut: impl std::future::Future<Output = T>) -> Result<T, String> {
 /// transport failure (callers decide what a non-2xx means).
 fn get_json(url: &str, token: &str, timeout: Duration) -> Result<(u16, serde_json::Value), String> {
     block_on(async {
-        let resp = http_client()
+        let resp = crate::provider::provider_http_client()
             .get(url)
             .bearer_auth(token)
             .timeout(timeout)
@@ -181,7 +181,7 @@ fn post_json(
     timeout: Duration,
 ) -> Result<(u16, serde_json::Value), String> {
     block_on(async {
-        let resp = http_client()
+        let resp = crate::provider::provider_http_client()
             .post(url)
             .bearer_auth(token)
             .json(body)
@@ -197,17 +197,31 @@ fn post_json(
 
 impl HostRunner for CloudRunner {
     fn connect(&mut self) -> Result<(), ClassifiedErr> {
+        crate::provider::validate_api_base(&self.api_base()).map_err(|error| {
+            ClassifiedErr::permanent(format!("cloud host: invalid api_base: {error:#}"))
+        })?;
         if self.token.is_none() {
-            let var = &self.reach.api_key_env;
-            let tok = std::env::var(var)
-                .ok()
-                .filter(|t| !t.trim().is_empty())
-                .ok_or_else(|| {
-                    ClassifiedErr::permanent(format!(
-                        "cloud host ({}): API token env var {var} is not set",
-                        self.reach.provider
-                    ))
-                })?;
+            // `api_key_env` is a SecretRef (bare = env-var name, or
+            // `env:`/`file:`/`keyring:`), as documented for provider envs.
+            let var = self.token_ref();
+            let reference = thegn_core::secretref::SecretRef::parse(
+                &var,
+                thegn_core::secretref::BareAs::EnvName,
+            );
+            let reference_name = reference.audit_name();
+            let tok = match crate::secret::resolve_outcome(
+                &var,
+                thegn_core::secretref::BareAs::EnvName,
+                "cloud-host",
+            ) {
+                crate::secret::SecretResolution::Resolved(tok) => tok,
+                outcome => {
+                    return Err(ClassifiedErr::permanent(format!(
+                        "cloud host ({}): could not resolve API token {reference_name} ({outcome:?})",
+                        self.reach.provider,
+                    )));
+                }
+            };
             self.token = Some(tok);
         }
         let url = self.ping_url();
@@ -217,8 +231,13 @@ impl HostRunner for CloudRunner {
         match status {
             // Bad credentials won't fix themselves — sound non-retryable.
             401 | 403 => Err(ClassifiedErr::permanent(format!(
-                "cloud connect: token rejected by {} ({status}) — check ${}",
-                self.reach.provider, self.reach.api_key_env
+                "cloud connect: token rejected by {} ({status}) — check token reference {}",
+                self.reach.provider,
+                thegn_core::secretref::SecretRef::parse(
+                    &self.token_ref(),
+                    thegn_core::secretref::BareAs::EnvName,
+                )
+                .audit_name()
             ))),
             s if (200..300).contains(&s) => Ok(()),
             // A 5xx is the provider having a moment; 4xx is on us.
@@ -334,10 +353,7 @@ impl HostRunner for CloudRunner {
                 let token = self.token()?.to_string();
                 let api_base = self.reach.api_base.clone();
                 let template = self.reach.template.clone();
-                let credential_ref = match self.reach.api_key_env.trim() {
-                    "" => "SPRITES_TOKEN".to_string(),
-                    configured => configured.to_string(),
-                };
+                let credential_ref = self.token_ref();
                 block_on(async {
                     let registered: anyhow::Result<()> = async {
                         let listed =
@@ -509,7 +525,11 @@ mod tests {
             let mut r = CloudRunner::with_token(reach("sprites", &mock.base), "bad");
             let err = r.connect().unwrap_err();
             assert!(err.msg.contains("token rejected"), "{status}: {err}");
-            assert!(err.msg.contains("THEGN_TEST_CLOUD_TOKEN"), "{err}");
+            assert!(
+                err.msg
+                    .contains("token reference env:THEGN_TEST_CLOUD_TOKEN"),
+                "{err}"
+            );
         }
     }
 
@@ -520,6 +540,13 @@ mod tests {
         let err = r.connect().unwrap_err();
         assert!(err.msg.contains("cloud connect:"), "{err}");
         assert!(!err.msg.contains("token rejected"), "{err}");
+    }
+
+    #[test]
+    fn connect_rejects_plaintext_non_loopback_api_base_before_request() {
+        let mut r = CloudRunner::with_token(reach("sprites", "http://example.com/api"), "tok");
+        let err = r.connect().unwrap_err();
+        assert!(err.msg.contains("https"), "{err}");
     }
 
     #[test]
@@ -534,6 +561,42 @@ mod tests {
                 .contains("THEGN_TEST_CLOUD_TOKEN_DEFINITELY_UNSET_7Q"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn connect_names_a_refused_file_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut re = reach("sprites", "http://127.0.0.1:9");
+        // A directory is not a permitted secret-file target.
+        re.api_key_env = format!("file:{}", dir.path().display());
+        let mut r = CloudRunner::new(re).unwrap();
+        let err = r.connect().unwrap_err();
+        assert!(err.msg.contains("could not resolve API token"), "{err}");
+        assert!(err.msg.contains("file:"), "{err}");
+    }
+
+    #[test]
+    fn connect_resolves_api_key_env_as_a_secret_ref() {
+        // Docs: `api_key_env` accepts a SecretRef. A `file:` ref must resolve
+        // to the file's token, not be looked up as an env-var name.
+        let dir = tempfile::tempdir().unwrap();
+        let token_file = dir.path().join("token");
+        // File secrets must be owner-only.
+        thegn_core::fsperm::write_owner_only_new(&token_file, b"filetok\n").unwrap();
+        let mock = mock_http(&[(200, r#"{"sprites":[]}"#)]);
+        let mut re = reach("sprites", &mock.base);
+        re.api_key_env = format!("file:{}", token_file.display());
+        let mut r = CloudRunner::new(re).unwrap();
+        r.connect().unwrap();
+        let req = mock.requests.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(req.contains("authorization: bearer filetok"), "{req}");
+    }
+
+    #[test]
+    fn sprites_token_ref_defaults_to_sprites_token() {
+        let mut re = reach("sprites", "");
+        re.api_key_env = String::new();
+        assert_eq!(CloudRunner::new(re).unwrap().token_ref(), "SPRITES_TOKEN");
     }
 
     #[test]

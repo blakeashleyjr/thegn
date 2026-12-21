@@ -57,9 +57,17 @@ Chrome layout and truncation SHALL measure text by display width (wide glyphs co
 - **WHEN** a fixed-width row contains CJK/wide glyphs
 - **THEN** the rendered row occupies exactly the allotted columns with no spill into the next cell/row
 
+#### Scenario: Wide fill glyph pads an odd remainder
+
+- **WHEN** a horizontal rule uses a two-cell glyph in an odd-width row
+- **THEN** complete glyphs fill the available pairs of cells and the remaining cell is blank
+- **AND** the fill does not draw beyond the row width
+
 ### Requirement: An optional startup probe refines detection without stalling launch
 
-The host MAY query the outer terminal (Device Attributes + XTVERSION) before the input reader takes the tty, and SHALL fold a confirmed-modern reply into the env baseline by only upgrading `auto` fields; the probe MUST be tty-gated and time-bounded so a non-responding terminal never stalls launch, and MUST never feed response bytes into the event loop.
+The host MAY query the outer terminal (Device Attributes + XTVERSION) before the input reader takes the tty, and SHALL fold a confirmed-modern reply into the env baseline by only upgrading `auto` fields; the probe MUST be tty-gated and time-bounded so a non-responding terminal never stalls launch, and MUST never feed response bytes into the event loop. CLI probes MUST write their query bytes to stderr so machine-readable stdout remains valid JSON when run interactively.
+
+A Primary DA response MUST include a numeric device type. Only a complete XTVERSION response with its DCS introducer and BEL or ST terminator SHALL identify a terminal, and the reported name SHALL be sanitized before display.
 
 #### Scenario: Modern terminal over ssh is upgraded
 
@@ -118,6 +126,8 @@ explicit user-gesture path.
 
 - **WHEN** reattach, fallback or exit ends a pane generation
 - **THEN** partial and unadmitted pending clipboard state SHALL be cleared without joining queued old bytes to the new generation
+- **AND** when an unadmitted pending clipboard set is discarded, the status line SHALL show a fixed, payload-free notice at most once
+- **AND** fallback SHALL retain its fresh-session or relaunch status alongside the notice, while reattach or exit with no new status SHALL replace the old status with the notice
 
 #### Scenario: Writer ownership
 
@@ -129,9 +139,62 @@ explicit user-gesture path.
 - **WHEN** the user invokes a host copy action
 - **THEN** the host MAY send its own bounded OSC 52 clipboard write
 
+### Requirement: Pane snapshots restore modifyOtherKeys state
+
+The daemon SHALL track each pane's exact xterm modifyOtherKeys level on the
+ordered PTY output path and include that level in snapshots at the same output
+sequence point as the screen. Tracking SHALL retain partial control sequences
+across reads, clear on an explicit level reset or RIS, remain pane-local, and
+produce no PTY reply. During a DEC synchronized update, mode state SHALL become
+visible to snapshots only when the emulator applies that update. Interactive
+CLI attach SHALL preserve its own terminal's keyboard mode when replaying a pane
+snapshot; native snapshot consumers SHALL continue receiving the pane level.
+
+#### Scenario: Split modifyOtherKeys setting is snapshotted
+
+- **WHEN** a pane emits a modifyOtherKeys setting split across PTY reads
+- **THEN** the next snapshot SHALL restore its exact level at that snapshot's sequence
+
+#### Scenario: Synchronized output is snapshotted at its applied boundary
+
+- **WHEN** a pane changes modifyOtherKeys inside a DEC synchronized update
+- **THEN** snapshots before the update ends SHALL pair the prior screen with the prior level
+- **AND** snapshots after the update ends SHALL pair the applied screen with the new level
+
+#### Scenario: One pane changes its level
+
+- **WHEN** one pane changes its modifyOtherKeys level
+- **THEN** snapshots for other panes SHALL retain their own levels
+
+#### Scenario: CLI snapshot replay preserves its input decoder mode
+
+- **WHEN** interactive CLI attach replays a pane snapshot
+- **THEN** it SHALL omit the pane's modifyOtherKeys control from its outer terminal
+- **AND** native snapshot consumers SHALL still receive the pane's exact level
+
 ### Requirement: Bounded linear corner APC framing
 
 The corner relay SHALL examine newly received bytes in amortized linear time, retain at most 4 MiB for one APC, and emit completed pieces incrementally.
+
+### Requirement: Corner kitty query and delete handling
+
+The corner relay SHALL answer a supported kitty graphics query locally with `OK` when `q` is absent or `q=0`, and SHALL remain silent for `q=1` or `q=2`.
+The corner relay SHALL treat deletion of an unmapped child image ID as a no-op that preserves any in-progress transfer.
+
+#### Scenario: Query reply mode
+
+- **WHEN** a corner child sends a supported `a=q` query with no `q` key or with `q=0`
+- **THEN** the relay SHALL return a local `OK` reply to the child
+
+#### Scenario: Quiet query modes
+
+- **WHEN** a corner child sends a supported `a=q` query with `q=1` or `q=2`
+- **THEN** the relay SHALL not send a reply
+
+#### Scenario: Delete of an unmapped image
+
+- **WHEN** a corner child deletes an image ID that has no relay mapping while a transfer is in progress
+- **THEN** the relay SHALL ignore the delete and preserve the transfer for its remaining chunks
 
 #### Scenario: Bytewise APC delivery
 
@@ -142,6 +205,11 @@ The corner relay SHALL examine newly received bytes in amortized linear time, re
 
 - **WHEN** an APC exceeds the complete-sequence byte cap
 - **THEN** the relay SHALL discard through its ST and SHALL NOT expose its suffix as emulator text or a graphics command
+
+#### Scenario: Unterminated APC followed by another escape
+
+- **WHEN** an APC within the byte cap contains ESC followed by any byte other than `\`
+- **THEN** the relay SHALL abort that APC as a VT parser does, invalidate any logical transfer only when the aborted APC was a graphics chunk, and pass the new escape sequence and later text to the emulator
 
 #### Scenario: Pane replacement
 

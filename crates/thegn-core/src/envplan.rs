@@ -103,6 +103,7 @@ pub enum Tier {
 /// where the repo files aren't local. Run with `cd <workdir> && sh -c ...`;
 /// parse with [`detect_from_probe`]. Extend both together.
 pub const DETECT_PROBE_SCRIPT: &str = r#"
+LC_ALL=C; export LC_ALL
 [ -f flake.nix ] && grep -Eq 'devShells?' flake.nix && echo FLAKE_DEVSHELL=1
 [ -f devenv.nix ] && echo DEVENV=1
 [ -f .envrc ] && echo DIRENV=1
@@ -132,10 +133,40 @@ if [ -d conf.d ] && [ ! -L conf.d ]; then
     emit_toolchain_file CONFIG "$file"
   done
 fi
-case "${MISE_ENV:-}" in
-  ''|*[!A-Za-z0-9_-]*) ;;
-  *) emit_toolchain_file CONFIG "mise.${MISE_ENV}.toml" ;;
-esac
+thegn_ifs=$IFS; IFS=,; set -f
+for env in ${MISE_ENV:-}; do
+  case "$env" in
+    '') ;;
+    *[!A-Za-z0-9_-]*) echo MISE_ENV_INVALID=1 ;;
+    *)
+      set +f
+      for file in \
+        "mise.${env}.toml" "mise.${env}.local.toml" \
+        ".mise.${env}.toml" ".mise.${env}.local.toml" \
+        "mise/config.${env}.toml" "mise/config.${env}.local.toml" \
+        ".mise/config.${env}.toml" ".mise/config.${env}.local.toml" \
+        ".config/mise.${env}.toml" ".config/mise.${env}.local.toml" \
+        ".config/mise/config.${env}.toml" ".config/mise/config.${env}.local.toml"; do
+        emit_toolchain_file CONFIG "$file"
+      done
+      for root in mise/conf.d .mise/conf.d .config/mise/conf.d; do
+        for file in "$root"/*."$env".toml "$root"/*."$env".local.toml; do
+          [ -f "$file" ] || continue
+          emit_toolchain_file CONFIG "$file"
+        done
+        for dir in "$root"/*; do
+          [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+          for file in "$dir"/mise."$env".toml "$dir"/mise."$env".local.toml; do
+            [ -f "$file" ] || continue
+            emit_toolchain_file CONFIG "$file"
+          done
+        done
+      done
+      set -f
+      ;;
+  esac
+done
+set +f; IFS=$thegn_ifs
 for file in .tool-versions .nvmrc .node-version .python-version .ruby-version .go-version .java-version; do
   emit_toolchain_file PIN "$file"
 done
@@ -170,17 +201,27 @@ pub fn detect_from_probe(out: &str) -> EnvRequirements {
             languages.push(lang);
         }
     }
+    let nix_flake_devshell = has("FLAKE_DEVSHELL");
+    let devenv = has("DEVENV");
     EnvRequirements {
-        nix_flake_devshell: has("FLAKE_DEVSHELL"),
-        devenv: has("DEVENV"),
+        nix_flake_devshell,
+        devenv,
         direnv: has("DIRENV"),
         direnv_uses_flake: has("DIRENV_FLAKE"),
         tool_versions: has("TOOL_VERSIONS") || !toolchain_files.is_empty(),
         toolchain_files,
-        nix_classic: has("NIX_CLASSIC"),
+        // Same rule as the local detector: classic Nix only counts when no
+        // flake devShell / devenv outranks it (a flake-compat `default.nix`
+        // must not switch the warm to `nix-shell`).
+        nix_classic: has("NIX_CLASSIC") && !nix_flake_devshell && !devenv,
         languages,
         devcontainer: has("DEVCONTAINER"),
     }
+}
+
+/// Whether a remote detection probe accepted its ambient `MISE_ENV` selector.
+pub fn mise_env_probe_is_valid(out: &str) -> bool {
+    !out.lines().any(|line| line.trim() == "MISE_ENV_INVALID=1")
 }
 
 pub fn detect(worktree: &Path) -> EnvRequirements {
@@ -293,9 +334,29 @@ pub fn store_roots_in(text: &str) -> Vec<String> {
         }
     };
     // Scan byte-wise for the two prefixes; take the path up to the next char that
-    // can't be in a store path (whitespace, quotes, parens, etc.).
-    let stop =
-        |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '(' | ')' | ':' | ';' | ',');
+    // can't be in a store path (whitespace, quotes, parens, shell expansion and
+    // redirection/pipe metacharacters, etc.) — so `${X:-/nix/store/<h>-foo}` yields
+    // `/nix/store/<h>-foo`, not `…-foo}`.
+    let stop = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '('
+                    | ')'
+                    | ':'
+                    | ';'
+                    | ','
+                    | '{'
+                    | '}'
+                    | '$'
+                    | '<'
+                    | '>'
+                    | '|'
+                    | '&'
+            )
+    };
     for prefix in ["/nix/store/", "/run/current-system"] {
         let mut hay = text;
         while let Some(i) = hay.find(prefix) {
@@ -397,8 +458,12 @@ fn referenced_tools(contents: &str) -> Vec<String> {
             while let Some(i) = hay.find(marker) {
                 let rest = &hay[i + marker.len()..];
                 if let Some(first) = rest.split_whitespace().next() {
-                    let first = first.trim_end_matches(')');
-                    push(first);
+                    // Cut at the substitution's close (and any separator glued
+                    // to it): `"$(zoxide)"` → `zoxide`. Keep quotes and
+                    // backticks inside a command word so the charset check
+                    // rejects forms such as `python"3"` instead of guessing.
+                    let end = first.find([')', ';', '|', '&']).unwrap_or(first.len());
+                    push(&first[..end]);
                 }
                 hay = rest;
             }
@@ -598,6 +663,10 @@ pub enum StepKind {
     /// `$HOME` so the agent (claude code, codex, …) is logged-in there. The
     /// applier maps each id to its paths via [`agent_config_paths`].
     AgentConfigs(Vec<String>),
+    /// Provision agent integrations that do not carry host credentials. This
+    /// remains enabled for credential-free providers where `AgentConfigs` is
+    /// stripped.
+    AgentIntegrations(Vec<String>),
     /// Snapshot the sandbox so the (heavy) install is paid once.
     Checkpoint,
     /// Host-executed (not in-sandbox): push the closure of these host `/nix/store`
@@ -656,6 +725,7 @@ pub const PROVISION_MARKER: &str = ".thegn-provisioned";
 pub const DEFERRED_STEP_IDS: &[&str] = &[
     "agents_install",
     "agents_config",
+    "agents_integrate",
     "atuin_sync",
     "checkpoint",
 ];
@@ -821,6 +891,26 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
     };
     let mut steps = Vec::new();
     let needs_nix = nix_required(req, opts);
+    let synth_packages = if tier == Tier::SynthNix {
+        match crate::toolchain::packages_for(&req.languages, &opts.toolchain) {
+            Ok(packages) => packages,
+            Err(reason) => {
+                return EnvPlan {
+                    tier,
+                    steps: vec![ProvisionStep {
+                        id: "toolchain".into(),
+                        label: "Reject synthesized toolchain configuration".into(),
+                        kind: StepKind::Exec(format!(
+                            "echo {} >&2; exit 1",
+                            crate::util::sh_quote(&format!("thegn-synth: rejected: {reason}"))
+                        )),
+                    }],
+                };
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     // 1. Workspace dir.
     steps.push(ProvisionStep {
@@ -981,11 +1071,10 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
             if needs_nix {
                 steps.push(nix_verify_step());
             }
-            let packages = crate::toolchain::packages_for(&req.languages, &opts.toolchain);
             steps.push(ProvisionStep {
                 id: "toolchain".into(),
                 label: "Synthesize toolchain (nix)".into(),
-                kind: StepKind::Exec(crate::toolchain::synth_dir_script(&packages)),
+                kind: StepKind::Exec(crate::toolchain::synth_dir_script(&synth_packages)),
             });
         }
         Tier::Languages => {
@@ -1044,6 +1133,11 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
             label: "Sync agent logins".into(),
             kind: StepKind::AgentConfigs(opts.agents.clone()),
         });
+        steps.push(ProvisionStep {
+            id: "agents_integrate".into(),
+            label: "Configure agent integrations".into(),
+            kind: StepKind::AgentIntegrations(opts.agents.clone()),
+        });
     }
 
     // atuin shell-history sync (opt-in): carry the host's atuin creds + config so
@@ -1063,7 +1157,11 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
     // else `home-manager switch` from the user's home flake. Dormant unless the
     // caller (host) populated the carriers — so a default `Portable` plan is
     // unchanged. Must come before the dotfiles upload + the checkpoint.
+    // Every host-parity step runs `nix`, so the whole block is gated on Nix being
+    // present or installable: with `allow_nix = false` on a non-Nix tier we emit
+    // nothing here rather than steps that would fail against a nix-less sandbox.
     if opts.strategy == ShellStrategy::HostParity
+        && (nix_installed || opts.allow_nix)
         && (!opts.home_store_roots.is_empty()
             || !opts.nix_home_flake.trim().is_empty()
             || !opts.home_profile_installs.is_empty())
@@ -1071,7 +1169,7 @@ pub fn plan(req: &EnvRequirements, opts: &PlanOpts) -> EnvPlan {
         // Host-parity needs `nix` (to substitute the closure / run home-manager /
         // receive the p2p push). The Nix tier already installed it; on any other
         // tier, install it now.
-        if !nix_installed && opts.allow_nix {
+        if !nix_installed {
             steps.push(ProvisionStep {
                 id: "nix".into(),
                 label: "Install Nix".into(),
@@ -1153,17 +1251,26 @@ fn git_exclude_script(wd: &str) -> String {
     )
 }
 
-/// Escape a value for embedding in the **single-quoted `printf` format string**
-/// that writes `nix.conf` (`printf '{conf}' > …`). Two hazards: a `%` is read by
+/// Escape a value for embedding in the single-quoted `printf` format string
+/// used to emit managed settings into `nix.conf`. Two hazards: a `%` is read by
 /// `printf` as a conversion directive (a presigned/S3 cache URL with `%2F`… would
 /// corrupt or error the output), and a `'` closes the shell single-quote (turning
-/// the generated script into a syntax error). `%` → `%%`; `'` → `'\''`.
+/// the generated script into a syntax error). `%` → `%%`; `'` → `'\''`. A `\` is
+/// read by `printf` as an escape (`\n` would inject a newline), so `\` → `\\`; and
+/// literal CR/LF are dropped so a value can never add its own `nix.conf` lines.
 fn printf_fmt_escape(s: &str) -> String {
-    s.replace('%', "%%").replace('\'', "'\\''")
+    s.chars()
+        .filter(|c| !matches!(c, '\r' | '\n'))
+        .collect::<String>()
+        .replace('\\', "\\\\")
+        .replace('%', "%%")
+        .replace('\'', "'\\''")
 }
 
 /// Single-user Nix install (no systemd/daemon — sprites are minimal microVMs),
-/// idempotent: a no-op if `nix` is already on `PATH`. Enables flakes.
+/// idempotent: skips the install if a usable `nix` is already on `PATH` (a
+/// baked image, a checkpoint), but still writes `nix.conf` so flakes and the
+/// configured caches apply either way.
 fn nix_install_script(
     installer: crate::config::NixInstaller,
     parallel: Option<u32>,
@@ -1235,6 +1342,11 @@ fn nix_install_script(
         conf.push_str("stalled-download-timeout = 30\\n");
         conf.push_str("fallback = true\\n");
     }
+    let parallel_cleanup = if parallel.is_some() {
+        "/^[[:space:]]*(http-connections|max-substitution-jobs)[[:space:]]*=/d"
+    } else {
+        "/^$/!b"
+    };
     // Readiness wait (sudo + DNS + real egress) shared by both installers; the
     // sprite user has passwordless sudo and the installer creates /nix via sudo.
     // When we run as root with no sudo (fly), `prep_nix_root` creates `/nix`
@@ -1309,17 +1421,31 @@ fn nix_install_script(
          ensure_tools() {{ miss=; for t in xz tar curl; do command -v \"$t\" >/dev/null 2>&1 || miss=\"$miss $t\"; done; [ -z \"$miss\" ] && return 0; echo \"nix: installing missing prerequisites:$miss\"; if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then S='sudo -n'; else S=; fi; if command -v apt-get >/dev/null 2>&1; then $S apt-get update -y && $S apt-get install -y xz-utils tar curl ca-certificates; elif command -v apk >/dev/null 2>&1; then $S apk add --no-cache xz tar curl ca-certificates; elif command -v dnf >/dev/null 2>&1; then $S dnf install -y xz tar curl ca-certificates; elif command -v yum >/dev/null 2>&1; then $S yum install -y xz tar curl ca-certificates; fi; miss=; for t in xz tar curl; do command -v \"$t\" >/dev/null 2>&1 || miss=\"$miss $t\"; done; [ -z \"$miss\" ] && return 0; echo \"nix: prerequisites still missing:$miss (no usable package manager or no root/sudo)\"; return 1; }}; \
          do_install() {{ {install}; [ -r \"$HOME/.nix-profile/etc/profile.d/nix.sh\" ] && . \"$HOME/.nix-profile/etc/profile.d/nix.sh\" 2>/dev/null || true; [ -r /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh ] && . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh 2>/dev/null || true; export PATH=\"$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH\"; claim_store; command -v nix >/dev/null 2>&1; }}; \
          prep_nix_root() {{ [ -e /nix ] && return 0; [ \"$(id -u)\" = 0 ] || return 0; mkdir -m 0755 /nix && chown 0:0 /nix; }}; \
+         write_conf() {{ \
+           if [ \"${{NIX_USER_CONF_FILES+x}}\" = x ]; then conf_file=${{NIX_USER_CONF_FILES%%:*}}; \
+           else conf_file=\"${{XDG_CONFIG_HOME:-$HOME/.config}}/nix/nix.conf\"; fi; \
+           [ -n \"$conf_file\" ] || {{ echo 'nix: NIX_USER_CONF_FILES has no first path' >&2; return 1; }}; \
+           conf_dir=${{conf_file%/*}}; [ \"$conf_dir\" != \"$conf_file\" ] || conf_dir=.; \
+           mkdir -p \"$conf_dir\" || {{ echo \"nix: cannot create config directory: $conf_dir\" >&2; return 1; }}; \
+           if [ -L \"$conf_file\" ] || {{ [ -e \"$conf_file\" ] && [ ! -f \"$conf_file\" ]; }}; then echo \"nix: refusing non-regular config file: $conf_file\" >&2; return 1; fi; \
+           tmp=\"$conf_file.thegn.$$\"; \
+           [ ! -e \"$tmp\" ] && [ ! -L \"$tmp\" ] || {{ echo \"nix: config temp file already exists: $tmp\" >&2; return 1; }}; \
+           (umask 077; set -C; : > \"$tmp\") || {{ echo \"nix: cannot create config temp file: $tmp\" >&2; return 1; }}; \
+           if [ -f \"$conf_file\" ]; then sed -E '/^# thegn-managed-nix-config-begin$/,/^# thegn-managed-nix-config-end$/d;{parallel_cleanup}' \"$conf_file\" > \"$tmp\" || {{ rm -f \"$tmp\"; echo \"nix: cannot read config file: $conf_file\" >&2; return 1; }}; fi; \
+           printf '%s\\n' '# thegn-managed-nix-config-begin' >> \"$tmp\" || {{ rm -f \"$tmp\"; echo \"nix: cannot write config file: $conf_file\" >&2; return 1; }}; \
+           printf '{conf}' >> \"$tmp\" || {{ rm -f \"$tmp\"; echo \"nix: cannot write config file: $conf_file\" >&2; return 1; }}; \
+           printf '%s\\n' '# thegn-managed-nix-config-end' >> \"$tmp\" || {{ rm -f \"$tmp\"; echo \"nix: cannot write config file: $conf_file\" >&2; return 1; }}; \
+           mv -f \"$tmp\" \"$conf_file\" || {{ rm -f \"$tmp\"; echo \"nix: cannot replace config file: $conf_file\" >&2; return 1; }}; \
+         }}; \
          export HOME=${{HOME:-/root}}; \
          export USER=${{USER:-$(id -un 2>/dev/null || echo root)}}; \
          claim_store; \
-         if command -v nix >/dev/null 2>&1 && {{ [ \"$(stat -c %u /nix/var/nix/db 2>/dev/null)\" = \"$(id -u)\" ] || [ -S /nix/var/nix/daemon-socket/socket ] || [ \"$(id -u)\" = 0 ]; }}; then exit 0; fi; \
+         if command -v nix >/dev/null 2>&1 && {{ [ \"$(stat -c %u /nix/var/nix/db 2>/dev/null)\" = \"$(id -u)\" ] || [ -S /nix/var/nix/daemon-socket/socket ] || [ \"$(id -u)\" = 0 ]; }}; then write_conf || exit 1; exit 0; fi; \
          {wait}; \
          ensure_tools || true; \
          prep_nix_root || true; \
          i=1; while :; do do_install && break; [ $i -ge 3 ] && break; echo \"nix: install attempt $i failed; retrying in 5s\"; i=$((i+1)); sleep 5; done; \
-         mkdir -p \"$HOME/.config/nix\"; \
-         printf '{conf}' > \"$HOME/.config/nix/nix.conf\"; \
-         command -v nix >/dev/null 2>&1"
+         write_conf && command -v nix >/dev/null 2>&1"
     )
 }
 
@@ -1771,7 +1897,10 @@ fn agents_install_script(agents: &[String]) -> String {
                 known_programs.push("hermes");
                 "{ have hermes || (curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash) >>\"$log\" 2>&1 || true; echo \"thegn-agent-install: hermes $(( $(date +%s) - t0 ))s\" >>\"$log\"; } & hermes_pid=$!".to_string()
             }
-            other => format!("# {other}: install via [sandbox.home] setup/tools"),
+            // Unknown agents are installed by `[sandbox.home] setup/tools`. Emit
+            // nothing: the lines are joined with `; ` into ONE shell line, so a
+            // `#` comment here would comment out every agent and check after it.
+            _ => continue,
         };
         lines.push(line);
     }
@@ -1882,7 +2011,7 @@ fn dotfiles_repo_script(repo: &str) -> String {
     let rq = sh_quote(repo);
     format!(
         "d=\"$HOME/.dotfiles\"; \
-         [ -d \"$d/.git\" ] || git clone {rq} \"$d\" 2>&1; \
+         [ -d \"$d/.git\" ] || git clone -- {rq} \"$d\" 2>&1; \
          cd \"$d\" 2>/dev/null && for s in install.sh bootstrap.sh setup.sh; do \
            [ -f \"$s\" ] && sh \"$s\" && break; \
          done; true"
@@ -1911,6 +2040,137 @@ mod tests {
         let classic = detect_from_probe("NIX_CLASSIC=1\n");
         assert!(classic.nix_classic);
         assert_eq!(classic.tier(), Tier::Nix);
+    }
+
+    #[test]
+    fn probe_flake_devshell_or_devenv_outrank_classic_nix_like_local() {
+        // A flake repo with a flake-compat `default.nix` must warm with
+        // `nix develop` on an ssh host exactly as it does locally.
+        let flake = detect_from_probe("FLAKE_DEVSHELL=1\nNIX_CLASSIC=1\n");
+        assert!(flake.nix_flake_devshell && !flake.nix_classic);
+        let warm = devshell_warm_script("/workspace", &flake);
+        assert!(
+            warm.contains("thegn_warm() { nix develop --command true; }"),
+            "{warm}"
+        );
+        assert!(!warm.contains("nix-shell --run"), "{warm}");
+        let devenv = detect_from_probe("DEVENV=1\nNIX_CLASSIC=1\n");
+        assert!(devenv.devenv && !devenv.nix_classic);
+    }
+
+    #[test]
+    fn probe_script_detects_every_comma_separated_mise_env_like_local_detection() {
+        let d = tmp("toolchain_mise_env_list");
+        for name in [
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/conf.d/web/mise.ci.local.toml",
+            "mise.staging.toml",
+            "mise.other.toml",
+        ] {
+            if let Some(parent) = d.join(name).parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            write(&d, name, "declared");
+        }
+        let shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .status();
+        if !matches!(shell, Ok(status) if status.success()) {
+            return;
+        }
+        let envs = "ci,staging";
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(DETECT_PROBE_SCRIPT)
+            .current_dir(&d)
+            .env("MISE_ENV", envs)
+            .output()
+            .expect("run probe");
+        assert!(output.status.success());
+        let remote = detect_from_probe(&String::from_utf8_lossy(&output.stdout));
+        let local = detect_with_mise_env(&d, Some(envs));
+        let expected = [
+            ".config/mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+            "mise.staging.toml",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            remote
+                .toolchain_files
+                .config_files()
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>(),
+            expected
+        );
+        assert!(!remote
+            .toolchain_files
+            .config_files()
+            .contains(&"mise.other.toml".to_string()));
+        assert_eq!(local.toolchain_files, remote.toolchain_files);
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn probe_marks_whitespace_and_unsupported_mise_env_tokens_invalid() {
+        let shell = std::process::Command::new("sh")
+            .arg("-c")
+            .arg("exit 0")
+            .status();
+        if !matches!(shell, Ok(status) if status.success()) {
+            return;
+        }
+        for envs in ["ci, staging", "ci,../staging", "ci\t,staging"] {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(DETECT_PROBE_SCRIPT)
+                .env("MISE_ENV", envs)
+                .output()
+                .expect("run probe");
+            assert!(output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line == "MISE_ENV_INVALID=1")
+            );
+        }
     }
 
     #[test]
@@ -1983,6 +2243,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d); // best-effort: test setup: fresh scratch dir
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn install_test_command(bin: &Path, name: &str) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        for dir in std::env::split_paths(&path) {
+            let source = dir.join(name);
+            if source.is_file() {
+                let target = bin.join(name);
+                std::fs::copy(source, &target).unwrap();
+                assert!(crate::testenv::set_executable(&target).unwrap());
+                return;
+            }
+        }
+        panic!("required test utility {name} is not available on the ambient PATH");
+    }
+
+    fn state_env_with_config(
+        home: &Path,
+        config: &Path,
+    ) -> Vec<(&'static str, std::path::PathBuf)> {
+        let mut vars = crate::testenv::state_env_all(home);
+        if let Some((_, value)) = vars.iter_mut().find(|(key, _)| *key == "XDG_CONFIG_HOME") {
+            *value = config.to_path_buf();
+        }
+        vars
     }
 
     fn write(dir: &Path, name: &str, body: &str) {
@@ -2217,12 +2502,39 @@ mod tests {
         assert!(nix < tc, "nix before toolchain: {ids:?}");
         assert!(!ids.contains(&"languages"), "no apt fallback: {ids:?}");
         // The toolchain step targets the hashed synth dir for this package set.
-        let pkgs = crate::toolchain::packages_for(&req.languages, &PlanOpts::default().toolchain);
-        let dir = crate::toolchain::synth_dir(&pkgs);
+        let pkgs =
+            crate::toolchain::packages_for(&req.languages, &PlanOpts::default().toolchain).unwrap();
+        let dir = crate::toolchain::synth_dir(&pkgs).unwrap();
         let StepKind::Exec(script) = &p.steps[tc].kind else {
             panic!("toolchain step is Exec");
         };
         assert!(script.contains(&dir), "targets {dir}: {script}");
+    }
+
+    #[test]
+    fn plan_rejects_invalid_synth_config_before_scheduling_nix() {
+        let req = EnvRequirements {
+            languages: vec![Language::Python],
+            ..Default::default()
+        };
+        let opts = PlanOpts {
+            toolchain: crate::toolchain::ToolchainConfig {
+                python: vec!["python3; false".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let p = plan(&req, &opts);
+        assert_eq!(p.tier, Tier::SynthNix);
+        assert_eq!(p.steps.len(), 1);
+        assert!(!p.steps.iter().any(|step| step.id == "workspace"));
+        assert!(!p.steps.iter().any(|step| step.id == "nix"));
+        let rejection = p.steps.iter().find(|step| step.id == "toolchain").unwrap();
+        let StepKind::Exec(script) = &rejection.kind else {
+            panic!("toolchain rejection is an executable step");
+        };
+        assert!(script.contains("rejected"));
+        assert!(!script.contains("nix "));
     }
 
     #[test]
@@ -3103,7 +3415,7 @@ mod tests {
     }
 
     #[test]
-    fn agents_add_install_and_config_steps() {
+    fn agents_add_install_config_and_integration_steps() {
         let opts = PlanOpts {
             agents: vec!["claude".into(), "hermes".into()],
             checkpoint: false,
@@ -3112,8 +3424,14 @@ mod tests {
         let p = plan(&EnvRequirements::default(), &opts);
         let ids: Vec<&str> = p.steps.iter().map(|s| s.id.as_str()).collect();
         assert!(ids.contains(&"agents_install") && ids.contains(&"agents_config"));
+        assert!(ids.contains(&"agents_integrate"));
         let cfg = p.steps.iter().find(|s| s.id == "agents_config").unwrap();
         assert!(matches!(&cfg.kind, StepKind::AgentConfigs(a) if a.len() == 2));
+        let integrations = p.steps.iter().find(|s| s.id == "agents_integrate").unwrap();
+        assert!(matches!(
+            &integrations.kind,
+            StepKind::AgentIntegrations(a) if a.len() == 2
+        ));
     }
 
     #[test]
@@ -3148,7 +3466,57 @@ mod tests {
         assert!(s.contains("wait \"$hermes_pid\""));
         // a genuinely unknown agent doesn't fabricate an installer.
         let unknown = agents_install_script(&["frobnicator".into()]);
-        assert!(unknown.contains("frobnicator: install via"));
+        assert!(!unknown.contains("frobnicator"), "{unknown}");
+        assert!(unknown.ends_with("true"));
+    }
+
+    #[test]
+    fn agents_installer_unknown_agent_does_not_disable_later_agents() {
+        // The script is ONE `; `-joined shell line: an unknown agent listed
+        // before a known one must not comment out the rest of it.
+        if !cfg!(unix) {
+            return;
+        }
+        let d = tmp("agents_unknown_first");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(d.join("home/.cache")).unwrap();
+        for utility in ["date", "mkdir"] {
+            install_test_command(&bin, utility);
+        }
+        // A failing `npm` so nothing is really installed.
+        let npm = bin.join("npm");
+        std::fs::write(
+            &npm,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$THEGN_NPM_MARKER\"\nexit 1\n",
+        )
+        .unwrap();
+        assert!(crate::testenv::set_executable(&npm).unwrap());
+        let marker = d.join("npm-called");
+        let script = agents_install_script(&["frobnicator".into(), "codex".into()]);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&script)
+            .env_clear()
+            .envs(crate::testenv::state_env_all(&d.join("home")))
+            .env("PATH", &bin)
+            .env("THEGN_NPM_MARKER", &marker)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(
+            std::fs::read_to_string(&marker)
+                .unwrap()
+                .contains("@openai/codex"),
+            "fake npm must be called for codex"
+        );
+        assert!(
+            stderr.contains("agent CLI not installed: codex"),
+            "the codex install + missing check must run: {stderr}"
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3288,6 +3656,188 @@ mod tests {
         assert!(s.contains("max-substitution-jobs = 100"));
         // still enables flakes.
         assert!(s.contains("experimental-features = nix-command flakes"));
+    }
+
+    #[test]
+    fn nix_conf_is_written_when_nix_is_already_installed() {
+        // A baked image (or checkpoint) already has a usable `nix`, so the
+        // install step takes its early exit. The cache/parallel nix.conf must
+        // still be written there, or the host cache is never configured.
+        use crate::config::NixInstaller;
+        if !cfg!(unix) {
+            return;
+        }
+        let d = tmp("nix_preinstalled_conf");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("nix", "#!/bin/sh\nexit 0\n"),
+            // Report uid 0 so the early exit is taken without a real store.
+            (
+                "id",
+                "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n",
+            ),
+            ("stat", "#!/bin/sh\necho 0\n"),
+        ] {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            assert!(crate::testenv::set_executable(&p).unwrap());
+        }
+        for utility in ["mkdir", "sed", "mv", "rm"] {
+            install_test_command(&bin, utility);
+        }
+        let s = nix_install_script(
+            NixInstaller::Official,
+            Some(16),
+            None,
+            Some("http://127.0.0.1:8484"),
+            Some("thegn-host-1:abc"),
+        );
+        let home = d.join("home");
+        let xdg = d.join("custom-xdg");
+        let run = |script: &str, override_file: Option<&Path>| {
+            let mut command = std::process::Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(script)
+                .env_clear()
+                .envs(state_env_with_config(&home, &xdg))
+                .env("PATH", &bin);
+            if let Some(path) = override_file {
+                command.env("NIX_USER_CONF_FILES", path);
+            }
+            command.output().unwrap()
+        };
+        std::fs::create_dir_all(xdg.join("nix")).unwrap();
+        let active_conf = xdg.join("nix/nix.conf");
+        std::fs::write(
+            &active_conf,
+            "include private.conf\nsubstituters = https://private.example\nhttp-connections = 2\nextra-substituters = https://old.example\n",
+        )
+        .unwrap();
+        let plain = nix_install_script(NixInstaller::Official, None, None, None, None);
+        let out = run(&plain, None);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let preserved = std::fs::read_to_string(&active_conf).unwrap();
+        assert!(preserved.contains("include private.conf"));
+        assert!(preserved.contains("substituters = https://private.example"));
+        assert!(preserved.contains("http-connections = 2"));
+        assert!(preserved.contains("extra-substituters = https://old.example"));
+        for _ in 0..2 {
+            let out = run(&s, None);
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let conf = std::fs::read_to_string(&active_conf)
+            .expect("nix.conf written under the active XDG config directory");
+        assert!(conf.contains("include private.conf"));
+        assert!(conf.contains("substituters = https://private.example"));
+        assert!(conf.contains("extra-substituters = https://old.example"));
+        assert_eq!(conf.matches("http-connections = 16").count(), 1);
+        assert!(!conf.contains("http-connections = 2"));
+        assert!(conf.contains("experimental-features = nix-command flakes"));
+        assert!(conf.contains("extra-substituters = http://127.0.0.1:8484"));
+        assert!(conf.contains("extra-trusted-public-keys = thegn-host-1:abc"));
+        let override_file = d.join("alternate/nix-user.conf");
+        let out = run(&s, Some(&override_file));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            std::fs::read_to_string(&override_file)
+                .unwrap()
+                .contains("http-connections = 16"),
+            "NIX_USER_CONF_FILES takes precedence over XDG_CONFIG_HOME"
+        );
+        // best-effort: test cleanup: scratch removal must never fail the test
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn nix_conf_write_failure_fails_preinstalled_step() {
+        if !cfg!(unix) {
+            return;
+        }
+        use crate::config::NixInstaller;
+        let d = tmp("nix_conf_is_directory");
+        let bin = d.join("bin");
+        let home = d.join("home");
+        let xdg = d.join("custom-xdg");
+        std::fs::create_dir_all(&bin).unwrap();
+        for (name, body) in [
+            ("nix", "#!/bin/sh\nexit 0\n"),
+            (
+                "id",
+                "#!/bin/sh\ncase \"$1\" in -u) echo 0 ;; *) echo root ;; esac\n",
+            ),
+            ("stat", "#!/bin/sh\necho 0\n"),
+        ] {
+            let path = bin.join(name);
+            std::fs::write(&path, body).unwrap();
+            assert!(crate::testenv::set_executable(&path).unwrap());
+        }
+        for utility in ["mkdir", "sed", "mv", "rm"] {
+            install_test_command(&bin, utility);
+        }
+        std::fs::create_dir_all(xdg.join("nix/nix.conf")).unwrap();
+        let script = nix_install_script(NixInstaller::Official, Some(16), None, None, None);
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env_clear()
+            .envs(state_env_with_config(&home, &xdg))
+            .env("PATH", &bin)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "config write failure must fail the step"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("refusing non-regular config file"),
+            "reports the failed config path: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = d.join("private.conf");
+        let link = d.join("nix.conf-link");
+        std::fs::write(&target, "private-setting = preserved\n").unwrap();
+        assert!(
+            crate::testenv::symlink_file_target_bytes(
+                target.to_str().expect("temporary path is UTF-8").as_bytes(),
+                &link,
+            )
+            .unwrap()
+        );
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(nix_install_script(
+                NixInstaller::Official,
+                Some(16),
+                None,
+                None,
+                None,
+            ))
+            .env_clear()
+            .envs(crate::testenv::state_env_all(&home))
+            .env("PATH", &bin)
+            .env("NIX_USER_CONF_FILES", &link)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "symlink config must be refused");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "private-setting = preserved\n"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -3613,6 +4163,7 @@ mod tests {
             vec![
                 "agents_install",
                 "agents_config",
+                "agents_integrate",
                 "atuin_sync",
                 "checkpoint"
             ]
@@ -4036,5 +4587,127 @@ mod tests {
         for (_, s) in &steps {
             assert!(!s.contains("git clone"), "no clone in a base image");
         }
+    }
+
+    // THE-3366: hunt follow-ups (HUNT-core-48).
+
+    #[test]
+    fn store_roots_in_stops_at_parameter_expansion_brace() {
+        let rc = "export X=\"${X:-/nix/store/abc123-foo}\"\n\
+                  Y=${Y:-/nix/store/def456-bar}$Z\n\
+                  source </nix/store/ghi789-baz>/dev/null|/nix/store/jkl012-qux&";
+        let roots = store_roots_in(rc);
+        assert_eq!(
+            roots,
+            vec![
+                "/nix/store/abc123-foo".to_string(),
+                "/nix/store/def456-bar".to_string(),
+                "/nix/store/ghi789-baz".to_string(),
+                "/nix/store/jkl012-qux".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn dotfiles_repo_script_ends_git_options_before_the_repo() {
+        let s = dotfiles_repo_script("--upload-pack=touch /tmp/pwned");
+        assert!(
+            s.contains("git clone -- '--upload-pack=touch /tmp/pwned' \"$d\""),
+            "repo must follow `--` so it can't be read as an option: {s}"
+        );
+    }
+
+    #[test]
+    fn scan_dotfile_flags_argless_command_substitution_in_quotes() {
+        let p = scan_dotfile(".zshrc", "eval \"$(zoxide)\"\n", &[]);
+        assert!(
+            p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "zoxide"),
+            "{p:?}"
+        );
+        // `<(tool)` with no arguments too.
+        let p = scan_dotfile(".bashrc", "source <(starship)\n", &[]);
+        assert!(
+            p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "starship"),
+            "{p:?}"
+        );
+
+        // Quoting inside the command word can form a different command name:
+        // `python"3"` invokes `python3`, so don't report `python` as missing.
+        let p = scan_dotfile(".zshrc", "eval \"$(python\"3\" --version)\"\n", &[]);
+        assert!(
+            !p.iter()
+                .any(|p| p.kind == PitfallKind::MissingTool && p.detail == "python"),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn plan_host_parity_without_nix_emits_no_nix_dependent_steps() {
+        let opts = PlanOpts {
+            strategy: crate::config::ShellStrategy::HostParity,
+            allow_nix: false,
+            home_store_roots: vec!["/nix/store/abc-zsh".into()],
+            home_closure_p2p: true,
+            home_profile_installs: vec!["/nix/store/abc-zsh".into()],
+            nix_home_flake: "github:me/dots#me".into(),
+            checkpoint: false,
+            ..Default::default()
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        let ids: Vec<&str> = p.steps.iter().map(|s| s.id.as_str()).collect();
+        for id in [
+            "nix",
+            "home_closure_push",
+            "home_profile",
+            "home_closure",
+            "home_switch",
+        ] {
+            assert!(!ids.contains(&id), "{id} needs nix: {ids:?}");
+        }
+        // Same for the cache-substitute path.
+        let opts = PlanOpts {
+            home_closure_p2p: false,
+            ..opts
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        assert!(
+            !p.steps.iter().any(|s| s.id == "home_closure"),
+            "{:?}",
+            p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+        // The flake fallback is also skipped when it is the only configured
+        // host-parity input and Nix is disallowed.
+        let opts = PlanOpts {
+            home_store_roots: vec![],
+            home_profile_installs: vec![],
+            ..opts
+        };
+        let p = plan(&EnvRequirements::default(), &opts);
+        assert!(
+            !p.steps.iter().any(|s| s.id == "home_switch"),
+            "{:?}",
+            p.steps.iter().map(|s| &s.id).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cache_values_escape_backslash_and_drop_newlines_for_printf() {
+        use crate::config::NixInstaller;
+        let cache = BinaryCache {
+            url: "https://c/a\\nb\nextra-substituters = https://evil".into(),
+            key: "k\r\ntrusted-users = *".into(),
+            push: false,
+        };
+        let s = nix_install_script(NixInstaller::Official, None, Some(&cache), None, None);
+        // `\` doubled so printf emits a literal backslash instead of a newline.
+        assert!(s.contains("https://c/a\\\\nb"), "{s}");
+        // No raw CR/LF inside the generated script's printf format string.
+        let conf_start = s.find("experimental-features").expect("conf");
+        let conf = &s[conf_start..];
+        let conf = &conf[..conf.find('\'').expect("closing quote")];
+        assert!(!conf.contains('\n') && !conf.contains('\r'), "{conf:?}");
+        assert_eq!(printf_fmt_escape("a\\b\r\nc"), "a\\\\bc");
     }
 }

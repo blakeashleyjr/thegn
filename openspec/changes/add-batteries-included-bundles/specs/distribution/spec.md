@@ -58,6 +58,16 @@ uninstall behavior.
 - **THEN** installation documentation does not advertise it as a supported
   batteries path
 
+#### Scenario: Release batteries inputs are verified before assembly
+
+- **WHEN** the standalone installer or release-only Nix entry consumes a
+  release binary
+- **THEN** it requires metadata emitted after archive attestation verification,
+  binds that metadata to the staged binary digest, and refuses missing or
+  mismatched inputs before replacing installed files or producing an artifact
+- **AND** the ordinary `.#batteries` development flake path continues to use
+  the source-built Thegn package
+
 ### Requirement: Diagnostics cover the complete launch chain
 
 For each supported path, startup and `thegn doctor` SHALL distinguish missing
@@ -68,6 +78,9 @@ recovery guidance.
 The Nix batteries launcher SHALL expose its bundled terminal and font package
 paths to `thegn doctor`, so diagnostics can inspect the composed launch on
 Linux and macOS without relying on host PATH or a standalone-installer marker.
+Doctor SHALL treat an existing but non-regular standalone marker as a broken
+installation, and SHALL continue searching sibling font directories when a
+font directory cannot be read.
 
 #### Scenario: Generated config is unwritable
 
@@ -82,3 +95,15 @@ Linux and macOS without relying on host PATH or a standalone-installer marker.
 - **THEN** `thegn doctor` reports the bundled Alacritty, FiraCode Nerd Font,
   writable user-local config, and running Thegn binary rather than labeling
   the batteries components unsupported
+
+#### Scenario: Marker path is a directory
+
+- **WHEN** the standalone marker path exists as a directory
+- **THEN** doctor reports its components as missing with a non-regular-marker
+  detail, rather than reporting that batteries are not installed
+
+#### Scenario: One font directory cannot be read
+
+- **WHEN** a `share/fonts` subdirectory cannot be listed but a sibling contains
+  a regular `.ttf` file
+- **THEN** doctor continues the search and reports the sibling font as present

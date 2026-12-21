@@ -60,24 +60,6 @@ pub(crate) enum JumpPlan {
     Create,
 }
 
-/// Pure decision for the jump key.
-pub(crate) fn plan(
-    cfg: &thegn_core::config::Config,
-    session: &crate::session::Session,
-    db_terminals: &[TerminalRow],
-) -> JumpPlan {
-    if !super::enabled(cfg) {
-        return JumpPlan::Disabled;
-    }
-    let host = super::setup::RealHost { cfg };
-    plan_with_facts(
-        cfg,
-        session,
-        db_terminals,
-        &super::setup::Host::facts(&host),
-    )
-}
-
 fn plan_with_facts(
     cfg: &thegn_core::config::Config,
     session: &crate::session::Session,
@@ -113,34 +95,45 @@ fn plan_with_facts(
     JumpPlan::Create
 }
 
-/// The run.rs arm's one-liner. Returns a target for the caller to activate
-/// through its normal row door, or `None` when it handled the jump itself
-/// (disabled/unready: the caller opens the setup; created: group pushed and registry row queued, the
-/// caller still refreshes/persists its layout via `created`).
-pub(crate) fn jump(
+fn decision_for_jump<F>(
+    cfg: &thegn_core::config::Config,
+    session: &crate::session::Session,
+    db_terminals: &[TerminalRow],
+    facts: F,
+) -> JumpPlan
+where
+    F: FnOnce() -> super::setup::Facts,
+{
+    if !super::enabled(cfg) {
+        return JumpPlan::Disabled;
+    }
+    let facts = facts();
+    plan_with_facts(cfg, session, db_terminals, &facts)
+}
+
+/// Decide a Lead jump from one injected host-facts snapshot, then activate a
+/// target through the caller's normal row door or run the supplied creation
+/// effect. The caller opens setup for a disabled or unready Lead and refreshes
+/// layout after a newly created group.
+pub(crate) fn jump<F, C>(
     cfg: &thegn_core::config::Config,
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     db_terminals: &[TerminalRow],
-    tx: &tokio::sync::mpsc::UnboundedSender<crate::run::run_pending_db::PendingDbResult>,
-    waker: &termwiz::terminal::TerminalWaker,
-) -> JumpOutcome {
-    if !super::enabled(cfg) {
-        return JumpOutcome::Setup;
-    }
-    // Readiness applies to resident and registered groups too. Otherwise a
-    // click on an existing Lead row can bypass setup and land on a failed tab.
-    let host = super::setup::RealHost { cfg };
-    if super::setup::incomplete(&super::setup::Host::facts(&host)) {
-        return JumpOutcome::Setup;
-    }
-    match plan(cfg, session, db_terminals) {
+    facts: F,
+    create: C,
+) -> JumpOutcome
+where
+    F: FnOnce() -> super::setup::Facts,
+    C: FnOnce(&mut crate::session::Session, &mut crate::panes::Panes),
+{
+    // Readiness applies to resident and registered groups too. Capture the
+    // blocking host facts once, then use that same snapshot for the decision.
+    match decision_for_jump(cfg, session, db_terminals, facts) {
         JumpPlan::Disabled => JumpOutcome::Setup,
         JumpPlan::Activate(t) => JumpOutcome::Activate(t),
         JumpPlan::Create => {
-            let choice = lead_choice();
-            crate::handlers::terminal::persist(&choice, tx, waker);
-            crate::handlers::terminal::push_terminal_group(session, panes, &choice);
+            create(session, panes);
             JumpOutcome::Created
         }
     }
@@ -156,13 +149,14 @@ pub(crate) fn jump_after_restart(
     panes: &mut crate::panes::Panes,
     tx: &tokio::sync::mpsc::UnboundedSender<crate::run::run_pending_db::PendingDbResult>,
     waker: &termwiz::terminal::TerminalWaker,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) -> JumpOutcome {
     if !super::enabled(cfg) || super::disabled_reason(cfg).is_some() {
         return JumpOutcome::Setup;
     }
     let choice = lead_choice();
     crate::handlers::terminal::persist(&choice, tx, waker);
-    reset_lead_group(session, panes, &choice);
+    reset_lead_group(session, panes, &choice, group_indexed_state);
     JumpOutcome::Created
 }
 
@@ -172,6 +166,7 @@ fn reset_lead_group(
     session: &mut crate::session::Session,
     panes: &mut crate::panes::Panes,
     choice: &TerminalChoice,
+    group_indexed_state: &mut crate::handlers::tab_keys::GroupIndexedState<'_>,
 ) {
     // `daemon stop` ends the sessions hosted by the old daemon. Reusing the
     // old Lead tabs would only focus dead PTYs, so install a fresh placeholder
@@ -181,7 +176,16 @@ fn reset_lead_group(
         .iter()
         .position(|w| w.name == LEAD_GROUP_NAME && w.kind == crate::session::GroupKind::Terminal);
     if let Some(i) = existing {
-        session.worktrees.remove(i);
+        group_indexed_state.on_group_replaced(i);
+        let old = session.worktrees.remove(i);
+        // Reap the dead tabs' panes: dropping the group alone would leave
+        // their table entries (fds, relay handles) and metadata behind.
+        for tab in &old.tabs {
+            for id in tab.center.pane_ids() {
+                panes.table.remove(&id);
+                panes.forget_pane_metadata(id);
+            }
+        }
         crate::handlers::terminal::push_terminal_group(session, panes, choice);
         let fresh = session
             .worktrees
@@ -218,6 +222,48 @@ pub(crate) enum JumpOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ready_registered_lead_jump_reads_one_facts_snapshot() {
+        let cfg = thegn_core::config::Config {
+            lead: Some(thegn_core::config_lead::LeadConfig::default()),
+            ..Default::default()
+        };
+        let mut session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![],
+            active: 0,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let calls = std::cell::Cell::new(0);
+        let registered = [row(LEAD_GROUP_NAME, LEAD_TERMINAL_KIND)];
+
+        let outcome = jump(
+            &cfg,
+            &mut session,
+            &mut panes,
+            &registered,
+            || {
+                calls.set(calls.get() + 1);
+                ready_facts()
+            },
+            |_, _| panic!("registered Lead must not create a terminal"),
+        );
+
+        assert_eq!(calls.get(), 1);
+        assert_eq!(
+            match outcome {
+                JumpOutcome::Activate(target) => target,
+                JumpOutcome::Setup => panic!("ready Lead should activate"),
+                JumpOutcome::Created => panic!("registered Lead should not be created"),
+            },
+            RowTarget::Workspace {
+                repo_path: "terminal".into(),
+                group: Some(LEAD_GROUP_NAME.into()),
+            },
+        );
+    }
 
     fn ready_facts() -> super::super::setup::Facts {
         super::super::setup::Facts {
@@ -272,12 +318,60 @@ mod tests {
             active: 0,
         };
 
-        reset_lead_group(&mut session, &mut panes, &lead_choice());
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        reset_lead_group(
+            &mut session,
+            &mut panes,
+            &lead_choice(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
 
         assert_eq!(session.active, 1);
         assert_eq!(session.worktrees[1].name, LEAD_GROUP_NAME);
         assert_eq!(session.worktrees[1].tabs.len(), 1);
         assert_ne!(session.worktrees[1].tabs[0].focused_pane, old_id);
+    }
+
+    #[test]
+    fn restart_reaps_the_old_lead_panes() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut panes = crate::panes::Panes::new(tx);
+        let old_id = panes.reserve_ids(1);
+        panes.insert_test_pane(old_id);
+        let mut old = crate::session::WorktreeGroup::terminal(LEAD_GROUP_NAME);
+        old.tabs[0].center = crate::center::CenterTree::Leaf(old_id);
+        old.tabs[0].focus_pane(old_id);
+        let mut session = crate::session::Session {
+            id: "s".into(),
+            worktrees: vec![old],
+            active: 0,
+        };
+
+        let mut counts = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        reset_lead_group(
+            &mut session,
+            &mut panes,
+            &lead_choice(),
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut counts,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
+
+        assert!(
+            !panes.table.contains_key(&old_id),
+            "the dead Lead pane must leave the pane table"
+        );
+        assert_ne!(session.worktrees[0].tabs[0].focused_pane, old_id);
     }
 
     #[test]
@@ -294,6 +388,7 @@ mod tests {
             agents: vec![],
             file_agent: Some("claude".into()),
             file_host_network: false,
+            file_macos_keychain: None,
             daemon_enabled: true,
             sandbox_available: true,
             listener_up: false,
@@ -323,6 +418,7 @@ mod tests {
             agents: vec![],
             file_agent: Some("claude".into()),
             file_host_network: false,
+            file_macos_keychain: None,
             daemon_enabled: true,
             sandbox_available: true,
             listener_up: false,

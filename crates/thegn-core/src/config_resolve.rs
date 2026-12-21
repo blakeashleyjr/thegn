@@ -314,12 +314,33 @@ fn file_access_cmp(a: FileAccess, b: FileAccess) -> Option<std::cmp::Ordering> {
 // unparseable value is treated as "cannot verify" → denied.
 // ---------------------------------------------------------------------------
 
-/// Parse a memory string like `512m`, `2g`, `1024`, `1.5G` into bytes.
+/// Parse a plain non-negative decimal (`2`, `1.5`) — digits with at most one
+/// `.`. Signs, exponents, `inf` and `nan` are rejected: `f64::from_str` takes
+/// them, but the runtimes the limits reach (systemd, OCI `--memory`) do not,
+/// and `-1`/`nan` used to saturate to 0 here and read as "under any ceiling".
+fn parse_plain_decimal(s: &str) -> Option<f64> {
+    let s = s.trim();
+    let digits = s.chars().filter(char::is_ascii_digit).count();
+    let dots = s.chars().filter(|&c| c == '.').count();
+    if digits == 0 || dots > 1 || digits + dots != s.len() {
+        return None;
+    }
+    s.parse::<f64>().ok()
+}
+
+/// Parse a memory string like `512m`, `2g`, `1024`, `1.5G` into bytes. The
+/// two-letter `kb`/`mb`/`gb`/`tb` spellings that `sandbox_cpucap` hands to
+/// systemd are accepted too (same binary multipliers).
 fn parse_bytes(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.is_empty() {
         return None;
     }
+    let lower = s.to_ascii_lowercase();
+    let s = match lower.strip_suffix('b') {
+        Some(head) if head.ends_with(['k', 'm', 'g', 't']) => &s[..s.len() - 1],
+        _ => s,
+    };
     let (num, mult) = match s.chars().last().unwrap().to_ascii_lowercase() {
         'k' => (&s[..s.len() - 1], 1024u64),
         'm' => (&s[..s.len() - 1], 1024 * 1024),
@@ -329,19 +350,57 @@ fn parse_bytes(s: &str) -> Option<u64> {
         c if c.is_ascii_digit() => (s, 1),
         _ => return None,
     };
-    num.trim()
-        .parse::<f64>()
-        .ok()
-        .map(|v| (v * mult as f64) as u64)
+    parse_plain_decimal(num).map(|v| (v * mult as f64) as u64)
 }
 
 /// Parse a cpu quota like `2`, `1.5`, `500m` (millicores) into millicores.
 fn parse_cpu_millis(s: &str) -> Option<u64> {
     let s = s.trim();
     if let Some(m) = s.strip_suffix('m') {
-        return m.trim().parse::<u64>().ok(); // best-effort: optional input: not-millicore syntax falls through to the float parse
+        return m.trim().parse::<u64>().ok(); // best-effort: optional input: not-millicore syntax is refused as unparseable
     }
-    s.parse::<f64>().ok().map(|v| (v * 1000.0) as u64)
+    parse_plain_decimal(s).map(|v| (v * 1000.0) as u64)
+}
+
+fn normalize_cpu_millis(millis: u64) -> String {
+    let whole = millis / 1000;
+    let fraction = millis % 1000;
+    if fraction == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{fraction:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
+fn is_disabled_limit(value: &str, parse: fn(&str) -> Option<u64>) -> bool {
+    let value = value.trim();
+    value.is_empty()
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("none")
+        || parse(value) == Some(0)
+}
+
+fn granted_under_limit(
+    trusted: Option<&str>,
+    requested: u64,
+    parse: fn(&str) -> Option<u64>,
+) -> bool {
+    match trusted {
+        None => true,
+        Some(trusted) if is_disabled_limit(trusted, parse) => true,
+        Some(trusted) => parse(trusted).is_some_and(|ceiling| requested <= ceiling),
+    }
+}
+
+/// Denial reason for a byte-size request `parse_bytes` cannot read. A `%`
+/// size cannot be compared against the absolute trusted ceiling here.
+fn unparseable_bytes_reason(requested: &str, fallback: &'static str) -> &'static str {
+    if requested.trim().ends_with('%') {
+        "percentage sizes cannot be compared with the trusted absolute ceiling; \
+         use an absolute size such as 2g"
+    } else {
+        fallback
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -784,6 +843,13 @@ pub fn classify_repo_overlay(
             if approvals.is_approved(&gr) {
                 union.insert(k, v);
             } else {
+                events.push(ClampEvent::deny(
+                    layer,
+                    "sandbox.volumes",
+                    RepoFieldRule::AccumulateGated,
+                    gr.value.clone(),
+                    "volume request is pending explicit trust approval",
+                ));
                 pending.push(gr);
             }
         }
@@ -796,6 +862,7 @@ pub fn classify_repo_overlay(
         "sandbox.init_script",
         approvals,
         |s| format!("run init_script ({} chars)", s.len()),
+        None,
     );
     // `sandbox.prepare` is the legacy spelling for the head of the new
     // `post_create` hook event. It is deliberately not classified as a
@@ -808,6 +875,7 @@ pub fn classify_repo_overlay(
         "sandbox.image",
         approvals,
         |s| format!("use image {s}"),
+        Some(&mut events),
     );
     gated_scalar_string(
         &mut out.gpu,
@@ -816,9 +884,14 @@ pub fn classify_repo_overlay(
         "sandbox.gpu",
         approvals,
         |s| format!("gpu passthrough {s}"),
+        Some(&mut events),
     );
     if let Some(list) = ports {
-        let mut granted = Vec::new();
+        // Accumulate like `mounts`: `apply()` replaces the whole list, so the
+        // granted entries must sit on top of the trusted ports, not stand in
+        // for them (an approved repo port used to drop every trusted one).
+        let mut granted = base.ports.clone();
+        let trusted_len = granted.len();
         for p in list {
             let gr = GatedRequest {
                 key: "sandbox.ports".to_string(),
@@ -826,12 +899,21 @@ pub fn classify_repo_overlay(
                 summary: format!("publish port {p}"),
             };
             if approvals.is_approved(&gr) {
-                granted.push(p);
+                if !granted.contains(&p) {
+                    granted.push(p);
+                }
             } else {
+                events.push(ClampEvent::deny(
+                    layer,
+                    "sandbox.ports",
+                    RepoFieldRule::Gated,
+                    gr.value.clone(),
+                    "port request is pending explicit trust approval",
+                ));
                 pending.push(gr);
             }
         }
-        if !granted.is_empty() {
+        if granted.len() > trusted_len {
             out.ports = Some(granted);
         }
     }
@@ -911,7 +993,8 @@ fn floor_enum<T: Copy>(
     }
 }
 
-/// Gated string scalar: grant iff approved, else record a pending request.
+/// Gated string scalar: grant iff approved, else record a pending request
+/// and optionally a deny event for `summarize_events` / `config explain`.
 fn gated_scalar_string(
     slot: &mut Option<String>,
     pending: &mut Vec<GatedRequest>,
@@ -919,6 +1002,7 @@ fn gated_scalar_string(
     key: &str,
     approvals: &Approvals,
     summary: fn(&str) -> String,
+    events: Option<&mut Vec<ClampEvent>>,
 ) {
     if let Some(s) = req {
         if s.is_empty() {
@@ -932,6 +1016,15 @@ fn gated_scalar_string(
         if approvals.is_approved(&gr) {
             *slot = Some(s);
         } else {
+            if let Some(events) = events {
+                events.push(ClampEvent::deny(
+                    TrustLevel::Repo,
+                    key,
+                    RepoFieldRule::Gated,
+                    gr.value.clone(),
+                    "request is pending explicit trust approval",
+                ));
+            }
             pending.push(gr);
         }
     }
@@ -967,10 +1060,15 @@ fn clamp_limits(
             parse_bytes(mem),
             base.memory.as_deref().and_then(parse_bytes),
         ) {
-            (Some(r), Some(b)) if r <= b => out.memory = Some(mem.clone()),
-            (Some(r), None) => {
-                let _ = r;
-                out.memory = Some(mem.clone());
+            (Some(0), _) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory",
+                RepoFieldRule::CeilingIntersect,
+                json!(mem),
+                "a zero memory limit disables the cap downstream; a repo may not lift the trusted ceiling",
+            )),
+            (Some(r), _) if granted_under_limit(base.memory.as_deref(), r, parse_bytes) => {
+                out.memory = Some(r.to_string());
             }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
@@ -979,12 +1077,19 @@ fn clamp_limits(
                 json!(mem),
                 "requested memory limit exceeds the trusted ceiling",
             )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory",
+                RepoFieldRule::CeilingIntersect,
+                json!(mem),
+                "trusted memory ceiling cannot be compared",
+            )),
             (None, _) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.memory",
                 RepoFieldRule::CeilingIntersect,
                 json!(mem),
-                "unparseable memory limit",
+                unparseable_bytes_reason(mem, "unparseable memory limit"),
             )),
         }
     }
@@ -993,14 +1098,29 @@ fn clamp_limits(
             parse_cpu_millis(cpu),
             base.cpu.as_deref().and_then(parse_cpu_millis),
         ) {
-            (Some(r), Some(b)) if r <= b => out.cpu = Some(cpu.clone()),
-            (Some(_), None) => out.cpu = Some(cpu.clone()),
+            (Some(0), _) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu",
+                RepoFieldRule::CeilingIntersect,
+                json!(cpu),
+                "a zero cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
+            )),
+            (Some(r), _) if granted_under_limit(base.cpu.as_deref(), r, parse_cpu_millis) => {
+                out.cpu = Some(normalize_cpu_millis(r));
+            }
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.cpu",
                 RepoFieldRule::CeilingIntersect,
                 json!(cpu),
                 "requested cpu limit exceeds the trusted ceiling",
+            )),
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu",
+                RepoFieldRule::CeilingIntersect,
+                json!(cpu),
+                "trusted cpu ceiling cannot be compared",
             )),
             (None, _) => events.push(ClampEvent::deny(
                 layer,
@@ -1021,6 +1141,13 @@ fn clamp_limits(
             parse_cpu_millis(total),
             base.cpu_total.as_deref().and_then(parse_cpu_millis),
         ) {
+            (Some(0), _) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.cpu_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "a zero aggregate cpu limit disables the cap downstream; a repo may not lift the trusted ceiling",
+            )),
             (Some(r), Some(b)) if r <= b => out.cpu_total = Some(total.clone()),
             (Some(_), None) => out.cpu_total = Some(total.clone()),
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
@@ -1044,12 +1171,32 @@ fn clamp_limits(
     // `parse_bytes` reads as None) is denied and surfaced. A repo overlay must not
     // be able to hand itself the whole machine's RAM.
     if let Some(total) = memory_total {
+        let trusted_total = base.memory_total.as_deref();
+        let trusted_total_is_percentage = trusted_total
+            .and_then(crate::sandbox_cpucap::resolve_memory_total)
+            .is_some_and(|value| value.ends_with('%'));
         match (
             parse_bytes(total),
-            base.memory_total.as_deref().and_then(parse_bytes),
+            trusted_total.and_then(parse_bytes),
         ) {
+            (Some(0), _) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "a zero aggregate memory limit disables the cap downstream; a repo may not lift the trusted ceiling",
+            )),
             (Some(r), Some(b)) if r <= b => out.memory_total = Some(total.clone()),
-            (Some(_), None) => out.memory_total = Some(total.clone()),
+            (Some(_), None) if !trusted_total_is_percentage => {
+                out.memory_total = Some(total.clone());
+            }
+            (Some(_), None) => events.push(ClampEvent::deny(
+                layer,
+                "sandbox.limits.memory_total",
+                RepoFieldRule::CeilingIntersect,
+                json!(total),
+                "requested aggregate memory limit cannot be compared with the trusted percentage ceiling",
+            )),
             (Some(_), Some(_)) => events.push(ClampEvent::deny(
                 layer,
                 "sandbox.limits.memory_total",
@@ -1062,7 +1209,10 @@ fn clamp_limits(
                 "sandbox.limits.memory_total",
                 RepoFieldRule::CeilingIntersect,
                 json!(total),
-                "a repo may not weaken the aggregate memory ceiling (off/unparseable)",
+                unparseable_bytes_reason(
+                    total,
+                    "a repo may not weaken the aggregate memory ceiling (off/unparseable)",
+                ),
             )),
         }
     }
@@ -1073,13 +1223,18 @@ fn clamp_limits(
         let req = requested.as_ref()?;
         match (parse_bytes(req), trusted.as_deref().and_then(parse_bytes)) {
             (Some(r), Some(b)) if r <= b => Some(req.clone()),
-            _ => {
+            (parsed, _) => {
+                let reason = "a repo may only tighten this limit below the trusted value";
                 events.push(ClampEvent::deny(
                     layer,
                     key,
                     RepoFieldRule::CeilingIntersect,
                     json!(req),
-                    "a repo may only tighten this limit below the trusted value",
+                    if parsed.is_none() {
+                        unparseable_bytes_reason(req, reason)
+                    } else {
+                        reason
+                    },
                 ));
                 None
             }
@@ -1132,12 +1287,12 @@ impl Config {
     /// Neutralise experimental subsystems that are not allowed in `channel`.
     ///
     /// Called by the host immediately after config load, once the release
-    /// channel is resolved. In the stable channel this forces every dev-only
-    /// feature's master toggle off — mirroring the repo-overlay clamp above —
-    /// and removes dev-only `[env.*]` placements, so selecting one resolves as
-    /// an unresolved env (Local fallback, flagged) rather than reaching the
-    /// dev-only subsystem. Returns the features actually changed, so the caller
-    /// can surface a one-line status note.
+    /// channel is resolved. In the stable channel this forces dev-only feature
+    /// master toggles off, preserving an explicitly opted-in Lead preview, and
+    /// removes dev-only `[env.*]` placements. Selecting a removed placement
+    /// resolves as an unresolved env (Local fallback, flagged) rather than
+    /// reaching the dev-only subsystem. Returns the features actually changed,
+    /// so the caller can surface a one-line status note.
     pub fn clamp_to_channel(
         &mut self,
         channel: crate::channel::Channel,
@@ -1149,62 +1304,13 @@ impl Config {
                 continue;
             }
             let changed = match feat {
-                Feature::Remote => {
-                    // SSH/mosh remotes (`[sandbox.remote]`, `[env.*] placement =
-                    // "ssh"`) graduated to stable and are kept. Only the
-                    // Kubernetes placement is still experimental. An ssh env
-                    // that also names a dev-only provider is removed by the
-                    // `Providers` arm below.
-                    let env_count = self.env.len();
-                    self.env
-                        .retain(|_, env| env.placement != crate::config::PlacementMode::K8s);
-                    self.env.len() != env_count
-                }
-                Feature::Providers => {
-                    let was = !self.host.is_empty();
-                    // SSH itself is stable even though the managed host pool is
-                    // dev-only. Preserve the connection settings for a stable
-                    // SSH env that names a host before dropping `[host.*]`.
-                    // The stable env then uses the ordinary inline-SSH path.
-                    for env in self.env.values_mut() {
-                        if env.placement == crate::config::PlacementMode::Ssh
-                            && let Some(host) = self.host.get(env.host.trim())
-                            && host.reach == crate::host_config::HostReach::Ssh
-                        {
-                            env.ssh = host.ssh.clone();
-                            env.host.clear();
-                        }
-                    }
-                    self.host.clear();
-                    let env_count = self.env.len();
-                    // Sprites and Vercel envs graduated to stable
-                    // (`EnvProviderKind::stable_channel`); every other provider
-                    // env (Fly / DO / Hetzner / Machine0 / Daytona / custom) and
-                    // the managed `[host.*]` pool stay dev-only.
-                    self.env.retain(|_, env| {
-                        let names_provider = env.placement
-                            == crate::config::PlacementMode::Provider
-                            || (env.placement != crate::config::PlacementMode::AgentOnly
-                                && !env.provider.provider.trim().is_empty());
-                        !names_provider
-                            || crate::config::EnvProviderKind::of(&env.provider.provider)
-                                .stable_channel()
-                    });
-                    was || self.env.len() != env_count
-                }
-                Feature::Placement => {
-                    let was = self.placement.enabled;
-                    self.placement.enabled = false;
-                    was
-                }
+                // These graduated features are allowed in every channel, so
+                // the loop skips them before reaching this arm. Keep an
+                // explicit no-op here instead of retaining retired clamp logic.
+                Feature::Remote | Feature::Providers | Feature::Placement => false,
                 Feature::Voice => {
                     let was = self.voice.enabled;
                     self.voice.enabled = false;
-                    was
-                }
-                Feature::Observe => {
-                    let was = self.observe.enabled;
-                    self.observe.enabled = false;
                     was
                 }
                 Feature::Lead => {
@@ -1253,8 +1359,13 @@ impl Config {
                 // Worker routing defaults do not start provider work on their own.
                 Feature::CloudWorkers => {
                     let env_count = self.env.len();
-                    self.env
-                        .retain(|_, env| env.placement != crate::config::PlacementMode::AgentOnly);
+                    // A claude-cloud env is agent-only whatever its placement
+                    // says (see `build_env_placement`), so it is clamped too.
+                    self.env.retain(|_, env| {
+                        env.placement != crate::config::PlacementMode::AgentOnly
+                            && crate::config_env_tables::EnvProviderKind::of(&env.provider.provider)
+                                != crate::config_env_tables::EnvProviderKind::ClaudeCloud
+                    });
                     self.env.len() != env_count
                 }
             };
@@ -1748,20 +1859,42 @@ const HINT_FIELDS: &[(&str, HintRule)] = &[
     ("git", HintRule::Opaque),
 ];
 
+/// `zero_disables`: downstream (`sandbox_cpucap`) treats a parsed `0` as "no
+/// cap" for cpu/memory/cpu_total/memory_total, so a hinted `0` under a nonzero
+/// trusted cap is a raise, not a tightening. For memory_high/swap `0` is the
+/// strictest value and stays a tightening.
 fn limit_is_not_raised(
     base: Option<&String>,
     hinted: Option<&String>,
     parse: fn(&str) -> Option<u64>,
+    zero_disables: bool,
 ) -> bool {
+    if zero_disables
+        && hinted.and_then(|h| parse(h)) == Some(0)
+        && base.and_then(|b| parse(b)).is_some_and(|b| b != 0)
+    {
+        return false;
+    }
     match (base.map(String::as_str), hinted.map(String::as_str)) {
         (None, None) => true,
-        (None, Some(hinted)) => parse(hinted).is_some(),
+        (None, Some(hinted)) => parse(hinted).is_some_and(|value| !zero_disables || value != 0),
         (Some(_), None) => false,
-        (Some(base), Some(hinted)) if base == hinted => true,
-        (Some(base), Some(hinted)) => match (parse(base), parse(hinted)) {
-            (Some(base), Some(hinted)) => hinted <= base,
-            _ => false,
-        },
+        (Some(base), Some(hinted)) => {
+            let hinted_value = parse(hinted);
+            if zero_disables && hinted_value == Some(0) {
+                return false;
+            }
+            if base == hinted {
+                return true;
+            }
+            let Some(hinted_value) = hinted_value else {
+                return false;
+            };
+            if is_disabled_limit(base, parse) {
+                return true;
+            }
+            parse(base).is_some_and(|base_value| hinted_value <= base_value)
+        }
     }
 }
 
@@ -1893,34 +2026,41 @@ fn repo_hint_weakens(
                     base.limits.cpu.as_ref(),
                     hinted.limits.cpu.as_ref(),
                     parse_cpu_millis,
+                    true,
                 ) || !limit_is_not_raised(
                     base.limits.memory.as_ref(),
                     hinted.limits.memory.as_ref(),
                     parse_bytes,
+                    true,
                 ) || !limit_is_not_raised(
                     base.limits.cpu_total.as_ref(),
                     hinted.limits.cpu_total.as_ref(),
                     parse_cpu_millis,
+                    true,
                 ) || (base.limits.cpu_total.is_none() && hinted.limits.cpu_total.is_some())
                     || !limit_is_not_raised(
                         base.limits.memory_total.as_ref(),
                         hinted.limits.memory_total.as_ref(),
                         parse_bytes,
+                        true,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_high.as_ref(),
                         hinted.limits.memory_high.as_ref(),
                         parse_bytes,
+                        false,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_swap.as_ref(),
                         hinted.limits.memory_swap.as_ref(),
                         parse_bytes,
+                        false,
                     )
                     || !limit_is_not_raised(
                         base.limits.memory_swap_total.as_ref(),
                         hinted.limits.memory_swap_total.as_ref(),
                         parse_bytes,
+                        false,
                     )
             }
             HintRule::Opaque => match *field {
@@ -1965,6 +2105,34 @@ pub fn resolve_environment(
     selected: &crate::sandbox_pin::EnvSelection,
     approvals: &Approvals,
 ) -> (Environment, ResolvedRepoSandbox) {
+    resolve_environment_with_primary_probe(cfg, repo_root, loc, worktree, selected, approvals, true)
+}
+
+/// Resolve an environment without probing Git for the primary branch. This is
+/// for event-loop preflight checks: on a cold branch cache it treats a linked
+/// checkout as a feature branch rather than running a Git subprocess.
+pub fn resolve_environment_loop_safe(
+    cfg: &Config,
+    repo_root: &Path,
+    loc: &GitLoc,
+    worktree: &Path,
+    selected: &crate::sandbox_pin::EnvSelection,
+    approvals: &Approvals,
+) -> (Environment, ResolvedRepoSandbox) {
+    resolve_environment_with_primary_probe(
+        cfg, repo_root, loc, worktree, selected, approvals, false,
+    )
+}
+
+fn resolve_environment_with_primary_probe(
+    cfg: &Config,
+    repo_root: &Path,
+    loc: &GitLoc,
+    worktree: &Path,
+    selected: &crate::sandbox_pin::EnvSelection,
+    approvals: &Approvals,
+    allow_primary_probe: bool,
+) -> (Environment, ResolvedRepoSandbox) {
     let mut resolved = resolve_repo_sandbox(cfg, repo_root, approvals);
     let base = resolved.sandbox.clone();
     let pick = |s: &str| {
@@ -1981,7 +2149,8 @@ pub fn resolve_environment(
     // when `main_env` is empty, so non-opted-in repos keep the plain `default_env`
     // path.
     let is_root_checkout = matches!(loc, GitLoc::Local(_)) && worktree == repo_root;
-    let on_primary_branch = !is_root_checkout
+    let on_primary_branch = allow_primary_probe
+        && !is_root_checkout
         && !base.main_env.trim().is_empty()
         && worktree_on_primary_branch(repo_root, worktree, loc);
     let on_primary = worktree_uses_main_env(&base.main_env, is_root_checkout, on_primary_branch);
@@ -2693,6 +2862,29 @@ mod tests {
         assert!(!worktree_uses_main_env("host", false, false));
     }
 
+    #[test]
+    fn loop_safe_environment_resolution_skips_a_cold_primary_branch_probe() {
+        let cfg: Config = toml::from_str(
+            "[sandbox]\nmain_env = \"main\"\ndefault_env = \"feature\"\n[env.main]\nplacement = \"provider\"\n[env.main.provider]\nprovider = \"sprites\"\n[env.feature]\nplacement = \"local\"\n",
+        )
+        .unwrap();
+        let root = PathBuf::from("/repo");
+        let worktree = PathBuf::from("/repo-feature");
+        let loc = GitLoc::Local(worktree.clone());
+
+        let (env, _) = resolve_environment_loop_safe(
+            &cfg,
+            &root,
+            &loc,
+            &worktree,
+            &crate::sandbox_pin::EnvSelection::default(),
+            &Approvals::deny_all(),
+        );
+
+        assert_eq!(env.name, "feature");
+        assert!(env.placement.is_local());
+    }
+
     // ---- The security regression gate: hostile_repo_cannot_escape --------
 
     /// Keep a reviewable classification table for every `[sandbox]` overlay
@@ -2792,7 +2984,7 @@ mod tests {
             ("sandbox.on_dormant", Floor, "on_dormant = 'host'"),
             ("sandbox.network", Floor, "network = 'host'"),
             ("sandbox.file_access", Floor, "file_access = 'host'"),
-            ("sandbox.ports", Gated, "ports = ['8080:80']"),
+            ("sandbox.ports", AccumulateGated, "ports = ['8080:80']"),
             ("sandbox.gpu", Gated, "gpu = 'all'"),
             ("sandbox.limits", CeilingIntersect, "[limits]\ncpu = '8'"),
             (
@@ -3465,7 +3657,8 @@ mod tests {
         let r = classify_repo_overlay(o, &b, &Approvals::deny_all());
         let lim = r.sanctioned.limits.unwrap();
         // memory 512m ≤ 2g → granted; cpu 8 > 2 → denied (keeps base 2).
-        assert_eq!(lim.memory, Some("512m".to_string()));
+        // Granted limits are normalized (HUNT-core-22): bytes for memory.
+        assert_eq!(lim.memory, Some("536870912".to_string()));
         assert_eq!(lim.cpu, Some("2".to_string()));
         assert!(r.events.iter().any(|e| e.key == "sandbox.limits.cpu"));
     }
@@ -3955,24 +4148,27 @@ mod tests {
         let source = include_str!("../tests/fixtures/release-channel-compat.toml");
         let mut stable: Config = toml::from_str(source).expect("legacy channel config parses");
         let clamped = stable.clamp_to_channel(Channel::Stable);
-        assert_eq!(clamped, [Feature::Observe]);
+        assert!(clamped.is_empty(), "{clamped:?}");
         assert!(Feature::Placement.allowed_in(Channel::Stable));
         assert!(stable.voice.enabled, "Voice is stable and keeps its opt-in");
-        assert!(
-            Feature::PROGRAMME
-                .iter()
-                .all(|feature| !clamped.contains(feature))
-        );
-        assert!(!stable.observe.enabled, "Observe is clamped off on stable");
         assert_eq!(stable.apps.default_tab, "plugin:legacy");
         assert!(stable.placement.enabled, "Placement is stable");
 
         let mut dev: Config = toml::from_str(source).expect("legacy channel config parses");
         assert!(dev.clamp_to_channel(Channel::Dev).is_empty());
-        assert!(dev.observe.enabled);
         assert!(dev.placement.enabled);
         assert!(dev.voice.enabled);
         assert_eq!(dev.apps.default_tab, "plugin:legacy");
+    }
+
+    #[test]
+    fn stable_clamp_preserves_explicit_lead_preview() {
+        use crate::channel::Channel;
+
+        let mut cfg: Config =
+            toml::from_str("[lead]\npreview = true\n").expect("Lead preview config parses");
+        assert!(cfg.clamp_to_channel(Channel::Stable).is_empty());
+        assert!(cfg.lead.as_ref().is_some_and(|lead| lead.preview));
     }
 
     #[test]
@@ -4116,6 +4312,143 @@ mod tests {
     }
 
     #[test]
+    fn limit_parsers_reject_signed_exponent_and_non_finite_values() {
+        // `f64::from_str` accepts all of these; `-1`/`nan` used to saturate to
+        // 0 and `1e-9g` to ~1 byte, so each read as "under any ceiling".
+        for bad in ["-1g", "nang", "infg", "1e-9g", "+2g", "1..5g", ".g"] {
+            assert_eq!(parse_bytes(bad), None, "{bad}");
+        }
+        for bad in ["-1", "nan", "inf", "1e-9", "-0.5"] {
+            assert_eq!(parse_cpu_millis(bad), None, "{bad}");
+        }
+        assert_eq!(parse_bytes(" 512 m"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_bytes("0.5k"), Some(512));
+    }
+
+    #[test]
+    fn repo_limits_may_not_lift_a_trusted_ceiling_with_zero_negative_or_exponent() {
+        let trusted = SandboxLimits {
+            cpu: Some("2".into()),
+            memory: Some("4g".into()),
+            cpu_total: Some("4".into()),
+            memory_total: Some("8g".into()),
+            ..SandboxLimits::default()
+        };
+        // `0` means "no limit" to `docker --memory/--cpus` and to the systemd
+        // resolvers; `-1`, `nan` and exponents are not sizes there either, so
+        // the cap silently disappears. Every one must keep the trusted value.
+        for bad in ["0", "-1", "nan", "1e-9"] {
+            let request = SandboxLimits {
+                cpu: Some(bad.into()),
+                memory: Some(format!("{bad}g")),
+                cpu_total: Some(bad.into()),
+                memory_total: Some(format!("{bad}g")),
+                ..SandboxLimits::default()
+            };
+            let mut events = Vec::new();
+            let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+            assert_eq!(kept.cpu.as_deref(), Some("2"), "{bad}");
+            assert_eq!(kept.memory.as_deref(), Some("4g"), "{bad}");
+            assert_eq!(kept.cpu_total.as_deref(), Some("4"), "{bad}");
+            assert_eq!(kept.memory_total.as_deref(), Some("8g"), "{bad}");
+            assert_eq!(events.len(), 4, "{bad}: every denial is surfaced");
+            assert!(events.iter().all(|e| e.granted.is_null()));
+        }
+    }
+
+    #[test]
+    fn repo_limits_keep_unparseable_trusted_ceilings_and_surface_denials() {
+        let trusted = SandboxLimits {
+            cpu: Some("2e0".into()),
+            memory: Some("4gb".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("8".into()),
+            memory: Some("8g".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.cpu.as_deref(), Some("2e0"));
+        assert_eq!(kept.memory.as_deref(), Some("4gb"));
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.granted.is_null()));
+    }
+
+    #[test]
+    fn repo_limits_can_tighten_explicitly_disabled_trusted_caps() {
+        let trusted = SandboxLimits {
+            cpu: Some("0".into()),
+            memory: Some("off".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("1".into()),
+            memory: Some("1g".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let tightened = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty());
+        assert_eq!(tightened.cpu.as_deref(), Some("1"));
+        assert_eq!(tightened.memory.as_deref(), Some("1073741824"));
+    }
+
+    #[test]
+    fn granted_repo_cpu_and_memory_limits_emit_systemd_caps() {
+        let trusted = SandboxLimits {
+            cpu: Some("2".into()),
+            memory: Some("4g".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            cpu: Some("500m".into()),
+            memory: Some("32b".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty());
+        assert_eq!(granted.cpu.as_deref(), Some("0.5"));
+        assert_eq!(granted.memory.as_deref(), Some("32"));
+
+        let args =
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&granted));
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "CPUQuota=50%")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-p" && pair[1] == "MemoryMax=32")
+        );
+    }
+
+    #[test]
+    fn approved_repo_ports_accumulate_onto_trusted_ports() {
+        let mut trusted = base();
+        trusted.ports = vec!["9000:9000".into(), "9100:9100".into()];
+        let mut request = overlay();
+        request.ports = Some(vec!["3000:3000".into()]);
+        let pending = classify_repo_overlay(request.clone(), &trusted, &Approvals::deny_all());
+        assert!(pending.sanctioned.ports.is_none());
+        let approvals =
+            Approvals::from_canonical(pending.pending.iter().map(GatedRequest::canonical));
+        let granted = classify_repo_overlay(request, &trusted, &approvals);
+        let mut effective = trusted.clone();
+        granted.sanctioned.apply(&mut effective);
+        assert_eq!(
+            effective.ports,
+            vec![
+                "9000:9000".to_string(),
+                "9100:9100".to_string(),
+                "3000:3000".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn every_gated_repo_resource_requires_exact_approval() {
         let mut request = overlay();
         request.volumes = Some(std::collections::HashMap::from([(
@@ -4173,6 +4506,148 @@ mod tests {
     }
 
     #[test]
+    fn unapproved_gated_resources_surface_deny_events() {
+        // THE-3354: volumes/ports/image/gpu used to queue a pending request
+        // with no ClampEvent, so `config explain` showed nothing for them.
+        let mut request = overlay();
+        request.volumes = Some(std::collections::HashMap::from([(
+            "/host/cache".into(),
+            "/cache".into(),
+        )]));
+        request.ports = Some(vec!["8443:443".into()]);
+        request.image = Some("registry.example/dev:1".into());
+        request.gpu = Some("all".into());
+        request.init_script = Some("echo init".into());
+        let denied = classify_repo_overlay(request.clone(), &base(), &Approvals::deny_all());
+        for (key, rule) in [
+            ("sandbox.volumes", RepoFieldRule::AccumulateGated),
+            ("sandbox.ports", RepoFieldRule::Gated),
+            ("sandbox.image", RepoFieldRule::Gated),
+            ("sandbox.gpu", RepoFieldRule::Gated),
+        ] {
+            assert!(
+                denied
+                    .events
+                    .iter()
+                    .any(|e| e.key == key && e.rule == rule && e.granted.is_null()),
+                "{key} must surface a deny event: {:?}",
+                denied.events
+            );
+            assert!(
+                summarize_events(&denied.events)
+                    .iter()
+                    .any(|line| line.contains(key)),
+                "{key} missing from summary"
+            );
+        }
+        assert!(
+            denied
+                .pending
+                .iter()
+                .any(|request| request.key == "sandbox.init_script")
+        );
+        assert!(
+            !denied
+                .events
+                .iter()
+                .any(|event| event.key == "sandbox.init_script")
+        );
+        // Once approved, no deny event is emitted.
+        let approvals =
+            Approvals::from_canonical(denied.pending.iter().map(GatedRequest::canonical));
+        let granted = classify_repo_overlay(request, &base(), &approvals);
+        assert!(granted.events.is_empty(), "{:?}", granted.events);
+    }
+
+    #[test]
+    fn byte_clamp_accepts_two_letter_suffixes_and_explains_percent() {
+        // THE-3354: `2gb` is a size systemd accepts; it must clamp, not deny.
+        assert_eq!(parse_bytes("2gb"), Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(parse_bytes("512MB"), Some(512 * 1024 * 1024));
+        assert_eq!(parse_bytes("4kb"), Some(4 * 1024));
+        assert_eq!(parse_bytes("1tb"), Some(1024_u64.pow(4)));
+        assert_eq!(parse_bytes("32b"), Some(32));
+        assert_eq!(parse_bytes("gb"), None);
+        assert_eq!(parse_bytes("50%"), None);
+        assert_eq!(parse_bytes("1e0gb"), None);
+
+        let trusted = SandboxLimits {
+            memory: Some("4g".into()),
+            memory_total: Some("16g".into()),
+            memory_high: Some("3g".into()),
+            ..SandboxLimits::default()
+        };
+        let request = SandboxLimits {
+            memory: Some("2gb".into()),
+            memory_total: Some("8GB".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let granted = clamp_limits(&request, &trusted, &mut events, TrustLevel::Repo);
+        assert!(events.is_empty(), "{events:?}");
+        // Granted memory is normalized to bytes (HUNT-core-22).
+        assert_eq!(granted.memory.as_deref(), Some("2147483648"));
+        assert_eq!(granted.memory_total.as_deref(), Some("8GB"));
+
+        let exponent = SandboxLimits {
+            memory: Some("1e0gb".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&exponent, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.memory.as_deref(), Some("4g"));
+        assert!(
+            crate::sandbox_cpucap::systemd_cap_args(&crate::sandbox::SandboxLimits::from(&kept))
+                .iter()
+                .any(|arg| arg == "MemoryMax=4G")
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.memory");
+        assert!(events[0].reason.contains("unparseable"));
+
+        let percent = SandboxLimits {
+            memory: Some("50%".into()),
+            memory_total: Some("50%".into()),
+            memory_high: Some("50%".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(&percent, &trusted, &mut events, TrustLevel::Repo);
+        assert_eq!(kept.memory_total.as_deref(), Some("16g"));
+        assert_eq!(events.len(), 3, "{events:?}");
+        for event in &events {
+            assert!(
+                event.reason.contains("percentage sizes")
+                    && event.reason.contains("absolute ceiling")
+                    && !event.reason.contains("host RAM"),
+                "{}: {}",
+                event.key,
+                event.reason
+            );
+        }
+
+        let trusted_percent = SandboxLimits {
+            memory_total: Some("75%".into()),
+            ..SandboxLimits::default()
+        };
+        let byte_request = SandboxLimits {
+            memory_total: Some("8G".into()),
+            ..SandboxLimits::default()
+        };
+        let mut events = Vec::new();
+        let kept = clamp_limits(
+            &byte_request,
+            &trusted_percent,
+            &mut events,
+            TrustLevel::Repo,
+        );
+        assert_eq!(kept.memory_total.as_deref(), Some("75%"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].key, "sandbox.limits.memory_total");
+        assert!(events[0].reason.contains("cannot be compared"));
+    }
+
+    #[test]
     fn limit_clamping_covers_unbounded_invalid_and_total_memory_cases() {
         let unbounded = SandboxLimits::default();
         let request = SandboxLimits {
@@ -4189,8 +4664,9 @@ mod tests {
         let mut events = Vec::new();
         let granted = clamp_limits(&request, &unbounded, &mut events, TrustLevel::Repo);
         assert!(events.is_empty());
-        assert_eq!(granted.cpu.as_deref(), Some("750m"));
-        assert_eq!(granted.memory.as_deref(), Some("512m"));
+        // Granted limits are normalized (HUNT-core-22).
+        assert_eq!(granted.cpu.as_deref(), Some("0.75"));
+        assert_eq!(granted.memory.as_deref(), Some("536870912"));
         assert_eq!(granted.cpu_total.as_deref(), Some("2"));
         assert_eq!(granted.memory_total.as_deref(), Some("4g"));
 
@@ -4602,6 +5078,41 @@ mod tests {
     }
 
     #[test]
+    fn repo_hint_with_disabled_cpu_cap_uses_default_and_surfaces_denial() {
+        let (repo, cfg) = repo_env_fixture(
+            r#"
+                [sandbox]
+                default_env = "safe"
+                limits.cpu = "2"
+                [env.safe]
+                [env.weaker.sandbox]
+                limits.cpu = "0"
+                limits.memory_swap = "0g"
+            "#,
+            "weaker",
+        );
+        let (env, resolved) = resolve_fixture(repo.path(), &cfg, None);
+        assert_eq!(env.name, "safe");
+        assert_eq!(env.sandbox.limits.cpu.as_deref(), Some("2"));
+        assert!(resolved.events.iter().any(|event| {
+            event.key == "env" && event.granted.is_null() && event.requested == json!("weaker")
+        }));
+
+        assert!(limit_is_not_raised(
+            Some(&"4g".to_string()),
+            Some(&"0g".to_string()),
+            parse_bytes,
+            false,
+        ));
+        assert!(limit_is_not_raised(
+            Some(&"2e0".to_string()),
+            Some(&"2e0".to_string()),
+            parse_cpu_millis,
+            true,
+        ));
+    }
+
+    #[test]
     fn repo_hint_weakens_each_dimension() {
         let defaults = SandboxConfig::default();
         let base = sandbox_with_overlay(
@@ -4662,6 +5173,51 @@ mod tests {
             "default_env = 'local'\nmain_env = 'local'\nnetwork_audit = true\nprepare = ['true']\nwarm_direnv = 'auto'\ndevenv = true\ninject_devshell = false\ndevshell = 'sandbox'\nshell = 'bash'",
         );
         assert_eq!(repo_hint_weakens(&base, &neutral, true), None);
+    }
+
+    #[test]
+    fn repo_hint_zero_cpu_or_memory_limit_is_a_raise() {
+        // THE-3354: `0` disables the cap downstream (`sandbox_cpucap`), so a
+        // hinted env with a zero cpu/memory limit under a trusted cap weakens it.
+        let defaults = SandboxConfig::default();
+        let base = sandbox_with_overlay(
+            &defaults,
+            "limits.cpu = '2'\nlimits.memory = '4g'\nlimits.cpu_total = '8'\nlimits.memory_total = '16g'\nlimits.memory_high = '3g'\nlimits.memory_swap = '1g'",
+        );
+        type Field = fn(&mut SandboxLimits) -> &mut Option<String>;
+        let with = |field: Field, value: &str| {
+            let mut hinted = base.clone();
+            *field(&mut hinted.limits) = Some(value.to_string());
+            hinted
+        };
+        let raises: [(&str, Field, &str); 5] = [
+            ("memory", |l| &mut l.memory, "0"),
+            ("cpu", |l| &mut l.cpu, "0"),
+            ("cpu", |l| &mut l.cpu, "0m"),
+            ("cpu_total", |l| &mut l.cpu_total, "0"),
+            ("memory_total", |l| &mut l.memory_total, "0"),
+        ];
+        for (name, field, value) in raises {
+            assert_eq!(
+                repo_hint_weakens(&base, &with(field, value), true),
+                Some("sandbox.limits"),
+                "{name} = {value}"
+            );
+        }
+        // For the high-water mark and swap, 0 is the strictest value.
+        let tightens: [(&str, Field, &str); 4] = [
+            ("memory_high", |l| &mut l.memory_high, "0"),
+            ("memory_swap", |l| &mut l.memory_swap, "0"),
+            ("memory", |l| &mut l.memory, "2g"),
+            ("cpu", |l| &mut l.cpu, "1"),
+        ];
+        for (name, field, value) in tightens {
+            assert_eq!(
+                repo_hint_weakens(&base, &with(field, value), true),
+                None,
+                "{name} = {value}"
+            );
+        }
     }
 
     #[test]

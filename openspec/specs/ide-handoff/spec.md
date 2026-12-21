@@ -38,6 +38,19 @@ with completion or failure delivered through the normal async/waker path.
 - **THEN** the compositor remains responsive and receives only the resulting
   completion state
 
+### Requirement: Successful terminal handoffs identify the target file
+
+When a terminal editor pane opens successfully, the status line SHALL identify
+the worktree-relative target file and editor provider. It SHALL derive the file
+label from the validated target, not from the launch argument vector, which may
+contain a shell-wrapped command.
+
+#### Scenario: Open a file with a shell-wrapped terminal editor
+
+- **WHEN** a terminal editor opens a worktree file through a shell command
+- **THEN** the success status names the worktree-relative file and editor
+  provider
+
 ### Requirement: Outbound editor handoff does not imply inbound IDE support
 
 Public documentation and schemas SHALL distinguish outbound `editor.open` from

@@ -29,13 +29,26 @@ A keybind SHALL open a fuzzy command palette that searches bound actions, launch
 Palette search providers SHALL query in-memory snapshots through the
 substrate-free core search contract. Non-empty action queries SHALL rank exact
 label matches, label prefixes, word prefixes, then fuzzy subsequences, with
-frecency breaking ties only within a class. Empty action queries SHALL retain
-their input frecency order. The section merge SHALL use the fixed order
+frecency breaking ties only within a class. A NaN supplied through
+`with_frecency` SHALL be stored as 0.0; direct NaN values in the public field
+SHALL compare as 0.0 at every ranking boundary. Empty action queries SHALL
+retain their input frecency order. The section merge SHALL use the fixed order
 Actions, Worktrees, Files, Terminal output, PRs and CI, Issues, Settings, Help,
 with all-mode caps of 6, 4, 4, 3, 3, 3, 3, and 2 rows respectively. Help SHALL
 be suppressed when an action or worktree has a word-prefix or better match.
 Terminal output and issue body matches SHALL require a literal smart-case
-substring.
+substring. Smart case SHALL be decided once for the whole query: an uppercase
+letter anywhere in it makes every match pass, including each word of the
+word-prefix pass, case-sensitive. Frecency SHALL be ordered totally, with NaN
+values treated as 0. Settings results SHALL use the generated
+configuration-reference page from the existing help registry. Settings matching
+SHALL use documented setting keys, their section names and the reference title,
+not arbitrary prose from the page. A matching setting row SHALL identify its key
+and open the generated reference when selected. Before query matching, the
+All-mode Files snapshot SHALL include at most the ten highest-frecency distinct
+usable recent-file paths, retaining the highest-ranked persisted line location
+for each path. This candidate budget is separate from the four-row Files
+section display cap.
 
 In mixed All results, Actions with exact, label-prefix, or word-prefix scores
 SHALL rank before non-action rows, with frecency breaking ties within a score
@@ -61,6 +74,13 @@ selectable; the selected index SHALL continue to refer only to result rows.
 - **WHEN** the action query is empty
 - **THEN** actions remain in their existing input frecency order
 
+#### Scenario: Bound recent-file candidates before matching
+
+- **WHEN** more than ten distinct recent-file paths are persisted, including
+  several line locations for one path
+- **THEN** only the ten highest-frecency distinct usable paths are candidates
+  for All-mode Files matches, with one dispatch location retained per path
+
 #### Scenario: Search one source without its All-mode cap
 
 - **WHEN** the user enters a source prefix and a query matching more than that
@@ -75,6 +95,12 @@ selectable; the selected index SHALL continue to refer only to result rows.
 - **WHEN** the user presses Escape in All mode
 - **THEN** the palette closes and the underlying frame is restored unchanged
 
+#### Scenario: Explain a configuration key
+
+- **WHEN** the user selects Explain configuration key and enters a setting key
+- **THEN** the key's effective value, contributing layers, and applicable
+  reload or repository clamp status are shown for the active or selected repo
+
 ### Requirement: Prefix-routed search modes
 
 The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Symbols). Files search MUST use a synchronous, gitignore-aware in-process walk and the pure-Rust fuzzy matcher, with gitignored paths available as a second pass. Content search MUST use the in-process ignore walker and regex matcher rather than shelling out to an external palette process. Search work runs off the event loop.
@@ -83,6 +109,45 @@ The palette SHALL support prefix-routed modes (e.g. All, Files, Content, Git, Sy
 
 - **WHEN** the user enters the content-search prefix and a query
 - **THEN** the palette returns ripgrep matches across the workspace
+
+#### Scenario: Content search honours the hidden-files setting
+
+- **WHEN** `[palette] content_search_hidden` is false (the default)
+- **THEN** content search skips dotfiles and dot-directories
+- **AND** when it is true, dotfiles are searched too; gitignored paths and `.git` are skipped either way
+
+#### Scenario: Superseded content search is cancelled
+
+- **WHEN** the user edits the content query while the previous query's search is still walking the tree
+- **THEN** the previous search is cancelled and stops walking, and only the current query's matches are shown
+
+#### Scenario: Open a result with a non-UTF-8 path
+
+- **WHEN** a Files or Content result has a path that is not valid UTF-8,
+  including a git-ignored Files result
+- **THEN** selection and editor launch preserve the exact OS path bytes while
+  the palette may display a lossy replacement-character label
+- **AND** distinct paths with the same display label retain separate file
+  frecency identities
+
+### Requirement: Opt-in local Atuin history source
+
+When `[palette] atuin_history = true`, Search Everywhere SHALL provide an `h:` source that searches history through the local public Atuin CLI with bounded arguments, a result limit, and a short timeout. Unless the query uses the all-history toggle, search SHALL be scoped to the active worktree path. Results SHALL contain only single-line commands without control characters; selecting one SHALL insert it into a local shell prompt without submitting it. The source SHALL be unavailable by default and disabled for remote worktrees or stream panes.
+
+- **WHEN** the setting is false, Atuin is unavailable, or the active worktree is remote
+- **THEN** the History mode shows one explanatory row and does not expose command history
+- **WHEN** a user selects a history result
+- **THEN** thegn pastes the command into the local pane and does not send Enter
+
+#### Scenario: Disabled History states
+
+- **WHEN** History is disabled, Atuin is unavailable, or the target pane is remote or sealed
+- **THEN** the History mode shows one explanatory row and exposes no commands
+
+#### Scenario: Safe History insertion
+
+- **WHEN** a user selects a History result for the same eligible local shell pane and worktree
+- **THEN** thegn inserts the command at an idle shell prompt without submitting it
 
 ### Requirement: Bounded file provider work
 
@@ -204,3 +269,20 @@ navigate to the existing in-process views and MUST NOT execute the CLI.
 
 - **WHEN** the user searches the palette for `logs tail`
 - **THEN** the System diagnostic logs action is selectable
+
+### Requirement: CLI spellings discover their equivalent UI actions
+
+Where a public CLI operation has an equivalent typed UI action, each client’s
+command palette SHALL match that action by its task name and the corresponding
+CLI command path. Selecting the match MUST dispatch through the existing typed
+action route, preserving its context checks, prompts, validation,
+authorization, confirmation, and result handling. A command without an
+equivalent UI operation MUST be documented in the CLI/UI inventory with its
+reason for exclusion or the parity owner.
+
+#### Scenario: Search by a CLI command path
+
+- **WHEN** the user searches for `thegn ci runs`, `thegn merge list`,
+  `thegn diff`, or `thegn search`
+- **THEN** the corresponding CI, merge queue, diff, or search UI action is
+  available and runs through its existing action route

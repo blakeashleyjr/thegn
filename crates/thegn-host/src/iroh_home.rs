@@ -2,10 +2,10 @@
 //!
 //! Owns the process-global home [`IrohHome`] endpoint (a stable EndpointId whose
 //! secret key is persisted in the OS keyring) and the per-sandbox token mint.
-//! Provisioning injects `THEGN_HOME_NODE` (from [`home_node_id`]) +
-//! `THEGN_SANDBOX_AUTH` (from [`mint_token`]) into a machine; the machine's
+//! Provisioning injects `THEGN_HOME_NODE` (from `home_node_id`) +
+//! `THEGN_SANDBOX_AUTH` (from `mint_token`) into a machine; the machine's
 //! baked `tg-agent` dials home; and the pane path routes a connected sandbox's
-//! exec through [`current`] (see `pane::relay_exec`).
+//! exec through `current` (see `pane::relay_exec`).
 //!
 //! Opt-in via `THEGN_IROH=1` until a config field lands (config.rs is at its
 //! god-file ratchet ceiling).
@@ -24,6 +24,18 @@ const SECRET_ACCOUNT: &str = "iroh-home-node";
 static HOME: OnceLock<Arc<IrohHome>> = OnceLock::new();
 static STARTING: AtomicBool = AtomicBool::new(false);
 static WARNED_NOT_BUILT: AtomicBool = AtomicBool::new(false);
+
+fn token_verifier_with(
+    open: impl Fn() -> Option<thegn_core::db::Db> + Send + Sync + 'static,
+) -> Arc<dyn TokenVerifier> {
+    Arc::new(FnVerifier(move |hello: &thegn_core::iroh_wire::Hello| {
+        open()?.verify_iroh_token(&hello.token).ok().flatten()
+    }))
+}
+
+fn token_verifier() -> Arc<dyn TokenVerifier> {
+    token_verifier_with(|| thegn_core::db::Db::open().ok())
+}
 
 /// Whether the iroh call-home reach is enabled. Opt-in (`THEGN_IROH=1`) until
 /// a config field replaces the env toggle.
@@ -54,19 +66,39 @@ fn decode_hex32(s: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// Load the stable home secret key from the keyring, generating + persisting one
-/// on first use so the EndpointId is stable across restarts.
+/// Load the stable home secret key from the keyring (or the owner-only file
+/// fallback that `crate::secret::store` uses when the keyring is unavailable),
+/// generating + persisting one on first use so the EndpointId is stable across
+/// restarts. The key is resolved once per process: the id injected into a
+/// sandbox (`THEGN_HOME_NODE`) and the endpoint later bound must agree even
+/// when nothing could be persisted.
 fn secret_key() -> [u8; 32] {
-    if let Some(hex) = crate::secret::resolve(&format!("keyring:{SECRET_ACCOUNT}"))
-        && let Some(bytes) = decode_hex32(&hex)
-    {
-        return bytes;
-    }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).expect("csprng for iroh home key");
-    // best-effort: a keyring failure just means an ephemeral id this session.
-    let _ = crate::secret::store(SECRET_ACCOUNT, &encode_hex(&bytes));
-    bytes
+    static SECRET: OnceLock<[u8; 32]> = OnceLock::new();
+    load_or_create_secret(
+        &SECRET,
+        || crate::secret::resolve_stored(SECRET_ACCOUNT),
+        |hex| {
+            // best-effort: a persistence failure means an ephemeral id for
+            // this process only.
+            let _ = crate::secret::store(SECRET_ACCOUNT, hex);
+        },
+    )
+}
+
+fn load_or_create_secret(
+    cell: &OnceLock<[u8; 32]>,
+    load: impl FnOnce() -> Option<String>,
+    persist: impl FnOnce(&str),
+) -> [u8; 32] {
+    *cell.get_or_init(|| {
+        if let Some(bytes) = load().as_deref().and_then(decode_hex32) {
+            return bytes;
+        }
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("csprng for iroh home key");
+        persist(&encode_hex(&bytes));
+        bytes
+    })
 }
 
 /// The stable home EndpointId string — the value injected as `THEGN_HOME_NODE`.
@@ -87,14 +119,11 @@ pub(crate) fn ensure_started() {
         STARTING.store(false, Ordering::SeqCst);
         return;
     };
-    handle.spawn(async {
-        let verifier: Arc<dyn TokenVerifier> =
-            Arc::new(FnVerifier(|h: &thegn_core::iroh_wire::Hello| {
-                thegn_core::db::Db::open()
-                    .ok()
-                    .and_then(|db| db.verify_iroh_token(&h.token).ok().flatten())
-            }));
-        match IrohHome::bind(Some(secret_key()), verifier).await {
+    // Resolve the (keyring-backed, blocking) key before entering the runtime.
+    let secret = secret_key();
+    handle.spawn(async move {
+        let verifier = token_verifier();
+        match IrohHome::bind(Some(secret), verifier).await {
             Ok((home, _registered)) => {
                 let _ = HOME.set(Arc::new(home)); // best-effort: first-set-wins: the first bound home serves for the process
             }
@@ -156,6 +185,8 @@ pub(crate) fn injection_for(sandbox: &str) -> Option<thegn_svc::fly::IrohInject>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thegn_core::iroh_wire::Hello;
 
     #[test]
     fn hex_round_trips_32_bytes() {
@@ -168,6 +199,91 @@ mod tests {
     }
 
     #[test]
+    fn home_secret_is_stable_within_a_process_when_nothing_persists() {
+        // Keyring and file fallback both unavailable: every load misses. The
+        // advertised THEGN_HOME_NODE and the bound endpoint must still share
+        // one key, so a second resolution may not mint a fresh one.
+        let cell = OnceLock::new();
+        let mut persisted = 0;
+        let first = load_or_create_secret(&cell, || None, |_| persisted += 1);
+        let second = load_or_create_secret(&cell, || None, |_| persisted += 1);
+        assert_eq!(first, second);
+        assert_eq!(persisted, 1);
+    }
+
+    #[test]
+    fn home_secret_prefers_the_stored_key() {
+        let stored = [7u8; 32];
+        let cell = OnceLock::new();
+        let key = load_or_create_secret(
+            &cell,
+            || Some(encode_hex(&stored)),
+            |_| panic!("a stored key must not be replaced"),
+        );
+        assert_eq!(key, stored);
+    }
+
+    #[test]
+    fn home_secret_loads_owner_only_fallback_when_keyring_is_unavailable() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x2a; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let cell = OnceLock::new();
+        // The file-specific stored reader models a keyring miss and exercises
+        // the managed owner-only fallback used by production resolution.
+        let key = load_or_create_secret(
+            &cell,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        assert_eq!(key, [0x2a; 32]);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    #[test]
+    fn home_secret_fallback_survives_a_fresh_process_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let fallback = crate::secret::resolve_token_path_in(temp.path(), SECRET_ACCOUNT).unwrap();
+        let stored = encode_hex(&[0x5c; 32]);
+        std::fs::write(&fallback, &stored).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let first_process = OnceLock::new();
+        // Each supplied loader models the keyring miss after a process restart.
+        let first = load_or_create_secret(
+            &first_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced"),
+        );
+        let restarted_process = OnceLock::new();
+        let after_restart = load_or_create_secret(
+            &restarted_process,
+            || crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()),
+            |_| panic!("a valid fallback key must not be replaced after restart"),
+        );
+        assert_eq!(first, [0x5c; 32]);
+        assert_eq!(after_restart, first);
+        assert_eq!(
+            crate::secret::resolve_stored_from_dir(SECRET_ACCOUNT, temp.path()).as_deref(),
+            Some(stored.as_str())
+        );
+    }
+
+    #[test]
     fn injection_is_none_when_not_built() {
         if thegn_svc::iroh_reach::BUILT {
             return;
@@ -175,5 +291,34 @@ mod tests {
         let _env = crate::testenv::EnvVarGuard::set(&[("THEGN_IROH", "1")]);
         assert!(injection_for("wt").is_none());
         assert!(WARNED_NOT_BUILT.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn verifier_reopens_after_an_initial_database_open_failure() {
+        let root = tempfile::Builder::new()
+            .prefix("thegn-iroh-verifier-")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let path = root.path().join("state.db");
+        let db = thegn_core::db::Db::open_at(&path).unwrap();
+        db.mint_iroh_token("sandbox-a", "token-a", 1).unwrap();
+        drop(db);
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let open_attempts = attempts.clone();
+        let verifier = token_verifier_with(move || {
+            if open_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                None
+            } else {
+                thegn_core::db::Db::open_at(&path).ok()
+            }
+        });
+        let hello = Hello {
+            token: "token-a".into(),
+            sandbox: "sandbox-a".into(),
+        };
+
+        assert_eq!(verifier.verify(&hello), None);
+        assert_eq!(verifier.verify(&hello), Some("sandbox-a".into()));
     }
 }

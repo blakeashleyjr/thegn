@@ -165,12 +165,10 @@ impl AnthropicSink {
                         },
                     }),
                 ));
-            } else if let Some(&idx) = self.tool_block.get(&tc.index) {
-                // A continuation fragment for an already-open tool block.
-                self.open_index = idx;
-                self.block = Block::Tool;
             }
-            if !tc.args_fragment.is_empty() {
+            let is_open_block = self.block == Block::Tool
+                && self.tool_block.get(&tc.index) == Some(&self.open_index);
+            if is_open_block && !tc.args_fragment.is_empty() {
                 out.extend_from_slice(&Self::event(
                     "content_block_delta",
                     json!({
@@ -335,6 +333,48 @@ mod tests {
             .filter(|l| *l == "event: content_block_stop")
             .count();
         assert_eq!(stops, 2);
+    }
+
+    #[test]
+    fn interleaved_tool_fragments_do_not_reopen_a_stopped_block() {
+        let sse = drive(&[
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"t0\",\"function\":{\"name\":\"f0\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"t1\",\"function\":{\"name\":\"f1\",\"arguments\":\"{\\\"b\\\":\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}}]}}]}\n",
+            b"data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n",
+        ]);
+
+        let events: Vec<_> = sse
+            .split("\n\n")
+            .filter(|frame| !frame.is_empty())
+            .collect();
+        let names: Vec<_> = events
+            .iter()
+            .filter_map(|frame| frame.lines().next())
+            .map(|line| line.trim_start_matches("event: "))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert!(events[1].contains("\"index\":0"));
+        assert!(events[2].contains("\"index\":0"));
+        assert!(events[3].contains("\"index\":0"));
+        assert!(events[4].contains("\"index\":1"));
+        assert!(events[5].contains("\"index\":1"));
+        assert!(events[6].contains("\"index\":1"));
+        assert!(events[2].contains("{\\\"a\\\":"));
+        assert!(events[5].contains("{\\\"b\\\":"));
     }
 
     #[test]

@@ -8,7 +8,7 @@
 use axum::routing::{MethodRouter, delete, get, post};
 
 use super::http::ControlState;
-use super::{http, http_ci, http_lead};
+use super::{http, http_ci, http_lead, http_workers};
 
 /// One path. `caps` lists every capability the method router serves (a
 /// `GET`+`POST` path serves two); unauthenticated routes (`/health`, `GET
@@ -36,11 +36,28 @@ pub static ROUTES: &[Route] = &[
     route("/v1/me", &["me"], || get(http::me)),
     route("/v1/fleet", &["fleet.list"], || get(http::fleet_list)),
     route("/v1/env/status", &["env.status"], || get(http::env_status)),
+    route("/v1/placement/inspect", &["placement.inspect"], || {
+        post(http::placement_inspect)
+    }),
+    route("/v1/hello", &["hello"], || get(http::hello)),
+    route("/v1/actions", &["actions.list"], || get(http::actions_list)),
+    route("/v1/actions/invoke", &["actions.invoke"], || {
+        post(http::actions_invoke)
+    }),
+    route("/v1/auth/ws-ticket", &["auth.ws_ticket"], || {
+        post(http::mint_ws_ticket)
+    }),
     route("/v1/sessions", &["sessions.list", "sessions.open"], || {
         get(http::list_sessions).post(http::open_session)
     }),
     route("/v1/sessions/search", &["sessions.search"], || {
         get(http::search_sessions)
+    }),
+    route("/v1/launch/catalog", &["launch.catalog"], || {
+        get(http::launch_catalog)
+    }),
+    route("/v1/launch/open", &["launch.open"], || {
+        post(http::launch_open)
     }),
     route("/v1/sessions/fork", &["sessions.fork"], || {
         post(http::fork_session)
@@ -52,6 +69,19 @@ pub static ROUTES: &[Route] = &[
         "/v1/sessions/{s}/layout",
         &["sessions.layout", "sessions.layout_update"],
         || get(http::shared_layout).post(http::apply_shared_layout),
+    ),
+    route("/v1/sessions/{s}/model", &["session.model"], || {
+        get(http::session_model)
+    }),
+    route(
+        "/v1/sessions/{s}/layout/apply",
+        &["session.apply_layout"],
+        || post(http::apply_layout),
+    ),
+    route(
+        "/v1/sessions/{s}/layout/subscribe",
+        &["session.subscribe_layout"],
+        || get(http::subscribe_layout),
     ),
     route("/v1/sessions/{s}/input", &["sessions.input"], || {
         post(http::send_input)
@@ -81,6 +111,8 @@ pub static ROUTES: &[Route] = &[
     route("/v1/events/sse", &["events.subscribe"], || {
         get(http::events_sse)
     }),
+    route("/v1/views", &["views.subscribe"], || get(http::views_ws)),
+    route("/v1/views/{topic}", &["views.get"], || get(http::view_get)),
     route("/v1/leases", &["leases.list"], || get(http::leases)),
     route(
         "/v1/worktrees",
@@ -111,8 +143,56 @@ pub static ROUTES: &[Route] = &[
     route("/v1/editor/open", &["editor.open"], || {
         post(http::open_editor)
     }),
+    route("/v1/worktrees/remove", &["worktrees.remove"], || {
+        post(http::worktree_remove)
+    }),
+    route("/v1/worktrees/rename", &["worktrees.rename"], || {
+        post(http::worktree_rename)
+    }),
+    route("/v1/sidebar/reorder", &["sidebar.reorder"], || {
+        post(http::sidebar_reorder)
+    }),
+    route(
+        "/v1/workspaces",
+        &["workspaces.list", "workspaces.add"],
+        || get(http::workspaces_list).post(http::workspace_add),
+    ),
+    route("/v1/workspaces/remove", &["workspaces.remove"], || {
+        post(http::workspace_remove)
+    }),
+    route("/v1/bindings", &["bindings.list", "bindings.set"], || {
+        get(http::bindings_list).post(http::bindings_set)
+    }),
+    route("/v1/pool/target", &["pool.target_adjust"], || {
+        post(http::pool_target_adjust)
+    }),
+    route("/v1/notify/read", &["notify.mark_read"], || {
+        post(http::notify_mark_read)
+    }),
+    route("/v1/notify/read-all", &["notify.mark_all_read"], || {
+        post(http::notify_mark_all_read)
+    }),
+    route("/v1/git/sync", &["git.sync"], || post(http::git_sync)),
+    route("/v1/git/diff", &["git.diff"], || get(http::git_diff)),
+    route("/v1/git/unstage", &["git.unstage"], || {
+        post(http::git_unstage)
+    }),
+    route("/v1/git/discard", &["git.discard"], || {
+        post(http::git_discard)
+    }),
+    route("/v1/git/stage-lines", &["git.stage_lines"], || {
+        post(http::git_stage_lines)
+    }),
+    route("/v1/search/query", &["search.query"], || {
+        post(http::search_query)
+    }),
+    route("/v1/search/replace", &["search.replace"], || {
+        post(http::search_replace)
+    }),
     // --- agent orchestration (THE-57) ---------------------------------------
-    route("/v1/issues", &["issues.list"], || get(http::issues_list)),
+    route("/v1/issues", &["issues.list", "issues.create"], || {
+        get(http::issues_list).post(http::issue_create)
+    }),
     route("/v1/issues/{id}", &["issues.get", "issues.update"], || {
         get(http::issue_get).post(http::issue_update)
     }),
@@ -147,8 +227,23 @@ pub static ROUTES: &[Route] = &[
         post(http::merge_clear)
     }),
     route("/v1/pr/status", &["pr.status"], || get(http::pr_status)),
+    route("/v1/pr_queue", &["pr_queue.list"], || {
+        get(http::pr_queue_list)
+    }),
+    route("/v1/pr_queue/add", &["pr_queue.add"], || {
+        post(http::pr_queue_add)
+    }),
+    route("/v1/pr_queue/refresh", &["pr_queue.refresh"], || {
+        post(http::pr_queue_refresh)
+    }),
+    route("/v1/info", &["info.get"], || get(http::info_get)),
     route("/v1/ci/runs", &["ci.runs"], || get(http_ci::ci_runs)),
     route("/v1/ci/logs", &["ci.logs"], || get(http_ci::ci_logs)),
+    route("/v1/ci/rerun", &["ci.rerun"], || post(http_ci::ci_rerun)),
+    route("/v1/ci/cancel", &["ci.cancel"], || post(http_ci::ci_cancel)),
+    route("/v1/ci/trigger", &["ci.trigger"], || {
+        post(http_ci::ci_trigger)
+    }),
     route("/v1/agent/sessions", &["agent.sessions"], || {
         get(http::agent_sessions)
     }),
@@ -212,6 +307,35 @@ pub static ROUTES: &[Route] = &[
     route("/v1/automations/halt", &["automations.halt"], || {
         post(http_lead::automations_halt)
     }),
+    // Agent-only cloud workers (THE-2878): POST with a JSON body, like the
+    // Lead surface.
+    route("/v1/workers/spawn", &["workers.spawn"], || {
+        post(http_workers::workers_spawn)
+    }),
+    route("/v1/workers/list", &["workers.list"], || {
+        post(http_workers::workers_list)
+    }),
+    route("/v1/workers/status", &["workers.status"], || {
+        post(http_workers::workers_status)
+    }),
+    route("/v1/workers/transcript", &["workers.transcript"], || {
+        post(http_workers::workers_transcript)
+    }),
+    route("/v1/workers/send", &["workers.send"], || {
+        post(http_workers::workers_send)
+    }),
+    route("/v1/workers/interrupt", &["workers.interrupt"], || {
+        post(http_workers::workers_interrupt)
+    }),
+    route("/v1/workers/collect", &["workers.collect"], || {
+        post(http_workers::workers_collect)
+    }),
+    route("/v1/workers/cancel", &["workers.cancel"], || {
+        post(http_workers::workers_cancel)
+    }),
+    route("/v1/workers/approve", &["workers.approve"], || {
+        post(http_workers::workers_approve)
+    }),
     route(
         "/v1/mcp_proxy/profile_env",
         &["mcp_proxy.profile_env"],
@@ -232,11 +356,6 @@ pub static ROUTES: &[Route] = &[
     route("/v1/calendar/clocks", &["calendar.clocks"], || {
         get(http::calendar_clocks)
     }),
-    route(
-        "/v1/calendar/sources/{account}/events",
-        &["calendar.ingest"],
-        || post(http::calendar_ingest),
-    ),
     route("/v1/pairings", &["pairings.list", "pairings.issue"], || {
         get(http::list_pairings).post(http::issue_pairing)
     }),
@@ -261,13 +380,30 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("me", "GET", "/v1/me"),
     ("fleet.list", "GET", "/v1/fleet"),
     ("env.status", "GET", "/v1/env/status"),
+    ("hello", "GET", "/v1/hello"),
+    ("actions.list", "GET", "/v1/actions"),
+    ("actions.invoke", "POST", "/v1/actions/invoke"),
+    ("auth.ws_ticket", "POST", "/v1/auth/ws-ticket"),
     ("sessions.list", "GET", "/v1/sessions"),
     ("sessions.search", "GET", "/v1/sessions/search"),
     ("sessions.open", "POST", "/v1/sessions"),
+    ("launch.catalog", "GET", "/v1/launch/catalog"),
+    ("launch.open", "POST", "/v1/launch/open"),
     ("sessions.fork", "POST", "/v1/sessions/fork"),
     ("sessions.snapshot", "GET", "/v1/sessions/{s}/snapshot"),
     ("sessions.layout", "GET", "/v1/sessions/{s}/layout"),
     ("sessions.layout_update", "POST", "/v1/sessions/{s}/layout"),
+    ("session.model", "GET", "/v1/sessions/{s}/model"),
+    (
+        "session.apply_layout",
+        "POST",
+        "/v1/sessions/{s}/layout/apply",
+    ),
+    (
+        "session.subscribe_layout",
+        "WS",
+        "/v1/sessions/{s}/layout/subscribe",
+    ),
     ("sessions.input", "POST", "/v1/sessions/{s}/input"),
     ("sessions.resize", "POST", "/v1/sessions/{s}/resize"),
     ("sessions.wait", "POST", "/v1/sessions/{s}/wait"),
@@ -277,6 +413,8 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("sessions.attach", "WS", "/v1/sessions/{s}/attach"),
     ("sessions.kill", "DELETE", "/v1/sessions/{s}"),
     ("events.subscribe", "WS", "/v1/events"),
+    ("views.subscribe", "WS", "/v1/views"),
+    ("views.get", "GET", "/v1/views/{topic}"),
     ("leases.list", "GET", "/v1/leases"),
     ("worktrees.list", "GET", "/v1/worktrees"),
     ("worktrees.create", "POST", "/v1/worktrees"),
@@ -296,7 +434,26 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("worktrees.open", "POST", "/v1/worktrees/open"),
     ("skills.list", "GET", "/v1/skills"),
     ("editor.open", "POST", "/v1/editor/open"),
+    ("worktrees.remove", "POST", "/v1/worktrees/remove"),
+    ("worktrees.rename", "POST", "/v1/worktrees/rename"),
+    ("sidebar.reorder", "POST", "/v1/sidebar/reorder"),
+    ("workspaces.list", "GET", "/v1/workspaces"),
+    ("workspaces.add", "POST", "/v1/workspaces"),
+    ("workspaces.remove", "POST", "/v1/workspaces/remove"),
+    ("bindings.list", "GET", "/v1/bindings"),
+    ("bindings.set", "POST", "/v1/bindings"),
+    ("pool.target_adjust", "POST", "/v1/pool/target"),
+    ("notify.mark_read", "POST", "/v1/notify/read"),
+    ("notify.mark_all_read", "POST", "/v1/notify/read-all"),
+    ("git.sync", "POST", "/v1/git/sync"),
+    ("git.diff", "GET", "/v1/git/diff"),
+    ("git.unstage", "POST", "/v1/git/unstage"),
+    ("git.discard", "POST", "/v1/git/discard"),
+    ("git.stage_lines", "POST", "/v1/git/stage-lines"),
+    ("search.query", "POST", "/v1/search/query"),
+    ("search.replace", "POST", "/v1/search/replace"),
     ("issues.list", "GET", "/v1/issues"),
+    ("issues.create", "POST", "/v1/issues"),
     ("issues.get", "GET", "/v1/issues/{id}"),
     ("issues.update", "POST", "/v1/issues/{id}"),
     ("issues.comment", "POST", "/v1/issues/{id}/comment"),
@@ -317,8 +474,16 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("merge.add", "POST", "/v1/merge/add"),
     ("merge.clear", "POST", "/v1/merge/clear"),
     ("pr.status", "GET", "/v1/pr/status"),
+    ("pr_queue.list", "GET", "/v1/pr_queue"),
+    ("pr_queue.add", "POST", "/v1/pr_queue/add"),
+    ("pr_queue.refresh", "POST", "/v1/pr_queue/refresh"),
+    ("info.get", "GET", "/v1/info"),
+    ("placement.inspect", "POST", "/v1/placement/inspect"),
     ("ci.runs", "GET", "/v1/ci/runs"),
     ("ci.logs", "GET", "/v1/ci/logs"),
+    ("ci.rerun", "POST", "/v1/ci/rerun"),
+    ("ci.cancel", "POST", "/v1/ci/cancel"),
+    ("ci.trigger", "POST", "/v1/ci/trigger"),
     ("agent.sessions", "GET", "/v1/agent/sessions"),
     ("notify.push", "POST", "/v1/notify"),
     ("automations.list", "GET", "/v1/automations"),
@@ -341,23 +506,116 @@ pub static API_CALLS: &[(&str, &str, &str)] = &[
     ("automations.resume", "POST", "/v1/automations/resume"),
     ("approvals.redeem", "POST", "/v1/approvals/redeem"),
     ("automations.halt", "POST", "/v1/automations/halt"),
+    // Agent-only cloud workers (THE-2878).
+    ("workers.spawn", "POST", "/v1/workers/spawn"),
+    ("workers.list", "POST", "/v1/workers/list"),
+    ("workers.status", "POST", "/v1/workers/status"),
+    ("workers.transcript", "POST", "/v1/workers/transcript"),
+    ("workers.send", "POST", "/v1/workers/send"),
+    ("workers.interrupt", "POST", "/v1/workers/interrupt"),
+    ("workers.collect", "POST", "/v1/workers/collect"),
+    ("workers.cancel", "POST", "/v1/workers/cancel"),
+    ("workers.approve", "POST", "/v1/workers/approve"),
     ("mcp_proxy.profile_env", "POST", "/v1/mcp_proxy/profile_env"),
     ("mcp_proxy.status", "GET", "/v1/mcp_proxy/status"),
     ("mcp_proxy.reload", "POST", "/v1/mcp_proxy/reload"),
     ("plugins.status", "GET", "/v1/plugins/status"),
     ("calendar.events", "GET", "/v1/calendar/events"),
     ("calendar.clocks", "GET", "/v1/calendar/clocks"),
-    (
-        "calendar.ingest",
-        "POST",
-        "/v1/calendar/sources/{account}/events",
-    ),
     ("pairings.list", "GET", "/v1/pairings"),
     ("pairings.issue", "POST", "/v1/pairings"),
     ("pairings.revoke", "DELETE", "/v1/pairings/{id}"),
     ("pairings.approve", "POST", "/v1/pairings/{id}/approve"),
     ("daemon.shutdown", "POST", "/v1/daemon/shutdown"),
 ];
+
+/// Published per-capability route metadata used by the idempotency adapter.
+/// The flag is read from the reviewed TSV so route classification cannot drift
+/// from the mutation contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RouteRow {
+    pub capability: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub idempotent_by_key: bool,
+}
+
+pub(super) fn route_row_for_request(method: &str, path: &str) -> Option<RouteRow> {
+    API_CALLS
+        .iter()
+        .find_map(|&(capability, route_method, template)| {
+            (route_method == method && path_matches(template, path)).then(|| RouteRow {
+                capability,
+                method: route_method,
+                path: template,
+                idempotent_by_key: idempotent_by_key(capability),
+            })
+        })
+}
+
+fn path_matches(template: &str, path: &str) -> bool {
+    let template = template.split('/').filter(|s| !s.is_empty());
+    let path = path.split('/').filter(|s| !s.is_empty());
+    let mut template = template.peekable();
+    let mut path = path.peekable();
+    loop {
+        match (template.next(), path.next()) {
+            (None, None) => return true,
+            (Some(part), Some(_)) if part.starts_with('{') && part.ends_with('}') => continue,
+            (Some(part), Some(value)) if part == value => continue,
+            _ => return false,
+        }
+    }
+}
+
+/// The idempotency policy is intentionally read from the reviewed verb TSV;
+/// the contract test below pins the route/capability projection to that file.
+pub(super) fn idempotent_by_key(capability: &str) -> bool {
+    thegn_core::capability::lookup(capability).is_some_and(|row| verb_idempotent_by_key(row.verb))
+}
+
+/// The idempotency boundary between the two key stores.
+///
+/// Main's in-memory, per-attachment cache ([`super::idempotency::InputIdempotency`],
+/// keyed by pairing, session and key, ten-minute TTL) is authoritative for every
+/// verb main already makes idempotent: today that is session input
+/// (`sessions.input`, [`Verb::SendInput`](thegn_core::control::Verb::SendInput)),
+/// which the input handler gates itself. The native client's durable
+/// `control_idempotency` table (the [`super::idempotency_http`] middleware) is
+/// used ONLY for the remaining `by-key` verbs in `test/mutating-verbs.tsv`,
+/// the GUI's own mutations that main does not cover. A verb is never claimed in
+/// both stores: a key that the middleware claimed durably would otherwise reach
+/// the input handler already reserved and be refused or replayed twice.
+const MAIN_IN_MEMORY_KEYED: &[thegn_core::control::Verb] = &[thegn_core::control::Verb::SendInput];
+
+/// Whether `capability`'s `Idempotency-Key` is claimed in the durable
+/// `control_idempotency` table. False for reads, unkeyed verbs, and verbs main's
+/// in-memory store owns (see [`MAIN_IN_MEMORY_KEYED`]).
+pub(super) fn durable_idempotency(capability: &str) -> bool {
+    thegn_core::capability::lookup(capability).is_some_and(|row| {
+        verb_idempotent_by_key(row.verb) && !MAIN_IN_MEMORY_KEYED.contains(&row.verb)
+    })
+}
+
+/// [`idempotent_by_key`] by verb: the transports that have no capability name
+/// at hand (gRPC) ask this way.
+pub(crate) fn verb_idempotent_by_key(verb: thegn_core::control::Verb) -> bool {
+    use std::collections::HashSet;
+    use std::sync::OnceLock;
+    static BY_KEY: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    let by_key = BY_KEY.get_or_init(|| {
+        include_str!("../../../../test/mutating-verbs.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .filter_map(|line| {
+                let mut columns = line.split('\t');
+                let verb = columns.next()?;
+                (columns.nth(3)? == "by-key").then_some(verb)
+            })
+            .collect()
+    });
+    by_key.contains(format!("{verb:?}").as_str())
+}
 
 /// The `(method, path)` for a capability, if it is generically callable.
 pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
@@ -369,7 +627,18 @@ pub fn api_call_for(cap: &str) -> Option<(&'static str, &'static str)> {
 
 fn api_query_fields(cap: &str) -> &'static [&'static str] {
     match cap {
-        "issues.update" | "issues.comment" => &["account", "repo"],
+        "issues.create" | "issues.update" | "issues.comment" => &["account", "repo"],
+        _ => &[],
+    }
+}
+
+fn api_strict_query_fields(cap: &str) -> &'static [&'static str] {
+    match cap {
+        "sessions.search" => &["query", "scope", "regex", "worktree"],
+        "worktrees.sandbox_profile" => &["worktree"],
+        "zones.list" => &["repo"],
+        "issues.list" => &["status", "limit", "project", "query", "repo"],
+        "issues.get" => &["account", "repo"],
         _ => &[],
     }
 }
@@ -382,8 +651,12 @@ fn api_query_fields(cap: &str) -> &'static [&'static str] {
 /// do so on every method. Other values ride in the JSON body on `POST`.
 /// Non-string query values, including arrays, retain their existing
 /// JSON text representation as one value; an empty query value remains
-/// `name=`. `Err` names the problem (unknown/unrouted cap, streaming cap,
-/// missing or unsafe placeholder).
+/// `name=`. Recognized optional query fields with JSON `null` are omitted;
+/// unknown fields on strict query routes retain their value for handler
+/// validation (`issues.list` rejects unknown filters here, before routing). Path placeholders accept strings, numbers and booleans, but
+/// reject `null`, arrays and objects. `Err` names the problem
+/// (unknown/unrouted cap, streaming cap, missing, null, structured or unsafe
+/// placeholder).
 ///
 /// This is the ONE place the catalog id → HTTP call mapping lives, so a new door
 /// (the inbox) reuses it rather than growing a second dispatch table.
@@ -391,6 +664,38 @@ pub fn build_call(
     cap: &str,
     mut params: serde_json::Map<String, serde_json::Value>,
 ) -> Result<(&'static str, String, Option<serde_json::Value>), String> {
+    if cap == "issues.list" {
+        if let Some(state) = params.remove("state") {
+            if params.contains_key("status") {
+                return Err("issues.list accepts either `status` or `state`, not both".into());
+            }
+            params.insert("status".into(), state);
+        }
+        const FIELDS: &[&str] = &[
+            "status", "limit", "project", "query", "cursor", "repo", "team", "label",
+        ];
+        for key in params.keys() {
+            if !FIELDS.contains(&key.as_str()) {
+                return Err(format!("unknown issues.list filter `{key}`"));
+            }
+        }
+        for key in [
+            "status", "project", "query", "cursor", "repo", "team", "label",
+        ] {
+            if params.get(key).is_some_and(|value| !value.is_string()) {
+                return Err(format!("issues.list filter `{key}` must be a string"));
+            }
+        }
+        if params
+            .get("limit")
+            .is_some_and(|value| value.as_u64().is_none())
+        {
+            return Err("issues.list filter `limit` must be a non-negative integer".into());
+        }
+        if params.get("cursor").and_then(serde_json::Value::as_str) == Some("") {
+            return Err("issues.list filter `cursor` must not be empty".into());
+        }
+    }
     if thegn_core::capability::lookup(cap).is_none() {
         return Err(format!("unknown capability {cap} — see `thegn api list`"));
     }
@@ -405,13 +710,20 @@ pub fn build_call(
     let mut path = fill_path(template, &mut params)?;
     let mut query = serde_json::Map::new();
     for key in api_query_fields(cap) {
-        if let Some(value) = params.remove(*key) {
+        if let Some(value) = params.remove(*key)
+            && !value.is_null()
+        {
             query.insert((*key).to_string(), value);
         }
     }
     let body = if method == "GET" || method == "DELETE" {
+        let strict_query_fields = api_strict_query_fields(cap);
         for (key, value) in params {
-            query.insert(key, value);
+            if !value.is_null()
+                || (!strict_query_fields.is_empty() && !strict_query_fields.contains(&key.as_str()))
+            {
+                query.insert(key, value);
+            }
         }
         if !query.is_empty() {
             path = format!("{path}?{}", encode_query(&query));
@@ -447,7 +759,8 @@ fn encode_query(query: &serde_json::Map<String, serde_json::Value>) -> String {
 }
 
 /// Fill `{placeholders}` in a path template from `params`, removing the used
-/// keys. Errors on a placeholder with no matching param.
+/// keys. Errors on a placeholder with no matching param, a `null` one, or an
+/// array/object one (only strings, numbers and booleans name a resource).
 pub fn fill_path(
     template: &str,
     params: &mut serde_json::Map<String, serde_json::Value>,
@@ -466,7 +779,16 @@ pub fn fill_path(
             .ok_or_else(|| format!("missing path parameter {key:?}"))?;
         let raw = match val {
             serde_json::Value::String(s) => s,
-            other => other.to_string().trim_matches('"').to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            serde_json::Value::Bool(b) => b.to_string(),
+            serde_json::Value::Null => {
+                return Err(format!("missing path parameter {key:?} (null)"));
+            }
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                return Err(format!(
+                    "path parameter {key:?} must be a string, number or boolean"
+                ));
+            }
         };
         if raw.is_empty() {
             return Err(format!("path parameter {key:?} must not be empty"));
@@ -833,6 +1155,89 @@ mod tests {
     }
 
     #[test]
+    fn idempotency_route_flags_match_mutating_verb_tsv() {
+        let tsv = include_str!("../../../../test/mutating-verbs.tsv");
+        let classifications: std::collections::HashMap<&str, &str> = tsv
+            .lines()
+            .filter(|line| !line.starts_with('#') && !line.trim().is_empty())
+            .filter_map(|line| {
+                let mut columns = line.split('\t');
+                Some((columns.next()?, columns.nth(3)?))
+            })
+            .collect();
+        for row in API_CALLS {
+            let capability = thegn_core::capability::lookup(row.0)
+                .unwrap_or_else(|| panic!("{} has no capability row", row.0));
+            let verb = format!("{:?}", capability.verb);
+            // The TSV holds one row per verb behind a non-GET route (the
+            // proto contract test pins that); a GET or WS read has none and
+            // is never replayed by key.
+            if matches!(row.1, "GET" | "WS") {
+                assert!(
+                    !idempotent_by_key(row.0),
+                    "{} ({verb}) is a read but flagged by-key",
+                    row.0
+                );
+                continue;
+            }
+            let classification = classifications
+                .get(verb.as_str())
+                .unwrap_or_else(|| panic!("{verb} has no mutating-verbs.tsv row"));
+            assert_eq!(
+                idempotent_by_key(row.0),
+                *classification == "by-key",
+                "{} ({verb}) route flag drifted from TSV",
+                row.0
+            );
+        }
+        assert!(path_matches("/v1/sessions/{s}", "/v1/sessions/s-1"));
+        assert!(!path_matches("/v1/sessions/{s}", "/v1/sessions/s-1/input"));
+    }
+
+    #[test]
+    fn each_keyed_verb_uses_exactly_one_idempotency_store() {
+        // Session input is main's: keyed, but never claimed durably.
+        assert!(idempotent_by_key("sessions.input"));
+        assert!(!durable_idempotency("sessions.input"));
+        // A GUI-only mutation main does not cover goes to the durable table.
+        assert!(idempotent_by_key("worktrees.create"));
+        assert!(durable_idempotency("worktrees.create"));
+        // A read is in neither store.
+        assert!(!durable_idempotency("git.status"));
+    }
+
+    #[test]
+    fn every_route_resolves_to_its_own_capability_for_the_idempotency_adapter() {
+        // The adapter finds a request's capability by `(method, path)` against
+        // the route table with `{param}` wildcards. A literal route that a
+        // wildcard route listed earlier would shadow (`/v1/x/open` vs
+        // `/v1/x/{id}`) would be classified as the wrong capability, and a
+        // by-key verb could slip past the adapter or a read be claimed. Every
+        // template, with each placeholder filled by a plausible id, must
+        // resolve to exactly itself.
+        for (capability, method, template) in API_CALLS {
+            let path = template
+                .split('/')
+                .map(|part| {
+                    if part.starts_with('{') && part.ends_with('}') {
+                        "id-1"
+                    } else {
+                        part
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let resolved = route_row_for_request(method, &path)
+                .unwrap_or_else(|| panic!("{method} {path} resolves to no capability"));
+            assert_eq!(
+                (resolved.capability, resolved.path),
+                (*capability, *template),
+                "{method} {path} was claimed by another route"
+            );
+        }
+    }
+
+    #[test]
     fn build_call_fills_path_and_routes_params() {
         // GET: path placeholder consumed, leftover params → query string.
         let params = serde_json::json!({"worktree": "/w"})
@@ -967,6 +1372,96 @@ mod tests {
     }
 
     #[test]
+    fn build_call_rejects_null_and_structured_path_components() {
+        // A JSON null must not become a literal `null` segment that targets a
+        // session (or issue, pairing…) actually named "null"; arrays and
+        // objects are not identifiers either.
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(["a"]),
+            serde_json::json!({"a": 1}),
+        ] {
+            let mut params = serde_json::Map::new();
+            params.insert("s".into(), value.clone());
+            let error = build_call("sessions.kill", params).unwrap_err();
+            assert!(error.contains("path parameter"), "{value}: {error}");
+        }
+        // Scalars keep working: numbers fill `{id}` for dispatches.
+        let params = serde_json::json!({"id": 7, "status": "done"})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("dispatches.set_status", params).unwrap();
+        assert_eq!(path, "/v1/dispatches/7/status");
+    }
+
+    #[test]
+    fn build_call_omits_null_query_values() {
+        // JSON null means "absent": it must not ride as the text `null`,
+        // which a typed `Option<…>` query field would read as a real value
+        // (`worktree=null`) or fail to parse (`limit=null`).
+        let params = serde_json::json!({"worktree": "/w", "limit": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("git.status", params).unwrap();
+        assert_eq!(path, "/v1/git/status?worktree=%2Fw");
+
+        let params = serde_json::json!({"limit": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("git.status", params).unwrap();
+        assert_eq!(path, "/v1/git/status");
+
+        // Declared query fields on POST routes follow the same rule.
+        let params =
+            serde_json::json!({"id": "linear:THE-1", "account": null, "repo": "/r", "body": "x"})
+                .as_object()
+                .cloned()
+                .unwrap();
+        let (_, path, body) = build_call("issues.comment", params).unwrap();
+        assert_eq!(path, "/v1/issues/linear%3ATHE-1/comment?repo=%2Fr");
+        assert_eq!(body, Some(serde_json::json!({"body": "x"})));
+    }
+
+    #[test]
+    fn build_call_preserves_unknown_null_query_fields_on_strict_routes() {
+        let params = serde_json::json!({"team": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("zones.list", params).unwrap();
+        assert_eq!(path, "/v1/zones?team=null");
+
+        let params = serde_json::json!({"repo": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let (_, path, _) = build_call("zones.list", params).unwrap();
+        assert_eq!(path, "/v1/zones");
+
+        // issues.list validates its filters before routing and fails closed.
+        let params = serde_json::json!({"cycle": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            build_call("issues.list", params).unwrap_err(),
+            "unknown issues.list filter `cycle`"
+        );
+        // `team` is a known filter now; a null value is still refused.
+        let params = serde_json::json!({"team": null})
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            build_call("issues.list", params).unwrap_err(),
+            "issues.list filter `team` must be a string"
+        );
+    }
+
+    #[test]
     fn build_call_rejects_unknown_streaming_and_missing_placeholder() {
         assert_eq!(
             build_call("browser.drive", Default::default()).unwrap_err(),
@@ -986,6 +1481,39 @@ mod tests {
         // Missing path placeholder names the key.
         let err = build_call("sessions.snapshot", Default::default()).unwrap_err();
         assert!(err.contains("path parameter"), "{err}");
+    }
+
+    #[test]
+    fn issues_list_build_call_rejects_unknown_and_mistyped_filters() {
+        for params in [
+            serde_json::json!({"unknown": "value"}),
+            serde_json::json!({"cursor": false}),
+            serde_json::json!({"limit": "abc"}),
+            serde_json::json!({"cursor": ""}),
+            serde_json::json!({"state": "todo", "status": "backlog"}),
+        ] {
+            assert!(build_call("issues.list", params.as_object().unwrap().clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn issues_list_build_call_maps_state_and_preserves_team_and_label_filters() {
+        let params = serde_json::json!({
+            "state": "backlog,todo",
+            "limit": 2000,
+            "team": "THE",
+            "label": "Dogfood,triage"
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let (method, path, body) = build_call("issues.list", params).unwrap();
+        assert_eq!(method, "GET");
+        assert_eq!(
+            path,
+            "/v1/issues?label=Dogfood%2Ctriage&limit=2000&status=backlog%2Ctodo&team=THE"
+        );
+        assert!(body.is_none());
     }
 
     #[test]

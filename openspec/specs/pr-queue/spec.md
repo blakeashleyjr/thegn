@@ -18,6 +18,12 @@ PR-wide unresolved-comments blocker, or per-PR thread fingerprint. A transient
 conversation or diff fetch failure MUST preserve the previous cache and roster
 rather than treating missing data as resolution.
 
+When a provider supplies no review threads, a PR-level `CHANGES_REQUESTED`
+review with a body SHALL remain actionable until the same known reviewer later
+approves or dismisses it. A different reviewer's approval SHALL NOT withdraw
+that request. If the provider reports that more review pages exist, fallback
+work SHALL remain unchanged until the review history is complete.
+
 #### Scenario: An explicitly watched row produces thread tasks
 
 - **WHEN** an explicitly queued pull request has `review` in its resolved watch
@@ -39,15 +45,49 @@ rather than treating missing data as resolution.
   fetch fails
 - **THEN** the prior snapshot and task remain unchanged and unresolved
 
+#### Scenario: A same-reviewer approval resolves PR-level fallback work
+
+- **WHEN** a PR has no provider review threads, a reviewer with a known login
+  later approves after requesting changes, and a PR-level fallback task exists
+- **THEN** the fallback request is no longer actionable and its existing task
+  resolves
+
+#### Scenario: Another reviewer's approval preserves the fallback request
+
+- **WHEN** a PR has no provider review threads and a different reviewer
+  approves after a reviewer with a known login requested changes
+- **THEN** the original request remains actionable and its fallback task stays
+  unresolved
+
+#### Scenario: An incomplete review page preserves fallback work
+
+- **WHEN** the provider reports another review page after a change request and
+  a PR-level fallback task already exists
+- **THEN** thegn leaves that task unchanged until it can inspect the complete
+  review history
+
 ### Requirement: Thread identity deduplicates and revisions update in place
 
 thegn SHALL create at most one active roster task for each canonical
-forge/repository/pull-request/provider-thread identity. It SHALL compute a
-bounded deterministic revision from that thread's current snapshot, SHALL make
+forge-host/repository/pull-request/provider-thread identity. Legacy rows whose
+host cannot be established SHALL not be resolved by another host's snapshot.
+It SHALL compute a bounded deterministic revision from that thread's current
+snapshot, SHALL make
 an unchanged revision a no-op, and SHALL revise the same durable row when its
 anchor or comments change. A new revision SHALL requeue terminal or
 human-parked work while retaining the admission state of a running task. A
-provider thread observed resolved SHALL transition its existing task to done.
+provider thread observed resolved SHALL transition its existing task to done
+and record the resolved thread's revision and observation time, so an older
+unresolved snapshot cannot reopen the task and a later un-resolve with no new
+comment and the same head requeues it. A complete thread list SHALL require a
+present, valid node list and an explicit no-next-page result. When a provider
+reports that complete list, a task of that pull request whose thread is absent
+SHALL transition to done; an incomplete or unknown list SHALL leave such tasks
+unchanged. When a running task's thread returns to the
+revision the run is working on, a different pending revision SHALL be
+discarded rather than promoted when the run ends. A long thread's revision
+SHALL cover its newest comments and comment IDs, so an edit or delete-plus-add
+past the first window still revises the task.
 
 Each create/revision SHALL capture the current configured `[pr_queue] agent`
 role and resolved review prompt, using `TaskKind::PrReview` validation and
@@ -62,6 +102,18 @@ source revision, PR/thread identity, anchor, head, role, prompt, and worktree.
 - **THEN** its source revision and bounded prompt are updated on the same task
   id, the task becomes queued if it was parked, and no second source row is
   created
+
+#### Scenario: A reopened thread is re-tasked
+
+- **WHEN** a thread observed resolved, whose task became done, is un-resolved
+  with no new comment and the same PR head
+- **THEN** the same task id returns to queued
+
+#### Scenario: A thread missing from a complete snapshot
+
+- **WHEN** the provider reports every review thread and an earlier thread with
+  an active task is no longer among them
+- **THEN** that task transitions to done; a truncated list leaves it unchanged
 
 #### Scenario: An unchanged snapshot is idempotent
 
@@ -92,6 +144,15 @@ baseline; the moved provider head exactly equals the task worktree's local
 HEAD; and a fresh provider conversation still reports the same thread
 unresolved. A failed condition SHALL leave the provider thread unresolved and
 park the task for a human.
+An unsupported headless platform SHALL expose the typed
+`unsupported_headless_platform` hold and reason while leaving the task queued,
+with no claim or attempt consumed.
+
+#### Scenario: Unsupported platform preserves a queued review task
+
+- **WHEN** a user handles a queued task on a platform without the headless runner
+- **THEN** the action result and status view expose `unsupported_headless_platform` and its reason
+- **AND** the task remains queued without a claim or consumed attempt
 
 #### Scenario: A verified push can advance to provider resolution
 
@@ -193,6 +254,13 @@ a re-queue SHALL clear the prior refusal.
 - **WHEN** a user runs `pr queue rm <number>` or `pr queue clear`
 - **THEN** the named entry (or every entry for the repo) is removed
 
+#### Scenario: Sidebar removal and clear feedback
+
+- **WHEN** a user presses `x` to remove a row or confirms `c` to clear the
+  sidebar queue
+- **THEN** the completed operation or its refusal is reported in both the
+  status line and a toast
+
 Rebinding a row's verified identity or checkout SHALL require the explicit
 `pr queue rebind` command.
 
@@ -200,6 +268,18 @@ Rebinding a row's verified identity or checkout SHALL require the explicit
 
 - **WHEN** a user adds a queued PR whose bound checkout has changed
 - **THEN** the add is refused and directs the user to `pr queue rebind --pr <number>`
+
+#### Scenario: A verified duplicate legacy row is dropped during full migration
+
+- **WHEN** a full migration finds both a legacy `{root}#{number}` row and an
+  identity-keyed row verified to belong to the same repository and pull request
+  (an older build wrote the legacy row under the allow-old-build override)
+- **THEN** the legacy row is removed, the identity-keyed row is kept unchanged,
+  and the database opens instead of failing on the key collision
+
+If the identity-key collision belongs to a different repository or pull
+request, the legacy row SHALL remain under its legacy key with `needs_human`
+status and collision detail.
 
 ### Requirement: Queued pull requests are polled and classified off the event loop
 
@@ -236,6 +316,35 @@ configured attempt budget and mark the entry as needing a human beyond it. The
 agent MUST NOT merge the pull request — thegn or the forge performs the merge —
 and thegn MUST NOT dispatch an agent for a pull request the user did not author
 while `own_prs_only` is set, nor for an entry with no worktree to work in.
+While an agent runs, thegn SHALL renew its durable lease before expiry. If
+database contention prevents renewal before expiry, the dispatcher SHALL stop
+the agent, and a delayed renewal SHALL NOT revive the expired lease.
+
+When the shared headless runner is unsupported, PR conflict and failed-CI
+dispatches and automatic or human-triggered CI autofix SHALL report the typed
+`unsupported_headless_platform` hold. PR queue rows SHALL expose the code in
+JSON, CLI text and the sidebar; CI autofix action results and notifications
+SHALL expose the same code. These holds SHALL preserve the blocker status and
+consume no CI rerun reservation, candidate claim or agent attempt.
+Machine-readable `overview.get`, `notifications.list`, and
+`pr queue drain --json` replies SHALL carry the code in a dedicated field. The
+code SHALL come from trusted hold state, not from forge-supplied check names or
+job names in display text.
+
+#### Scenario: Unsupported PR dispatch is held before queue accounting
+
+- **WHEN** a PR conflict or failed-CI dispatch needs a headless agent on an
+  unsupported platform
+- **THEN** the row reports `unsupported_headless_platform` with its matching
+  blocker status, without reserving a CI rerun, claiming the PR, or spending an
+  agent attempt
+
+#### Scenario: Unsupported CI autofix reports its capability hold
+
+- **WHEN** automatic or human-triggered CI autofix reaches the headless handoff
+  on an unsupported platform
+- **THEN** it reports `unsupported_headless_platform` and leaves the candidate
+  unclaimed with no agent attempt spent
 
 #### Scenario: The agent fixes a red build and the pull request goes green
 
@@ -261,6 +370,13 @@ while `own_prs_only` is set, nor for an entry with no worktree to work in.
   request's head and `pause_on_foreign_push` is disabled
 - **THEN** its agent attempt budget is reset so a long-lived pull request is not
   permanently stuck
+
+#### Scenario: Database contention cannot extend an expired agent lease
+
+- **WHEN** a database writer holds the write lock through a running agent's
+  lease expiry
+- **THEN** the dispatcher stops the agent by expiry and releasing the lock
+  cannot renew that expired lease
 
 #### Scenario: A held foreign push preserves the attempt budget
 
@@ -288,6 +404,19 @@ SHALL never merge when configured to stop at ready.
 
 - **WHEN** the same pull request becomes ready and `merge_mode` is `thegn`
 - **THEN** thegn merges it with the configured method
+
+#### Scenario: Production admission refuses an unknown merge mode
+
+- **WHEN** admitted config sets `merge_mode` to a value thegn does not recognise
+  (for example `"readyy"`)
+- **THEN** config admission refuses the value before PR queue behavior runs
+
+#### Scenario: A tolerant load never enables a merge for an unknown mode
+
+- **WHEN** a tolerant deserialization sets `merge_mode` to a value thegn does
+  not recognise (for example `"readyy"`)
+- **THEN** it warns and treats the value as `ready`, so it makes no merge write
+  to the forge
 
 #### Scenario: A draft is never merged
 
@@ -318,12 +447,40 @@ notifications or status text.
 - **THEN** the PR is not merged, the row returns to watching, and thegn reports
   that the head moved before the merge and is refreshing
 
+#### Scenario: A live lease observed during pre-effect re-attestation is not reported as needing a human
+
+- **WHEN** pre-effect re-attestation reads a live PR-agent lease
+- **THEN** that merge, CI rerun or agent dispatch is skipped, no status is
+  written under the observed live lease, and the pass reports the row as blocked
+  with an `agent_running` step rather than `needs_human`
+
 #### Scenario: Server merge queue accepts the reviewed head
 
 - **WHEN** a merge request is accepted and the same PR still reports the
   reviewed head with merge state `QUEUED`
 - **THEN** the queue reports it under `queued`, leaves it pending confirmation,
   and does not count it as merged or as a generic direct request
+
+#### Scenario: A pull request closed during the merge request is recorded closed
+
+- **WHEN** a direct or auto-merge request returns and the follow-up read of the
+  same PR reports it `CLOSED` without a merge
+- **THEN** the row is recorded `closed` with "closed on the forge without
+  merging", counted as dropped, and not reported as requested, armed, merged, or
+  needing a human; `pr merge` reports that the PR is closed and nothing was merged
+
+#### Scenario: A row held for a human mid-pass receives no effect
+
+- **WHEN** another dispatcher moves a queued row to `needs_human` after the pass
+  loaded it and before a merge, CI rerun, or agent dispatch
+- **THEN** the pre-effect re-attestation refuses the effect, the row stays
+  `needs_human`, and the other dispatcher's reason stays in its detail
+
+#### Scenario: Settled rows require explicit re-watch before effects
+
+- **WHEN** a queue pass receives a row already in a settled status
+- **THEN** merge, CI rerun, and agent dispatch are refused until a user
+  explicitly re-watches the row
 
 #### Scenario: An ambiguous merge result stays unknown
 
@@ -356,11 +513,37 @@ feature is disabled.
 - **THEN** each pull request's outcome is reported and `--json` emits a
   machine-readable summary
 
+#### Scenario: An unreadable local queue is reported as a failure
+
+- **WHEN** a CLI queue operation or host refresh cannot read the local PR queue
+- **THEN** the CLI returns an error or the host reports a failed pass, rather
+  than treating the queue as empty
+
 #### Scenario: Disabled leaves no surfaces behind
 
 - **WHEN** `[pr_queue] enabled` is false
 - **THEN** the command refuses with guidance, no polling occurs, and the panel
   section, badge, and palette actions are hidden
+
+#### Scenario: A failed mutation does not end an active refresh
+
+- **WHEN** a one-shot queue mutation is refused while a refresh pass is in flight
+- **THEN** the UI shows an informational refusal toast and keeps the refresh
+  latch set until the refresh reports its own terminal result
+
+#### Scenario: A refused re-watch is informational
+
+- **WHEN** a user tries to re-watch a PR that is missing or belongs to another
+  repository
+- **THEN** the UI shows the refusal in an informational toast and does not report
+  the re-watch as successful
+
+#### Scenario: A refresh reports rows that left the queue visibly
+
+- **WHEN** a refresh finds rows that merged or closed on the forge and no other
+  outcome
+- **THEN** the completion toast shows how many rows left the queue within its
+  visible text
 
 ### Requirement: Authenticate own-PR handoff authorship
 
@@ -406,3 +589,9 @@ When own-only PR policy is enabled, automatic agent handoffs SHALL require curre
 
 - **WHEN** the handoff selects an existing live agent pane
 - **THEN** feedback remains pasted without submission under the existing interactive behavior
+
+#### Scenario: Unsupported headless review handoff
+
+- **WHEN** the selected headless runner reports an unsupported platform
+- **THEN** the TUI exposes the `unsupported_headless_platform` code and human-readable reason
+- **AND** proof preparation and agent launch do not run

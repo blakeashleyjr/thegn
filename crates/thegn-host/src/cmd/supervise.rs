@@ -187,8 +187,8 @@ fn gather(
     issue: Option<&str>,
     all: bool,
     page: RosterPage,
+    now_ms: i64,
 ) -> Result<Vec<Lane>> {
-    let now_ms = thegn_core::util::now_ms();
     let (rows, children, truncated) = gather_rows(
         db,
         all,
@@ -426,22 +426,18 @@ fn git_read_was_absent(error: &thegn_core::git_run::GitTextError) -> bool {
 /// done window: exactly `supervise plan --issue <issue>` without `--all`. The
 /// daemon stage executor's gatherer, so the executor and the audit surface can
 /// never plan from different facts.
-pub(crate) fn gather_lane(cfg: &Config, db: &Db, issue: &str) -> Result<Vec<Lane>> {
-    gather(cfg, db, Some(issue), false, RosterPage::default())
+pub(crate) fn gather_lane(cfg: &Config, db: &Db, issue: &str, now_ms: i64) -> Result<Vec<Lane>> {
+    gather(cfg, db, Some(issue), false, RosterPage::default(), now_ms)
 }
 
 // --- plan -------------------------------------------------------------------
 
 fn plan(cfg: &Config, issue: Option<&str>, all: bool, page: RosterPage, json: bool) -> Result<()> {
     let db = Db::open()?;
-    let lanes = gather(cfg, &db, issue, all, page)?;
+    let now_ms = thegn_core::util::now_ms();
+    let lanes = gather(cfg, &db, issue, all, page, now_ms)?;
     let facts: Vec<LaneFacts> = lanes.iter().map(|l| l.facts.clone()).collect();
-    let actions = pipeline_supervise::plan(
-        &facts,
-        &cfg.pipeline,
-        &cfg.pipeline.supervisor,
-        thegn_core::util::now_ms(),
-    );
+    let actions = pipeline_supervise::plan(&facts, &cfg.pipeline, &cfg.pipeline.supervisor, now_ms);
 
     if json {
         let vals: Vec<serde_json::Value> = lanes
@@ -563,14 +559,10 @@ fn status(
     json: bool,
 ) -> Result<()> {
     let db = Db::open()?;
-    let lanes = gather(cfg, &db, issue, all, page)?;
+    let now_ms = thegn_core::util::now_ms();
+    let lanes = gather(cfg, &db, issue, all, page, now_ms)?;
     let facts: Vec<LaneFacts> = lanes.iter().map(|l| l.facts.clone()).collect();
-    let actions = pipeline_supervise::plan(
-        &facts,
-        &cfg.pipeline,
-        &cfg.pipeline.supervisor,
-        thegn_core::util::now_ms(),
-    );
+    let actions = pipeline_supervise::plan(&facts, &cfg.pipeline, &cfg.pipeline.supervisor, now_ms);
 
     // Grouped by what it asks of the reader, decisions first — the ordering is
     // the whole value of this verb over `plan`.
@@ -643,14 +635,33 @@ fn section_line(lane: &Lane, action: &SuperviseAction) -> String {
 
 fn validations(row: Option<i64>, want_digest: bool, json: bool) -> Result<()> {
     let db = Db::open()?;
+    if let Some(value) = validations_to(&db, row, want_digest, json, |line| {
+        outln!("{line}");
+        Ok(())
+    })? {
+        super::emit_json(&value)
+    } else {
+        Ok(())
+    }
+}
+
+fn validations_to(
+    db: &Db,
+    row: Option<i64>,
+    want_digest: bool,
+    json: bool,
+    mut emit_line: impl FnMut(String) -> Result<()>,
+) -> Result<Option<serde_json::Value>> {
     let rows: Vec<i64> = match row {
         Some(id) => vec![id],
         None => db.dispatch_ids_with_validations()?,
     };
 
     let mut vals = Vec::new();
+    let mut recorded = 0usize;
     for id in rows {
         for v in db.validations_for_dispatch(id)? {
+            recorded += 1;
             let digest = if want_digest || json {
                 db.validation_digest(id, &v.task, &v.commit_sha)?
                     .unwrap_or_default()
@@ -667,22 +678,22 @@ fn validations(row: Option<i64>, want_digest: bool, json: bool) -> Result<()> {
                     "digest": digest,
                 }));
             } else {
-                outln!("{}", validation_line(id, &v));
+                emit_line(validation_line(id, &v))?;
                 if want_digest && !digest.is_empty() {
                     for line in validation_digest_lines(&digest) {
-                        outln!("      {line}");
+                        emit_line(format!("      {line}"))?;
                     }
                 }
             }
         }
     }
     if json {
-        return super::emit_json(&serde_json::json!({ "validations": vals }));
+        return Ok(Some(serde_json::json!({ "validations": vals })));
     }
-    if vals.is_empty() {
-        outln!("no validation runs recorded.");
+    if recorded == 0 {
+        emit_line("no validation runs recorded.".to_string())?;
     }
-    Ok(())
+    Ok(None)
 }
 
 fn validation_line(id: i64, validation: &ValidationRecord) -> String {
@@ -716,10 +727,14 @@ fn short(sha: &str) -> String {
 mod tests {
     use super::*;
     // Test fixtures seed dispatch rows through the store trait.
+    use std::sync::Arc;
+
+    use crate::daemon::stage_executor::{Clock, DbOpener, planning_input};
     use thegn_core::config_pipeline::Requirement;
     use thegn_core::config_pipeline::{Pipeline, PipelineStage};
     use thegn_core::issue::AgentDispatchStatus;
-    use thegn_core::pipeline_approval::{Approval, state_for};
+    use thegn_core::pipeline_approval::{Approval, ApprovalState, state_for};
+    use thegn_core::pipeline_supervise::{EscalationReason, SuperviseAction};
     use thegn_core::store::NotificationStore as _;
     use unicode_width::UnicodeWidthStr;
 
@@ -895,6 +910,7 @@ mod tests {
             Some("THE-407"),
             false,
             RosterPage::default(),
+            0,
         )
         .unwrap();
         assert_eq!(
@@ -937,9 +953,10 @@ mod tests {
             Some("linear:THE-407"),
             false,
             RosterPage::default(),
+            0,
         )
         .unwrap();
-        let via_lane = gather_lane(&cfg, &db, "linear:THE-407").unwrap();
+        let via_lane = gather_lane(&cfg, &db, "linear:THE-407", 0).unwrap();
         let ids = |lanes: &[Lane]| lanes.iter().map(|lane| lane.row.id).collect::<Vec<_>>();
         assert_eq!(ids(&via_lane), ids(&via_gather));
         let mut sorted = ids(&via_lane);
@@ -949,6 +966,91 @@ mod tests {
             assert_eq!(a.facts, b.facts);
             assert_eq!(a.approval, b.approval);
         }
+    }
+
+    #[test]
+    fn planning_input_uses_its_store_and_clock_for_approval_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = Db::open_at(&dir.path().join("first/state.db")).unwrap();
+        let repo = dir.path().join("worktree");
+        std::fs::create_dir_all(&repo).unwrap();
+        fixture_git(&repo, &["init", "-q", "-b", "main"]);
+        fixture_git(&repo, &["config", "user.name", "fixture"]);
+        fixture_git(&repo, &["config", "user.email", "fixture@example.invalid"]);
+        fixture_git(&repo, &["commit", "--allow-empty", "-q", "-m", "base"]);
+        fixture_git(&repo, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(repo.join("change"), "change\n").unwrap();
+        fixture_git(&repo, &["add", "change"]);
+        fixture_git(&repo, &["commit", "-q", "-m", "feature"]);
+        let head = fixture_git(&repo, &["rev-parse", "HEAD"]);
+
+        let row = insert_issue_row(
+            &first,
+            "linear:THE-407",
+            repo.to_str().unwrap(),
+            AgentDispatchStatus::Done,
+        );
+        first
+            .grant_approval(&Approval {
+                issue_id: "linear:THE-407".into(),
+                stage: "code".into(),
+                commit_sha: head,
+                approver: "fixture".into(),
+                note: None,
+                granted_at_ms: 0,
+                expires_at_ms: Some(5_000),
+                revoked_at_ms: None,
+            })
+            .unwrap();
+
+        let mut cfg = Config::default();
+        let code = PipelineStage {
+            name: "code".into(),
+            next: Some("review".into()),
+            ..PipelineStage::default()
+        };
+        let review = PipelineStage {
+            name: "review".into(),
+            requires: vec!["approval".into()],
+            ..PipelineStage::default()
+        };
+        cfg.pipeline.stages = vec![code, review];
+        cfg.pipeline.supervisor.enabled = true;
+        cfg.pipeline.supervisor.approval_ttl_secs = 0;
+
+        let first_path = dir.path().join("first/state.db");
+        let second_path = dir.path().join("second/state.db");
+        let first_opener: DbOpener = Arc::new(move || Db::open_at(&first_path));
+        let second_opener: DbOpener = Arc::new(move || Db::open_at(&second_path));
+        let before_clock: Clock = Arc::new(|| 4_999);
+        let after_clock: Clock = Arc::new(|| 5_001);
+        let before = planning_input(&first_opener, &before_clock, &cfg, "linear:THE-407")
+            .unwrap()
+            .unwrap();
+        let after = planning_input(&first_opener, &after_clock, &cfg, "linear:THE-407")
+            .unwrap()
+            .unwrap();
+        assert!(
+            planning_input(&second_opener, &before_clock, &cfg, "linear:THE-407")
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0.row.id, row);
+        assert_eq!(before[0].0.approval, ApprovalState::Live);
+        assert!(matches!(&before[0].1, SuperviseAction::Advance { .. }));
+        assert_eq!(
+            after[0].0.approval,
+            ApprovalState::Expired { deadline_ms: 5_000 }
+        );
+        assert!(matches!(
+            &after[0].1,
+            SuperviseAction::Escalate {
+                why: EscalationReason::AwaitingApproval { .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -963,7 +1065,15 @@ mod tests {
             AgentDispatchStatus::WaitingHuman,
         );
 
-        let lanes = gather(&Config::default(), &db, None, false, RosterPage::default()).unwrap();
+        let lanes = gather(
+            &Config::default(),
+            &db,
+            None,
+            false,
+            RosterPage::default(),
+            0,
+        )
+        .unwrap();
         let lane = lanes.iter().find(|lane| lane.row.id == id).unwrap();
         assert_eq!(
             pipeline_run::row_liveness(&lane.row, 0),
@@ -1187,6 +1297,52 @@ mod tests {
             assert!(!text.contains('\x1b'), "{text:?}");
             assert!(!text.contains('\x07'), "{text:?}");
             assert!(!text.contains('\u{202e}'), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn human_validations_listing_omits_the_empty_note_when_runs_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_at(&dir.path().join("sup.db")).unwrap();
+        let mut empty = Vec::new();
+        assert!(
+            validations_to(&db, None, false, false, |line| {
+                empty.push(line);
+                Ok(())
+            })
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(empty, vec!["no validation runs recorded.".to_string()]);
+
+        let id = insert_row(&db, "code", None, AgentDispatchStatus::Done);
+        db.record_validation(
+            &thegn_core::db_pipeline_supervise::ValidationOutcome {
+                dispatch_id: id,
+                task: "tests",
+                commit_sha: HEAD,
+                class: thegn_core::pipeline_validate::ValidationClass::Green,
+                exit_code: Some(0),
+                digest: "ok",
+            },
+            1,
+        )
+        .unwrap();
+        for row in [None, Some(id)] {
+            let mut lines = Vec::new();
+            assert!(
+                validations_to(&db, row, true, false, |line| {
+                    lines.push(line);
+                    Ok(())
+                })
+                .unwrap()
+                .is_none()
+            );
+            assert!(lines[0].contains("tests"), "{lines:?}");
+            assert!(
+                !lines.iter().any(|line| line.contains("no validation runs")),
+                "listed runs must not also claim none were recorded: {lines:?}"
+            );
         }
     }
 

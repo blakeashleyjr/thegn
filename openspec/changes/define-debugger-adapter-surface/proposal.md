@@ -1,4 +1,4 @@
-# Define the debugger adapter and DAP surface
+# Decide the debugger adapter and DAP boundary
 
 Linear: THE-102 (Active, Plugin UI Platform)
 
@@ -12,19 +12,19 @@ decision before implementation.
 
 ## What Changes
 
-- Decide independently whether to support launch adapters, DAP sessions, and
-  plugin-contributed debugger UI.
-- Publish a support matrix and provider boundary rather than treating these as
-  one feature.
-- If launch adapters are adopted, specify trusted config, argv templates,
-  platform gates, selection, doctor, and backward-compatible BugStalker default.
-- If DAP/UI is adopted, specify session ownership, protocol version/lifecycle,
-  capabilities, budgets, input/render ownership, and plugin permissions.
+- Record the decision to support a host-owned, launch-only core seam with
+  BugStalker as its only selected adapter.
+- Keep plugin debugger providers and DAP transport deferred, and keep the
+  System → Debug entry as a placeholder.
+- Record trust, executable resolution, platform, sandbox inheritance, remote
+  placement, and transport ownership so launch-only support is not mistaken for
+  general debugger or DAP support.
+- Align the debugger specification and help with the implemented CLI and
+  doctor behavior.
 
 ## Impact
 
-- Specs: new `debugger-extensibility` decision/adoption contract.
+- Specs: debugger support boundary and this decision record.
 - Project: Plugin UI Platform.
-- Existing `debug setup|path|run|attach` remains unchanged until a separately
-  accepted implementation phase lands.
+- Existing `debug setup|path|run|attach` remains the only debugger surface.
 - Origin: implementation deliberately separated from THE-26's completed audit.

@@ -169,7 +169,7 @@ fn detail_fields(
         return Vec::new();
     }
     let branch = detail_branch(row);
-    if disp.detail_fields.is_empty() {
+    if disp.detail_fields.is_empty() && disp.detail_fields_branch_fallback {
         if echo.branch {
             return Vec::new();
         }
@@ -983,10 +983,9 @@ mod tests {
         let mut row = row();
         row.env_name = Some("host".into());
         row.disk_bytes = Some(10_000);
-        let display = SidebarDisplay {
-            detail_fields: Vec::new(),
-            ..SidebarDisplay::default()
-        };
+        let ui: thegn_core::config::UiConfig =
+            toml::from_str("sidebar_detail_fields = []").unwrap();
+        let display = SidebarDisplay::from_ui(&ui);
         let line = compose_detail_line_at(&row, &display, 2_000, 0, 80).unwrap();
         let Line::Segs(segs) = line else {
             panic!("detail line is a segment line")
@@ -996,6 +995,21 @@ mod tests {
             .map(|segment| segment.text.as_str())
             .collect::<String>();
         assert_eq!(text, "feature/retry-loop");
+    }
+
+    #[test]
+    fn gated_only_detail_list_does_not_use_branch_fallback() {
+        let row = row();
+        for config in [
+            "sidebar_detail_fields = [\"branch_stat\"]\nsidebar_detail_branch_stat = false",
+            "sidebar_detail_fields = [\"pr\"]\nsidebar_detail_pr = false",
+        ] {
+            let ui: thegn_core::config::UiConfig = toml::from_str(config).unwrap();
+            let display = SidebarDisplay::from_ui(&ui);
+            assert!(display.detail_fields.is_empty());
+            assert!(!display.detail_fields_branch_fallback);
+            assert!(compose_detail_line_at(&row, &display, 2_000, 0, 80).is_none());
+        }
     }
 
     #[test]

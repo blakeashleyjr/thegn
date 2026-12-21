@@ -6,27 +6,57 @@ An acquire-and-pin resolver that provisions and version-pins managed developer t
 
 ## Requirements
 
-### Requirement: npm and Cargo installers run without host credentials or network
+### Requirement: npm and Cargo installers run inside a private install boundary
 
 Managed npm and Cargo installers SHALL run with a synthetic home and a
-credential-minimal environment. The contained profile SHALL isolate its
-network namespace and SHALL NOT inherit proxy settings or user package-manager
+credential-minimal environment. The contained profile SHALL expose only an
+explicit read-only runtime and toolchain allowlist, isolate its network
+namespace, and SHALL NOT inherit proxy settings or user package-manager
 configuration. Until a registry broker can restrict authentication and
 destinations, contained installs may use only already-available local cache
-data. When containment is unavailable, installation SHALL fail before
-installer code runs unless the user explicitly selects the interactive unsafe
-host-install option.
+data. Today each install gets a fresh synthetic home with empty Cargo and npm
+caches, and thegn does not seed those caches from the host. Therefore a
+registry-backed contained install cannot fetch or reuse registry packages and
+fails until a broker or cache-seeding mechanism exists. Installer-created output
+SHALL be checked before publication, and version markers SHALL be written
+through a held private directory handle. On platforms that support atomic
+directory exchange, an existing managed install SHALL remain available until the
+replacement is ready. When containment is unavailable, installation SHALL fail
+before installer code runs unless the user explicitly selects the interactive
+unsafe host-install option.
+
+Package lifecycle scripts and Cargo build scripts MAY run only inside the same
+containment profile. The unsafe host-install option remains an explicit
+interactive exception and MUST warn that those scripts receive host authority.
+An install whose process-tree cleanup is uncertain SHALL fail before
+promotion.
 
 #### Scenario: Contained installer has no ambient network
 
 - **WHEN** a managed npm or Cargo installer runs under bubblewrap
 - **THEN** it cannot use the host network or inherited proxy configuration
 
+#### Scenario: Fresh contained installer cache has no registry packages
+
+- **WHEN** a registry-backed npm or Cargo managed tool is installed in the
+  current implementation
+- **THEN** its fresh synthetic home has no seeded package cache, so the
+  contained offline install fails unless a future broker or cache-seeding
+  mechanism supplies the package
+
 #### Scenario: Containment failure prevents execution by default
 
 - **WHEN** bubblewrap is unavailable or unusable
 - **THEN** the installer is refused before package code runs unless the user
   explicitly opts into an interactive unsafe host install
+
+#### Scenario: Rust installers retain the host toolchain
+
+- **WHEN** a Rust-based managed installer runs with no explicit
+  `RUSTUP_HOME`
+- **THEN** the installer keeps its synthetic `HOME`, uses the resolved host
+  home's absolute `.rustup` directory, and exposes that same toolchain path to
+  containment
 
 #### Scenario: Explicit unsafe install bypasses containment
 
@@ -35,6 +65,41 @@ host-install option.
 - **THEN** the installer runs without bubblewrap and the CLI warns that it has
   host access
 
+#### Scenario: Installer output is redacted before presentation
+
+- **WHEN** a managed npm or Cargo installer writes output
+- **THEN** the CLI and diagnostic logs expose only bounded, redacted output
+
+#### Scenario: Truncated output does not expose boundary fragments
+
+- **WHEN** bounded capture truncates an incomplete line or a PEM block whose
+  framing may be outside the retained window
+- **THEN** the ambiguous retained fragment is discarded before presentation
+
+#### Scenario: Installer output cannot follow a staged marker link
+
+- **WHEN** an installer creates a version-marker symlink to a file outside the
+  managed install
+- **THEN** publishing the marker replaces the link atomically and leaves the
+  external file unchanged
+
+#### Scenario: Installer residue is rejected before publication
+
+- **WHEN** an installer leaves unexpected root entries or a non-executable
+  expected binary in staging
+- **THEN** the replacement is refused and the previous install remains intact
+
+#### Scenario: Registry broker scopes authenticated acquisition
+
+- **WHEN** a managed installer needs a registry artifact
+- **THEN** a broker supplies only the declared registry credential, verifies
+  each destination after DNS resolution and redirect handling, and records the
+  resolved artifact identity and digest without exposing credentials to scripts
+
+This broker scenario remains an open implementation requirement. Current
+contained acquisition remains offline-only until the broker and its fixture
+coverage are delivered.
+
 ### Requirement: A managed tool is described by a declarative spec
 
 thegn SHALL represent each externally-acquired tool as a declarative
@@ -42,6 +107,8 @@ thegn SHALL represent each externally-acquired tool as a declarative
 version, an update policy, and PATH fallback command names. The spec MUST be
 substrate-agnostic domain data in `thegn-core` (no HTTP client, no tokio, no
 side effects), so its resolution logic is unit-testable and coverage-gated.
+Configured override paths SHALL be trimmed before being returned as the
+resolved executable path; a whitespace-only path is treated as unset.
 
 The source MUST be one of: a GitHub release (repository plus a per-platform,
 per-architecture asset selector) or an npm package. The update policy MUST be
@@ -74,6 +141,12 @@ the download; the actual fetch is a separate side-effecting step.
 - **WHEN** the user has configured a binary path for a tool
 - **THEN** resolution selects the override tier and uses the configured path and
   arguments, without PATH lookup or download
+
+#### Scenario: Override whitespace is removed
+
+- **WHEN** an override path has surrounding whitespace
+- **THEN** resolution returns the trimmed path; a whitespace-only override is
+  treated as unset
 
 #### Scenario: PATH fallback before download
 
@@ -175,3 +248,36 @@ no GitHub-release asset.
 - **WHEN** a `Cargo`-sourced tool needs installation
 - **THEN** the host runs `cargo install <crate> --version <version> --root
 <managed_dir>` off the event loop and records the version marker on success
+
+### Requirement: agent-browser is an opt-in pinned native release tool
+
+The host SHALL describe the native `agent-browser` CLI as a GitHub-release
+managed tool pinned to `v0.45.0`, with a reviewed SHA-256 digest for each
+supported platform asset. Resolving or installing this CLI SHALL NOT run its
+`install` command or download Chrome for Testing; browser acquisition remains a
+separate explicit action performed by the user. The host SHALL expose an
+explicit setup action that installs the pinned CLI through the shared
+managed-tool installer. The pinned CLI's domain policy MUST be treated as
+browser-level filtering rather than the sandbox's network boundary. Its source
+refuses `--allowed-domains` with `--cdp` before navigation because WebRTC
+containment cannot be installed before existing page scripts run.
+
+#### Scenario: Native tool assets resolve only for pinned platforms
+
+- **WHEN** the host resolves agent-browser for a supported `(os, arch)` pair
+- **THEN** it selects that release's native binary and verifies its shipped
+  SHA-256 before installing it
+
+#### Scenario: Installing agent-browser does not install Chrome
+
+- **WHEN** the host installs the pinned native CLI
+- **THEN** it downloads only the selected agent-browser release asset and does
+  not invoke Chrome for Testing acquisition
+
+#### Scenario: CDP attachment refuses the domain allowlist
+
+- **WHEN** agent-browser attaches to an existing CDP browser with
+  `--allowed-domains`
+- **THEN** it refuses the launch before navigation with the unsupported
+  combination diagnostic, and sandbox network policy remains the egress
+  boundary

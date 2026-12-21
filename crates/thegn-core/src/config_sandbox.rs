@@ -199,8 +199,9 @@ pub struct SandboxLimits {
     /// default) means `"auto"` — leave 2 cores free so the machine stays
     /// responsive; `"off"`/`""` disables it; a number is an explicit core count.
     pub cpu_total: Option<String>,
-    /// Aggregate MEMORY ceiling for all panes combined (`"56g"`), applied to the
-    /// same shared slice as [`Self::cpu_total`]. Set as systemd `MemoryHigh`,
+    /// Aggregate MEMORY ceiling for all panes combined (`"56g"`, a bare byte
+    /// count, or a percentage of installed memory), applied to the same shared
+    /// slice as [`Self::cpu_total`]. Set as systemd `MemoryHigh`,
     /// not `MemoryMax`: over the line the kernel throttles allocation and
     /// reclaims *inside* the cgroup instead of OOM-killing, which is what a
     /// build workload wants — a slow `cargo build` beats a dead one, and either
@@ -366,6 +367,7 @@ impl SandboxOverlay {
         // sandbox_overlay_is_empty_covers_every_field.
         self.enabled.is_none()
             && self.backend.is_none()
+            && self.on_dormant.is_none()
             && self.default_backend.is_none()
             && self.default_env.is_none()
             && self.main_env.is_none()

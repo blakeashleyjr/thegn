@@ -27,7 +27,18 @@ pub fn family_for(
                 minor: 3,
                 ..
             } => Some("RDNA2"),
-            IpVersion { major: 9, .. } => Some("GCN5/Vega"),
+            // GC 9.0–9.3 and 9.4.0 (Vega 20) are Vega; 9.4.1+ and 9.5 are the
+            // compute-only CDNA parts (MI100/MI200/MI300/MI350), not Vega.
+            IpVersion {
+                major: 9,
+                minor: 0..=3,
+                ..
+            }
+            | IpVersion {
+                major: 9,
+                minor: 4,
+                revision: 0,
+            } => Some("GCN5/Vega"),
             _ => None,
         },
         "i915" | "xe" => Some(intel_family(pci_id)),
@@ -121,6 +132,29 @@ mod tests {
         assert_eq!(family_for(Some("nvidia"), None, None), Some("NVIDIA"));
         assert_eq!(family_for(Some("virtio_gpu"), None, None), Some("virtual"));
         assert_eq!(family_for(Some("unknown"), None, None), None);
+    }
+
+    #[test]
+    fn cdna_compute_parts_are_not_labelled_vega() {
+        let version = |minor, revision| IpVersion {
+            major: 9,
+            minor,
+            revision,
+        };
+        // Raven (9.1), Renoir (9.3) and Vega 20 (9.4.0) are Vega.
+        for (minor, revision) in [(1, 0), (2, 2), (3, 0), (4, 0)] {
+            assert_eq!(
+                family_for(Some("amdgpu"), Some(version(minor, revision)), None),
+                Some("GCN5/Vega")
+            );
+        }
+        // MI100 (9.4.1), MI200 (9.4.2), MI300 (9.4.3) and MI350 (9.5.0) are CDNA.
+        for (minor, revision) in [(4, 1), (4, 2), (4, 3), (5, 0)] {
+            assert_eq!(
+                family_for(Some("amdgpu"), Some(version(minor, revision)), None),
+                None
+            );
+        }
     }
 
     #[test]

@@ -34,6 +34,9 @@ pub struct Aggregate {
     /// Index of the child that produced the current snapshot — control ops
     /// (play/pause, next, …) target it.
     active: Mutex<Option<usize>>,
+    /// Distinguishes the initial child-0 control fallback from an all-error
+    /// snapshot, after which no child is a valid control target.
+    snapshot_failed: Mutex<bool>,
 }
 
 impl Aggregate {
@@ -43,6 +46,7 @@ impl Aggregate {
             priority,
             sticky: Mutex::new(None),
             active: Mutex::new(None),
+            snapshot_failed: Mutex::new(false),
         }
     }
 }
@@ -161,8 +165,7 @@ impl MediaBackend for Aggregate {
                     }
                 }
             }
-            if out.is_empty() && !self.children.is_empty() && failures.len() == self.children.len()
-            {
+            if out.is_empty() && !failures.is_empty() {
                 Err(failures.remove(0))
             } else {
                 Ok(out)
@@ -183,14 +186,12 @@ impl MediaBackend for Aggregate {
             .await;
             let mut children = Vec::new();
             let mut failures = Vec::new();
-            let mut non_failures = 0;
             for result in watches {
                 match result {
                     Ok(Some(watch)) => {
-                        non_failures += 1;
                         children.push(watch);
                     }
-                    Ok(None) => non_failures += 1,
+                    Ok(None) => {}
                     Err(error) => failures.push(error),
                 }
             }
@@ -198,7 +199,7 @@ impl MediaBackend for Aggregate {
                 Ok(Some(
                     Box::new(AggregateWatch { children }) as Box<dyn MediaWatch + Send>
                 ))
-            } else if !self.children.is_empty() && non_failures == 0 {
+            } else if !failures.is_empty() {
                 Err(failures.remove(0))
             } else {
                 Ok(None)
@@ -245,6 +246,8 @@ impl Aggregate {
                 let chosen = active
                     .and_then(|active| failures.iter().position(|(idx, _)| *idx == active))
                     .unwrap_or(0);
+                *self.active.lock().unwrap() = None;
+                *self.snapshot_failed.lock().unwrap() = true;
                 return Err(failures.swap_remove(chosen).1);
             }
             *self.active.lock().unwrap() = None;
@@ -261,6 +264,7 @@ impl Aggregate {
         let pick = choose_state(&view, &self.priority, sticky.as_deref()).unwrap_or(0);
         let (child_idx, chosen) = cands.swap_remove(pick);
         *self.active.lock().unwrap() = Some(child_idx);
+        *self.snapshot_failed.lock().unwrap() = false;
         *self.sticky.lock().unwrap() = Some(chosen.state.player.clone());
         Ok(Some(chosen))
     }
@@ -286,6 +290,9 @@ impl Aggregate {
     /// The child that produced the current snapshot (control target). Falls back
     /// to the first child before the first snapshot.
     fn active_child(&self) -> Result<&MediaClient, MediaError> {
+        if *self.snapshot_failed.lock().unwrap() {
+            return Err(MediaError::NoPlayer);
+        }
         let idx = self.active.lock().unwrap().unwrap_or(0);
         self.children.get(idx).ok_or(MediaError::NoPlayer)
     }
@@ -311,7 +318,7 @@ const NO_CAPS: MediaCaps = MediaCaps {
 /// across sources on the player name:
 ///
 /// 1. **priority** — the first whose player equals or contains a configured
-///    `players_priority` entry;
+///    nonempty `players_priority` entry;
 /// 2. **sticky-active** — keep the last-shown player while it stays playing/paused;
 /// 3. **first playing** in child order;
 /// 4. **sticky-present** — keep the last-shown player if still present at all
@@ -328,6 +335,9 @@ pub fn choose_state(
         return None;
     }
     for p in priority {
+        if p.is_empty() {
+            continue;
+        }
         if let Some(i) = candidates
             .iter()
             .position(|(name, _)| name == p || name.contains(p.as_str()))
@@ -400,6 +410,28 @@ mod tests {
     fn priority_wins_across_sources() {
         let c = [("spotify", PAUSED), ("mpd", PLAYING)];
         let pri = vec!["mpd".to_string()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+    fn empty_priority_does_not_match_every_source() {
+        let c = [("mpd", STOPPED), ("spotify", PLAYING)];
+        let pri = vec![String::new()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+
+    fn empty_priority_entry_does_not_pin_first_source() {
+        let c = [("mpd", STOPPED), ("spotify", PLAYING)];
+        let pri = vec![String::new()];
+        assert_eq!(choose_state(&c, &pri, None), Some(1));
+    }
+
+    #[test]
+    fn empty_priority_entry_does_not_mask_later_named_priority() {
+        let c = [("paused", PAUSED), ("mpv", PLAYING)];
+        let pri = vec![String::new(), "mpv".to_string()];
         assert_eq!(choose_state(&c, &pri, None), Some(1));
     }
 
@@ -760,8 +792,29 @@ mod tests {
             aggregate.snapshot().await,
             Err(MediaError::Backend("active failed".into()))
         );
-        assert_eq!(*aggregate.active.lock().unwrap(), Some(1));
+        assert_eq!(*aggregate.active.lock().unwrap(), None);
         assert_eq!(*aggregate.sticky.lock().unwrap(), Some("sticky".into()));
+    }
+
+    #[tokio::test]
+    async fn all_error_snapshot_disables_control_dispatch() {
+        let (first, first_error, first_controls) =
+            snapshot_backend_with_observers(Some(MediaState {
+                player: "first".into(),
+                state: PLAYING,
+                ..MediaState::default()
+            }));
+        let (second, second_error, second_controls) = snapshot_backend_with_observers(None);
+        let aggregate = Aggregate::new(vec![first, second], Vec::new());
+
+        assert_eq!(aggregate.snapshot().await.unwrap().unwrap().player, "first");
+        *first_error.lock().unwrap() = Some(MediaError::Backend("first failed".into()));
+        *second_error.lock().unwrap() = Some(MediaError::Backend("second failed".into()));
+
+        assert!(aggregate.snapshot().await.is_err());
+        assert_eq!(aggregate.play_pause().await, Err(MediaError::NoPlayer));
+        assert_eq!(first_controls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(second_controls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -864,6 +917,8 @@ mod tests {
 
     struct SnapshotBackend {
         result: Result<Option<MediaState>, MediaError>,
+        failure_override: Option<std::sync::Arc<std::sync::Mutex<Option<MediaError>>>>,
+        control_dispatches: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
         caps: MediaCaps,
         snapshot_caps: Option<MediaCaps>,
         queue_page: Option<crate::model::QueuePage>,
@@ -877,6 +932,8 @@ mod tests {
     ) -> MediaClient {
         Box::new(SnapshotBackend {
             result,
+            failure_override: None,
+            control_dispatches: None,
             caps,
             snapshot_caps,
             queue_page: None,
@@ -891,6 +948,8 @@ mod tests {
     ) -> MediaClient {
         Box::new(SnapshotBackend {
             result,
+            failure_override: None,
+            control_dispatches: None,
             caps,
             snapshot_caps: None,
             queue_page: Some(queue_page),
@@ -905,6 +964,8 @@ mod tests {
     ) -> MediaClient {
         Box::new(SnapshotBackend {
             result,
+            failure_override: None,
+            control_dispatches: None,
             caps,
             snapshot_caps: None,
             queue_page: None,
@@ -912,14 +973,35 @@ mod tests {
         })
     }
 
+    fn snapshot_backend_with_observers(
+        state: Option<MediaState>,
+    ) -> (
+        MediaClient,
+        std::sync::Arc<std::sync::Mutex<Option<MediaError>>>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let failure_override = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let control_dispatches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = SnapshotBackend {
+            result: Ok(state),
+            failure_override: Some(failure_override.clone()),
+            control_dispatches: Some(control_dispatches.clone()),
+            caps: NO_CAPS,
+            snapshot_caps: None,
+            queue_page: None,
+            playlist_page: None,
+        };
+        (Box::new(backend), failure_override, control_dispatches)
+    }
+
     impl MediaBackend for SnapshotBackend {
         fn snapshot(&self) -> BoxFuture<'_, Result<Option<MediaState>, MediaError>> {
-            Box::pin(async move { self.result.clone() })
+            Box::pin(async move { self.snapshot_result() })
         }
 
         fn snapshot_with_caps(&self) -> BoxFuture<'_, Result<Option<MediaSnapshot>, MediaError>> {
             Box::pin(async move {
-                self.result.clone().map(|state| {
+                self.snapshot_result().map(|state| {
                     state.map(|state| MediaSnapshot {
                         state,
                         caps: self.snapshot_caps.unwrap_or(self.caps),
@@ -929,6 +1011,9 @@ mod tests {
         }
 
         fn play_pause(&self) -> BoxFuture<'_, Result<(), MediaError>> {
+            if let Some(dispatches) = &self.control_dispatches {
+                dispatches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             no_player()
         }
         fn next(&self) -> BoxFuture<'_, Result<(), MediaError>> {
@@ -965,6 +1050,20 @@ mod tests {
 
         fn playlist_page(&self) -> BoxFuture<'_, Result<crate::model::PlaylistPage, MediaError>> {
             Box::pin(async move { Ok(self.playlist_page.clone().unwrap_or_default()) })
+        }
+    }
+
+    impl SnapshotBackend {
+        fn snapshot_result(&self) -> Result<Option<MediaState>, MediaError> {
+            if let Some(error) = self
+                .failure_override
+                .as_ref()
+                .and_then(|override_error| override_error.lock().unwrap().clone())
+            {
+                Err(error)
+            } else {
+                self.result.clone()
+            }
         }
     }
 

@@ -91,7 +91,7 @@ impl ResolvedTarget {
 /// refine it.
 ///
 /// `override_backend` is the worktree's saved `sandbox_backend` (the DB column,
-/// carried on the loop via `model.active_sandbox_backend` — no read here). A
+/// carried on the loop from the sidebar's hydrated worktree row — no read here). A
 /// valid, non-`auto` override wins over the global `[sandbox] backend`, so an
 /// uncontained worktree (`none`) seeds the host plan even under a sandboxed
 /// default, and a pinned worktree seeds its own backend. Empty/`auto`/unknown
@@ -119,9 +119,10 @@ pub(crate) fn seed_target(
     use thegn_core::sandbox::Backend as B;
     // Prefer a valid, non-`auto` per-worktree override over the global default;
     // an empty/`auto`/unparseable value falls back to config.
+    // The parser is case-insensitive, so `auto` is filtered AFTER parsing: a
+    // stored `AUTO` must fall back to config too, not mask it.
     let effective = override_backend
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "auto")
+        .filter(|s| thegn_core::launch_backend::saved_pick_is_override(Some(*s)))
         .and_then(|s| thegn_core::config::SandboxBackend::from_str_validated(s).ok())
         .unwrap_or(cfg.sandbox.backend);
     // `auto` (None) means the chain resolves off-thread — unknowable here.
@@ -482,6 +483,37 @@ mod tests {
         assert_eq!(seed_target(&cfg, false, Some("")), None);
         assert_eq!(seed_target(&cfg, false, Some("auto")), None);
         assert_eq!(seed_target(&cfg, false, Some("nonsense")), None);
+    }
+
+    #[test]
+    fn saved_none_pick_seeds_host_despite_global_podman() {
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Podman;
+        let target = seed_target(&cfg, false, Some("none")).unwrap();
+        assert_eq!(target.backend, BackendClass::Host);
+        let steps = plan_for(&target).into_steps();
+        assert_eq!(
+            steps.last().map(|step| step.label.as_str()),
+            Some(SHELL_LABEL)
+        );
+    }
+
+    #[test]
+    fn seed_target_auto_override_falls_back_to_config_in_any_case() {
+        // `from_str_validated` is case-insensitive; an `AUTO`/` Auto ` override
+        // must fall back to the global backend like `auto` does, not parse to
+        // `Auto` and mask a configured bwrap (which declines to the generic seed).
+        let mut cfg = thegn_core::config::Config::default();
+        cfg.sandbox.enabled = true;
+        cfg.sandbox.backend = thegn_core::config::SandboxBackend::Bwrap;
+        for o in ["auto", "AUTO", " Auto "] {
+            assert_eq!(
+                seed_target(&cfg, false, Some(o)).map(|t| t.backend),
+                Some(BackendClass::HostToolchain("bwrap".into())),
+                "override {o:?} falls back to config"
+            );
+        }
     }
 
     #[test]

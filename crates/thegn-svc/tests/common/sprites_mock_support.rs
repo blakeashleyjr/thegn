@@ -81,6 +81,7 @@ pub struct Recorded {
     pub path: String,
     pub body: Vec<u8>,
     pub auth: String,
+    pub sprites_api_version: Option<String>,
 }
 
 pub struct Mock {
@@ -184,6 +185,7 @@ pub(super) fn handle(
         path: path.clone(),
         body: body.clone(),
         auth,
+        sprites_api_version: headers.get("sprites-api-version").cloned(),
     });
     if method == "GET" && (path.contains("/exec?") || path.contains("/exec/")) {
         handle_exec_websocket(stream, &headers, &path, &fs);
@@ -218,11 +220,16 @@ pub(super) fn handle(
             sprites.push(name.clone());
         }
         drop(sprites);
+        let backend = if headers.contains_key("sprites-api-version") {
+            r#", "backend":"sprites_2""#
+        } else {
+            ""
+        };
         (
             "200 OK",
             "application/json",
             format!(
-                r#"{{"id":"sprite-abc","name":"{name}","status":"cold","url":"https://x.sprites.app"}}"#
+                r#"{{"id":"sprite-abc","name":"{name}","status":"cold","url":"https://x.sprites.app"{backend}}}"#
             )
             .into_bytes(),
         )
@@ -233,6 +240,12 @@ pub(super) fn handle(
         let name = path.trim_start_matches("/v1/sprites/");
         inventory.lock().unwrap().retain(|sprite| sprite != name);
         ("204 No Content", "text/plain", Vec::new())
+    } else if method == "POST" && path.ends_with("/exec") {
+        (
+            "200 OK",
+            "application/x-ndjson",
+            b"{\"type\":\"exec_status\",\"status\":\"running\"}\n{\"type\":\"stdout\",\"data\":\"v2 output\\n\"}\n{\"type\":\"exec\",\"exit_status\":7}\n".to_vec(),
+        )
     } else {
         route(&method, &path, restore_error, &inventory)
     };

@@ -37,14 +37,14 @@ pub enum RowKind {
     EmptyHint,
     /// A **derived** `Pipelines` folder under a workspace: one per workspace
     /// that has at least one pipeline lane, holding the lanes (see
-    /// [`crate::sidebar_pipeline`]). Collapsible; carries no `folder_id` and
+    /// `crate::sidebar_pipeline`). Collapsible; carries no `folder_id` and
     /// no `tab_target`, and is deliberately NOT a [`RowKind::Folder`]: the
     /// file/unfile/rename/reorder paths all resolve a real `folders` row,
     /// which a derived folder has not got.
     PipelineGroup,
     /// A **derived** pipeline lane folder (`THE-74`), one per issue the
     /// dispatch roster knows — rows of ANY status, so it survives a restart
-    /// (see [`crate::sidebar_pipeline`]). Collapsible; carries no `folder_id`
+    /// (see `crate::sidebar_pipeline`). Collapsible; carries no `folder_id`
     /// and no `tab_target`, and is deliberately NOT a [`RowKind::Folder`] for
     /// the same reason: there is no `folders` row behind it.
     PipelineLane,
@@ -279,6 +279,8 @@ pub struct SidebarRow {
     pub tab_target: Option<RowTarget>,
     /// Whether this row is (in) the session's active worktree/tab.
     pub active: bool,
+    /// Whether this worktree has a live, non-shell coding agent bound to it.
+    pub has_agent: bool,
     /// For Worktree rows: the worktree path — the key for git/activity/disk
     /// lookups, and for row actions like "copy path". For Workspace rows: the
     /// repo path (the remove-workspace target), or `None` for a live fallback
@@ -402,6 +404,7 @@ impl SidebarRow {
             workspace_slug: workspace_slug.into(),
             tab_target: None,
             active: false,
+            has_agent: false,
             worktree_path: None,
             pin_key: String::new(),
             branch: None,
@@ -533,6 +536,9 @@ pub struct SidebarStatus {
     /// worktree), so the displayed branch must come from here or it goes stale
     /// forever. Absent for a detached HEAD or a worktree never scanned.
     pub branches: std::collections::BTreeMap<String, String>,
+    /// Git-observed branch identity keyed by worktree path, excluding detached
+    /// markers and creation-time display fallbacks.
+    pub observed_branches: std::collections::BTreeMap<String, String>,
     /// Read-only devcontainer variant/provider status, keyed by worktree path.
     pub devcontainer_status: std::collections::BTreeMap<String, String>,
     pub agent: std::collections::BTreeMap<String, String>,
@@ -599,7 +605,7 @@ pub struct SidebarStatus {
     pub plugin_fields: std::collections::BTreeMap<String, Vec<PluginFieldValue>>,
     /// The derived lane folders under each project's Pipelines group. The
     /// bounded roster names issue lanes; persisted-only ownership paths get a
-    /// stable path lane. See [`crate::sidebar_pipeline::lanes_with_persisted_paths`].
+    /// stable path lane. See `crate::sidebar_pipeline::lanes_with_persisted_paths`.
     pub pipeline_lanes: Vec<crate::sidebar_pipeline::Lane>,
     /// Durable ownership from every persisted staged dispatch row. This is
     /// deliberately independent of the bounded roster used to name lanes.
@@ -676,7 +682,7 @@ pub struct ViewState {
     /// Persisted as `more_open:{group key}` (`"1"`) in `ui_state`.
     pub more_open: HashSet<String>,
     /// Frozen sort keys, armed while the user is navigating the bar (see
-    /// [`crate::sidebar_freeze`]). While `Some`, the computed sorts read this
+    /// `crate::sidebar_freeze`). While `Some`, the computed sorts read this
     /// snapshot instead of the live [`SidebarStatus`] maps, so rows cannot move
     /// under the cursor. `Arc` so a rebuild clones a pointer, not three maps.
     ///
@@ -685,6 +691,10 @@ pub struct ViewState {
     pub freeze: Option<std::sync::Arc<crate::sidebar_freeze::SortFreeze>>,
     /// Batch groups the user opened (`batch_open:{key}` = "1"); absent = collapsed.
     pub batch_open: HashSet<String>,
+    /// Workspaces opened from the inactive-workspace fold, paired with the
+    /// active workspace that scopes the expansion. These are session-only and
+    /// expire when the active workspace identity changes.
+    pub inactive_workspace_open: HashSet<(String, String)>,
     /// "Clear finished" cut-offs, keyed by workspace slug (epoch ms): a
     /// finished pipeline lane whose last activity is at or before the cut-off
     /// leaves that workspace's sidebar (its worktree is untouched). Persisted
@@ -932,21 +942,22 @@ struct Group {
 /// Map a terminal's connection to its host group: `(collapse-key, display
 /// label, is_local)`. Local terminals (empty connection, or the literal
 /// `local`/`shell`) all collapse into one `local` group. Remote terminals group
-/// by host: the `ssh `/`mosh ` prefix is stripped, then the portion after the
-/// last `@` is the host — so `dave@prod` and `root@prod` fold into one `prod`
+/// by host: the `ssh `/`mosh ` prefix is stripped, then the first target
+/// argument is used; the portion after the last `@` is the host — so
+/// `dave@prod` and `root@prod` fold into one `prod`
 /// section. The collapse-key is lowercased so casing never splits a group.
 pub(crate) fn terminal_host(conn: &str, kind: &str) -> (String, String, bool) {
     let c = conn.trim();
     if c.is_empty() || c == "local" || c == "shell" || kind == "local" {
         return ("local".into(), "local".into(), true);
     }
-    let target = c
-        .strip_prefix("ssh ")
-        .or_else(|| c.strip_prefix("mosh "))
-        .unwrap_or(c)
-        .trim();
-    let host = target.rsplit('@').next().unwrap_or(target).trim();
-    let host = if host.is_empty() { target } else { host };
+    let target = crate::terminal_wizard::connection_target(c).unwrap_or_else(|| c.to_string());
+    let host = target.rsplit('@').next().unwrap_or(&target).trim();
+    let host = if host.is_empty() {
+        target.as_str()
+    } else {
+        host
+    };
     (host.to_lowercase(), host.to_string(), false)
 }
 
@@ -1139,6 +1150,7 @@ pub fn build_rows(
     } else if view.lead_setup_row {
         push_lead_setup_section(&mut rows, view.lead_disabled_reason.as_deref());
     }
+    let lead_len = rows.len();
 
     // Every ordering key the computed sorts read, in one place: the live status
     // maps, or the frozen snapshot while the user is navigating the bar (see
@@ -1157,21 +1169,16 @@ pub fn build_rows(
     }
 
     // Index the DB rows once. `build_rows` runs on every tab/worktree switch
-    // AND on every filter keystroke, and the per-group / per-folder lookups
-    // below were linear rescans of `db_worktrees` — O(groups × worktrees) per
-    // rebuild. `or_insert` keeps `.find()`'s first-match semantics.
+    // AND on every filter keystroke, and the per-group lookups below were
+    // linear rescans of `db_worktrees` — O(groups × worktrees) per rebuild.
+    // `or_insert` keeps `.find()`'s first-match semantics.
     let mut db_by_tab: std::collections::HashMap<&str, &DbWorktree> =
         std::collections::HashMap::with_capacity(db_worktrees.len());
-    let mut db_by_folder: std::collections::HashMap<i64, Vec<&DbWorktree>> =
-        std::collections::HashMap::new();
     // Per-slug rows keep `db_worktrees`' order (the DB's position ordering).
     let mut db_by_slug: std::collections::HashMap<&str, Vec<&DbWorktree>> =
         std::collections::HashMap::new();
     for w in db_worktrees {
         db_by_tab.entry(w.tab_name.as_str()).or_insert(w);
-        if let Some(fid) = w.folder_id {
-            db_by_folder.entry(fid).or_default().push(w);
-        }
         db_by_slug.entry(w.slug.as_str()).or_default().push(w);
     }
     // The persisted DB paths cover pipeline worktrees whose rows have aged out
@@ -1370,8 +1377,22 @@ pub fn build_rows(
         }
     }
 
+    let active_slug = session
+        .active_group()
+        .filter(|group| group.kind != crate::session::GroupKind::Terminal)
+        .and_then(|group| split_tab(&group.name).map(|(slug, _)| slug));
+    let active_key = active_slug.as_deref().unwrap_or_default();
     for (repo_slug, display, kind, repo_path) in if view.flat { Vec::new() } else { workspaces } {
-        let collapsed = view.collapsed.contains(repo_slug);
+        let transient_open = view.display.inactive_workspaces
+            == thegn_core::config::InactiveWorkspaces::Main
+            && view
+                .inactive_workspace_open
+                .contains(&(active_key.to_string(), repo_slug.clone()));
+        let active_workspace_is_expanded = view.display.inactive_workspaces
+            == thegn_core::config::InactiveWorkspaces::Main
+            && active_slug.as_deref() == Some(repo_slug.as_str());
+        let collapsed =
+            view.collapsed.contains(repo_slug) && !active_workspace_is_expanded && !transient_open;
         rows.push(SidebarRow {
             folder_gone: false,
             // Workspace rows carry the repo path (not a worktree path) so the
@@ -1528,31 +1549,7 @@ pub fn build_rows(
         for folder in workspace_folders {
             let folder_key = format!("{repo_slug}/folder:{}", folder.folder_id);
             let folder_collapsed = view.collapsed.contains(&folder_key);
-            let mut child_count = 0usize;
-            if let Some(filed) = filed_in_folders.get(&folder.folder_id) {
-                child_count = filed.len();
-            }
-            // Also count DB-registered (unloaded) worktrees filed to this folder
-            // (indexed lookup), so the count stays accurate when the workspace
-            // is dormant.
-            for w in db_by_folder
-                .get(&folder.folder_id)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-            {
-                if !view.flat
-                    && pipeline_paths.contains(&crate::sidebar_pipeline::path_identity(&w.path))
-                {
-                    continue;
-                }
-                let already_counted = filed_in_folders
-                    .get(&folder.folder_id)
-                    .map(|v| v.iter().any(|g| g.label == w.branch))
-                    .unwrap_or(false);
-                if !already_counted {
-                    child_count += 1;
-                }
-            }
+            let child_count = filed_in_folders.get(&folder.folder_id).map_or(0, Vec::len);
             rows.push(SidebarRow {
                 folder_gone: false,
                 pin_key: folder_key.clone(),
@@ -1692,9 +1689,6 @@ pub fn build_rows(
                 ..SidebarRow::base(RowKind::TerminalHost, 1, label.clone(), slug.clone())
             });
 
-            if collapsed {
-                continue;
-            }
             for t in terms {
                 let active = session
                     .worktrees
@@ -1707,6 +1701,7 @@ pub fn build_rows(
                     .map(|i| RowTarget::Tab(i, session.worktrees[i].active_tab));
 
                 rows.push(SidebarRow {
+                    visible: !collapsed,
                     folder_gone: false,
                     tab_target: target.or_else(|| {
                         Some(RowTarget::Workspace {
@@ -1803,9 +1798,10 @@ pub fn build_rows(
 
     fold::rollup_batch_stats(&mut rows);
 
-    apply_pins(&mut rows, &view.pins);
+    apply_pins(&mut rows, &view.pins, lead_len);
     apply_row_limits(&mut rows, view);
     apply_filter(&mut rows, &view.filter);
+    fold::apply_inactive_workspaces(&mut rows, view);
     rows
 }
 
@@ -1845,7 +1841,12 @@ fn push_other_group(
     view: &ViewState,
     mk_row: &dyn Fn(&Group, u8, String) -> SidebarRow,
 ) {
-    let others: Vec<&Group> = groups.iter().filter(|g| g.external).collect();
+    // A gone row renders at the repository tail whatever its classification;
+    // listing it here too would emit it twice under one pin key.
+    let others: Vec<&Group> = groups
+        .iter()
+        .filter(|g| g.external && !g.folder_gone)
+        .collect();
     if others.is_empty() {
         return;
     }
@@ -2317,6 +2318,10 @@ fn worktree_row(
     SidebarRow {
         tab_target: Some(gr.target.clone()),
         active: gr.active,
+        has_agent: wt_path
+            .as_deref()
+            .and_then(|path| status.agent.get(path))
+            .is_some_and(|agent| thegn_core::activity::is_real_agent(agent)),
         worktree_path: wt_path,
         pin_key,
         branch: Some(live_branch.unwrap_or_else(|| gr.label.clone())),
@@ -2536,12 +2541,16 @@ fn sort_groups(groups: &mut [Group], sort: SortMode, keys: &crate::sidebar_freez
 /// Operates hierarchically: workspace blocks reorder among workspaces, and
 /// within each workspace its worktree blocks reorder among worktrees — so a
 /// pinned worktree rises within its repo, and a pinned workspace rises overall.
-fn apply_pins(rows: &mut Vec<SidebarRow>, pins: &[String]) {
+fn apply_pins(rows: &mut Vec<SidebarRow>, pins: &[String], lead_len: usize) {
     if pins.is_empty() {
         return;
     }
-    let original = std::mem::take(rows);
-    *rows = reorder_level(original, pins);
+    // The LEAD section is pinned above every workspace (docs/help/lead.md):
+    // it leads the list and never takes part in the reorder, or a pinned
+    // workspace block would float above it. Use the captured boundary so a
+    // real workspace named `lead` stays in the reorderable workspace section.
+    let rest = rows.split_off(lead_len);
+    rows.extend(reorder_level(rest, pins));
 }
 
 /// Reorder a contiguous run of rows whose first element is at the run's minimum
@@ -2662,6 +2671,10 @@ fn apply_filter(rows: &mut [SidebarRow], filter: &str) {
                 if keep[i] {
                     if let Some(w) = last_workspace {
                         keep[w] = true; // surface the parent repo header
+                    } else if let Some(s) = last_section {
+                        // Flat layout: no repo header, the WORKTREES banner
+                        // is the parent (as TERMINALS is for a terminal).
+                        keep[s] = true;
                     }
                     // A filed worktree (depth 2) also surfaces its folder
                     // header so it isn't shown parentless; a loose worktree
@@ -3082,6 +3095,54 @@ mod tests {
                 tier: thegn_core::merge_queue_view::MqTier::Blocked,
                 count: 1,
             })
+        );
+    }
+
+    #[test]
+    fn inactive_workspace_mode_expands_the_active_workspace_without_clearing_its_saved_collapse() {
+        let s = session(
+            vec![tab("alpha/home", "/wt/alpha"), tab("beta/feat", "/wt/beta")],
+            0,
+        );
+        let ws = vec![
+            (
+                "alpha".into(),
+                "alpha".into(),
+                "repo".into(),
+                "/repos/alpha".into(),
+            ),
+            (
+                "beta".into(),
+                "beta".into(),
+                "repo".into(),
+                "/repos/beta".into(),
+            ),
+        ];
+        let view = ViewState {
+            collapsed: ["alpha".to_string()].into_iter().collect(),
+            display: crate::sidebar_view::SidebarDisplay {
+                inactive_workspaces: thegn_core::config::InactiveWorkspaces::Main,
+                ..crate::sidebar_view::SidebarDisplay::default()
+            },
+            ..ViewState::default()
+        };
+        let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &[]);
+        let alpha = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Workspace && row.workspace_slug == "alpha")
+            .unwrap();
+        let alpha_home = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Worktree && row.workspace_slug == "alpha")
+            .unwrap();
+        assert!(
+            !alpha.collapsed,
+            "the active workspace expands for this view mode"
+        );
+        assert!(alpha_home.visible);
+        assert!(
+            view.collapsed.contains("alpha"),
+            "manual preference stays persisted in view state"
         );
     }
 
@@ -3696,11 +3757,31 @@ mod tests {
         (live, vec![feat, newer])
     }
 
+    fn drop_removed_for_sidebar(
+        live: &mut Session,
+        removed: &[String],
+        live_pane: impl Fn(u32) -> bool,
+    ) {
+        let mut crashes = std::collections::HashMap::new();
+        let mut fired = std::collections::HashSet::new();
+        let mut extended = std::collections::HashSet::new();
+        crate::workspace_switch_prep::drop_removed_placeholders(
+            live,
+            removed,
+            live_pane,
+            &mut crate::handlers::tab_keys::GroupIndexedState {
+                respawn_crash_count: &mut crashes,
+                shell_watchdog_fired: &mut fired,
+                shell_watchdog_extended: &mut extended,
+            },
+        );
+    }
+
     #[test]
     fn live_and_dormant_rows_match_when_registry_dropped_a_worktree() {
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| false);
+        drop_removed_for_sidebar(&mut live, &removed, |_| false);
         let dormant = session(vec![], 0);
         let live_rows = app_worktree_rows(&live, &dbw);
         assert_eq!(live_rows, app_worktree_rows(&dormant, &dbw));
@@ -3712,7 +3793,7 @@ mod tests {
     fn removed_worktree_is_never_rendered_live_or_dormant() {
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| false);
+        drop_removed_for_sidebar(&mut live, &removed, |_| false);
         for s in [live, session(vec![], 0)] {
             assert!(
                 !app_worktree_rows(&s, &dbw)
@@ -3728,7 +3809,7 @@ mod tests {
         // tab, failed best-effort registration, background add) stays reachable.
         let (mut live, dbw) = ghost_fixture();
         let removed = vec!["app/ghost".to_string()];
-        crate::workspace_switch_prep::drop_removed_placeholders(&mut live, &removed, |_| true);
+        drop_removed_for_sidebar(&mut live, &removed, |_| true);
         assert!(
             app_worktree_rows(&live, &dbw)
                 .iter()
@@ -4449,6 +4530,22 @@ mod tests {
             ("prod".into(), "prod".into(), false)
         );
         assert_eq!(
+            terminal_host("ssh prod -p 2222", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -p 2222 dave@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -b 192.0.2.10 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -vp 2222 user@prod", "remote"),
+            ("prod".into(), "prod".into(), false)
+        );
+        assert_eq!(
             terminal_host("mosh root@prod", "remote"),
             ("prod".into(), "prod".into(), false)
         );
@@ -4457,6 +4554,32 @@ mod tests {
             terminal_host("Box1.internal", "remote"),
             ("box1.internal".into(), "Box1.internal".into(), false)
         );
+        assert_eq!(
+            terminal_host("ssh -J bastion builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+        assert_eq!(
+            terminal_host("ssh -p 2222 -J bastion builder", "remote"),
+            ("builder".into(), "builder".into(), false)
+        );
+    }
+
+    #[test]
+    fn terminal_host_options_share_group_and_tab_bar_label() {
+        let terminals = vec![
+            term("with-jump", "remote", "ssh -J bastion builder"),
+            term("plain", "remote", "ssh builder"),
+        ];
+
+        let groups = terminal_hosts_ordered(&terminals);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "builder");
+        assert_eq!(groups[0].1, "builder");
+        assert_eq!(groups[0].3.len(), 2);
     }
 
     #[test]
@@ -4670,7 +4793,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_host_hides_its_terminals() {
+    fn collapsed_host_terminals_remain_filterable() {
         let s = session(vec![], 0);
         let ws: Vec<(String, String, String, String)> = vec![];
         let terms = vec![term("local", "local", ""), term("t1", "remote", "ssh prod")];
@@ -4679,20 +4802,38 @@ mod tests {
             ..Default::default()
         };
         let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &terms);
-        // The prod host row is present but its terminal `t1` is not.
+        // The terminal row remains in the model but is hidden while collapsed.
         assert!(
             rows.iter()
                 .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod")
         );
         assert!(
-            !rows
-                .iter()
-                .any(|r| r.kind == RowKind::Terminal && r.label == "t1")
+            rows.iter()
+                .any(|r| r.kind == RowKind::Terminal && r.label == "t1" && !r.visible)
         );
         // The local group is still expanded.
         assert!(
             rows.iter()
                 .any(|r| r.kind == RowKind::Terminal && r.label == "local")
+        );
+
+        let filtered = ViewState {
+            collapsed: ["terminals/host:prod".to_string()].into_iter().collect(),
+            filter: "t1".into(),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &ws, &filtered, &no_activity(), &[], &[], &terms);
+        assert!(
+            rows.iter()
+                .any(|r| { r.kind == RowKind::Terminal && r.label == "t1" && r.visible })
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::TerminalHost && r.label == "prod" && r.visible)
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == RowKind::SectionHeading && r.label == "TERMINALS" && r.visible)
         );
     }
 
@@ -4876,23 +5017,28 @@ mod tests {
     #[test]
     fn worktree_with_orphaned_folder_id_falls_back_to_loose() {
         // Regression: a worktree whose `folder_id` points at a folder that is
-        // NOT in this workspace's folder set (e.g. a merge-queue `file_into`
-        // that recorded the folder under a `repo_path` string that doesn't
-        // byte-match the workspace's, so the header is filtered out) must still
-        // render — as a loose row — never vanish.
-        let (s, ws, mut dbw, folders) = folder_fixture();
-        // The worktree is filed into folder 1, but the only folder row we pass
-        // belongs to a DIFFERENT repo_path, so it yields no header here.
+        // NOT in this workspace's folder set (for example, an id owned by a
+        // different workspace) must still render — as a loose row — never vanish.
+        let (s, ws, mut dbw, _) = folder_fixture();
+        // The worktree is filed into folder 1, but that folder belongs to web,
+        // so it yields no header under app and the worktree falls back to loose.
         dbw[0].folder_id = Some(1);
+        let ws = [
+            ws[0].clone(),
+            (
+                "web".to_string(),
+                "web".to_string(),
+                "repo".to_string(),
+                "/repos/web".to_string(),
+            ),
+        ];
         let mismatched = vec![thegn_core::models::FolderRow {
             folder_id: 1,
-            repo_path: "/some/other/path".into(),
+            repo_path: "/repos/web".into(),
             name: "Backend".into(),
             position: 0,
             created_at: 0,
         }];
-        let _ = folders; // fixture's matching folder intentionally unused here.
-
         let rows = build_rows(
             &s,
             &ws,
@@ -4902,10 +5048,20 @@ mod tests {
             &mismatched,
             &[],
         );
-        // No folder header renders (repo_path mismatch)…
+        // The folder header belongs to web, not app…
         assert!(
-            !rows.iter().any(|r| r.kind == RowKind::Folder),
-            "mismatched folder must not render a header"
+            !rows
+                .iter()
+                .any(|r| r.kind == RowKind::Folder && r.workspace_slug == "app"),
+            "a folder owned by web must not render under app"
+        );
+        let web_folder = rows
+            .iter()
+            .find(|r| r.kind == RowKind::Folder && r.workspace_slug == "web")
+            .expect("the owning workspace renders its folder");
+        assert_eq!(
+            web_folder.child_count, 0,
+            "foreign worktree is not its child"
         );
         // …but the filed worktree is still visible, as a loose (depth 1) row.
         let feat = rows
@@ -7274,5 +7430,133 @@ mod tests {
             .collect();
         assert!(labels.contains("tg/b161-b161-lane03"));
         assert!(labels.len() >= 50, "every worktree is its own row");
+    }
+
+    // --- HUNT-host-175 regressions -------------------------------------------
+
+    #[test]
+    fn folder_count_does_not_double_count_a_worktree_whose_branch_moved() {
+        // `DbWorktree::branch` is the LIVE git branch; after a `git checkout`
+        // inside the filed worktree it no longer equals the tab label.
+        let (s, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].branch = "feat-renamed".into();
+        let rows = build_rows(
+            &s,
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        let filed = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.depth == 2)
+            .count();
+        assert_eq!(filed, 1);
+        assert_eq!(folder.child_count, 1, "one filed worktree, not two");
+    }
+
+    #[test]
+    fn folder_count_excludes_a_gone_worktree_rendered_at_the_tail() {
+        let (_, ws, mut dbw, folders) = folder_fixture();
+        dbw[0].folder_gone = true;
+        // Dormant workspace: every row comes from the registry.
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &ViewState::default(),
+            &no_activity(),
+            &dbw,
+            &folders,
+            &[],
+        );
+        let folder = rows.iter().find(|r| r.kind == RowKind::Folder).unwrap();
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.kind == RowKind::Worktree && r.depth == 2),
+            "the gone row is not filed under the folder"
+        );
+        assert_eq!(folder.child_count, 0);
+    }
+
+    #[test]
+    fn gone_external_worktree_renders_once_at_the_tail_in_group_mode() {
+        let ws = app_workspace();
+        let dbw = vec![DbWorktree {
+            external: true,
+            folder_gone: true,
+            ..db_row("app", "ext-gone")
+        }];
+        let rows = build_rows(
+            &session(vec![], 0),
+            &ws,
+            &view_with(ExternalWorktrees::Group),
+            &no_activity(),
+            &dbw,
+            &[],
+            &[],
+        );
+        let hits: Vec<&SidebarRow> = rows
+            .iter()
+            .filter(|r| r.kind == RowKind::Worktree && r.pin_key == "app/ext-gone")
+            .collect();
+        assert_eq!(hits.len(), 1, "one row per worktree identity");
+        assert_eq!(hits[0].depth, 1, "gone rows live at the repository tail");
+        assert!(!rows.iter().any(|r| r.kind == RowKind::OtherGroup));
+    }
+
+    #[test]
+    fn pinned_workspace_never_floats_above_the_lead_section() {
+        let s = session(vec![tab("app/home", "/repos/app")], 0);
+        let ws = vec![
+            (
+                "lead".to_string(),
+                "lead".to_string(),
+                "repo".to_string(),
+                "/repos/lead".to_string(),
+            ),
+            (
+                "web".to_string(),
+                "web".to_string(),
+                "repo".to_string(),
+                "/repos/web".to_string(),
+            ),
+        ];
+        for (lead_enabled, lead_setup_row) in [(true, false), (false, true)] {
+            let view = ViewState {
+                lead_enabled,
+                lead_setup_row,
+                pins: vec!["web".into()],
+                ..Default::default()
+            };
+            let rows = build_rows(&s, &ws, &view, &no_activity(), &[], &[], &[]);
+            assert_eq!(rows[0].label, "LEAD");
+            assert_eq!(rows[1].workspace_slug, "lead/row");
+            let first_workspace = rows
+                .iter()
+                .find(|row| row.kind == RowKind::Workspace)
+                .expect("workspace rows follow the LEAD section");
+            assert_eq!(first_workspace.label, "web", "the pin floats web first");
+        }
+    }
+
+    #[test]
+    fn flat_filter_keeps_the_worktrees_banner_over_its_matches() {
+        let s = session(
+            vec![tab("app/home", "/repos/app"), tab("app/feat", "/wt/feat")],
+            0,
+        );
+        let view = ViewState {
+            flat: true,
+            filter: "feat".into(),
+            ..Default::default()
+        };
+        let rows = build_rows(&s, &app_workspace(), &view, &no_activity(), &[], &[], &[]);
+        let banner = rows.iter().find(|r| r.label == "WORKTREES").unwrap();
+        assert!(rows.iter().any(|r| r.label == "feat" && r.visible));
+        assert!(banner.visible, "a visible match keeps its section banner");
     }
 }

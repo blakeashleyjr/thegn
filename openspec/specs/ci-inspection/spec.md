@@ -46,6 +46,53 @@ CI SHALL be modeled as a normalized `run → job → step → log` shape behind 
 - **THEN** the provider refuses the retry before sending the mutation request
 - **AND** a complete successful pipeline is not submitted as a retry
 
+### Requirement: GitLab job listing marks partial evidence incomplete
+
+GitLab run detail SHALL page the pipeline's jobs within page, row, byte and
+time budgets and SHALL mark the detail incomplete when any budget stops the
+listing after usable job-page evidence has been collected. A first-page byte
+or deadline cut, before any job-page evidence is available, SHALL remain an
+error. A time-budget cut MUST report the effective page budget, preserving
+fractional seconds. The row budget counts every provider row, including a
+repeated id, while repeated ids are omitted from displayed jobs and the
+malformed-row count. Because GitLab pages by offset, a job id already seen on
+an earlier page SHALL be skipped and the detail marked incomplete rather than
+failing; a duplicate id within one page is a malformed response.
+
+#### Scenario: The job list shifts while it is paged
+
+- **WHEN** a later job page repeats a job id from an earlier page
+- **THEN** the detail shows each job once and is marked incomplete
+- **AND** a retry that needs complete job evidence is refused
+
+#### Scenario: A shorter operation deadline cuts the job list
+
+- **WHEN** an operation deadline shorter than the detail deadline stops the
+  job pages after the first page
+- **THEN** the incomplete reason names the shorter budget with its available
+  fractional-second precision
+
+### Requirement: CI mutations from the checks surface
+
+The checks surface and searchable command palette SHALL offer workflow trigger,
+run rerun and run cancellation. Every operation MUST remain bound to the
+displayed worktree and selected workflow or run, show its target before sending,
+use the `ci-control.v1` permission and provider capability checks, validate
+workflow inputs through the shared CI validator, and refresh only rows for the
+affected run.
+
+#### Scenario: A provider cannot trigger workflows
+
+- **WHEN** the selected provider does not advertise trigger capability
+- **THEN** trigger is unavailable with a reason and no mutation is sent
+
+#### Scenario: The displayed target becomes stale
+
+- **WHEN** the sidebar selection or selected run changes while a mutation is
+  pending
+- **THEN** its result remains bound to the original worktree and run, and a
+  refresh cannot replace unrelated rows
+
 ### Requirement: CI rollup in the panel and statusbar
 
 CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + summary chip) and a statusbar badge that is red on failure, amber while running, and silent when green.
@@ -55,6 +102,11 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 - **WHEN** the latest CI run has failures
 - **THEN** the statusbar shows a red CI badge and the panel section reflects the
   failure
+
+#### Scenario: Cancelled and skipped runs are marked in the summary
+
+- **WHEN** the latest run for a workflow is cancelled or skipped
+- **THEN** the CI panel summary marks its count with the cancelled glyph
 
 #### Scenario: Find CI actions in the command palette
 
@@ -74,13 +126,20 @@ CI state SHALL appear as a panel `Ci` section (recent runs + per-run state + sum
 
 ### Requirement: CI refresh runs off the event loop
 
-CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant.
+CI cache refresh SHALL run off-loop (`spawn_blocking` + channel + `TerminalWaker`) on switch and on a bounded interval, writing the `ci_runs_cache`, preserving the ~0% idle invariant. Every successful complete provider fetch SHALL advance the cache freshness timestamp, even when its branch and payload match the stored row.
 
 #### Scenario: Background CI poll
 
 - **WHEN** CI data is refreshed
 - **THEN** it runs off-loop and wakes the loop only with new data, adding no
   polling timeout
+
+#### Scenario: An unchanged run list is revalidated
+
+- **WHEN** a complete provider fetch returns the same branch and run payload
+  after the cached row expires
+- **THEN** the cache row receives a fresh `fetched_at` timestamp
+- **AND** a read within the configured TTL does not trigger another fetch
 
 ### Requirement: "Why did it fail" is AI-free
 
@@ -139,6 +198,40 @@ the provider returns malformed rows it SHALL emit an error object containing
 - **THEN** stdout contains a JSON error object with `discarded_rows` and the
   command exits 0
 
+### Requirement: Provider response diagnostics are value-free
+
+CI provider error diagnostics SHALL NOT interpolate raw provider response
+values. When a provider detail response has a missing, non-numeric, or otherwise
+invalid identifier or required field, the provider SHALL return a value-free
+malformed-response diagnostic so configured token material cannot appear in
+error text or logs.
+
+#### Scenario: Malformed provider detail identifier
+
+- **WHEN** a GitHub or GitLab detail response carries a non-numeric identifier
+  value
+- **THEN** the provider returns a malformed-response error without the raw
+  identifier value
+
+### Requirement: Daemon CI run reads keep the shared run cache whole
+
+The daemon `ci.runs` route SHALL ask the provider for at least `[ci] max_runs`
+runs whenever its reply may replace the shared repo/branch run cache row, and
+SHALL apply a smaller requested `limit` to the reply only. A detached HEAD SHALL
+be treated as an unknown branch: the provider list is not filtered by a branch
+named `HEAD`.
+
+#### Scenario: A small limit does not shrink the cached run list
+
+- **WHEN** `ci.runs` is called with `limit=1` and the provider is consulted
+- **THEN** the reply carries one run and the shared cache row keeps up to
+  `[ci] max_runs` runs
+
+#### Scenario: A detached HEAD lists runs without a branch filter
+
+- **WHEN** `ci.runs` is called for a worktree whose HEAD is detached
+- **THEN** the provider is asked for the repository's runs with no branch filter
+
 ### Requirement: Failing job logs are a cached first-class resource
 
 When a CI run reaches a terminal failed state, thegn SHALL fetch and cache the
@@ -146,24 +239,77 @@ failing jobs' log tails off the event loop (bounded by `[ci] log_tail_lines`
 and a `[ci] log_cache_runs` retention count, `0` disabling the cache), and
 every log consumer — the drill overlay, `thegn ci logs` (with `ci log` as a
 compatibility alias), and the control/MCP surfaces — SHALL serve a terminal
-run's log from the cache without
-re-fetching. A cache miss for an in-flight or uncached job MAY fall through to
-a live provider fetch on the TUI/CLI paths; retention MUST evict oldest-run
-logs per worktree so the table stays bounded.
+run's log from the cache without fetching log text again when a trusted attempt
+identity is already available. When the caller has no trusted attempt identity,
+it MUST resolve run detail before the cache lookup; failed or incomplete
+identity resolution is a cache miss, and the detail and log fetch MUST use the
+same provider and context snapshot. A cache miss for an in-flight or uncached
+job MAY fall through to a live provider fetch on the TUI/CLI paths; retention
+MUST evict oldest-run logs per worktree so the table stays bounded.
 
 #### Scenario: A run fails and its log is cached once
 
 - **WHEN** the off-loop CI refresh observes a run transition to a terminal
   failed state
 - **THEN** the failing jobs' log tails are fetched via the `CiProvider` seam,
-  written to the log cache, and subsequent drill/CLI/API reads of that run's
-  logs are served from the cache with no provider call
+  written under the observed attempt key, and subsequent reads with that
+  trusted attempt identity are served from cache without fetching log text
+
+#### Scenario: A run with many failing jobs is ingested across refreshes
+
+- **WHEN** a failed run has more failing jobs than one refresh fetches logs for
+- **THEN** the run is not recorded as fully ingested, and a later refresh
+  fetches the remaining failing jobs' logs without refetching cached ones
 
 #### Scenario: Retention bounds the cache
 
 - **WHEN** logs for more than `log_cache_runs` failed runs of one worktree
   have been cached
 - **THEN** the oldest runs' log rows are evicted on write
+
+### Requirement: CI detail log drills report bounded results honestly
+
+The interactive failed-job log drill SHALL serve cached logs even after its
+provider-fetch deadline, inspect no more than 16 failed jobs, and summarize how
+many logs were served out of the full failed-job count whenever the result is
+incomplete because of the deadline, job limit, or failed fetch.
+
+#### Scenario: Cached jobs remain served after the fetch deadline
+
+- **WHEN** the provider-fetch deadline has passed but some failed-job logs are
+  cached
+- **THEN** those cached logs are served and the summary counts them as served
+
+#### Scenario: The failed-job list exceeds the drill cap
+
+- **WHEN** a run has more than 16 failed jobs
+- **THEN** at most 16 are inspected and the summary reports the served count
+  against the full failed-job count and identifies the job limit
+
+#### Scenario: The drill reports a partial log batch
+
+- **WHEN** the drill's log-fetch budget is exhausted before all failed-job
+  excerpts are loaded
+- **THEN** the drill identifies the batch as partial and reports how many of
+  the failed jobs were loaded, including when one or more excerpts were loaded
+- **AND** the loaded excerpts and their job log lines remain visible
+
+#### Scenario: Logs from separate run attempts stay distinct
+
+- **WHEN** logs for two provider attempts of the same run and job are cached
+- **THEN** each attempt is stored under its own cache identity
+- **AND** a lookup for either attempt returns only that attempt's log
+
+#### Scenario: Identity lookup fails closed
+
+- **WHEN** run detail fails or does not include the requested job
+- **THEN** the log request does not read or write the unknown-attempt cache key
+- **AND** it may show a live log with the identity warning
+
+#### Scenario: Provider omits attempt metadata
+
+- **WHEN** run detail succeeds and identifies the requested job but the provider omits an attempt
+- **THEN** the request may read or write the unknown-attempt key
 
 ### Requirement: CI cache reads require known matching provider context
 
@@ -206,6 +352,29 @@ attempt SHALL leave the current drill pending rather than replacing its data.
 - **WHEN** a detail response has the selected run id, worktree, branch, and
   head SHA but a different provider attempt
 - **THEN** the response is discarded and the selected drill remains pending
+
+### Requirement: CI drill popup sizing follows its recorded screen
+
+The CI run drill SHALL size its content rows to the latest recorded screen,
+including when detail arrives before the first paint. When the screen shrinks,
+the drill SHALL clamp its scroll offset to the resulting viewport so the final
+log rows remain reachable.
+
+#### Scenario: Detail fills before first paint on a short screen
+
+- **WHEN** a CI detail fill arrives before the event loop records the first
+  screen for the drill
+- **AND** that screen has less interior height than the drill's preferred
+  content height
+- **THEN** the drill's rows fit the available interior height
+- **AND** scrolling can reach the final log row
+
+#### Scenario: A completed drill is resized shorter
+
+- **WHEN** a completed CI drill is scrolled to its final log row
+- **AND** the terminal is resized to a screen with less interior height
+- **THEN** the drill refits to the new interior height
+- **AND** its scroll offset is clamped so the final log row remains reachable
 
 ### Requirement: Log content is redacted before it is stored or leaves the process
 
@@ -284,33 +453,72 @@ thegn SHALL support handing a failed CI run to the shared agent-task engine as
 a `pr_ci_failure` task (prompt variables: branch, worktree, workflow, run id and
 URL, job name, and a redacted log excerpt centered on the first failure line),
 governed by `[ci.autofix] mode = "off" | "suggest" | "auto"` (default `off`).
-In `suggest` mode a failure MUST only raise an actionable notification plus a
-fix action requiring a human keypress. In `auto` mode dispatch MUST
-additionally require that the run's head SHA equals the worktree's current
-HEAD, that a per-head-SHA attempt budget is not exhausted, and that the branch
-is owned by neither the PR queue nor the merge queue. The prompt excerpt MUST
-come from the redacted cache, never a fresh fetch, and the shell MUST remain
-fully functional with no agent configured.
+CI autofix SHALL be a handoff to the PR queue, not a separate owner: a
+failure MUST dispatch only through exactly one live PR-queue row for the
+failing worktree (merged and closed rows for the same checkout are history;
+two or more live rows hold the handoff with a notification naming them). With
+no PR-queue row for the worktree a failure MUST only raise a `ci_run_failed`
+notification listing the run's failed jobs. In `suggest` mode a failure MUST
+only raise an actionable notification plus a fix action requiring a human
+keypress. Before any dispatch, automatic or human-authorized, the run's head
+SHA MUST equal the PR's current head and the worktree's HEAD, the PR MUST be
+open, the PR queue MUST be enabled with an agent configured, the row MUST not
+be settled, merging or already running an agent, and the row's
+`agent_max_attempts` budget MUST not be exhausted; every refusal raises or
+updates a single notification for the candidate and spends nothing, except
+that a duplicate claim exits silently and a cached-context mismatch leaves an
+existing candidate notification unchanged. Candidate identity includes the
+worktree, run, job, head SHA, provider attempt when known, and known provider
+context. Each admitted run spends exactly one attempt of the row's budget
+(shared with the PR queue's own agent runs) under the row's PR-agent lease, and
+a candidate with the same identity is never dispatched twice. The prompt
+excerpt MUST come from the redacted cache, never a fresh fetch, and the shell
+MUST remain fully functional with no agent configured.
 
-#### Scenario: Suggest mode waits for the human
+#### Scenario: Suggest mode waits for the human on an eligible handoff
 
 - **WHEN** `mode = "suggest"` and a run fails for a worktree's current branch
+- **AND** exactly one eligible PR-queue row and usable cached log evidence exist
 - **THEN** a notification and a fix action appear, and no agent runs until
   the user invokes the action
 
-#### Scenario: Auto mode refuses a stale or owned branch
+#### Scenario: Authorizing a suggestion whose cached log is gone
 
-- **WHEN** `mode = "auto"` and a run fails whose head SHA is not the
-  worktree's HEAD, or whose branch is enqueued in the PR queue or merge queue
-- **THEN** no agent is dispatched (the PR/merge queue keeps sole ownership of
-  its entries)
+- **WHEN** the user invokes a suggested fix after its cached log was dropped
+  or replaced (retention, a re-run attempt, or a provider-context purge)
+- **THEN** no candidate is claimed, no attempt is spent, no agent runs, and a
+  `needs_human` notification reports that the evidence is no longer current,
+  the stale evidence-ready action is retired, and the status line reports the
+  hold; in mode `off` nothing is recorded
 
-#### Scenario: The attempt budget bounds retries
+#### Scenario: Authorizing a suggestion when the state database fails
 
-- **WHEN** an auto dispatch for a head SHA has already consumed the configured
-  attempts
-- **THEN** further failures for that SHA only notify; a new head SHA refills
-  the budget
+- **WHEN** reading the cached log fails and the hold notification cannot be
+  written
+- **THEN** no candidate is claimed, no attempt is spent, and no agent runs;
+  the action reports the cache-read and notification-write failures in the
+  status line without relying on SQLite
+
+#### Scenario: A failure without a PR-queue row only notifies
+
+- **WHEN** `mode = "auto"` and a run fails for a worktree that has no PR-queue
+  row
+- **THEN** no agent is dispatched and a `ci_run_failed` notification lists the
+  run's failed jobs
+
+#### Scenario: Auto mode refuses a stale head
+
+- **WHEN** `mode = "auto"` and a run fails whose head SHA is not the PR's
+  current head or the worktree's HEAD
+- **THEN** no agent is dispatched, no attempt is spent, and the candidate's
+  notification says autofix is held
+
+#### Scenario: The PR-queue attempt budget bounds retries
+
+- **WHEN** the worktree's PR-queue row has already consumed its
+  `agent_max_attempts`
+- **THEN** further failures only notify that the PR-queue agent budget is
+  exhausted, and no agent is dispatched
 
 ### Requirement: Local workflow execution is a configured tool, not an embedded engine
 
@@ -330,7 +538,10 @@ ordinary pane sandboxing, with a recipe in the example config and help.
 
 Each GitLab client SHALL resolve its credential mode once at construction and
 use that snapshot for all provider calls and cache identity. CLI-managed local
-commands MUST clear inherited `GITLAB_TOKEN`; an explicitly configured token
+commands MUST clear every inherited token variable glab reads (`GITLAB_TOKEN`,
+`GITLAB_ACCESS_TOKEN`, `OAUTH_TOKEN`) and disable CI auto-login by clearing
+`GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`, `CI_SERVER_FQDN` and `CI_JOB_TOKEN`;
+an explicitly configured token
 that fails resolution MUST refuse every provider request. Configured token
 material MUST NOT appear in cache identity, argv, diagnostics, or logs. Doctor
 output SHALL identify CLI-managed account identity and remote auth placement as
@@ -344,11 +555,25 @@ unverified where the provider cannot attest them.
 #### Scenario: CLI-managed local auth has an ambient token
 
 - **WHEN** GitLab CI runs in CLI-managed mode while the parent environment has
-  `GITLAB_TOKEN` set
-- **THEN** the local `glab` process receives no `GITLAB_TOKEN` value
+  `GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN` or `OAUTH_TOKEN` set
+- **THEN** the local `glab` process receives none of those values
+
+#### Scenario: CLI-managed local auth inherits GitLab CI metadata
+
+- **WHEN** GitLab CI runs locally with `GLAB_ENABLE_CI_AUTOLOGIN`, `GITLAB_CI`,
+  `CI_SERVER_FQDN` and `CI_JOB_TOKEN` set by the parent environment
+- **THEN** the local `glab` process receives none of those values and uses the
+  selected `GITLAB_HOST` with its logged-in account
 
 #### Scenario: CLI-managed remote placement is selected
 
 - **WHEN** GitLab CI runs through SSH or a managed provider transport
 - **THEN** the report marks remote authentication as unverified and the
   configured token is never forwarded through a command string
+
+#### Scenario: Doctor reports both credential placements for automatic provider selection
+
+- **WHEN** `ci.provider = "auto"` and Doctor reports credential placement
+- **THEN** both GitHub and GitLab value-free placement rows appear in text and
+  JSON output
+- **AND** each row's rendered evidence reflects that row's current probe state

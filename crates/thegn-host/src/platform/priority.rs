@@ -8,6 +8,42 @@
 
 use super::ProcStart;
 
+/// Read the current process nice level with an identity-bound priority probe.
+#[cfg(target_os = "macos")]
+pub(crate) fn current_nice() -> Option<i32> {
+    let pid = std::process::id();
+    // SAFETY: zeroed POD out-param; proc_pidinfo writes at most its size.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let want = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: valid writable buffer and exact buffer length.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            want,
+        )
+    };
+    (got == want)
+        .then(|| {
+            get_nice(
+                pid,
+                ProcStart {
+                    secs: info.pbi_start_tvsec,
+                    ticks: None,
+                },
+            )
+            .ok()
+        })
+        .flatten()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn current_nice() -> Option<i32> {
+    None
+}
+
 /// Whether this build exposes the Linux I/O-priority controls.
 pub(crate) const IONICE_SUPPORTED: bool = cfg!(target_os = "linux");
 
@@ -165,7 +201,9 @@ fn encode_ioprio(class: IoClass) -> libc::c_int {
 #[cfg(target_os = "linux")]
 fn decode_ioprio(value: u32) -> Result<IoClass, PriorityError> {
     let class = (value >> 13) & 0x7;
-    let data = (value & 0x1fff) as u8;
+    // The 13-bit data field is a 3-bit level plus, since Linux 6.5, a 10-bit
+    // priority hint above it. Only the level is the class's priority.
+    let data = (value & 0x7) as u8;
     match class {
         0 => Ok(IoClass::None),
         1 => Ok(IoClass::RealTime(data)),
@@ -543,6 +581,16 @@ mod tests {
             ticks: None,
         };
         assert!(get_nice(child.0.id(), start).is_ok());
+    }
+
+    #[test]
+    fn ioprio_decode_ignores_priority_hint_bits() {
+        // Best-effort level 4 with priority hint 1 (bit 3 of the data field):
+        // the level is 4, not 12.
+        let value = (2u32 << 13) | (1 << 3) | 4;
+        assert_eq!(super::decode_ioprio(value), Ok(IoClass::BestEffort(4)));
+        let value = (1u32 << 13) | (0x3ff << 3) | 7;
+        assert_eq!(super::decode_ioprio(value), Ok(IoClass::RealTime(7)));
     }
 
     #[test]

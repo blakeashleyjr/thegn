@@ -69,13 +69,23 @@ impl SidebarState {
     /// focused**, and stamps the window cache. Unfocused it merely clamps: that
     /// is what lets `rebuild`'s active-row tracking keep the resting highlight
     /// on the current tab without dragging the viewport with it.
-    pub(crate) fn settle_scroll(&mut self, model: &mut FrameModel, rect: Rect) {
+    ///
+    /// `follow_cursor` is false while a sidebar drag gesture is live: the press
+    /// parked the cursor on the dragged row, so following it would undo every
+    /// edge-autoscroll step on the very next frame and leave the drop target
+    /// resolved against a window that never got painted.
+    pub(crate) fn settle_scroll(
+        &mut self,
+        model: &mut FrameModel,
+        rect: Rect,
+        follow_cursor: bool,
+    ) {
         // Mirror the cursor FIRST: `sidebar_geom` reads it off the model, and a
         // key handler that just moved `self.cursor` may not have synced yet —
         // revealing the stale position would scroll to the wrong row.
         self.sync(model);
         let geom = sidebar_geom(model, rect);
-        self.scroll = if self.focused {
+        self.scroll = if self.focused && follow_cursor {
             scroll_to_reveal(&geom.heights, geom.cursor, geom.list_rows, self.scroll)
         } else {
             self.scroll

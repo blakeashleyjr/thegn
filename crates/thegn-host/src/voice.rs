@@ -71,7 +71,8 @@ pub(crate) enum VoiceMessage {
     },
 }
 
-enum CaptureCommand {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CaptureCommand {
     Stop,
     Cancel,
 }
@@ -138,6 +139,19 @@ impl VoiceController {
     #[cfg(test)]
     pub(crate) fn sender_for_test(&self) -> Sender<VoiceMessage> {
         self.tx.clone()
+    }
+
+    /// Install a native session's cancel flag and stop channel, as
+    /// `start_capture` does, without spawning a worker.
+    #[cfg(test)]
+    pub(crate) fn set_native_session_for_test(
+        &mut self,
+        cancel: Arc<AtomicBool>,
+    ) -> Receiver<CaptureCommand> {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        self.capture_stop = Some(stop_tx);
+        self.native_cancel = Some(cancel);
+        stop_rx
     }
 
     pub(crate) fn configure(&mut self, cfg: VoiceConfig) {
@@ -881,6 +895,31 @@ fn native_session(
     request.push(b'\n');
     let mut command = Command::new(argv[0].as_str());
     command.args(&argv[1..]);
+    let mut deferred_terminal_events = Vec::new();
+    // Events are forwarded as soon as they are framed, so previews and the
+    // capture-stopped transition reach the loop while the worker still
+    // runs. Terminal events wait until supervision proves shutdown is settled.
+    let mut on_event = |event: Event| match event {
+        Event::Failed(_) => {}
+        Event::Captured(_) | Event::Final(_) => deferred_terminal_events.push(event),
+        Event::Timing {
+            final_pass,
+            decode_ms,
+            audio_end_ms,
+        } => {
+            tracing::info!(target: "thegn::voice", request_id, final_pass, decode_ms, audio_end_ms, "dictation timing");
+        }
+        event => send_capture(
+            tx,
+            waker,
+            VoiceMessage::Session {
+                pane_id,
+                generation,
+                request_id,
+                event,
+            },
+        ),
+    };
     let worker = run_worker(
         &mut command,
         request,
@@ -890,52 +929,17 @@ fn native_session(
             run: cfg.max_duration() + cfg.request_timeout() + Duration::from_secs(10),
             after_stop: cfg.request_timeout() + Duration::from_secs(1),
         },
+        &mut on_event,
     )?;
     let mut result = worker.result;
-    for event in worker.events {
-        match event {
-            Event::Failed(_) => {}
-            Event::Captured(encoded) => {
-                use base64::Engine;
-                if !matches!(
-                    cfg.kind,
-                    thegn_core::config::VoiceKind::Command | thegn_core::config::VoiceKind::Hex
-                ) {
-                    result = Err("unexpected capture from transcription worker".into());
-                } else {
-                    match base64::engine::general_purpose::STANDARD.decode(encoded) {
-                        Ok(wav) if wav.len() <= MAX_CAPTURE_BYTES => send_capture(
-                            tx,
-                            waker,
-                            VoiceMessage::CaptureComplete {
-                                pane_id,
-                                generation,
-                                wav,
-                            },
-                        ),
-                        _ => result = Err("invalid native capture payload".into()),
-                    }
-                }
-            }
-            Event::Timing {
-                final_pass,
-                decode_ms,
-                audio_end_ms,
-            } => {
-                tracing::info!(target: "thegn::voice", request_id, final_pass, decode_ms, audio_end_ms, "dictation timing");
-            }
-            event => send_capture(
-                tx,
-                waker,
-                VoiceMessage::Session {
-                    pane_id,
-                    generation,
-                    request_id,
-                    event,
-                },
-            ),
-        }
-    }
+    let terminal_messages = native_terminal_messages(
+        deferred_terminal_events,
+        cfg.kind,
+        pane_id,
+        generation,
+        request_id,
+        !worker.unresolved && result.is_ok(),
+    );
     // `on_reaped`: the runner has returned, so the worker's fate is settled.
     if worker.reaped {
         send_capture(tx, waker, VoiceMessage::CaptureReaped { generation });
@@ -951,7 +955,63 @@ fn native_session(
             },
         );
     }
+    match terminal_messages {
+        Ok(messages) => {
+            for message in messages {
+                send_capture(tx, waker, message);
+            }
+        }
+        Err(error) => result = Err(error),
+    }
     result
+}
+
+fn decode_native_capture(
+    encoded: &str,
+    kind: thegn_core::config::VoiceKind,
+) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    if !matches!(
+        kind,
+        thegn_core::config::VoiceKind::Command | thegn_core::config::VoiceKind::Hex
+    ) {
+        return Err("unexpected capture from transcription worker".into());
+    }
+    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(wav) if wav.len() <= MAX_CAPTURE_BYTES => Ok(wav),
+        _ => Err("invalid native capture payload".into()),
+    }
+}
+
+fn native_terminal_messages(
+    events: Vec<crate::voice_worker::Event>,
+    kind: thegn_core::config::VoiceKind,
+    pane_id: u32,
+    generation: u64,
+    request_id: u64,
+    supervision_resolved: bool,
+) -> Result<Vec<VoiceMessage>, String> {
+    use crate::voice_worker::Event;
+    if !supervision_resolved {
+        return Ok(Vec::new());
+    }
+    events
+        .into_iter()
+        .map(|event| match event {
+            Event::Captured(encoded) => Ok(VoiceMessage::CaptureComplete {
+                pane_id,
+                generation,
+                wav: decode_native_capture(&encoded, kind)?,
+            }),
+            Event::Final(transcript) => Ok(VoiceMessage::Session {
+                pane_id,
+                generation,
+                request_id,
+                event: Event::Final(transcript),
+            }),
+            _ => Err("non-terminal event reached native terminal delivery".into()),
+        })
+        .collect()
 }
 
 /// Bounds of one voice worker run.
@@ -965,12 +1025,14 @@ struct WorkerTimeouts {
 /// What one supervised voice worker run produced.
 struct WorkerRun {
     result: Result<(), String>,
-    /// Every event read before the run was decided, in order.
-    events: Vec<crate::voice_worker::Event>,
     /// The leader was reaped and the group was not left with survivors.
     reaped: bool,
     /// Shutdown could not be proven (survivors, or the leader wait failed).
     unresolved: bool,
+}
+
+fn worker_shutdown_unresolved(group: GroupState) -> bool {
+    matches!(group, GroupState::Survivors | GroupState::Unknown)
 }
 
 /// The first decision about a worker run wins: a terminal event, a protocol
@@ -1047,13 +1109,16 @@ impl WorkerInput {
 /// (fail closed: no group, no run), the request line and stop commands on a
 /// `thegn-voice-in` thread, stdout framed into events on this thread, and the
 /// group terminated and reaped once a terminal event, cancel or timeout
-/// decides the run. `Err` only when the worker could not be started.
+/// decides the run. Every event read before the run was decided is handed to
+/// `on_event` in order, as soon as its line is complete. `Err` only when the
+/// worker could not be started.
 fn run_worker(
     command: &mut Command,
     request: Vec<u8>,
     stop_rx: Receiver<CaptureCommand>,
     cancel: &Arc<AtomicBool>,
     timeouts: WorkerTimeouts,
+    on_event: &mut dyn FnMut(crate::voice_worker::Event),
 ) -> Result<WorkerRun, String> {
     let verdict = Arc::new(WorkerVerdict::new());
     let (done_tx, done_rx) = mpsc::channel::<()>();
@@ -1097,7 +1162,11 @@ fn run_worker(
             {
                 return;
             }
-            if let Some(decided) = events.feed(bytes) {
+            let decided = events.feed(bytes);
+            for event in events.events.drain(..) {
+                on_event(event);
+            }
+            if let Some(decided) = decided {
                 settle_worker(&verdict, cancel, decided);
             }
         },
@@ -1117,10 +1186,9 @@ fn run_worker(
         (None, End::TimedOut) => Err("voice worker timed out".into()),
         (None, End::OutputLimit(_)) => Err("voice worker message exceeds protocol limit".into()),
     };
-    let unresolved = run.group == GroupState::Survivors || matches!(run.end, End::Supervise(_));
+    let unresolved = worker_shutdown_unresolved(run.group);
     Ok(WorkerRun {
         result,
-        events: events.events,
         reaped: matches!(run.leader, Leader::Reaped(_)) && run.group != GroupState::Survivors,
         unresolved,
     })
@@ -1282,6 +1350,7 @@ mod tests {
             &seen,
         );
         let (stop_tx, stop_rx) = mpsc::channel();
+        let mut events = Vec::new();
         let run = run_worker(
             &mut command,
             b"{\"probe\":1}\n".to_vec(),
@@ -1291,17 +1360,28 @@ mod tests {
                 run: Duration::from_secs(10),
                 after_stop: Duration::from_secs(10),
             },
+            &mut |event| events.push(event),
         )
         .unwrap();
         drop(stop_tx);
         assert_eq!(run.result, Ok(()));
         assert!(matches!(
-            run.events.as_slice(),
+            events.as_slice(),
             [Event::Partial(partial), Event::Final(text)] if partial == "hel" && text == "hello"
         ));
         assert!(run.reaped, "the worker leader is reaped");
         assert!(!run.unresolved);
         assert_eq!(std::fs::read(&seen).unwrap(), b"{\"probe\":1}\n");
+    }
+
+    #[test]
+    fn worker_cleanup_result_controls_unresolved_status() {
+        // Pipe setup failures retain End::Supervise for the reported error,
+        // while successful cleanup confirms that shutdown is settled.
+        assert!(!worker_shutdown_unresolved(GroupState::Terminated));
+        // A failed observation cannot confirm cleanup and remains unresolved.
+        assert!(worker_shutdown_unresolved(GroupState::Unknown));
+        assert!(worker_shutdown_unresolved(GroupState::Survivors));
     }
 
     #[test]
@@ -1318,6 +1398,7 @@ mod tests {
         let (stop_tx, stop_rx) = mpsc::channel();
         stop_tx.send(CaptureCommand::Stop).unwrap();
         let started = std::time::Instant::now();
+        let mut events = Vec::new();
         let run = run_worker(
             &mut command,
             b"{}\n".to_vec(),
@@ -1327,15 +1408,63 @@ mod tests {
                 run: Duration::from_secs(20),
                 after_stop: Duration::from_secs(10),
             },
+            &mut |event| events.push(event),
         )
         .unwrap();
         drop(stop_tx);
         assert_eq!(run.result, Ok(()));
-        assert!(matches!(run.events.as_slice(), [Event::Final(text)] if text == "stopped"));
+        assert!(matches!(events.as_slice(), [Event::Final(text)] if text == "stopped"));
         assert!(run.reaped);
         assert!(
             started.elapsed() < Duration::from_secs(5),
             "a terminal event ends the run without waiting for the worker"
+        );
+    }
+
+    /// Regression: events used to be buffered until the worker run ended, so
+    /// live previews and the capture-stopped transition never reached the
+    /// loop while recording. A Partial must arrive while the worker still runs.
+    #[test]
+    fn voice_worker_events_stream_before_the_run_ends() {
+        use crate::voice_worker::Event;
+        if !UNIX {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = fake_worker(
+            r#"IFS= read -r req; printf '%s\n' '{"Partial":"hel"}'; IFS= read -r cmd; [ "$cmd" = stop ] && printf '%s\n' '{"Final":"hello"}'; exec sleep 30"#,
+            dir.path(),
+        );
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let mut events = Vec::new();
+        let started = std::time::Instant::now();
+        let run = run_worker(
+            &mut command,
+            b"{}\n".to_vec(),
+            stop_rx,
+            &Arc::new(AtomicBool::new(false)),
+            WorkerTimeouts {
+                run: Duration::from_secs(20),
+                after_stop: Duration::from_secs(10),
+            },
+            &mut |event| {
+                // The worker only finishes after `stop`, which is sent once
+                // the preview has been seen live.
+                if matches!(event, Event::Partial(_)) {
+                    let _ = stop_tx.send(CaptureCommand::Stop);
+                }
+                events.push(event);
+            },
+        )
+        .unwrap();
+        assert_eq!(run.result, Ok(()));
+        assert!(matches!(
+            events.as_slice(),
+            [Event::Partial(partial), Event::Final(text)] if partial == "hel" && text == "hello"
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the preview reached the caller while the worker was running"
         );
     }
 
@@ -1348,6 +1477,7 @@ mod tests {
         let mut command = fake_worker(r#"IFS= read -r req; exec sleep 30"#, dir.path());
         let (stop_tx, stop_rx) = mpsc::channel();
         let started = std::time::Instant::now();
+        let mut events = Vec::new();
         let run = run_worker(
             &mut command,
             b"{}\n".to_vec(),
@@ -1357,11 +1487,12 @@ mod tests {
                 run: Duration::from_millis(300),
                 after_stop: Duration::from_secs(10),
             },
+            &mut |event| events.push(event),
         )
         .unwrap();
         drop(stop_tx);
         assert_eq!(run.result, Err("voice worker timed out".into()));
-        assert!(run.events.is_empty());
+        assert!(events.is_empty());
         assert!(run.reaped, "the killed worker is reaped");
         assert!(!run.unresolved);
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -1385,6 +1516,7 @@ mod tests {
                 run: Duration::from_secs(20),
                 after_stop: Duration::from_secs(10),
             },
+            &mut |_| {},
         )
         .unwrap();
         drop(stop_tx);
@@ -1403,6 +1535,7 @@ mod tests {
                     run: Duration::from_secs(1),
                     after_stop: Duration::from_secs(1),
                 },
+                &mut |_| {},
             )
             .is_err()
         );
@@ -1664,6 +1797,39 @@ mod tests {
                 .as_ref()
                 .is_some_and(|worker| !worker.is_finished())
         );
+    }
+
+    #[test]
+    fn native_terminal_events_wait_for_supervision_before_delivery() {
+        use crate::voice_worker::Event;
+
+        let mut controller = VoiceController::new(VoiceConfig::default());
+        controller.capture_generation = 1;
+        controller.capture_terminal = false;
+        controller.capture_worker = Some(thread::spawn(|| {
+            thread::sleep(Duration::from_millis(150));
+        }));
+
+        // A quick worker terminal line arrives while native process-group
+        // supervision is still delayed and has not confirmed shutdown.
+        let messages = native_terminal_messages(
+            vec![
+                Event::Captured("UklGRg==".into()),
+                Event::Final("text".into()),
+            ],
+            thegn_core::config::VoiceKind::Command,
+            1,
+            1,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(
+            messages.is_empty(),
+            "no adapter or transcript event is delivered"
+        );
+        assert!(controller.messages().try_recv().is_err());
+        assert!(controller.shutdown_pending());
     }
 
     #[test]

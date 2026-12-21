@@ -202,6 +202,178 @@ fn cli_clean_skips_the_active_worktree() {
     assert!(worktree.join("target").is_dir());
 }
 
+#[cfg(unix)]
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary"
+)]
+fn cli_clean_keeps_non_utf8_filesystem_path_and_active_guard_lossless() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = Fixture::new();
+    let actual = fixture
+        .path
+        .join(OsString::from_vec(b"checkout-\xff".to_vec()));
+    fs::create_dir_all(actual.join("target/debug")).unwrap();
+    fs::write(actual.join("target/debug/artifact"), b"actual artifact").unwrap();
+    let link = fixture.path.join("checkout-link");
+    symlink(&actual, &link).unwrap();
+
+    let lossy_decoy = PathBuf::from(actual.to_string_lossy().into_owned());
+    assert_ne!(lossy_decoy, actual);
+    fs::create_dir_all(lossy_decoy.join("target/debug")).unwrap();
+    fs::write(lossy_decoy.join("target/debug/artifact"), b"decoy artifact").unwrap();
+
+    let output = run(
+        &fixture,
+        &[
+            "wt",
+            "clean",
+            "--worktree",
+            link.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !actual.join("target").exists(),
+        "requested checkout was not cleaned"
+    );
+    assert!(
+        lossy_decoy.join("target").is_dir(),
+        "lossy replacement path was touched"
+    );
+
+    fs::create_dir_all(actual.join("target/debug")).unwrap();
+    fs::write(actual.join("target/debug/artifact"), b"active artifact").unwrap();
+    let mut command = fixture.command(
+        &[
+            "wt",
+            "clean",
+            "--worktree",
+            link.to_str().unwrap(),
+            "--force",
+        ],
+        None,
+    );
+    command.env("THEGN_WORKTREE", actual.as_os_str());
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("skip (active worktree)"));
+    assert!(
+        actual.join("target").is_dir(),
+        "active checkout was cleaned"
+    );
+    assert!(
+        lossy_decoy.join("target").is_dir(),
+        "lossy replacement path was touched"
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn cli_debug_reports_missing_configured_binary_through_public_error_path() {
+    let fixture = Fixture::new();
+    let config_dir = fixture.path.join("config/thegn");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::write(
+        config_dir.join("config.toml"),
+        "[managed_tools.bugstalker]\npath = \"/missing/build-host-1/bugstalker\"\n",
+    )
+    .unwrap();
+    let output = run(&fixture, &["debug", "run", "program"], None);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("failed to start the configured BugStalker debugger"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[managed_tools.bugstalker].path"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("The command could not complete"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("/missing/build-host-1/bugstalker"),
+        "configured path leaked: {stderr}"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "integration test runs the real binary"
+)]
+fn cli_diff_stat_file_limits_summary_without_emitting_patch() {
+    let fixture = Fixture::new();
+    let git = find_on_path("git").expect("git for local repository fixture");
+    symlink(&git, fixture.path.join("coreutils-path/git")).unwrap();
+    let repo = fixture.path.join("diff-repo");
+    fs::create_dir(&repo).unwrap();
+    let git_run = |args: &[&str]| {
+        let output = Command::new(&git)
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git_run(&["init", "-q", "-b", "main"]);
+    git_run(&["config", "user.email", "fixture@example.test"]);
+    git_run(&["config", "user.name", "Fixture"]);
+    fs::write(repo.join("requested.txt"), "before\n").unwrap();
+    fs::write(repo.join("second.txt"), "before\n").unwrap();
+    git_run(&["add", "."]);
+    git_run(&["commit", "-q", "-m", "base"]);
+    fs::write(repo.join("requested.txt"), "after requested\n").unwrap();
+    fs::write(repo.join("second.txt"), "after second\n").unwrap();
+
+    let output = run(
+        &fixture,
+        &[
+            "diff",
+            "--worktree",
+            repo.to_str().unwrap(),
+            "--base",
+            "main",
+            "--stat",
+            "--file",
+            "requested.txt",
+        ],
+        None,
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("requested.txt"), "{stdout}");
+    assert!(!stdout.contains("second.txt"), "{stdout}");
+    assert!(
+        !stdout.contains("@@"),
+        "stat output contains patch hunks: {stdout}"
+    );
+}
+
 #[test]
 fn cli_clean_without_force_declines_on_eof() {
     let fixture = Fixture::new();

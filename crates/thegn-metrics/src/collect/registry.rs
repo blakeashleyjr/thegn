@@ -15,6 +15,10 @@ pub struct Registry {
     health: [Health; COLLECTORS],
     env: Env,
     backup: Parts,
+    /// Demand at the last Open tick. A collector outside it that is demanded
+    /// now is due immediately, so a newly opened panel does not wait up to a
+    /// full period for its first sample; afterwards it resumes its phase.
+    previous_demand: CollectorSet,
 }
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Rollup {
@@ -53,6 +57,7 @@ impl Registry {
             health: [Health::Warming; COLLECTORS],
             env: Env::default(),
             backup: Parts::default(),
+            previous_demand: CollectorSet::empty(),
         }
     }
     pub fn discover(&mut self, env: &Env) {
@@ -62,7 +67,14 @@ impl Registry {
         }
     }
     pub fn due(&self, mode: Mode, demand: CollectorSet, tick: u64) -> CollectorSet {
-        let scheduled = schedule::due_set(mode, demand, &self.cadences, &self.phases, tick);
+        let mut scheduled = schedule::due_set(mode, demand, &self.cadences, &self.phases, tick);
+        if mode == Mode::Open {
+            for id in demand.iter() {
+                if !self.previous_demand.contains(id) {
+                    scheduled.insert(id);
+                }
+            }
+        }
         let mut result = CollectorSet::empty();
         for id in scheduled.iter() {
             match self.health[id.index()] {
@@ -85,7 +97,13 @@ impl Registry {
             copy_part(&mut self.backup, &frame.parts, id);
             let result = self.slots[id.index()].sample(ctx, frame);
             match result {
-                Ok(()) => self.health[id.index()] = self.health[id.index()].after_ok(),
+                Ok(()) => {
+                    if id == CollectorId::NetWifi {
+                        frame.parts.net_wifi.revision =
+                            self.backup.net_wifi.revision.saturating_add(1);
+                    }
+                    self.health[id.index()] = self.health[id.index()].after_ok();
+                }
                 Err(CollectError::Gone) => {
                     copy_part(&mut frame.parts, &self.backup, id);
                     self.slots[id.index()].close();
@@ -102,6 +120,11 @@ impl Registry {
             }
         }
         frame.health = self.health;
+        self.previous_demand = if mode == Mode::Open {
+            demand
+        } else {
+            CollectorSet::empty()
+        };
         due
     }
     pub fn close_all(&mut self) {
@@ -286,8 +309,10 @@ mod tests {
                 set
             });
         assert!(registry.due(Mode::Paused, all, 0).is_empty());
+        // Nothing demanded yet: a newly demanded collector is due at once,
+        // even off its phase (THE-3316).
         assert!(
-            !registry
+            registry
                 .due(Mode::Open, demand(CollectorId::Loadavg), 1)
                 .contains(CollectorId::Loadavg)
         );
@@ -304,6 +329,12 @@ mod tests {
             );
         }
         assert_eq!(count.load(Ordering::SeqCst), 1);
+        // Once in demand, the phase gates it again.
+        assert!(
+            !registry
+                .due(Mode::Open, demand(CollectorId::Loadavg), 1)
+                .contains(CollectorId::Loadavg)
+        );
         assert_eq!(absent_count.load(Ordering::SeqCst), 0);
         assert_eq!(fail_count.load(Ordering::SeqCst), 1);
         assert!(
@@ -442,6 +473,126 @@ mod tests {
             !registry
                 .due(Mode::Open, demand, 2)
                 .contains(CollectorId::Loadavg)
+        );
+    }
+
+    struct WifiWritesThenFails(u8);
+    impl Collector for WifiWritesThenFails {
+        fn id(&self) -> CollectorId {
+            CollectorId::NetWifi
+        }
+        fn cadence(&self) -> Cadence {
+            Cadence::Every(1)
+        }
+        fn discover(&mut self, _env: &Env) -> Health {
+            Health::Ok
+        }
+        fn sample(&mut self, _ctx: &TickCtx, frame: &mut MonitorFrame) -> Result<(), CollectError> {
+            self.0 += 1;
+            frame.parts.net_wifi.ifaces.clear();
+            frame
+                .parts
+                .net_wifi
+                .ifaces
+                .push(crate::collect::model::net_wifi::WifiRow {
+                    ifindex: 7,
+                    signal_dbm: Some(if self.0 == 1 { -54 } else { -20 }),
+                    ..Default::default()
+                });
+            if self.0 == 1 {
+                frame.sampled.insert(CollectorId::NetWifi);
+                Ok(())
+            } else {
+                Err(CollectError::Parse("injected"))
+            }
+        }
+        fn close(&mut self) {}
+    }
+
+    #[test]
+    fn successful_wifi_revision_advances_and_failed_attempt_restores_it() {
+        let mut registry = Registry::new(vec![Box::new(WifiWritesThenFails(0))]);
+        registry.discover(&Env::default());
+        let mut frame = MonitorFrame::default();
+        let demand = demand(CollectorId::NetWifi);
+        registry.tick(
+            Mode::Open,
+            demand,
+            &TickCtx { tick: 0, now_ms: 0 },
+            &mut frame,
+        );
+        assert_eq!(frame.parts.net_wifi.revision, 1);
+        assert_eq!(frame.parts.net_wifi.ifaces[0].signal_dbm, Some(-54));
+
+        let attempted = registry.tick(
+            Mode::Open,
+            demand,
+            &TickCtx { tick: 1, now_ms: 1 },
+            &mut frame,
+        );
+        assert!(attempted.contains(CollectorId::NetWifi));
+        assert_eq!(frame.parts.net_wifi.revision, 1);
+        assert_eq!(frame.parts.net_wifi.ifaces[0].signal_dbm, Some(-54));
+    }
+
+    #[test]
+    fn newly_demanded_slow_collector_samples_at_once_then_resumes_phase() {
+        let (fast, _, _, _) = fake(CollectorId::Loadavg, Cadence::Every(1), Health::Ok, Ok(()));
+        let (slow, slow_count, _, _) = fake(
+            CollectorId::CpuTopology,
+            Cadence::Every(30),
+            Health::Ok,
+            Ok(()),
+        );
+        let (backing_off, backoff_count, _, _) = fake(
+            CollectorId::Psi,
+            Cadence::Every(1),
+            Health::Ok,
+            Err(CollectError::Parse("test")),
+        );
+        let mut registry = Registry::new(vec![fast, slow, backing_off]);
+        registry.discover(&Env::default());
+        let phase = u64::from(registry.phases[CollectorId::CpuTopology.index()]);
+        let run = |registry: &mut Registry, demand: CollectorSet, tick: u64| {
+            let mut frame = MonitorFrame::default();
+            registry.tick(
+                Mode::Open,
+                demand,
+                &TickCtx {
+                    tick,
+                    now_ms: tick * 1000,
+                },
+                &mut frame,
+            )
+        };
+        let base = demand(CollectorId::Loadavg);
+        // Run the base panel to one tick past the slow collector's phase.
+        let opened_at = phase + 31;
+        for tick in 0..opened_at {
+            run(&mut registry, base, tick);
+        }
+        let mut with_cpu_tab = base;
+        with_cpu_tab.insert(CollectorId::CpuTopology);
+        assert!(run(&mut registry, with_cpu_tab, opened_at).contains(CollectorId::CpuTopology));
+        assert_eq!(slow_count.load(Ordering::SeqCst), 1);
+        // Back on its phase: no further sample until tick % 30 == phase.
+        let next_phase = phase + 60;
+        for tick in opened_at + 1..next_phase {
+            assert!(!run(&mut registry, with_cpu_tab, tick).contains(CollectorId::CpuTopology));
+        }
+        assert!(run(&mut registry, with_cpu_tab, next_phase).contains(CollectorId::CpuTopology));
+        assert_eq!(slow_count.load(Ordering::SeqCst), 2);
+
+        // A collector that is backing off is not forced by joining demand.
+        let mut with_psi = with_cpu_tab;
+        with_psi.insert(CollectorId::Psi);
+        run(&mut registry, with_psi, 200);
+        assert_eq!(backoff_count.load(Ordering::SeqCst), 1);
+        run(&mut registry, with_cpu_tab, 201);
+        assert!(
+            !registry
+                .due(Mode::Open, with_psi, 201)
+                .contains(CollectorId::Psi)
         );
     }
 

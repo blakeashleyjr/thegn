@@ -2,6 +2,55 @@
 
 ## ADDED Requirements
 
+### Requirement: Coalesced Media panel positions receive a trailing repaint
+
+While the Media panel section is open, position-only snapshots SHALL update
+the model and schedule a repaint at the end of the 900 ms coalescing interval.
+The event loop SHALL include that deadline in its shared earliest-deadline
+calculation so the final position appears even when playback is paused and no
+later snapshot arrives.
+
+#### Scenario: A paused seek is coalesced
+
+- **WHEN** a position-only snapshot arrives inside the 900 ms interval after
+  the last full Media panel frame, and no further snapshot arrives
+- **THEN** the event loop repaints at the interval's trailing edge with the
+  updated position
+
+
+### Requirement: Media display metadata is decoded and filtered safely
+
+MPD display metadata (`Title`, `Artist`, `Album`, and `AlbumArtist`) MAY
+replace malformed UTF-8 with the replacement character so one damaged tag does
+not fail a response. MPD greetings, protocol rows, and identity fields MUST
+remain strict UTF-8. Display filtering MUST remove U+FFF9..U+FFFB and
+U+E0000..U+E007F. Now-playing text MUST fall back to the player name when the
+title and artist contain no visible content after filtering, before a
+truncation marker is added.
+
+#### Scenario: Malformed display metadata does not fail the MPD response
+
+- **WHEN** an MPD response contains malformed UTF-8 in a display metadata row
+- **THEN** the malformed bytes are replaced for display and later rows are
+  still processed
+
+#### Scenario: Malformed protocol or identity data remains strict
+
+- **WHEN** an MPD greeting or identity row such as `songid` contains malformed
+  UTF-8
+- **THEN** the greeting or response is rejected
+
+#### Scenario: Invisible format ranges are removed
+
+- **WHEN** media display text contains U+FFF9..U+FFFB or U+E0000..U+E007F
+- **THEN** those characters do not appear in rendered text
+
+#### Scenario: Invisible and whitespace-only now-playing fields fall back
+
+- **WHEN** title and artist contain no visible content after filtering
+- **THEN** now-playing displays the player name, even if truncation would add
+  an ellipsis to the filtered field
+
 ### Requirement: The Now-Playing popup docks to the media badge
 
 The Now-Playing popup SHALL open anchored adjacent to the statusbar media

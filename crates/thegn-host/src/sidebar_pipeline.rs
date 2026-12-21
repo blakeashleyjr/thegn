@@ -38,6 +38,13 @@ pub(crate) fn path_identity(path: &str) -> String {
     normalized.to_string_lossy().into_owned()
 }
 
+/// The last component after lexical normalisation: `/wt/a/` and `/wt/a/.`
+/// both name `a`. The borrowed `util::basename` alone would return an empty
+/// string for the trailing separator and `.` for the terminal dot component.
+fn path_basename(path: &str) -> String {
+    thegn_core::util::basename(&path_identity(path)).to_string()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum LaneId {
     Issue {
@@ -208,9 +215,7 @@ pub(crate) fn lanes_with_persisted_paths(
                 } else {
                     seen.push(LaneWorktree {
                         path: path.to_string(),
-                        name: thegn_core::pipeline_report::display_cell(
-                            thegn_core::util::basename(path),
-                        ),
+                        name: thegn_core::pipeline_report::display_cell(&path_basename(path)),
                         at_ms: d.dispatched_at_ms,
                         settled: d.status.is_terminal(),
                     });
@@ -260,17 +265,37 @@ pub(crate) fn lanes_with_persisted_paths(
     let mut durable_only: Vec<&str> = persisted_paths
         .iter()
         .map(String::as_str)
-        .filter(|path| !path.trim().is_empty() && seen_paths.insert(path_identity(path)))
+        .filter(|path| !path.trim().is_empty())
         .collect();
     durable_only.sort_unstable();
+    durable_only.retain(|path| seen_paths.insert(path_identity(path)));
+    let durable_keys: HashSet<String> = durable_only
+        .iter()
+        .map(|path| format!("durable worktree:{}", path_identity(path)))
+        .collect();
+    let mut occupied_keys: HashSet<String> = lanes.iter().map(|lane| lane.key.clone()).collect();
+    for lane in &mut lanes {
+        if durable_keys.contains(&lane.key) {
+            let original = lane.key.clone();
+            occupied_keys.remove(&original);
+            let mut candidate = format!("roster {original}");
+            while occupied_keys.contains(&candidate) || durable_keys.contains(&candidate) {
+                candidate.push_str(" roster");
+            }
+            occupied_keys.insert(candidate.clone());
+            lane.key = candidate;
+        }
+    }
     lanes.extend(durable_only.into_iter().map(|path| Lane {
-        key: format!("worktree:{path}"),
-        label: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
+        // The whitespace namespace is reserved against canonical ids; any
+        // raw roster key that equals this durable identity is disambiguated.
+        key: format!("durable worktree:{}", path_identity(path)),
+        label: thegn_core::pipeline_report::display_cell(&path_basename(path)),
         finished: false,
         last_ms: 0,
         worktrees: vec![LaneWorktree {
             path: path.to_string(),
-            name: thegn_core::pipeline_report::display_cell(thegn_core::util::basename(path)),
+            name: thegn_core::pipeline_report::display_cell(&path_basename(path)),
             at_ms: i64::MAX,
             settled: false,
         }],
@@ -289,7 +314,9 @@ pub(crate) fn lane_label(key: &str) -> &str {
 /// them, so the sidebar files them with ordinary worktrees. Takes a path or a
 /// branch name; only the last path segment is read.
 pub(crate) fn is_integration_path(path: &str) -> bool {
-    let name = thegn_core::util::basename(path.trim());
+    // Production callers pass path_identity keys; also tolerate raw branch
+    // names and paths with trailing separators without allocating a PathBuf.
+    let name = thegn_core::util::basename(path.trim().trim_end_matches(['/', '\\']));
     let rest = name
         .strip_prefix("tg-")
         .or_else(|| name.strip_prefix("tg/"))
@@ -342,8 +369,8 @@ fn lane_identity(d: &AgentDispatch) -> Option<LaneId> {
             },
         );
     }
-    let wt = thegn_core::util::basename(d.worktree_path.trim());
-    (!wt.is_empty()).then(|| LaneId::Raw(wt.to_string()))
+    let wt = path_basename(d.worktree_path.trim());
+    (!wt.is_empty()).then_some(LaneId::Raw(wt))
 }
 
 /// Choose a stable display spelling: the earliest prefixed row when present,
@@ -387,6 +414,7 @@ fn lane_display_key(id: &LaneId, rows: &[&AgentDispatch]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
     use thegn_core::issue::AgentDispatchStatus;
 
     fn dispatch(
@@ -577,6 +605,36 @@ mod tests {
     }
 
     #[test]
+    fn a_trailing_separator_still_names_the_worktree() {
+        // An alias spelled with a trailing `/` (path_identity treats it as the
+        // same worktree) must not yield an empty leaf name or lose its lane.
+        let out = lanes(&[dispatch(
+            1,
+            "THE-74",
+            "/wt/tg-the-74/",
+            AgentDispatchStatus::Running,
+            1_000,
+        )]);
+        assert_eq!(wt_names(&out[0]), vec!["tg-the-74"]);
+
+        let fallback = lanes(&[dispatch(
+            2,
+            "",
+            "/wt/tg-no-issue/",
+            AgentDispatchStatus::Running,
+            1_000,
+        )]);
+        assert_eq!(key_of(&fallback), vec!["tg-no-issue"], "lane not dropped");
+        assert_eq!(wt_names(&fallback[0]), vec!["tg-no-issue"]);
+
+        let durable = lanes_with_persisted_paths(&[], &["/repo/wt/old/".to_string()]);
+        assert_eq!(durable[0].label, "old");
+        assert_eq!(wt_names(&durable[0]), vec!["old"]);
+
+        assert!(is_integration_path("/wt/tg-b171-release/"));
+    }
+
+    #[test]
     fn a_row_with_no_identity_at_all_is_skipped() {
         let rows = vec![dispatch(1, "", "", AgentDispatchStatus::Running, 1_000)];
         assert!(lanes(&rows).is_empty(), "nothing to file it under");
@@ -668,8 +726,64 @@ mod tests {
         let second = lanes_with_persisted_paths(&[], &paths);
         assert_eq!(first, second);
         assert_eq!(first.len(), 1, "duplicate durable paths collapse");
-        assert_eq!(first[0].key, "worktree:/repo/worktrees/old-pipeline");
+        assert_eq!(first[0].key, "durable worktree:/repo/worktrees/old-pipeline");
         assert_eq!(first[0].worktrees[0].path, paths[0]);
+    }
+
+    #[test]
+    fn durable_path_lane_keys_cannot_collide_with_roster_issue_keys() {
+        let roster = vec![
+            dispatch(
+                1,
+                "worktree:/x",
+                "/wt/canonical",
+                AgentDispatchStatus::Running,
+                1_000,
+            ),
+            dispatch(
+                2,
+                "durable worktree:/x",
+                "/wt/raw",
+                AgentDispatchStatus::Running,
+                2_000,
+            ),
+        ];
+        let out = lanes_with_persisted_paths(&roster, &["/x".to_string()]);
+
+        assert_eq!(out.len(), 3);
+        let keys: HashSet<&str> = out.iter().map(|lane| lane.key.as_str()).collect();
+        assert_eq!(keys.len(), out.len(), "all roster and durable keys are unique");
+        assert!(keys.contains("roster durable worktree:/x"));
+        assert!(keys.contains("durable worktree:/x"));
+
+        let without_roster = lanes_with_persisted_paths(&[], &["/x".to_string()]);
+        let with_unrelated_roster = lanes_with_persisted_paths(
+            &[dispatch(
+                3,
+                "THE-3",
+                "/wt/unrelated",
+                AgentDispatchStatus::Running,
+                3_000,
+            )],
+            &["/x".to_string()],
+        );
+        fn durable_key(lanes: &[Lane]) -> &str {
+            lanes
+                .iter()
+                .find(|lane| lane.worktrees.iter().any(|worktree| worktree.path == "/x"))
+                .map(|lane| lane.key.as_str())
+                .unwrap()
+        }
+        assert_eq!(durable_key(&without_roster), durable_key(&with_unrelated_roster));
+    }
+
+    #[test]
+    fn durable_path_alias_key_uses_normalized_path_identity() {
+        let dotted = lanes_with_persisted_paths(&[], &["/r/./wt".to_string()]);
+        let normalized = lanes_with_persisted_paths(&[], &["/r/wt".to_string()]);
+
+        assert_eq!(dotted[0].key, normalized[0].key);
+        assert_eq!(dotted[0].key, "durable worktree:/r/wt");
     }
 
     #[test]

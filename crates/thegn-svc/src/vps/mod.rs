@@ -19,7 +19,7 @@ pub mod hetzner;
 pub mod registry;
 pub mod ssh_shim;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -120,6 +120,8 @@ pub enum Inventory<T> {
     },
     /// A fetch, parse or configuration error: nothing is known.
     Unknown(String),
+    /// A typed error, such as auth expiry, that lifecycle callers must retain.
+    UnknownError(anyhow::Error),
 }
 
 impl<T> Inventory<T> {
@@ -136,6 +138,7 @@ impl<T> Inventory<T> {
                 reason,
             },
             Inventory::Unknown(reason) => Inventory::Unknown(reason),
+            Inventory::UnknownError(error) => Inventory::UnknownError(error),
         }
     }
 
@@ -145,6 +148,7 @@ impl<T> Inventory<T> {
             Inventory::Complete(rows) => Ok(rows),
             Inventory::Partial { reason, .. } => Err(anyhow!(reason.message())),
             Inventory::Unknown(reason) => Err(anyhow!(reason)),
+            Inventory::UnknownError(error) => Err(error),
         }
     }
 }
@@ -152,6 +156,7 @@ impl<T> Inventory<T> {
 enum InventoryStop {
     Partial(PartialReason),
     Unknown(String),
+    UnknownError(anyhow::Error),
 }
 
 async fn collect_pages<'a, T, F, P, I>(fetch: F, parse: P, id_of: I) -> Result<Vec<T>>
@@ -193,9 +198,13 @@ where
             if page_number > MAX_INVENTORY_PAGES {
                 return Err(InventoryStop::Partial(PartialReason::PageCap));
             }
-            let body = fetch(page_number)
-                .await
-                .map_err(|e| InventoryStop::Unknown(format!("{e:#}")))?;
+            let body = fetch(page_number).await.map_err(|error| {
+                if crate::provider::is_provider_auth_expired(&error) {
+                    InventoryStop::UnknownError(error)
+                } else {
+                    InventoryStop::Unknown(format!("{error:#}"))
+                }
+            })?;
             let page_bytes = serde_json::to_vec(&body)
                 .map_err(|error| InventoryStop::Unknown(format!("encode inventory page: {error}")))?
                 .len();
@@ -239,6 +248,7 @@ where
         Ok(Ok(())) => Inventory::Complete(all),
         Ok(Err(InventoryStop::Partial(reason))) => Inventory::Partial { rows: all, reason },
         Ok(Err(InventoryStop::Unknown(reason))) => Inventory::Unknown(reason),
+        Ok(Err(InventoryStop::UnknownError(error))) => Inventory::UnknownError(error),
         Err(_) => Inventory::Partial {
             rows: all,
             reason: PartialReason::Budget,
@@ -749,8 +759,10 @@ pub struct VpsProvider {
     client: reqwest::Client,
     owner: Option<String>,
     credential_ref: Option<String>,
-    /// Resolved public IP, cached per provider instance (registry, then API).
-    ip: Mutex<Option<String>>,
+    /// Resolved public IPs keyed by instance name (registry, then API). Keyed
+    /// by name because every lifecycle/exec call takes the target id.
+    ips: Mutex<HashMap<String, String>>,
+    resolve_epochs: Mutex<HashMap<String, u64>>,
 }
 
 impl VpsProvider {
@@ -760,8 +772,32 @@ impl VpsProvider {
             client: crate::provider::provider_http_client(),
             owner: None,
             credential_ref: None,
-            ip: Mutex::new(None),
+            ips: Mutex::new(HashMap::new()),
+            resolve_epochs: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn resolve_epoch(&self, name: &str) -> u64 {
+        *self
+            .resolve_epochs
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_default()
+    }
+
+    fn invalidate_resolves(&self, name: &str) {
+        let mut epochs = self.resolve_epochs.lock().unwrap();
+        let epoch = epochs.entry(name.to_string()).or_default();
+        *epoch = epoch.wrapping_add(1);
+    }
+
+    /// Forget a destroyed instance's cached address and fence resolves that
+    /// started before the destroy. The ledger row is retired separately, by
+    /// compare-and-remove against the row destroy observed.
+    fn forget_resolved(&self, name: &str) {
+        self.invalidate_resolves(name);
+        self.ips.lock().unwrap().remove(name);
     }
 
     pub fn spec(&self) -> &VpsSpec {
@@ -861,7 +897,9 @@ impl VpsProvider {
         let status = resp.status();
         if !status.is_success() {
             // The remote error body is neither read nor echoed.
-            return Err(anyhow!("vps GET request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error(
+                "vps", "GET", status,
+            ));
         }
         crate::provider::response_json(resp, "vps", "GET").await
     }
@@ -891,7 +929,9 @@ impl VpsProvider {
             .map_err(|error| crate::provider::redacted_transport_error("vps", "POST", &error))?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(anyhow!("vps POST request failed ({status})"));
+            return Err(crate::provider::lifecycle_status_error(
+                "vps", "POST", status,
+            ));
         }
         crate::provider::response_json(resp, "vps", "POST").await
     }
@@ -962,7 +1002,13 @@ impl VpsProvider {
     }
 
     /// Confirm that a deleted instance is absent from the complete managed inventory.
-    async fn confirm_absent(&self, name: &str, instance_id: &str) -> Result<()> {
+    async fn confirm_absent(
+        &self,
+        name: &str,
+        instance_id: &str,
+        delete_not_found: bool,
+        expected_record: Option<registry::VpsRecord>,
+    ) -> Result<()> {
         for check_attempt in 0..DESTROY_ATTEMPTS {
             let inventory = self.list_detailed_priority().await.map_err(|error| {
                 tracing::debug!(
@@ -971,7 +1017,9 @@ impl VpsProvider {
                     name,
                     "could not confirm VPS absence from provider inventory"
                 );
-                anyhow!("vps destroy {name}: cannot confirm the instance is gone (provider inventory lookup failed); keeping the ledger record and SSH custody")
+                error.context(format!(
+                    "vps destroy {name}: cannot confirm the instance is gone; keeping the ledger record and SSH custody"
+                ))
             })?;
 
             let still_has_instance_id = inventory.iter().any(|instance| instance.id == instance_id);
@@ -979,19 +1027,36 @@ impl VpsProvider {
                 return Ok(());
             }
 
-            if !still_has_instance_id
+            // DELETE answered 404: the vendor itself says `instance_id` is gone,
+            // so a listing that still names the instance will not converge by
+            // re-listing. Retarget the next destroy at the listed id now.
+            if (delete_not_found || !still_has_instance_id)
                 && let Some(instance) = inventory.iter().find(|instance| instance.name == name)
             {
                 let listed_id = instance.id.clone();
-                if let Some(mut record) = registry::read_checked(name).with_context(|| {
-                    format!(
-                        "vps destroy {name}: provider still lists an instance of this name under vendor id {listed_id}, and the ledger record cannot be read to retarget it; keeping it and SSH custody"
+                let record_name = name.to_owned();
+                let retarget_id = listed_id.clone();
+                let error_listed_id = listed_id.clone();
+                let expected_record = expected_record.clone();
+                off_runtime("destroy ledger retarget", move || {
+                    registry::update_locked_at(
+                        &registry::dir(),
+                        &record_name,
+                        move |current| match (current, expected_record) {
+                            (Some(mut current), Some(expected)) if current == expected => {
+                                current.instance_id = retarget_id;
+                                Ok(Some(current))
+                            }
+                            _ => Ok(None),
+                        },
                     )
-                })? {
-                    record.instance_id.clone_from(&listed_id);
-                    registry::write(&record)
-                        .context("vps: retarget registry record to listed instance")?;
-                }
+                    .with_context(|| {
+                        format!(
+                            "vps destroy {record_name}: provider still lists an instance of this name under vendor id {error_listed_id}, and the ledger record cannot be read to retarget it; keeping it and SSH custody"
+                        )
+                    })
+                })
+                .await?;
                 return Err(anyhow!(
                     "vps destroy {name}: provider still lists an instance of this name under vendor id {listed_id}; retargeting the next destroy while keeping the ledger record and SSH custody"
                 ));
@@ -1055,7 +1120,14 @@ impl VpsProvider {
     /// Resolve the instance's public IP: cache → registry → API (then persist).
     pub async fn resolve_ip(&self, name: &str) -> Result<String> {
         registry::checked_name(name)?;
-        if let Some(ip) = self.ip.lock().unwrap().clone().filter(|i| !i.is_empty()) {
+        if let Some(ip) = self
+            .ips
+            .lock()
+            .unwrap()
+            .get(name)
+            .filter(|ip| !ip.is_empty())
+            .cloned()
+        {
             return Ok(ip);
         }
         let existing = registry::read_checked(name).with_context(|| {
@@ -1063,20 +1135,6 @@ impl VpsProvider {
                 "vps: the ledger record for {name} is unreadable; refusing to resolve or rewrite it"
             )
         })?;
-        if let Some(rec) = existing.as_ref()
-            && rec.state == "ready"
-            && !rec.ip.is_empty()
-        {
-            *self.ip.lock().unwrap() = Some(rec.ip.clone());
-            return Ok(rec.ip.clone());
-        }
-        let inst = self
-            .find_by_name(name)
-            .await?
-            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
-        let ip = inst
-            .ip
-            .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))?;
         let account = match self.account() {
             Ok(account) => account,
             Err(error) => {
@@ -1084,35 +1142,78 @@ impl VpsProvider {
                 String::new()
             }
         };
-        let can_write_cache = may_write_resolve_cache(existing.as_ref(), &account);
-        if can_write_cache
-            && let Err(error) = registry::write(&registry::VpsRecord {
-                // best-effort: registry is a cache; write failure just means no resurrection row
-                name: name.to_string(),
-                provider: self.spec.kind.as_str().into(),
-                state: "ready".into(),
-                instance_id: inst.id,
-                ip: ip.clone(),
-                created_at: inst.created.unwrap_or_else(thegn_core::util::now),
-                owner: String::new(),
-                account: account.clone(),
-                worktree: String::new(),
-            })
+        // The ledger is shared with Fly and other VPS accounts: only trust an
+        // address recorded by this vendor under a compatible account.
+        if let Some(rec) = existing.as_ref()
+            && rec.provider == self.spec.kind.as_str()
+            && may_write_resolve_cache(Some(rec), &account)
+            && rec.state == "ready"
+            && !rec.ip.is_empty()
         {
+            self.ips
+                .lock()
+                .unwrap()
+                .insert(name.to_string(), rec.ip.clone());
+            return Ok(rec.ip.clone());
+        }
+        let resolve_epoch = self.resolve_epoch(name);
+        let inst = self
+            .find_by_name(name)
+            .await?
+            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
+        let ip = inst
+            .ip
+            .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))?;
+        let cache_record = registry::VpsRecord {
+            // best-effort: registry is a cache; write failure just means no resurrection row
+            name: name.to_string(),
+            provider: self.spec.kind.as_str().into(),
+            state: "ready".into(),
+            instance_id: inst.id,
+            ip: ip.clone(),
+            created_at: inst.created.unwrap_or_else(thegn_core::util::now),
+            intent_id: None,
+            owner: String::new(),
+            account: account.clone(),
+            worktree: String::new(),
+        };
+        let epochs = self.resolve_epochs.lock().unwrap();
+        if epochs.get(name).copied().unwrap_or_default() != resolve_epoch {
+            anyhow::bail!("vps: instance {name} was destroyed while resolving its address");
+        }
+        let cache_write = registry::update_locked_at(&registry::dir(), name, |current| {
+            let compatible = current.as_ref().is_none_or(|record| {
+                record.provider == self.spec.kind.as_str()
+                    && may_write_resolve_cache(Some(record), &account)
+            });
+            Ok(compatible.then_some(cache_record))
+        });
+        if let Err(error) = cache_write {
             tracing::debug!(
                 target: "thegn::vps",
                 %error,
                 "registry cache write failed"
             );
-        } else if !can_write_cache {
-            tracing::debug!(
-                target: "thegn::vps",
-                name,
-                "registry cache write skipped: record belongs to another provider account"
-            );
         }
-        *self.ip.lock().unwrap() = Some(ip.clone());
+        self.ips
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), ip.clone());
+        drop(epochs);
         Ok(ip)
+    }
+
+    /// Resolve an instance from this configured account without reading or
+    /// writing the shared name-only IP cache.
+    pub async fn resolve_ip_readonly(&self, name: &str) -> Result<String> {
+        registry::checked_name(name)?;
+        let instance = self
+            .find_by_name(name)
+            .await?
+            .ok_or_else(|| anyhow!("vps: instance {name} not found at the provider"))?;
+        instance
+            .ip
+            .ok_or_else(|| anyhow!("vps: instance {name} has no public IPv4 yet"))
     }
 
     async fn shim(&self, name: &str) -> Result<ssh_shim::SshShim> {
@@ -1122,6 +1223,7 @@ impl VpsProvider {
             ip,
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         })
     }
 
@@ -1191,6 +1293,7 @@ impl VpsProvider {
             ip: ip.to_string(),
             user: VPS_USER.into(),
             key_path: self.spec.key_path.clone(),
+            scope: None,
         };
         let script = "command -v cloud-init >/dev/null 2>&1 && \
                       cloud-init status --wait >/dev/null 2>&1; true"
@@ -1258,19 +1361,90 @@ impl VpsProvider {
         }
     }
 
+    /// Retire the ledger record and SSH custody for `name` off the runtime.
+    async fn retire_ledger_and_custody(
+        &self,
+        name: &str,
+        custody_account: &str,
+        custody_present: bool,
+        expected_record: Option<registry::VpsRecord>,
+    ) -> Result<()> {
+        let kind = self.spec.kind.as_str();
+        let name = name.to_owned();
+        let custody_account = custody_account.to_owned();
+        off_runtime("destroy ledger retire", move || {
+            let observed = std::cell::Cell::new(false);
+            let removed = registry::remove_locked_at(&registry::dir(), &name, |current| {
+                observed.set(true);
+                let matches = expected_record.as_ref().is_some_and(|expected| current == expected);
+                Ok(matches)
+            })?;
+            // No custody row when destroy started means nothing of this
+            // instance to retire; a row that appeared since belongs to a newer
+            // create, and waiting on the custody lock would only stall destroy.
+            if !custody_present {
+                return Ok(());
+            }
+            if removed || (expected_record.is_none() && !observed.get()) {
+                thegn_core::managed_ssh::record_revoked(kind, &custody_account, &name)
+                    .context("vps: retire managed SSH custody")?;
+            } else if observed.get() {
+                tracing::debug!(
+                    target: "thegn::vps",
+                    name,
+                    "preserving VPS ledger row and SSH custody because the row changed during destroy"
+                );
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Publish a ready row and its SSH custody together in one blocking job.
+    /// Once queued, cancellation of the create future cannot leave only one
+    /// half of the local finalization behind.
+    async fn finalize_create(&self, ready: registry::VpsRecord) -> Result<()> {
+        let kind = self.spec.kind.as_str();
+        let custody_name = ready.name.clone();
+        let key_path = self.spec.key_path.clone();
+        let pubkey = self.spec.pubkey.clone();
+        off_runtime("create finalization", move || {
+            registry::write(&ready).context("vps: publish ready registry record")?;
+            thegn_core::managed_ssh::record_authorized(
+                kind,
+                &thegn_core::managed_ssh::account_label(&key_path),
+                &custody_name,
+                &key_path,
+                &pubkey,
+            )
+            .context("vps: record managed SSH key custody")
+        })
+        .await
+    }
+
     async fn snapshot_hetzner(
         &self,
         base: &str,
         server_id: &str,
         description: &str,
     ) -> Result<String> {
-        const BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+        self.snapshot_hetzner_within(base, server_id, description, SNAPSHOT_BUDGET)
+            .await
+    }
+
+    async fn snapshot_hetzner_within(
+        &self,
+        base: &str,
+        server_id: &str,
+        description: &str,
+        budget: std::time::Duration,
+    ) -> Result<String> {
         let start = std::time::Instant::now();
         let body = self
             .post_json_timeout(
                 &hetzner::create_image_url(base, server_id),
                 &hetzner::create_image_body(description),
-                BUDGET.min(crate::provider::CONTROL_TIMEOUT),
+                budget.min(crate::provider::CONTROL_TIMEOUT),
             )
             .await?;
         let (action_id, image_id) = hetzner::parse_create_image(&body).ok_or_else(|| {
@@ -1278,20 +1452,20 @@ impl VpsProvider {
         })?;
         let action_url = hetzner::server_action_url(base, server_id, action_id);
         loop {
-            let remaining = BUDGET.saturating_sub(start.elapsed());
+            let remaining = budget.saturating_sub(start.elapsed());
             anyhow::ensure!(
                 !remaining.is_zero(),
-                "vps: Hetzner create_image action {action_id} timed out"
+                "vps: Hetzner create_image action {action_id} timed out after {}s",
+                budget.as_secs()
             );
             tokio::time::sleep(std::time::Duration::from_secs(5).min(remaining)).await;
-            let action = self
-                .get_json_timeout(
-                    &action_url,
-                    BUDGET
-                        .saturating_sub(start.elapsed())
-                        .min(crate::provider::CONTROL_TIMEOUT),
-                )
-                .await?;
+            let Some(timeout) = poll_request_timeout(budget, start.elapsed()) else {
+                return Err(anyhow!(
+                    "vps: Hetzner create_image action {action_id} timed out after {}s",
+                    budget.as_secs()
+                ));
+            };
+            let action = self.get_json_timeout(&action_url, timeout).await?;
             match hetzner::parse_action_status(&action, action_id).as_deref() {
                 Some("success") => break,
                 Some("running") => {}
@@ -1304,31 +1478,33 @@ impl VpsProvider {
             }
         }
         loop {
-            let remaining = BUDGET.saturating_sub(start.elapsed());
+            let remaining = budget.saturating_sub(start.elapsed());
             anyhow::ensure!(
                 !remaining.is_zero(),
                 "vps: Hetzner image {image_id} not available after {}s",
-                BUDGET.as_secs()
+                budget.as_secs()
             );
             tokio::time::sleep(std::time::Duration::from_secs(5).min(remaining)).await;
+            let Some(timeout) = poll_request_timeout(budget, start.elapsed()) else {
+                return Err(anyhow!(
+                    "vps: Hetzner image {image_id} not available after {}s",
+                    budget.as_secs()
+                ));
+            };
             let image = self
-                .get_json_timeout(
-                    &hetzner::image_url(base, image_id),
-                    BUDGET
-                        .saturating_sub(start.elapsed())
-                        .min(crate::provider::CONTROL_TIMEOUT),
-                )
+                .get_json_timeout(&hetzner::image_url(base, image_id), timeout)
                 .await?;
             let (status, created_from) = hetzner::parse_image_state(&image)
                 .ok_or_else(|| anyhow!("vps: malformed Hetzner image {image_id} poll"))?;
-            anyhow::ensure!(
-                hetzner::image_belongs_to_server(created_from, server_id),
-                "vps: Hetzner image {image_id} is not bound to source server {server_id}"
-            );
-            match status.as_str() {
-                "available" => return Ok(image_id.to_string()),
-                "creating" => {}
-                _ => {
+            match hetzner::classify_image_poll(&status, created_from, server_id) {
+                hetzner::ImagePoll::Available => return Ok(image_id.to_string()),
+                hetzner::ImagePoll::Creating => {}
+                hetzner::ImagePoll::NotBound => {
+                    return Err(anyhow!(
+                        "vps: Hetzner image {image_id} is not bound to source server {server_id}"
+                    ));
+                }
+                hetzner::ImagePoll::Unexpected => {
                     return Err(anyhow!(
                         "vps: Hetzner image {image_id} has unexpected status {status}"
                     ));
@@ -1339,12 +1515,22 @@ impl VpsProvider {
 
     /// Bind the completed action to this droplet and prove exactly one new id appeared.
     async fn snapshot_do(&self, base: &str, id: &str, name: &str) -> Result<String> {
-        const BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+        self.snapshot_do_within(base, id, name, SNAPSHOT_BUDGET)
+            .await
+    }
+
+    async fn snapshot_do_within(
+        &self,
+        base: &str,
+        id: &str,
+        name: &str,
+        budget: std::time::Duration,
+    ) -> Result<String> {
         let start = std::time::Instant::now();
         let before_response = self
             .get_json_timeout(
                 &digitalocean::droplet_url(base, id),
-                BUDGET.min(crate::provider::CONTROL_TIMEOUT),
+                budget.min(crate::provider::CONTROL_TIMEOUT),
             )
             .await?;
         let before = digitalocean::parse_snapshot_ids(&before_response)
@@ -1353,7 +1539,7 @@ impl VpsProvider {
             .post_json_timeout(
                 &digitalocean::droplet_actions_url(base, id),
                 &digitalocean::snapshot_body(name),
-                BUDGET
+                budget
                     .saturating_sub(start.elapsed())
                     .min(crate::provider::CONTROL_TIMEOUT),
             )
@@ -1377,20 +1563,21 @@ impl VpsProvider {
                     "vps: DO snapshot action {action_id} has unexpected status {status}"
                 ));
             }
-            let remaining = BUDGET.saturating_sub(start.elapsed());
+            let remaining = budget.saturating_sub(start.elapsed());
             anyhow::ensure!(
                 !remaining.is_zero(),
                 "vps: DO snapshot action {action_id} not complete after {}s",
-                BUDGET.as_secs()
+                budget.as_secs()
             );
             tokio::time::sleep(std::time::Duration::from_secs(5).min(remaining)).await;
+            let Some(timeout) = poll_request_timeout(budget, start.elapsed()) else {
+                return Err(anyhow!(
+                    "vps: DO snapshot action {action_id} not complete after {}s",
+                    budget.as_secs()
+                ));
+            };
             let poll = self
-                .get_json_timeout(
-                    &digitalocean::action_url(base, &action_id),
-                    BUDGET
-                        .saturating_sub(start.elapsed())
-                        .min(crate::provider::CONTROL_TIMEOUT),
-                )
+                .get_json_timeout(&digitalocean::action_url(base, &action_id), timeout)
                 .await?;
             let polled = digitalocean::parse_action_detail(&poll)
                 .ok_or_else(|| anyhow!("vps: malformed DO snapshot action {action_id} poll"))?;
@@ -1406,7 +1593,7 @@ impl VpsProvider {
             status = polled.status;
         }
         loop {
-            let remaining = BUDGET.saturating_sub(start.elapsed());
+            let remaining = budget.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 return Err(anyhow!(
                     "vps: cannot bind DO snapshot action {action_id} to a new image: {}",
@@ -1427,7 +1614,7 @@ impl VpsProvider {
             match digitalocean::new_snapshot_id(&before, &after) {
                 Ok(snapshot_id) => return Ok(snapshot_id),
                 Err(digitalocean::SnapshotBindError::NoNewSnapshot) => {
-                    let remaining = BUDGET.saturating_sub(start.elapsed());
+                    let remaining = budget.saturating_sub(start.elapsed());
                     let error = digitalocean::SnapshotBindError::NoNewSnapshot;
                     if !digitalocean::should_retry_snapshot_bind(&error, remaining) {
                         return Err(anyhow!(
@@ -1444,6 +1631,32 @@ impl VpsProvider {
             }
         }
     }
+}
+
+/// Wall-clock budget for one snapshot (create + polls + bind).
+const SNAPSHOT_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Timeout for a snapshot poll issued `elapsed` into `budget`, re-checked after
+/// the poll's sleep: `None` once the budget is spent, so the caller reports the
+/// budget error instead of sending a request with a zero timeout.
+fn poll_request_timeout(
+    budget: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let remaining = budget.saturating_sub(elapsed);
+    (!remaining.is_zero()).then(|| remaining.min(crate::provider::CONTROL_TIMEOUT))
+}
+
+/// Run local ledger/custody work (blocking flock locks and fsyncs) on the
+/// blocking pool, so a contended lock never stalls an async runtime worker.
+async fn off_runtime<T, F>(what: &'static str, work: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .with_context(|| format!("vps: {what} worker failed"))?
 }
 
 fn poll_stopped(parsed_running: Option<bool>) -> bool {
@@ -1474,15 +1687,18 @@ impl RemoteProvider for VpsProvider {
                 instance_id: String::new(),
                 ip: String::new(),
                 created_at: thegn_core::util::now(),
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account: account.clone(),
                 worktree: String::new(),
             };
             let cap = self.spec.max_instances();
-            let reservation_name = name.clone();
             let reserve_result = tokio::task::spawn_blocking(move || {
+                let mut intent = intent;
+                intent.intent_id =
+                    Some(registry::new_intent_id().map_err(registry::ReserveError::Store)?);
                 registry::reserve_new(&intent, cap, registry::ReserveScope::All)
-                    .map(|()| registry::IntentGuard::new(&reservation_name))
+                    .map(|()| registry::IntentGuard::for_record(&intent))
             })
             .await
             .context("vps: reservation worker failed")?;
@@ -1508,7 +1724,11 @@ impl RemoteProvider for VpsProvider {
             };
             let key_id = match self.ensure_ssh_key().await {
                 Ok(key_id) => key_id,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // No remote create was submitted; the armed guard removes
+                    // only the exact intent it reserved, under the ledger lock.
+                    return Err(error);
+                }
             };
 
             let shaper = self.shaper();
@@ -1528,8 +1748,20 @@ impl RemoteProvider for VpsProvider {
                     // A definite API rejection means no instance exists — clear the
                     // intent record. A transport error is ambiguous: keep the record
                     // for the reaper to reconcile.
-                    if e.to_string().contains("failed (4") {
-                        registry::remove(&name);
+                    if crate::provider::is_provider_auth_expired(&e)
+                        || e.to_string().contains("failed (4")
+                    {
+                        let expected = intent_guard.record().cloned();
+                        if let Err(cleanup) = off_runtime("intent cleanup", move || {
+                            if let Some(expected) = expected {
+                                registry::remove_record_if_matches_at(&registry::dir(), &expected)?;
+                            }
+                            Ok(())
+                        })
+                        .await
+                        {
+                            tracing::debug!(target: "thegn::vps", error = %cleanup, "intent cleanup worker failed");
+                        }
                     }
                     return Err(e);
                 }
@@ -1554,28 +1786,24 @@ impl RemoteProvider for VpsProvider {
                     ready.created.unwrap_or_else(thegn_core::util::now),
                 )
             };
-            registry::write(&registry::VpsRecord {
+            let ready = registry::VpsRecord {
                 name: name.clone(),
                 provider: self.spec.kind.as_str().into(),
                 state: "ready".into(),
                 instance_id,
                 ip: ip.clone(),
                 created_at,
+                intent_id: None,
                 owner: self.owner.clone().unwrap_or_default(),
                 account,
                 worktree: String::new(),
-            })?;
-            if !ip.is_empty() {
-                *self.ip.lock().unwrap() = Some(ip.clone());
+            };
+            self.finalize_create(ready).await?;
+            if ip.is_empty() {
+                self.ips.lock().unwrap().remove(&name);
+            } else {
+                self.ips.lock().unwrap().insert(name.clone(), ip.clone());
             }
-            thegn_core::managed_ssh::record_authorized(
-                self.spec.kind.as_str(),
-                &thegn_core::managed_ssh::account_label(&self.spec.key_path),
-                &name,
-                &self.spec.key_path,
-                &self.spec.pubkey,
-            )
-            .context("vps: record managed SSH key custody")?;
             Ok(SandboxHandle {
                 id: name,
                 exec: ExecKind::Ssh(SshTarget::plain(ip, 22, false)),
@@ -1586,16 +1814,58 @@ impl RemoteProvider for VpsProvider {
     fn destroy<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             registry::checked_name(id)?;
+            self.invalidate_resolves(id);
+            let kind = self.spec.kind.as_str();
             let custody_account = thegn_core::managed_ssh::account_label(&self.spec.key_path);
-            thegn_core::managed_ssh::read(self.spec.kind.as_str(), &custody_account, id)
-                .context("vps: validate managed SSH custody before destroy")?;
+            // Ledger and custody I/O takes blocking flock locks and fsyncs, so it
+            // runs off the async runtime (as create's reservation does).
+            let (custody_check, record) = {
+                let custody_account = custody_account.clone();
+                let name = id.to_owned();
+                off_runtime("destroy ledger read", move || {
+                    let custody =
+                        thegn_core::managed_ssh::read(kind, &custody_account, &name)
+                            .map(|row| row.is_some());
+                    let record = registry::read_checked(&name).with_context(|| {
+                        format!(
+                            "vps destroy {name}: the ledger record is unreadable; fix or remove it under {} and retry (keeping SSH custody)",
+                            registry::dir().display()
+                        )
+                    });
+                    Ok((custody, record))
+                })
+                .await?
+            };
+            let custody_present =
+                custody_check.context("vps: validate managed SSH custody before destroy")?;
             // Resolve name → vendor instance id (registry first, then the API).
-            let record = registry::read_checked(id).with_context(|| {
-                format!(
-                    "vps destroy {id}: the ledger record is unreadable; fix or remove it under {} and retry (keeping SSH custody)",
-                    registry::dir().display()
-                )
-            })?;
+            let record = record?;
+            // The ledger is shared with Fly and the other VPS vendor: a record
+            // another provider wrote names a resource this vendor cannot
+            // delete, and retiring it would orphan a billing instance.
+            if let Some(other) = record.as_ref().filter(|r| r.provider != kind) {
+                return Err(anyhow!(
+                    "vps destroy {id}: the ledger record belongs to provider {}, not {kind}; refusing to delete or retire it (keeping SSH custody)",
+                    other.provider,
+                ));
+            }
+            // A record stamped with another provider account names an instance
+            // these credentials cannot see: its DELETE 404s and this account's
+            // inventory never lists it, so "absent" would retire a record (and
+            // custody) for an instance that is still billing elsewhere. An
+            // unscoped (empty) current account cannot vouch for a stamped row.
+            if let Some(record) = record.as_ref() {
+                let account = self.account()?;
+                if !record.account.is_empty() && record.account != account {
+                    return Err(anyhow!(registry::ReserveError::OtherAccount {
+                        name: id.to_owned(),
+                    }))
+                    .context(format!(
+                        "vps destroy {id}: the ledger record belongs to another provider account; destroy it with that account's credentials (keeping the ledger record and SSH custody)"
+                    ));
+                }
+            }
+            let expected_record = record.clone();
             let instance_id = match record.filter(|r| !r.instance_id.is_empty()) {
                 Some(r) => Some(r.instance_id),
                 None => self
@@ -1608,14 +1878,15 @@ impl RemoteProvider for VpsProvider {
             };
             let Some(iid) = instance_id else {
                 // Nothing at the provider — clear any lingering ledger entry.
-                registry::remove(id);
-                thegn_core::managed_ssh::record_revoked(
-                    self.spec.kind.as_str(),
-                    &custody_account,
-                    id,
-                )
-                .context("vps: retire managed SSH custody")?;
-                return Ok(());
+                self.forget_resolved(id);
+                return self
+                    .retire_ledger_and_custody(
+                        id,
+                        &custody_account,
+                        custody_present,
+                        expected_record,
+                    )
+                    .await;
             };
             // Retry transient statuses: a leaked VPS bills forever (same policy as
             // the sprites destroy).
@@ -1640,15 +1911,22 @@ impl RemoteProvider for VpsProvider {
                         .status()
                 };
                 if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
-                    self.confirm_absent(id, &iid).await?;
-                    registry::remove(id);
-                    thegn_core::managed_ssh::record_revoked(
-                        self.spec.kind.as_str(),
-                        &custody_account,
+                    self.confirm_absent(
                         id,
+                        &iid,
+                        status == reqwest::StatusCode::NOT_FOUND,
+                        expected_record.clone(),
                     )
-                    .context("vps: retire managed SSH custody")?;
-                    return Ok(());
+                    .await?;
+                    self.forget_resolved(id);
+                    return self
+                        .retire_ledger_and_custody(
+                            id,
+                            &custody_account,
+                            custody_present,
+                            expected_record,
+                        )
+                        .await;
                 }
                 last_status = Some(status);
                 if !crate::provider::transient_status(status) {
@@ -1658,12 +1936,11 @@ impl RemoteProvider for VpsProvider {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
-            Err(anyhow!(
-                "vps destroy {id} failed ({})",
-                last_status
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "no response".into())
-            ))
+            Err(match last_status {
+                Some(status) => crate::provider::lifecycle_status_error("vps", "DELETE", status)
+                    .context(format!("vps destroy {id} (HTTP {status})")),
+                None => anyhow!("vps destroy {id} failed (no response)"),
+            })
         })
     }
 
@@ -1698,6 +1975,15 @@ impl ProviderFiles for VpsProvider {
         Box::pin(async move { self.shim(id).await?.read(path).await })
     }
 
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { self.shim(id).await?.read_limited(path, max).await })
+    }
+
     fn write<'a>(
         &'a self,
         id: &'a str,
@@ -1730,6 +2016,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn environments_help_documents_the_scoped_vendor_key_name() {
+        // Compare against the prose with its line wrapping collapsed.
+        let help = include_str!("../../../../docs/help/environments.md")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(help.contains("first 32 hexadecimal characters of a"));
+        assert!(help.contains("domain-separated SHA-256 digest"));
+        assert!(help.contains("credential reference and API authority (scheme, host, and port)"));
+    }
+
+    #[test]
     fn account_cache_write_refuses_other_account() {
         let mut existing = registry::VpsRecord {
             name: "tg-account-cache".into(),
@@ -1738,6 +2036,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: "acct1-other".into(),
             worktree: String::new(),
@@ -1901,6 +2200,23 @@ mod tests {
             Inventory::<i32>::Unknown("x".into()).map_rows(|n| n + 1),
             Inventory::Unknown(ref reason) if reason == "x"
         ));
+    }
+
+    #[test]
+    fn inventory_map_and_collapse_preserve_typed_auth_errors() {
+        let auth_error = crate::provider::lifecycle_status_error(
+            "vps",
+            "GET",
+            reqwest::StatusCode::UNAUTHORIZED,
+        );
+        let inventory: Inventory<i32> = Inventory::UnknownError(auth_error);
+        let mapped = inventory.map_rows(|value| value.to_string());
+        let error = mapped.into_complete().unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -2557,6 +2873,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2609,6 +2926,7 @@ mod tests {
             instance_id: "instance-1".into(),
             ip: "192.0.2.1".into(),
             created_at: 1,
+            intent_id: None,
             owner: registry::worktree_owner(b"/worktree/owner-a"),
             account: String::new(),
             worktree: String::new(),
@@ -2642,17 +2960,26 @@ mod tests {
         still_listed: bool,
         listed_id: u64,
         list_status: u16,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let server_requests = std::sync::Arc::clone(&requests);
         let handle = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     return;
                 };
+                let requests = std::sync::Arc::clone(&server_requests);
                 tokio::spawn(async move {
+                    requests.fetch_add(1, Ordering::SeqCst);
                     let mut buf = vec![0_u8; 8192];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
                     let request = String::from_utf8_lossy(&buf[..n]);
@@ -2667,7 +2994,7 @@ mod tests {
                             (
                                 list_status,
                                 format!(
-                                    r#"[{{"id":{listed_id},"name":"tg-vps-destroy-proof","status":"running","labels":{{}}}}]"#
+                                    r#"[{{"id":{listed_id},"name":"tg-vps-destroy-proof","status":"running","public_net":{{"ipv4":{{"ip":"192.0.2.42"}}}},"labels":{{}}}}]"#
                                 ),
                                 1,
                             )
@@ -2698,7 +3025,7 @@ mod tests {
                 });
             }
         });
-        (base, handle)
+        (base, handle, requests)
     }
 
     fn destroy_test_provider(name: &str, api_base: String) -> VpsProvider {
@@ -2726,6 +3053,7 @@ mod tests {
             instance_id: "42".into(),
             ip: String::new(),
             created_at: 1,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -2738,7 +3066,7 @@ mod tests {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
-        let (base, _server) = fake_hetzner_server(200, true, 42, 200).await;
+        let (base, _server, _) = fake_hetzner_server(200, true, 42, 200).await;
         let provider = destroy_test_provider(name, base);
 
         let error = match provider.destroy(name).await {
@@ -2757,7 +3085,7 @@ mod tests {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
-        let (base, _server) = fake_hetzner_server(404, false, 42, 500).await;
+        let (base, _server, _) = fake_hetzner_server(404, false, 42, 500).await;
         let provider = destroy_test_provider(name, base);
 
         let error = match provider.destroy(name).await {
@@ -2776,11 +3104,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn destroy_confirmation_preserves_typed_auth_refusal_and_ledger() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        let (base, _server, _) = fake_hetzner_server(404, false, 42, 401).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = provider.destroy(name).await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<crate::provider::ProviderAuthExpired>()
+                .is_some()
+        );
+        assert!(error.to_string().contains("keeping the ledger record"));
+        assert_eq!(
+            registry::read(name).map(|record| record.instance_id),
+            Some("42".into())
+        );
+    }
+
+    #[tokio::test]
     async fn destroy_retires_ledger_after_inventory_confirms_absence() {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
-        let (base, _server) = fake_hetzner_server(200, false, 42, 200).await;
+        let (base, _server, _) = fake_hetzner_server(200, false, 42, 200).await;
         let provider = destroy_test_provider(name, base);
 
         // Positive control: this also passes before the absence-proof change.
@@ -2793,7 +3142,7 @@ mod tests {
         let _state = thegn_core::testenv::IsolatedState::new();
         let name = "tg-vps-destroy-proof";
         write_destroy_test_record(name);
-        let (base, _server) = fake_hetzner_server(404, true, 84, 200).await;
+        let (base, _server, _) = fake_hetzner_server(404, true, 84, 200).await;
         let provider = destroy_test_provider(name, base);
 
         let error = match provider.destroy(name).await {
@@ -2807,6 +3156,712 @@ mod tests {
             registry::read(name).map(|record| record.instance_id),
             Some("84".into()),
             "a name match under a different vendor id retargets the next destroy"
+        );
+    }
+
+    fn ledger_record(
+        name: &str,
+        provider: &str,
+        ip: &str,
+        instance_id: &str,
+    ) -> registry::VpsRecord {
+        registry::VpsRecord {
+            name: name.into(),
+            provider: provider.into(),
+            state: "ready".into(),
+            instance_id: instance_id.into(),
+            ip: ip.into(),
+            created_at: 1,
+            intent_id: None,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_ignores_a_ledger_address_written_by_another_provider() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-shared-name";
+        registry::write(&ledger_record(name, "fly", "192.0.2.9", "fly-machine")).unwrap();
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into());
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            !matches!(resolved.as_deref(), Ok("192.0.2.9")),
+            "a Fly ledger address must not be used as the Hetzner instance address: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_ignores_a_ledger_address_of_another_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-other-account";
+        let mut record = ledger_record(name, "hetzner", "192.0.2.10", "7");
+        record.account = "acct1-someone-else".into();
+        registry::write(&record).unwrap();
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into())
+            .with_credential_ref("HCLOUD_TOKEN");
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            !matches!(resolved.as_deref(), Ok("192.0.2.10")),
+            "another account's ledger address must not be trusted: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_caches_addresses_per_instance_name() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        registry::write(&ledger_record("tg-vps-a", "hetzner", "192.0.2.1", "1")).unwrap();
+        registry::write(&ledger_record("tg-vps-b", "hetzner", "192.0.2.2", "2")).unwrap();
+        let provider = destroy_test_provider("tg-vps-a", "http://127.0.0.1:1".into());
+
+        assert_eq!(provider.resolve_ip("tg-vps-a").await.unwrap(), "192.0.2.1");
+        assert_eq!(provider.resolve_ip("tg-vps-b").await.unwrap(), "192.0.2.2");
+    }
+
+    #[tokio::test]
+    async fn destroy_forgets_the_cached_address() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "hetzner", "192.0.2.7", "42")).unwrap();
+        let (base, _server, _) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+        assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.7");
+
+        provider.destroy(name).await.unwrap();
+
+        let resolved = provider.resolve_ip(name).await;
+        assert!(
+            resolved.is_err(),
+            "a destroyed instance's address must not be served from the cache: {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_a_ledger_record_of_another_provider() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "fly", "192.0.2.8", "42")).unwrap();
+        let (base, _server, _) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        let error = match provider.destroy(name).await {
+            Ok(()) => panic!("a Fly ledger record must not be deleted through Hetzner"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("belongs to provider fly"));
+        assert_eq!(
+            registry::read(name).map(|record| record.provider),
+            Some("fly".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_ip_preserves_a_foreign_row_after_successful_inventory_lookup() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "fly", "", "fly-machine")).unwrap();
+        let (base, _server, _) = fake_hetzner_server(200, true, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        assert_eq!(provider.resolve_ip(name).await.unwrap(), "192.0.2.42");
+        assert_eq!(
+            registry::read(name).map(|record| (record.provider, record.instance_id)),
+            Some(("fly".into(), "fly-machine".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_a_ledger_record_of_another_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        let key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into())
+            .with_credential_ref("HCLOUD_TOKEN");
+        let mut record = ledger_record(name, "hetzner", "192.0.2.8", "42");
+        record.account = "acct1-another-account".into();
+        registry::write(&record).unwrap();
+        let custody_account = thegn_core::managed_ssh::account_label(key_path);
+        thegn_core::managed_ssh::record_authorized(
+            "hetzner",
+            &custody_account,
+            name,
+            key_path,
+            TEST_PUBKEY,
+        )
+        .unwrap();
+
+        let error = provider.destroy(name).await.unwrap_err();
+        assert!(error.to_string().contains("another provider account"));
+        assert_eq!(
+            registry::read(name).map(|record| record.instance_id),
+            Some("42".into())
+        );
+        assert!(
+            thegn_core::managed_ssh::read("hetzner", &custody_account, name)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_started_before_destroy_cannot_restore_the_deleted_address() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&ledger_record(name, "hetzner", "", "42")).unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let request_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let started_tx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(started_tx)));
+            let release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let request_count = request_count.clone();
+                let started_tx = started_tx.clone();
+                let release_rx = release_rx.clone();
+                tokio::spawn(async move {
+                    let mut bytes = vec![0_u8; 8192];
+                    let length = socket.read(&mut bytes).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&bytes[..length]);
+                    let first = request.lines().next().unwrap_or_default();
+                    let response = if first.starts_with("DELETE /servers/42 ") {
+                        (200, "{}".to_string())
+                    } else if first.starts_with("GET /servers?") {
+                        let ordinal =
+                            request_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if ordinal == 0 {
+                            if let Some(sender) = started_tx.lock().await.take() {
+                                let _ = sender.send(());
+                            }
+                            if let Some(receiver) = release_rx.lock().await.take() {
+                                let _ = receiver.await;
+                            }
+                            (200, r#"{"servers":[{"id":42,"name":"tg-vps-destroy-proof","status":"running","public_net":{"ipv4":{"ip":"192.0.2.42"}}}],"meta":{"pagination":{"next_page":null,"total_entries":1}}}"#.to_string())
+                        } else {
+                            (200, r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#.to_string())
+                        }
+                    } else {
+                        (500, "{}".to_string())
+                    };
+                    let (code, body) = response;
+                    let output = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(output.as_bytes()).await;
+                });
+            }
+        });
+        let provider = std::sync::Arc::new(destroy_test_provider(name, base));
+        let resolving_provider = provider.clone();
+        let resolving = tokio::spawn(async move { resolving_provider.resolve_ip(name).await });
+        started_rx.await.unwrap();
+        provider.destroy(name).await.unwrap();
+        release_tx.send(()).unwrap();
+        assert!(resolving.await.unwrap().is_err());
+        assert!(registry::read(name).is_none());
+        assert!(provider.resolve_ip(name).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn destroy_refuses_ledger_record_of_another_provider_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        let (base, _server, requests) = fake_hetzner_server(404, false, 42, 200).await;
+        let account_a =
+            destroy_test_provider(name, base.clone()).with_credential_ref("hetzner-account-a");
+        let account_a_value = account_a.account().unwrap();
+        let mut record = registry::read(name).unwrap();
+        record.account.clone_from(&account_a_value);
+        registry::write(&record).unwrap();
+        let custody_dir = thegn_core::managed_ssh::dir();
+        let key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
+        thegn_core::managed_ssh::record_authorized_at(
+            &custody_dir,
+            &thegn_core::managed_ssh::AuthorizedKeyRecord {
+                provider: "hetzner".into(),
+                account: thegn_core::managed_ssh::account_label(key_path),
+                instance: name.into(),
+                key_path: key_path.to_path_buf(),
+                key_fingerprint: "SHA256:test".into(),
+                authorized_at: 1,
+                generation: 0,
+                proxy_worktree: None,
+                rotation_recovery: None,
+            },
+        )
+        .unwrap();
+        // Both credential references use the same fake API authority, but
+        // identify different provider accounts.
+        let provider = destroy_test_provider(name, base).with_credential_ref("hetzner-account-b");
+        assert_ne!(provider.account().unwrap(), account_a_value);
+
+        let error = match provider.destroy(name).await {
+            Ok(()) => panic!("destroy must refuse another account's ledger record"),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("different provider account"),
+            "{error:#}"
+        );
+        assert_eq!(
+            registry::read(name).map(|record| (record.instance_id, record.account)),
+            Some(("42".into(), account_a_value))
+        );
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            thegn_core::managed_ssh::read(
+                "hetzner",
+                &thegn_core::managed_ssh::account_label(key_path),
+                name
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    async fn destroy_preserves_a_foreign_row_while_inventory_is_pending(instance_listed: bool) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut request_tx = Some(request_tx);
+            let mut reply_rx = Some(reply_rx);
+            let request_count = if instance_listed { 3 } else { 1 };
+            for request_index in 0..request_count {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0_u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let first = request.lines().next().unwrap_or_default();
+                let mut fields = first.split(' ');
+                let method = fields.next().unwrap_or_default();
+                if request_index == 0 {
+                    assert_eq!(method, "GET");
+                    assert!(request_tx.take().unwrap().send(()).is_ok());
+                    reply_rx.take().unwrap().await.unwrap();
+                }
+                let (code, body) = if method == "DELETE" {
+                    (404, "{}".to_owned())
+                } else if instance_listed {
+                    (
+                        200,
+                        r#"{"servers":[{"id":84,"name":"tg-vps-destroy-proof","status":"running","labels":{}}],"meta":{"pagination":{"next_page":null,"total_entries":1}}}"#.to_owned(),
+                    )
+                } else {
+                    (
+                        200,
+                        r#"{"servers":[],"meta":{"pagination":{"next_page":null,"total_entries":0}}}"#.to_owned(),
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+        });
+        let provider =
+            destroy_test_provider(name, base.clone()).with_credential_ref("hetzner-account-b");
+        let destroy_name = name.to_owned();
+        let destroy = tokio::spawn(async move { provider.destroy(&destroy_name).await });
+        request_rx.await.unwrap();
+
+        let account_a = destroy_test_provider(name, base)
+            .with_credential_ref("hetzner-account-a")
+            .account()
+            .unwrap();
+        write_destroy_test_record(name);
+        let mut foreign = registry::read(name).unwrap();
+        foreign.account = account_a;
+        registry::write(&foreign).unwrap();
+        let key_path = std::path::Path::new("/tmp/nonexistent-managed-key");
+        let custody_account = thegn_core::managed_ssh::account_label(key_path);
+        thegn_core::managed_ssh::record_authorized_at(
+            &thegn_core::managed_ssh::dir(),
+            &thegn_core::managed_ssh::AuthorizedKeyRecord {
+                provider: "hetzner".into(),
+                account: custody_account.clone(),
+                instance: name.into(),
+                key_path: key_path.to_path_buf(),
+                key_fingerprint: "SHA256:test".into(),
+                authorized_at: 1,
+                generation: 0,
+                proxy_worktree: None,
+                rotation_recovery: None,
+            },
+        )
+        .unwrap();
+
+        assert!(reply_tx.send(()).is_ok());
+        let result = destroy.await.unwrap();
+        if instance_listed {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("retargeting the next destroy"),
+                "{error:#}"
+            );
+        } else {
+            result.unwrap();
+        }
+        server.await.unwrap();
+        assert_eq!(registry::read(name), Some(foreign));
+        assert!(
+            thegn_core::managed_ssh::read("hetzner", &custody_account, name)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_does_not_remove_a_foreign_row_inserted_during_empty_inventory() {
+        destroy_preserves_a_foreign_row_while_inventory_is_pending(false).await;
+    }
+
+    #[tokio::test]
+    async fn destroy_does_not_retarget_a_foreign_row_inserted_during_inventory() {
+        destroy_preserves_a_foreign_row_while_inventory_is_pending(true).await;
+    }
+
+    #[tokio::test]
+    async fn create_cancellation_cleans_the_intent_off_runtime_during_key_lookup() {
+        use tokio::io::AsyncReadExt;
+
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-cancel-key-lookup";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, request_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            assert!(n > 0, "request bytes");
+            assert!(request_tx.send(()).is_ok());
+            release_rx.await.unwrap();
+        });
+        let provider = destroy_test_provider(name, base);
+        let create = tokio::spawn(async move { provider.create().await });
+        request_rx.await.unwrap();
+
+        let registry_dir = registry::dir();
+        let reserve_lock = registry::open_lock_at(&registry_dir, registry::RESERVE_LOCK).unwrap();
+        reserve_lock.lock().unwrap();
+        let (release_lock_tx, release_lock_rx) = std::sync::mpsc::channel();
+        let watchdog = std::thread::spawn(move || {
+            let timed_out = release_lock_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_err();
+            if timed_out {
+                tracing::debug!("create-cancellation test watchdog released the reservation lock");
+            }
+            drop(reserve_lock);
+        });
+        create.abort();
+        assert!(create.await.unwrap_err().is_cancelled());
+        let runtime_progress =
+            tokio::time::timeout(std::time::Duration::from_secs(2), tokio::task::yield_now()).await;
+        assert!(release_lock_tx.send(()).is_ok());
+        watchdog.join().unwrap();
+        assert!(release_tx.send(()).is_ok());
+        server.await.unwrap();
+        assert!(
+            runtime_progress.is_ok(),
+            "intent cleanup blocked the runtime"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let row_name = name.to_owned();
+                let row = tokio::task::spawn_blocking(move || registry::read(&row_name))
+                    .await
+                    .unwrap();
+                if row.is_none() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_create_finalization_finishes_ready_row_and_custody_together() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-finalize-cancel";
+        let provider = destroy_test_provider(name, "http://127.0.0.1:1".into());
+        let ready = registry::VpsRecord {
+            name: name.into(),
+            provider: "hetzner".into(),
+            state: "ready".into(),
+            instance_id: "42".into(),
+            ip: "203.0.113.5".into(),
+            created_at: 1,
+            intent_id: None,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        };
+        let registry_lock =
+            registry::open_lock_at(&registry::dir(), registry::RESERVE_LOCK).unwrap();
+        registry_lock.lock().unwrap();
+
+        {
+            let finalize = provider.finalize_create(ready);
+            tokio::pin!(finalize);
+            tokio::select! {
+                result = &mut finalize => {
+                    panic!("finalization unexpectedly passed the held ledger lock: {result:?}");
+                },
+                _ = tokio::task::yield_now() => {},
+            }
+        }
+        drop(registry_lock);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let row_name = name.to_owned();
+                let row = tokio::task::spawn_blocking(move || registry::read(&row_name))
+                    .await
+                    .unwrap();
+                let custody_name = name.to_owned();
+                let custody = tokio::task::spawn_blocking(move || {
+                    thegn_core::managed_ssh::read(
+                        "hetzner",
+                        &thegn_core::managed_ssh::account_label(std::path::Path::new(
+                            "/tmp/nonexistent-managed-key",
+                        )),
+                        &custody_name,
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+                if row.is_some_and(|record| record.state == "ready") && custody.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn destroy_retires_ledger_record_of_the_same_provider_account() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        write_destroy_test_record(name);
+        let (base, _server, _) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base).with_credential_ref("hetzner-account-a");
+        let mut record = registry::read(name).unwrap();
+        record.account = provider.account().unwrap();
+        registry::write(&record).unwrap();
+
+        // Positive control for the account check: a matching account destroys.
+        provider.destroy(name).await.unwrap();
+        assert!(registry::read(name).is_none());
+    }
+
+    #[tokio::test]
+    async fn destroy_custody_io_does_not_block_the_runtime_thread() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        registry::write(&registry::VpsRecord {
+            name: name.into(),
+            provider: "hetzner".into(),
+            state: "creating".into(),
+            instance_id: String::new(),
+            ip: String::new(),
+            created_at: 1,
+            intent_id: None,
+            owner: String::new(),
+            account: String::new(),
+            worktree: String::new(),
+        })
+        .unwrap();
+        // Hold the custody ledger lock from another thread, as a concurrent
+        // thegn process would, for longer than the runtime probe waits.
+        let custody_dir = thegn_core::managed_ssh::dir();
+        thegn_core::fsperm::ensure_private_dir(&custody_dir).unwrap();
+        let custody_dir = thegn_core::fsperm::open_private_dir(&custody_dir).unwrap();
+        let lock = custody_dir
+            .open_or_create_regular_nofollow(".custody.lock")
+            .unwrap();
+        lock.lock().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let holder = {
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                if held_tx.send(()).is_err() {
+                    tracing::debug!("custody-lock test holder signal receiver closed");
+                }
+                if release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    tracing::debug!("custody-lock test watchdog released the lock");
+                }
+                released.store(true, Ordering::SeqCst);
+                drop(lock);
+            })
+        };
+        held_rx.await.unwrap();
+        // An empty inventory sends destroy straight to the ledger/custody retire.
+        let (base, _server, _) = fake_hetzner_server(200, false, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        // The test runtime is single-threaded: if destroy flocks on it, the
+        // probe cannot run until the holder lets go.
+        let (destroyed, probe_saw_lock_held) = tokio::join!(provider.destroy(name), async {
+            tokio::task::yield_now().await;
+            !released.load(Ordering::SeqCst)
+        });
+        assert!(release_tx.send(()).is_ok());
+        holder.join().unwrap();
+        destroyed.unwrap();
+        assert!(
+            probe_saw_lock_held,
+            "destroy blocked the runtime thread on the custody ledger lock"
+        );
+        assert!(registry::read(name).is_none());
+    }
+
+    async fn fake_json_server(
+        route: fn(&str, &str) -> (u16, String),
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]);
+                    let first = request.lines().next().unwrap_or_default();
+                    let mut fields = first.split(' ');
+                    let method = fields.next().unwrap_or_default();
+                    let path = fields.next().unwrap_or_default();
+                    let (code, body) = route(method, path);
+                    let response = format!(
+                        "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if let Err(error) = sock.write_all(response.as_bytes()).await {
+                        tracing::debug!(%error, "best-effort test server response write");
+                    }
+                    if let Err(error) = sock.flush().await {
+                        tracing::debug!(%error, "best-effort test server response flush");
+                    }
+                });
+            }
+        });
+        (base, handle)
+    }
+
+    #[test]
+    fn poll_request_timeout_is_none_once_the_budget_is_spent() {
+        let budget = std::time::Duration::from_secs(600);
+        assert_eq!(poll_request_timeout(budget, budget), None);
+        assert_eq!(
+            poll_request_timeout(budget, budget + std::time::Duration::from_secs(1)),
+            None
+        );
+        assert_eq!(
+            poll_request_timeout(budget, budget - std::time::Duration::from_secs(1)),
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(
+            poll_request_timeout(budget, std::time::Duration::ZERO),
+            Some(crate::provider::CONTROL_TIMEOUT)
+        );
+    }
+
+    // The poll sleeps min(5s, remaining), so with a sub-5s budget the first
+    // poll wakes exactly at the budget edge.
+    const EDGE_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
+
+    #[tokio::test]
+    async fn hetzner_snapshot_poll_at_budget_edge_reports_the_budget_error() {
+        let (base, _server) = fake_json_server(|method, path| match (method, path) {
+            ("POST", "/servers/42/actions/create_image") => (
+                201,
+                r#"{"action":{"id":7,"command":"create_image","status":"running"},"image":{"id":9}}"#
+                    .into(),
+            ),
+            ("GET", "/servers/42/actions/7") => (
+                200,
+                r#"{"action":{"id":7,"command":"create_image","status":"running"}}"#.into(),
+            ),
+            _ => (500, "{}".into()),
+        })
+        .await;
+        let provider = destroy_test_provider("tg-vps-snapshot", base.clone());
+        let error = provider
+            .snapshot_hetzner_within(&base, "42", "bake", EDGE_BUDGET)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("create_image action 7 timed out after"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn do_snapshot_poll_at_budget_edge_reports_the_budget_error() {
+        let (base, _server) = fake_json_server(|method, path| match (method, path) {
+            ("GET", "/droplets/42") => (200, r#"{"droplet":{"snapshot_ids":[]}}"#.into()),
+            ("POST", "/droplets/42/actions") => (
+                201,
+                r#"{"action":{"id":5,"status":"in-progress","type":"snapshot","resource_id":42}}"#
+                    .into(),
+            ),
+            ("GET", "/actions/5") => (
+                200,
+                r#"{"action":{"id":5,"status":"in-progress","type":"snapshot","resource_id":42}}"#
+                    .into(),
+            ),
+            _ => (500, "{}".into()),
+        })
+        .await;
+        let provider = destroy_test_provider("tg-vps-snapshot", base.clone());
+        let error = provider
+            .snapshot_do_within(&base, "42", "bake", EDGE_BUDGET)
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("snapshot action 5 not complete after"),
+            "{error:#}"
         );
     }
 }

@@ -135,15 +135,7 @@ pub(crate) fn add_checked(
     cfg: &Config,
 ) -> Result<(), String> {
     if cfg.worktree_mode == WorktreeMode::InRepo {
-        let exclude = root.join(".git/info/exclude");
-        if let Ok(contents) = std::fs::read_to_string(&exclude)
-            && !contents.lines().any(|line| line == ".worktrees/")
-        {
-            use std::io::Write;
-            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&exclude) {
-                let _ = writeln!(file, ".worktrees/");
-            }
-        }
+        thegn_core::worktree::exclude_in_repo_worktrees(root);
     }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -220,11 +212,31 @@ pub(crate) fn initialize(
 /// kept host-side because the remote script must not make an independent trust
 /// decision or enable a git transport override. Nested initialization remains
 /// disabled until its metadata closure can be pinned and approved.
-pub(crate) fn recursive_submodules_allowed(cfg: &Config, repo_root: &Path) -> bool {
+///
+/// Policy and trust approvals are keyed by `repo_root`; the metadata is the
+/// `.gitmodules` of `worktree`, the checkout the remote clone is made from.
+pub(crate) fn recursive_submodules_allowed(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+) -> bool {
+    recursive_submodules_allowed_with(cfg, repo_root, worktree, |root| {
+        thegn_core::db::Db::open()
+            .ok()
+            .and_then(|db| db.repo_trust_approved(root).ok())
+    })
+}
+
+fn recursive_submodules_allowed_with(
+    cfg: &Config,
+    repo_root: &Path,
+    worktree: &Path,
+    approvals: impl FnOnce(&str) -> Option<Vec<String>>,
+) -> bool {
     if cfg.repo_git(repo_root).submodules == SubmoduleMode::Off {
         return false;
     }
-    let Ok(metadata) = std::fs::read_to_string(repo_root.join(".gitmodules")) else {
+    let Ok(metadata) = std::fs::read_to_string(worktree.join(".gitmodules")) else {
         return false;
     };
     let Ok(specs) = thegn_core::submodule::parse_gitmodules(&metadata) else {
@@ -234,16 +246,16 @@ pub(crate) fn recursive_submodules_allowed(cfg: &Config, repo_root: &Path) -> bo
         return false;
     }
     let request = direct_submodule_request(&specs);
-    let root_s = repo_root.to_string_lossy();
-    thegn_core::db::Db::open()
-        .ok()
-        .and_then(|db| db.repo_trust_approved(&root_s).ok())
+    approvals(&repo_root.to_string_lossy())
         .is_some_and(|approved| thegn_core::repo_trust::is_approved(&request, &approved))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{authority_blob, authority_check, authority_metadata, direct_submodule_request};
+    use super::{
+        authority_blob, authority_check, authority_metadata, direct_submodule_request,
+        recursive_submodules_allowed_with,
+    };
     use std::path::Path;
     use thegn_core::remote::GitLoc;
 
@@ -468,5 +480,27 @@ mod tests {
         assert!(matches!(result, Err(message)
             if message.contains("execution authority")
                 && message.contains("empty")));
+    }
+
+    #[test]
+    fn recursive_submodules_trust_is_keyed_by_the_repo_root_not_the_worktree() {
+        let repo = tempfile::tempdir().expect("repo root");
+        let worktree = tempfile::tempdir().expect("linked worktree");
+        std::fs::write(worktree.path().join(".gitmodules"), MODULES_A).expect("write metadata");
+        let specs =
+            thegn_core::submodule::parse_gitmodules(MODULES_A).expect("valid fixture metadata");
+        let approved = vec![direct_submodule_request(&specs).canonical()];
+        let root = repo.path().to_string_lossy().into_owned();
+        let cfg = thegn_core::config::Config::default();
+        let lookup = |key: &str| (key == root).then(|| approved.clone());
+
+        assert!(
+            recursive_submodules_allowed_with(&cfg, repo.path(), worktree.path(), lookup),
+            "an approval recorded for the repo root must cover its linked worktree"
+        );
+        assert!(
+            !recursive_submodules_allowed_with(&cfg, repo.path(), worktree.path(), |_| None),
+            "no approval, no recursive init"
+        );
     }
 }

@@ -113,6 +113,13 @@ persist_registers = true` opts in to keeping it across restarts; turning it
   its output is regularly pasted into issues. `thegn doctor --full` (alias
   `--unredacted`) prints them verbatim; `thegn doctor bundle` always
   archives the redacted view. See [[debugging]].
+- **Client preferences:** `$XDG_STATE_HOME/thegn/client-prefs.json` stores
+  presentation state that belongs to your seat rather than to a workspace:
+  sidebar and panel layout, the keymap preset, monitor toggles, which palette
+  commands you use most, and your yank registers. Yanked text can be anything
+  you copied, so treat the file accordingly. It holds no credentials; its
+  directory and the file are restricted to your account. A named profile has
+  its own copy.
 - **Doctor bundles:** `thegn doctor bundle --out FILE` creates a local gzip
   archive with a doctor report, redacted config, retained crash reports and
   bounded log tails (up to 500 lines per log). It does not upload the archive.
@@ -135,10 +142,11 @@ persist_registers = true` opts in to keeping it across restarts; turning it
 ### On by default, when the matching local setup exists
 
 - **Release availability — stable builds by default (`[update] check = true`):** a background,
-  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases/latest`
-  reads the latest public release tag from the GitHub releases API. The application headers are
+  bodyless `GET https://api.github.com/repos/blakeashleyjr/thegn/releases?per_page=10`
+  reads the public release list and selects the newest applicable tag. The application headers are
   `Accept: */*` and `User-Agent: thegn/<running version>`; HTTP also includes
-  the destination `Host` header. Redirects, retries and system proxies are
+  the destination `Host` header and `If-None-Match` when a cached ETag is available.
+  Redirects, retries and system proxies are
   disabled, so the request stays a single direct connection to this endpoint.
   No request body, account credentials, cookies, proxy credentials, or other
   application data are sent. One five-second deadline covers the request and

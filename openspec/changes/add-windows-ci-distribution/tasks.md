@@ -13,8 +13,10 @@
 ## 2. Distribution docs
 
 - [x] 2.1 README "Install" documents the current native-Windows source path
-      (rustup + VS Build Tools, `cargo install --path crates/thegn-host`,
-      Windows Terminal requirement, Job-Object scoping note) and names the
+      (rustup + VS Build Tools, locked
+      `cargo install --locked --path crates/thegn-host`, Windows Terminal
+      requirement, kill-on-close
+      Job-Object scoping note) and names the
       configured CI artifact without presenting it as available before a green
       run.
 - [x] 2.2 CONTRIBUTING "Windows (native) notes" (landed in phase 4) is the
@@ -39,6 +41,12 @@
       GitHub; then remove the opt-in gates and record the first routine run.
       First attempt intaken 2026-11-23
       ([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082)):
-      the MSVC workspace check passed; `cargo test -p thegn-svc --lib --locked
-ipc` failed, so the Job-Object, `thegn.exe` build and artifact-smoke steps
-      were skipped. Fix the IPC tests before re-running.
+      the MSVC workspace check passed, but the service test target failed to
+      compile before any IPC assertion ran. Unix-only callers were gated in
+      `7bfff6e660`. A separate attempt recorded in `677e917975` passed the
+      named-pipe and Job-Object
+      tests, then timed out during release
+      linking with the old 40-minute producer budget. The current producer
+      budget is 90 minutes. Leave this task open until a producer run completes
+      its release build and artifact upload and the dependent downloaded-
+      artifact smoke passes.

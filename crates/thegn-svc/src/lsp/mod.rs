@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -418,15 +418,36 @@ impl std::error::Error for LspError {}
 #[derive(Default)]
 struct CancelState {
     cancelled: bool,
-    waiters: Vec<Box<dyn FnOnce() + Send>>,
+    next_waiter_id: u64,
+    waiters: HashMap<u64, Box<dyn FnOnce() + Send>>,
 }
 
 /// Cloneable caller-owned cancellation signal for one blocking LSP operation.
 ///
-/// A token is per operation, not long-lived: registered callbacks remain owned
-/// by the token until it is cancelled or dropped.
+/// Registered callbacks are owned by the token until cancellation or until
+/// their registration handle is dropped.
 #[derive(Clone, Default)]
 pub struct CancelToken(Arc<Mutex<CancelState>>);
+
+/// A cancellation callback registration, removed from its token on drop.
+#[must_use = "dropping the registration unregisters its cancellation callback"]
+pub struct CancelRegistration {
+    state: Weak<Mutex<CancelState>>,
+    id: u64,
+}
+
+impl Drop for CancelRegistration {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.upgrade() {
+            let removed = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .waiters
+                .remove(&self.id);
+            drop(removed);
+        }
+    }
+}
 
 impl CancelToken {
     pub fn new() -> Self {
@@ -445,7 +466,7 @@ impl CancelToken {
             state.cancelled = true;
             std::mem::take(&mut state.waiters)
         };
-        for waiter in waiters {
+        for waiter in waiters.into_values() {
             waiter();
         }
     }
@@ -457,8 +478,21 @@ impl CancelToken {
             .cancelled
     }
 
-    /// Register an immediate callback; callbacks run exactly once on cancel.
-    pub fn on_cancel(&self, waiter: impl FnOnce() + Send + 'static) -> Result<(), LspError> {
+    /// Number of callbacks still registered on this token.
+    #[doc(hidden)]
+    pub fn registered_callback_count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .waiters
+            .len()
+    }
+
+    /// Register a callback that runs once on cancellation, unless its handle is dropped first.
+    pub fn on_cancel(
+        &self,
+        waiter: impl FnOnce() + Send + 'static,
+    ) -> Result<CancelRegistration, LspError> {
         let mut state = self
             .0
             .lock()
@@ -466,8 +500,13 @@ impl CancelToken {
         if state.cancelled {
             return Err(LspError::Cancelled);
         }
-        state.waiters.push(Box::new(waiter));
-        Ok(())
+        let id = state.next_waiter_id;
+        state.next_waiter_id = state.next_waiter_id.wrapping_add(1);
+        state.waiters.insert(id, Box::new(waiter));
+        Ok(CancelRegistration {
+            state: Arc::downgrade(&self.0),
+            id,
+        })
     }
 }
 
@@ -920,12 +959,16 @@ pub fn preflight_json(input: &[u8]) -> Result<(), &'static str> {
 }
 
 /// What a linear, allocation-free scan of a (possibly over-budget) JSON-RPC
-/// body can recover without building a `Value`: the top-level integer `id`,
-/// whether `method` is `textDocument/publishDiagnostics`, and the byte range
-/// of an escape-free `params.uri` string.
+/// body can recover without building a `Value`: the top-level integer `id`
+/// (or, for a string id, the byte range of its raw token including quotes),
+/// whether a top-level string `method` is present and whether it is
+/// `textDocument/publishDiagnostics`, and the byte range of an escape-free
+/// `params.uri` string.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Envelope {
     pub id: Option<i64>,
+    pub string_id: Option<(usize, usize)>,
+    pub has_method: bool,
     pub publishes_diagnostics: bool,
     pub params_uri: Option<(usize, usize)>,
 }
@@ -941,7 +984,7 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
     let mut key: Option<(usize, usize, usize)> = None;
     let mut in_params = false;
     let key_is = |key: Option<(usize, usize, usize)>, d: usize, name: &[u8]| {
-        key.is_some_and(|(kd, a, b)| kd == d && &input[a..b] == name)
+        key.is_some_and(|(kd, a, b)| kd == d && json_str_eq(&input[a..b], name))
     };
     while i < input.len() {
         match input[i] {
@@ -981,7 +1024,14 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                     // A string value for the pending key. `\/` is a legal
                     // (and, for some encoders, default) escape for `/`, so
                     // both comparisons tolerate it.
-                    if key_is(key, 1, b"method") {
+                    if key_is(key, 1, b"id") {
+                        // Only a terminated string is a usable raw token.
+                        if end < input.len() {
+                            env.string_id = Some((start - 1, end + 1));
+                            env.id = None;
+                        }
+                    } else if key_is(key, 1, b"method") {
+                        env.has_method = true;
                         env.publishes_diagnostics |=
                             json_str_eq(&input[start..end], b"textDocument/publishDiagnostics");
                     } else if in_params
@@ -1007,32 +1057,89 @@ pub fn scan_envelope(input: &[u8]) -> Envelope {
                 i += 1;
             }
             b'-' | b'0'..=b'9' => {
+                // Consume the whole number token (fraction and exponent
+                // included) so `1.5` or `1e3` is never read as `1`.
                 let start = i;
-                while i < input.len() && (input[i] == b'-' || input[i].is_ascii_digit()) {
+                while i < input.len()
+                    && matches!(input[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
                     i += 1;
                 }
                 if key_is(key, 1, b"id") {
-                    env.id = std::str::from_utf8(&input[start..i])
-                        .ok()
-                        .and_then(|n| n.parse().ok());
+                    env.id = parse_json_integer(input, start, i);
+                    env.string_id = None;
                 }
                 key = None;
             }
-            _ => i += 1,
+            byte => {
+                if !byte.is_ascii_whitespace() {
+                    key = None;
+                }
+                i += 1;
+            }
         }
     }
     env
 }
 
-/// Compare a raw JSON string body with a literal, treating `\/` as `/`
-/// (the only escape either comparand may carry).
+/// Parse an integer id only when its complete JSON number token is an integer.
+fn parse_json_integer(input: &[u8], start: usize, end: usize) -> Option<i64> {
+    let token = &input[start..end];
+    let digits = if token.first() == Some(&b'-') {
+        &token[1..]
+    } else {
+        token
+    };
+    let valid_digits = !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+        && (digits.len() == 1 || digits[0] != b'0');
+    let ends_at_boundary = input
+        .get(end)
+        .is_none_or(|byte| matches!(byte, b' ' | b'\n' | b'\r' | b'\t' | b',' | b'}' | b']'));
+    if valid_digits && ends_at_boundary {
+        std::str::from_utf8(token).ok()?.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Compare a raw JSON string body with an ASCII literal, decoding JSON escapes.
 fn json_str_eq(raw: &[u8], plain: &[u8]) -> bool {
     let mut i = 0usize;
     let mut j = 0usize;
     while i < raw.len() && j < plain.len() {
-        let byte = if raw[i] == b'\\' && raw.get(i + 1) == Some(&b'/') {
-            i += 2;
-            b'/'
+        let byte = if raw[i] == b'\\' {
+            i += 1;
+            let Some(&escaped) = raw.get(i) else {
+                return false;
+            };
+            i += 1;
+            match escaped {
+                b'"' | b'\\' | b'/' => escaped,
+                b'b' => 0x08,
+                b'f' => 0x0c,
+                b'n' => b'\n',
+                b'r' => b'\r',
+                b't' => b'\t',
+                b'u' => {
+                    let Some(digits) = raw.get(i..i + 4) else {
+                        return false;
+                    };
+                    let mut value = 0u16;
+                    for digit in digits {
+                        let Some(hex) = (*digit as char).to_digit(16) else {
+                            return false;
+                        };
+                        value = (value << 4) | hex as u16;
+                    }
+                    i += 4;
+                    if value > u8::MAX as u16 {
+                        return false;
+                    }
+                    value as u8
+                }
+                _ => return false,
+            }
         } else {
             i += 1;
             raw[i - 1]
@@ -1144,11 +1251,49 @@ pub fn uri_to_path_os(uri: &str) -> Option<PathBuf> {
     }) {
         return None;
     }
+    #[cfg(windows)]
+    if !valid_windows_file_uri_shape(&decoded) {
+        return None;
+    }
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(decoded.path))
+    };
+    #[cfg(not(unix))]
     let path = parsed.to_file_path().ok()?;
     let bytes = path.as_os_str().as_encoded_bytes();
     (bytes.len() <= limits::MAX_IDENTITY_BYTES
         && bytes.iter().all(|byte| *byte >= 0x20 && *byte != 0x7f))
     .then_some(path)
+}
+
+#[cfg(windows)]
+fn valid_windows_file_uri_shape(decoded: &DecodedFileUri<'_>) -> bool {
+    let Ok(path) = std::str::from_utf8(&decoded.path) else {
+        return false;
+    };
+    let is_drive_path = |path: &str| {
+        let Some(drive_path) = path.strip_prefix('/') else {
+            return false;
+        };
+        let bytes = drive_path.as_bytes();
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/'
+    };
+    match decoded.authority {
+        None => is_drive_path(path),
+        Some(authority) if authority.eq_ignore_ascii_case("localhost") => is_drive_path(path),
+        Some(authority) => {
+            let share = path
+                .strip_prefix('/')
+                .and_then(|path| path.split('/').next());
+            !authority.is_empty()
+                && authority
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'))
+                && share.is_some_and(|share| !share.is_empty())
+        }
+    }
 }
 
 /// Decode a Windows local or UNC `file:` URI using the Windows URI grammar.
@@ -1188,7 +1333,12 @@ struct DecodedFileUri<'a> {
 }
 
 fn decoded_file_uri(uri: &str) -> Option<DecodedFileUri<'_>> {
-    if uri.len() > limits::MAX_URI_BYTES || uri.contains('?') || uri.contains('#') {
+    if uri.len() > limits::MAX_URI_BYTES
+        || uri.contains('?')
+        || uri.contains('#')
+        || uri.contains('\\')
+        || uri.chars().any(char::is_control)
+    {
         return None;
     }
     let remainder = uri.strip_prefix("file://")?;
@@ -1985,7 +2135,7 @@ fn writer_loop(
                 let failed = result.is_err();
                 queued_bytes.fetch_sub(byte_len, Ordering::SeqCst);
                 if failed {
-                    let mut requests = pending.lock().unwrap();
+                    let mut requests = pending.lock().unwrap_or_else(PoisonError::into_inner);
                     closed.store(true, Ordering::SeqCst);
                     for (_, tx) in requests.drain() {
                         if let Err(error) =
@@ -2673,7 +2823,7 @@ impl LspClient {
             pending.insert(id, tx);
         }
 
-        if let Some(cancel) = cancel {
+        let _cancel_registration = if let Some(cancel) = cancel {
             let cancel_tx = self
                 .pending
                 .lock()
@@ -2681,18 +2831,23 @@ impl LspClient {
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| LspError::Protocol("pending request disappeared".into()))?;
-            if let Err(error) = cancel.on_cancel(move || {
+            match cancel.on_cancel(move || {
                 if let Err(send_error) = cancel_tx.send(Err(LspError::Cancelled)) {
                     tracing::debug!(target: "thegn::lsp", %send_error, "cancelled LSP waiter was already gone");
                 }
             }) {
-                self.pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(&id);
-                return Err(error);
+                Ok(registration) => Some(registration),
+                Err(error) => {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&id);
+                    return Err(error);
+                }
             }
-        }
+        } else {
+            None
+        };
 
         let body = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let body = match serialize_bounded(&body, limits::MAX_OUTBOUND_BODY_BYTES) {
@@ -3034,7 +3189,7 @@ fn reader_loop(reader: Box<dyn Read + Send>, ctx: ReaderContext) {
         }
     }
     // Stream closed — unblock any waiters so they don't hang to the deadline.
-    let mut map = pending.lock().unwrap();
+    let mut map = pending.lock().unwrap_or_else(PoisonError::into_inner);
     ctx.closed.store(true, Ordering::SeqCst);
     for (_, tx) in map.drain() {
         let _ = tx.send(Err(LspError::Protocol("server stream closed".into()))); // best-effort: pending requesters may be gone
@@ -3048,8 +3203,18 @@ fn reader_loop(reader: Box<dyn Read + Send>, ctx: ReaderContext) {
 /// linear, allocation-free scan.
 fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
     let env = scan_envelope(body);
-    if let Some(id) = env.id
-        && let Some(tx) = ctx.pending.lock().unwrap().remove(&id)
+    if env.has_method {
+        // A server→client request we cannot parse still gets an answer, so
+        // the server never blocks waiting for it.
+        if let Some(id) = envelope_request_id(&env, body) {
+            reply_unparsed_request(ctx, id, reason);
+        }
+    } else if let Some(id) = env.id
+        && let Some(tx) = ctx
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id)
     {
         let _ = tx.send(Err(LspError::Bounded(format!(
             "LSP response exceeded JSON bounds: {reason}"
@@ -3060,8 +3225,7 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
             .params_uri
             .and_then(|(start, end)| unescape_solidus(&body[start..end]))
             .as_deref()
-            .and_then(path_from_uri)
-            .and_then(|path| path.to_str().map(str::to_owned));
+            .and_then(path_from_uri);
         ctx.diag_tx.mark_lost(
             &ctx.root,
             &ctx.server_identity,
@@ -3071,18 +3235,100 @@ fn reject_unparsed(ctx: &ReaderContext, body: &[u8], reason: &str) {
     }
 }
 
+/// The JSON-RPC id of an unparsed request: the integer id, or a string id
+/// whose raw token is small enough to decode and echo back.
+fn envelope_request_id(env: &Envelope, body: &[u8]) -> Option<Value> {
+    if let Some(id) = env.id {
+        return Some(Value::from(id));
+    }
+    let (start, end) = env.string_id?;
+    let raw = body.get(start..end)?;
+    if raw.len() > limits::MAX_BODY_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<String>(raw)
+        .ok()
+        .map(Value::String)
+}
+
+/// JSON-RPC "Invalid Request": the request exceeded our bounds.
+const JSONRPC_INVALID_REQUEST: i64 = -32600;
+/// JSON-RPC "Parse error": the request was not valid JSON.
+const JSONRPC_PARSE_ERROR: i64 = -32700;
+
+fn reply_unparsed_request(ctx: &ReaderContext, id: Value, reason: &str) {
+    let code = if reason == "invalid JSON" {
+        JSONRPC_PARSE_ERROR
+    } else {
+        JSONRPC_INVALID_REQUEST
+    };
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": format!("request rejected: {reason}") },
+    })
+    .to_string();
+    if let Some(writer) = ctx.writer.upgrade() {
+        if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
+            tracing::debug!(target: "thegn::lsp", %error, "dropping unparsed server request error reply because outbound queue is full");
+        }
+    } else {
+        tracing::debug!(target: "thegn::lsp", "dropping unparsed server request error reply because client writer is closed");
+    }
+}
+
+/// Reply to a server→client request so the server doesn't stall.
+fn reply_to_server_request(ctx: &ReaderContext, id: &Value, method: &str, msg: &Value) {
+    let result = match method {
+        // `workspace/configuration` expects one entry per requested item.
+        "workspace/configuration" => {
+            let n = msg
+                .get("params")
+                .and_then(|p| p.get("items"))
+                .and_then(Value::as_array)
+                .map(|a| a.len())
+                .unwrap_or(0);
+            Value::Array(vec![Value::Null; n])
+        }
+        _ => Value::Null,
+    };
+    let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
+    if let Some(writer) = ctx.writer.upgrade() {
+        if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
+            tracing::debug!(target: "thegn::lsp", %error, "dropping server request reply because outbound queue is full");
+        }
+    } else {
+        tracing::debug!(target: "thegn::lsp", "dropping server request reply because client writer is closed");
+    }
+}
+
 fn dispatch(msg: &Value, ctx: &ReaderContext) {
     let (pending, diag_tx, root) = (&ctx.pending, &ctx.diag_tx, &ctx.root);
     let (server_identity, generation, sequence) =
         (ctx.server_identity.as_str(), ctx.generation, &ctx.sequence);
-    let id = msg.get("id").and_then(Value::as_i64);
+    let raw_id = msg
+        .get("id")
+        .filter(|id| id.as_i64().is_some() || id.is_string());
+    let id = raw_id.and_then(Value::as_i64);
     let method = msg.get("method").and_then(Value::as_str);
+
+    // Server→client requests may use string ids (JSON-RPC 2.0): answer them
+    // with the id echoed verbatim so the server does not stall waiting.
+    if let (Some(request_id), Some(method)) = (raw_id, method) {
+        reply_to_server_request(ctx, request_id, method, msg);
+        return;
+    }
 
     match (id, method) {
         // Response to one of our requests.
         (Some(id), None) => {
-            if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                let payload = if let Some(err) = msg.get("error") {
+            if let Some(tx) = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&id)
+            {
+                // `"error": null` alongside a result is not an error.
+                let payload = if let Some(err) = msg.get("error").filter(|err| !err.is_null()) {
                     if err
                         .get("message")
                         .and_then(Value::as_str)
@@ -3094,34 +3340,14 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
                         });
                     }
                     Err(LspError::Protocol(bounded_error_text(err)))
+                } else if msg.get("error").is_some() && msg.get("result").is_none() {
+                    Err(LspError::Protocol(
+                        "response has null error and no result".into(),
+                    ))
                 } else {
                     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                 };
                 let _ = tx.send(payload); // best-effort: requester may have timed out
-            }
-        }
-        // Server→client request: reply so the server doesn't stall.
-        (Some(id), Some(method)) => {
-            let result = match method {
-                // `workspace/configuration` expects one entry per requested item.
-                "workspace/configuration" => {
-                    let n = msg
-                        .get("params")
-                        .and_then(|p| p.get("items"))
-                        .and_then(Value::as_array)
-                        .map(|a| a.len())
-                        .unwrap_or(0);
-                    Value::Array(vec![Value::Null; n])
-                }
-                _ => Value::Null,
-            };
-            let body = json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string();
-            if let Some(writer) = ctx.writer.upgrade() {
-                if let Err(error) = enqueue_body(&writer, &ctx.queued_bytes, &body, None) {
-                    tracing::debug!(target: "thegn::lsp", %error, "dropping server request reply because outbound queue is full");
-                }
-            } else {
-                tracing::debug!(target: "thegn::lsp", "dropping server request reply because client writer is closed");
             }
         }
         // Notification.
@@ -3157,6 +3383,27 @@ fn dispatch(msg: &Value, ctx: &ReaderContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_cancel_registration_removes_callback() {
+        let cancel = CancelToken::new();
+        let called = Arc::new(AtomicBool::new(false));
+        let callback_called = called.clone();
+        let registration = cancel
+            .on_cancel(move || callback_called.store(true, Ordering::SeqCst))
+            .unwrap();
+        drop(registration);
+        cancel.cancel();
+        assert!(!called.load(Ordering::SeqCst));
+
+        let active = CancelToken::new();
+        let callback_called = called.clone();
+        let _registration = active
+            .on_cancel(move || callback_called.store(true, Ordering::SeqCst))
+            .unwrap();
+        active.cancel();
+        assert!(called.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn resolves_bare_commands_only_from_absolute_path_entries() {
@@ -4600,6 +4847,17 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn uri_to_path_os_preserves_unix_colon_suffix_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let path = Path::new("/tmp/note:");
+        let uri = path_to_uri_os(path);
+        let decoded = uri_to_path_os(&uri).unwrap();
+        assert_eq!(decoded.as_os_str().as_bytes(), path.as_os_str().as_bytes());
+    }
+
     #[test]
     fn parsed_locations_and_diagnostics_retain_non_utf8_paths() {
         let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/tmp/proj"))
@@ -4646,6 +4904,45 @@ mod tests {
         }
         let overlong = format!("file:///{}", "a".repeat(limits::MAX_IDENTITY_BYTES));
         assert_eq!(uri_to_path_os(&overlong), None);
+    }
+
+    #[test]
+    fn file_uri_rejects_syntax_that_url_parser_would_repair() {
+        for uri in [
+            "file:///tmp/a\\b.rs",
+            "file://ser\tver/share/a.rs",
+            "file://ser\nver/share/a.rs",
+            "file:///tmp/a\tb.rs",
+        ] {
+            assert_eq!(uri_to_path_os(uri), None, "accepted {uri:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_windows_decoder_checks_drive_and_unc_shapes() {
+        for (uri, expected) in [
+            ("file:///C:/work/src.rs", Some(Path::new(r"C:\work\src.rs"))),
+            ("file:///c:/work/src.rs", Some(Path::new(r"c:\work\src.rs"))),
+            (
+                "file://server/share/src.rs",
+                Some(Path::new(r"\\server\share\src.rs")),
+            ),
+            ("file:///C:relative.rs", None),
+            ("file://server/", None),
+            ("file:///C:/bad-%FF.rs", None),
+            ("file:///bad%escape", None),
+        ] {
+            assert_eq!(uri_to_path_os(uri).as_deref(), expected, "{uri}");
+        }
+
+        for path in [
+            Path::new(r"c:\work\src.rs"),
+            Path::new(r"\\server\share\src.rs"),
+        ] {
+            let uri = path_to_uri_os(path);
+            assert_eq!(uri_to_path_os(&uri).as_deref(), Some(path), "{uri}");
+        }
     }
 
     #[test]
@@ -4713,21 +5010,26 @@ mod tests {
 
     #[test]
     fn file_uri_rejects_remote_authorities_components_and_encoded_separators() {
-        for uri in [
+        let mut rejected = vec![
             "https://example.test/a.rs",
-            "file://server/share/a.rs",
             "file:///a.rs?query",
             "file:///a.rs#fragment",
             "file:///a%2Fb.rs",
             "file:///a%00b.rs",
             "file:///bad%escape",
-        ] {
+        ];
+        if !crate::plugin::platform::is_windows() {
+            rejected.push("file://server/share/a.rs");
+        }
+        for uri in rejected {
             assert_eq!(uri_to_path_os(uri), None, "accepted {uri}");
         }
-        assert_eq!(
-            uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
-            Some(Path::new("/tmp/a b.rs"))
-        );
+        if !crate::plugin::platform::is_windows() {
+            assert_eq!(
+                uri_to_path_os("file://localhost/tmp/a%20b.rs").as_deref(),
+                Some(Path::new("/tmp/a b.rs"))
+            );
+        }
     }
 
     #[test]
@@ -5370,6 +5672,95 @@ mod tests {
         assert_eq!((health.invalid, health.dropped), (1, 1));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn over_limit_non_utf8_publication_marks_exact_document_lost() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(
+            b"/fixture/document-\xff.rs".to_vec(),
+        ));
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/document-%FF.rs","diagnostics":[{}]}}}}"#,
+            (0..=limits::MAX_CONTAINER_ITEMS)
+                .map(|_| r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"message":"m"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+
+        assert!(!diag_rx.has_pending(), "older publication was superseded");
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1);
+        assert_eq!(marks.documents[0].path, path);
+        assert!(marks.streams.is_empty(), "loss was scoped to the document");
+    }
+
+    #[test]
+    fn over_limit_non_utf8_publication_marks_exact_path_lost_through_reader() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
+        else {
+            return;
+        };
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let uri = path_to_uri_os(&path);
+        assert!(!uri.is_empty(), "fixture path must encode as a file URI");
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"{uri}","diagnostics":[{}]}}}}"#,
+            (0..=limits::MAX_CONTAINER_ITEMS)
+                .map(|_| r#"{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"message":"m"}"#)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+
+        assert!(
+            !diag_rx.has_pending(),
+            "the superseded older value is not delivered"
+        );
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1);
+        assert_eq!(marks.documents[0].path, path);
+        assert!(marks.streams.is_empty(), "{marks:?}");
+    }
+
     #[test]
     fn encoded_uri_of_a_bounded_path_is_accepted() {
         // 1,300 three-byte characters: ~3.9 KiB decoded, ~11.7 KiB encoded.
@@ -5403,8 +5794,282 @@ mod tests {
             br"textDocument/publishDiagnosticsX",
             b"textDocument/publishDiagnostics"
         ));
+        assert!(json_str_eq(br"m\u0065thod", b"method"));
+        assert!(json_str_eq(br"\u0069d", b"id"));
         // Any other escape is not decoded here (the loss falls back to the stream).
         assert_eq!(unescape_solidus(br"file:\u002Fx"), None);
+    }
+
+    #[test]
+    fn envelope_scan_rejects_non_integer_id_tokens() {
+        for body in [
+            &br#"{"id":1.5,"result":null}"#[..],
+            br#"{"id":1e3,"result":null}"#,
+            br#"{"id":1E+3,"result":null}"#,
+            br#"{"id":-2.0,"result":null}"#,
+        ] {
+            assert_eq!(
+                scan_envelope(body).id,
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert_eq!(scan_envelope(br#"{"id":-7,"result":null}"#).id, Some(-7));
+        for body in [
+            &br#"{"id":1x,"result":null}"#[..],
+            &br#"{"id":+1,"result":null}"#[..],
+        ] {
+            assert_eq!(scan_envelope(body).id, None);
+        }
+        let env = scan_envelope(br#"{"id":12,"result":null}"#);
+        assert_eq!((env.id, env.has_method), (Some(12), false));
+    }
+
+    #[test]
+    fn envelope_scan_recovers_method_and_raw_string_id() {
+        let body =
+            br#"{"jsonrpc":"2.0","id":"cfg-\"1\"","method":"workspace/configuration","params":{}}"#;
+        let env = scan_envelope(body);
+        assert!(env.has_method);
+        assert_eq!(env.id, None);
+        let (a, b) = env.string_id.expect("string id located");
+        assert_eq!(&body[a..b], br#""cfg-\"1\"""#);
+        assert_eq!(
+            envelope_request_id(&env, body),
+            Some(Value::String("cfg-\"1\"".into()))
+        );
+        // An unterminated string id is not a usable token.
+        let env = scan_envelope(br#"{"method":"m","id":"abc"#);
+        assert_eq!(env.string_id, None);
+    }
+
+    /// Run `wire` through a reader whose writer captures the outbound bytes,
+    /// and return them once the writer has drained.
+    fn reader_replies(pending: Pending, wire: Vec<u8>) -> String {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let (diag_tx, _diag_rx) = diagnostics_channel();
+        diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let ctx = fixture_ctx(
+            pending,
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(CapturingWriter(captured.clone())))),
+        );
+        let queued = ctx.queued_bytes.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while queued.load(Ordering::SeqCst) != 0 && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        String::from_utf8(captured.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn over_budget_server_request_is_answered_with_an_error() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let int_req = format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"workspace/configuration","params":{{"items":[{{"section":"{big}"}}]}}}}"#
+        );
+        let str_req = format!(
+            r#"{{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{{"items":[{{"section":"{big}"}}]}}}}"#
+        );
+        assert!(preflight_json(int_req.as_bytes()).is_err());
+        let mut wire = framing::encode(&int_req);
+        wire.extend(framing::encode(&str_req));
+        // Our own request 5 must not be failed by the server's request 5.
+        let (request_tx, request_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, request_tx)])));
+        let out = reader_replies(pending, wire);
+        let replies: Vec<Value> = out
+            .split("Content-Length:")
+            .filter_map(|frame| frame.split_once("\r\n\r\n"))
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2, "{out}");
+        assert_eq!(replies[0]["id"], json!(5));
+        assert_eq!(replies[1]["id"], json!("cfg-1"));
+        for reply in &replies {
+            assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+            assert!(reply.get("result").is_none());
+        }
+        assert!(matches!(
+            request_rx.try_recv(),
+            Ok(Err(LspError::Protocol(message))) if message == "server stream closed"
+        ));
+    }
+
+    #[test]
+    fn over_budget_request_echoes_a_long_string_id() {
+        let id = "i".repeat(4_096);
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":"{id}","method":"workspace/configuration","params":{{"section":"{big}"}}}}"#
+        );
+        assert!(request.len() < limits::MAX_BODY_BYTES);
+        assert!(preflight_json(request.as_bytes()).is_err());
+        let out = reader_replies(
+            Arc::new(Mutex::new(HashMap::new())),
+            framing::encode(&request),
+        );
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("reply frame");
+        assert_eq!(reply["id"], json!(id));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+    }
+
+    #[test]
+    fn escaped_envelope_keys_reply_and_preserve_colliding_waiter() {
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","m\u0065thod":"workspace/configuration","\u0069d":5,"params":{{"section":"{big}"}}}}"#
+        );
+        let mut wire = framing::encode(&request);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":5,"result":["kept"]}"#,
+        ));
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(5, waiter_tx)])));
+        let out = reader_replies(pending, wire);
+        let reply: Value = out
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .expect("error reply frame");
+        assert_eq!(reply["id"], json!(5));
+        assert_eq!(reply["error"]["code"], json!(JSONRPC_INVALID_REQUEST));
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::Array(items))) if items == vec![json!("kept")]
+        ));
+    }
+
+    #[test]
+    fn malformed_integer_prefix_does_not_fail_pending_request() {
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(1, waiter_tx)])));
+        let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":1x,"result":null}"#);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":1,"result":"kept"}"#,
+        ));
+        reader_replies(pending, wire);
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Ok(Value::String(value))) if value == "kept"
+        ));
+    }
+
+    #[test]
+    fn over_limit_publication_marks_non_utf8_document_lost() {
+        let Some(path) = crate::plugin::platform::non_utf8_path_for_test(Path::new("/fixture"))
+        else {
+            return;
+        };
+        let (diag_tx, diag_rx) = diagnostics_channel();
+        let generation = diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        diag_tx.publish(PublishedDiagnostics {
+            root: PathBuf::from("/fixture"),
+            path: path.clone(),
+            scope: LocationScope::InWorktree,
+            diagnostics: vec![],
+            server_identity: "fixture".into(),
+            generation,
+            sequence: 1,
+            complete: true,
+        });
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{{"uri":"file:///fixture/src-%FF.rs","diagnostics":[{{"message":"{}"}}]}}}}"#,
+            "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
+        );
+        let mut ctx = fixture_ctx(
+            Arc::new(Mutex::new(HashMap::new())),
+            diag_tx,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        ctx.generation = generation;
+        reader_loop(Box::new(std::io::Cursor::new(framing::encode(&body))), ctx);
+        assert!(
+            !diag_rx.has_pending(),
+            "the older publication is superseded"
+        );
+        let marks = diag_rx.take_loss_marks();
+        assert_eq!(marks.documents.len(), 1, "loss is recorded per document");
+        assert_eq!(
+            marks.documents[0].path.as_os_str().as_encoded_bytes(),
+            path.as_os_str().as_encoded_bytes()
+        );
+        assert!(marks.streams.is_empty(), "not a stream-level loss");
+    }
+
+    fn poison(pending: &Pending) {
+        let shared = pending.clone();
+        let _ = thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            panic!("poison the pending table");
+        })
+        .join();
+        assert!(pending.is_poisoned());
+    }
+
+    #[test]
+    fn reader_tolerates_a_poisoned_pending_table() {
+        let (bounded_tx, bounded_rx) = mpsc::channel();
+        let (closed_tx, closed_rx) = mpsc::channel();
+        let pending: Pending =
+            Arc::new(Mutex::new(HashMap::from([(7, bounded_tx), (8, closed_tx)])));
+        poison(&pending);
+        let big = "x".repeat(limits::MAX_JSON_STRING_BYTES + 1);
+        let mut wire = framing::encode(&format!(r#"{{"id":7,"result":"{big}"}}"#));
+        wire.extend(framing::encode(r#"{"id":9,"result":null}"#));
+        let ctx = fixture_ctx(
+            pending.clone(),
+            diagnostics_channel().0,
+            Arc::new(Mutex::new(Box::new(std::io::sink()))),
+        );
+        let closed = ctx.closed.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        assert!(matches!(
+            bounded_rx.try_recv(),
+            Ok(Err(LspError::Bounded(_)))
+        ));
+        assert!(matches!(
+            closed_rx.try_recv(),
+            Ok(Err(LspError::Protocol(message))) if message == "server stream closed"
+        ));
+        assert!(closed.load(Ordering::SeqCst), "reader latched closed");
+    }
+
+    #[test]
+    fn writer_tolerates_a_poisoned_pending_table() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let (waiter_tx, waiter_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(3, waiter_tx)])));
+        poison(&pending);
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(WriterCommand::Message(b"x".to_vec(), 1, None))
+            .unwrap();
+        drop(tx);
+        let closed = Arc::new(AtomicBool::new(false));
+        writer_loop(
+            Box::new(Broken),
+            rx,
+            Arc::new(AtomicUsize::new(1)),
+            closed.clone(),
+            pending,
+        );
+        assert!(closed.load(Ordering::SeqCst));
+        assert!(matches!(
+            waiter_rx.try_recv(),
+            Ok(Err(LspError::Protocol(_)))
+        ));
     }
 
     struct CapturingBlockingWriter {
@@ -5777,5 +6442,95 @@ mod tests {
         ));
         assert!(client.pending.lock().unwrap().is_empty());
         drop(server_writer);
+    }
+
+    /// Run `wire` through a reader whose writer captures replies; returns the
+    /// captured outbound bytes once the writer thread has drained.
+    fn run_reader_capturing(pending: Pending, wire: Vec<u8>) -> Vec<u8> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let stdin: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(CapturingWriter(captured.clone()))));
+        let (diag_tx, _diag_rx) = diagnostics_channel();
+        diag_tx.register(Path::new("/fixture"), "fixture").unwrap();
+        let ctx = fixture_ctx(pending, diag_tx, stdin);
+        let queued = ctx.queued_bytes.clone();
+        reader_loop(Box::new(std::io::Cursor::new(wire)), ctx);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while queued.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        captured.lock().unwrap().clone()
+    }
+
+    fn decode_frames(mut bytes: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let header_end = text.find("\r\n\r\n").unwrap();
+            let len: usize = text[..header_end]
+                .strip_prefix("Content-Length: ")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let body = &bytes[header_end + 4..header_end + 4 + len];
+            out.push(serde_json::from_slice(body).unwrap());
+            bytes = &bytes[header_end + 4 + len..];
+        }
+        out
+    }
+
+    #[test]
+    fn server_request_with_string_id_is_answered_with_that_id() {
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let mut wire = framing::encode(
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"workspace/configuration","params":{"items":[{}]}}"#,
+        );
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":"cfg-1","method":"workspace/configuration","params":{"items":[{},{}]}}"#,
+        ));
+        let replies = decode_frames(&run_reader_capturing(pending, wire));
+        assert_eq!(
+            replies,
+            vec![json!({"jsonrpc": "2.0", "id": "cfg-1", "result": [null, null]})]
+        );
+    }
+
+    #[test]
+    fn response_with_null_error_requires_a_result_member() {
+        let (missing_tx, missing_rx) = mpsc::channel();
+        let (null_tx, null_rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(7, missing_tx), (8, null_tx)])));
+        let mut wire = framing::encode(r#"{"jsonrpc":"2.0","id":7,"error":null}"#);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":8,"result":null,"error":null}"#,
+        ));
+        run_reader_capturing(pending, wire);
+        assert_eq!(
+            missing_rx.try_recv().unwrap(),
+            Err(LspError::Protocol(
+                "response has null error and no result".into()
+            ))
+        );
+        assert_eq!(null_rx.try_recv().unwrap(), Ok(Value::Null));
+    }
+
+    #[test]
+    fn over_budget_server_request_does_not_fail_our_request_with_the_same_id() {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":3,"\u006dethod":"workspace/configuration","params":{{"x":"{}"}}}}"#,
+            "x".repeat(limits::MAX_JSON_STRING_BYTES + 1)
+        );
+        assert!(preflight_json(body.as_bytes()).is_err());
+        let env = scan_envelope(body.as_bytes());
+        assert_eq!(env.id, Some(3));
+        assert!(env.has_method);
+        let (tx, rx) = mpsc::channel();
+        let pending: Pending = Arc::new(Mutex::new(HashMap::from([(3, tx)])));
+        let mut wire = framing::encode(&body);
+        wire.extend(framing::encode(
+            r#"{"jsonrpc":"2.0","id":3,"result":"real"}"#,
+        ));
+        run_reader_capturing(pending, wire);
+        assert_eq!(rx.try_recv().unwrap(), Ok(json!("real")));
     }
 }

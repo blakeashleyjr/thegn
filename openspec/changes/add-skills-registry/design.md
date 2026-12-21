@@ -47,12 +47,22 @@ embedded skills.
 
 ## Deterministic selection
 
-Selection is a pure core operation over an explicit context value, resolved
-scope, installed package pins, and policy. Scope precedence and inheritance
-must be fixed in the accepted spec; ties resolve deterministically. A package is
-eligible only when it is installed and pinned, enabled at its resolved scope,
-allowed by policy, and its declared selectors match the supplied context.
-Results sort by `(name, semver, digest)` and have no filesystem, network,
+Selection is a pure core operation over an explicit context value, global,
+workspace, and worktree settings, installed package pins, and policy. Resolve
+each setting independently from broadest to narrowest scope: an explicit
+workspace value overrides the global value, and an explicit worktree value
+overrides both. An omitted value inherits from the next broader scope. This
+applies to enablement and to the complete `(name, version, digest)` pin; a
+narrower explicit pin replaces the inherited pin atomically rather than
+combining fields or falling back when that pin is unavailable. If no scope
+provides a value, enablement defaults off and the package is ineligible without
+a pin. After resolving settings and the effective pin, mandatory policy
+denials take precedence over all scope settings and cannot be overridden by an
+enablement or pin at a narrower scope. Policy allowances do not enable a
+package by themselves. A package is eligible only when it is installed at its
+resolved exact pin, enabled at its resolved scope, allowed by policy, and its
+declared selectors match the supplied context. Results sort by
+`(name, semver, digest)` after resolution and have no filesystem, network,
 database, clock, randomness, or model dependency.
 
 Context is supplied by the caller as bounded structured facts. The registry
@@ -69,11 +79,16 @@ request/harness is in passthrough mode, selection produces no injected content
 and has no network, cache, or model-request side effects.
 
 When enabled, delivery must use the single boundary accepted by the harness
-and proxy contracts. The current native project skill layout is a supported
-harness-facing file surface; a future request-time transform may only be added
-inside the accepted proxy request path. No second interceptor may be introduced
-in a launcher, ACP adapter, MCP path, or registry helper. No skill code is
-loaded, evaluated, or executed.
+and proxy contracts. If that contract permits native skill files, it must also
+define lifecycle reconciliation: before a launch with delivery opted out, AI
+disabled, or passthrough active, previously registry-managed remote content
+must be removed from every native discovery path. If local edits need to be
+preserved, retain them outside those discovery paths until delivery is
+explicitly enabled again. Returning no newly selected content is insufficient
+because a prior session may have left files discoverable. A future request-time
+transform may only be added inside the accepted proxy request path. No second
+interceptor may be introduced in a launcher, ACP adapter, MCP path, or registry
+helper. No skill code is loaded, evaluated, or executed.
 
 ## Persistence and transport decisions still open
 
@@ -89,5 +104,8 @@ operation but must not be treated as installed content.
 The implementation follow-up should test metadata rejection and size bounds,
 explicit-install-only cache writes, exact pin resolution, deterministic
 selection across context/scope/policy, disabled and passthrough no-op behavior,
-and refusal to execute package content. Proxy tests must prove ordinary
-passthrough bytes remain unchanged and that no second interception path exists.
+stale managed-content removal before launch, and refusal to execute package
+content. Proxy tests must compare forwarding with registry delivery disabled to
+the same route's normal forwarding baseline; they must not require raw
+client-to-upstream byte equality when the existing route translates protocols.
+Tests must also prove that no second interception path exists.

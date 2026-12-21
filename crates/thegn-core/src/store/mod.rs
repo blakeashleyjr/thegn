@@ -38,6 +38,7 @@ mod compute;
 mod control;
 mod hibernate;
 mod host;
+mod idempotency;
 mod intent;
 mod model_proxy;
 mod notification;
@@ -71,11 +72,18 @@ pub use calendar::{
     EmptySnapshot,
 };
 pub use compute::{ComputeBudgetRow, ComputeLedgerStore, ComputeMeterRow};
-pub use control::{ControlStore, DaemonRow, LeaseRow, PairingRow};
-pub use hibernate::{HibernationRow, HibernationStore};
+pub use control::{
+    ControlStore, DaemonRow, LeaseRow, PairingRow, RouteCredentialRotation, RouteCredentialState,
+};
+pub use hibernate::{HibernationRow, HibernationStore, PaneHibernationRow};
 pub use host::HostStore;
+pub use idempotency::IdempotencyStore;
 pub use intent::{IntentRow, IntentStore};
-pub use model_proxy::{ModelProxyBudgetStateRow, ModelProxyRequestRow, ModelProxyStore};
+pub use model_proxy::{
+    ModelProxyAttemptHold, ModelProxyAttemptReceipt, ModelProxyBudgetStateRow,
+    ModelProxyLedgerRequest, ModelProxyReceiptAdjustment, ModelProxyRequestRow,
+    ModelProxyScopeAllocation, ModelProxyScopeBalance, ModelProxyStore, ModelProxySubmission,
+};
 pub use notification::{NotificationStore, UsageAlertWrite};
 pub use placement::{
     HealthMarker, HostCapacityRow, PlacementEventRow, PlacementStore, ReserveOutcome, TenancyMode,
@@ -93,9 +101,9 @@ pub use worktree_aux::{
     LandedProvenance, MERGE_CLAIM_ACTIVE, MERGE_CLAIM_LOST, MERGE_CLAIM_MAX_LEASE_MS,
     MERGE_CLAIM_OWNER_HINT_MAX, MERGE_QUEUE_EVENTS_PER_WORKTREE, MergeAttemptResult,
     MergeCandidate, MergeClaim, MergeClaimActive, MergeClaimPhase, MergeClaimRequest,
-    MergeClaimView, MergeEnqueueIdentity, MergeFinalOutcome, MergeFinalStatus,
-    MergeOutcomeObservation, MergeOutcomeOperation, MergeOutcomeWrite, MergeQueueEvent,
-    MergeRegistryIdentity, MergeRetryOutcome, MergeStatusFields, PrClearOutcome, PrRemoval,
-    RepoIssueLink, WorktreeAuxStore,
+    MergeClaimView, MergeEnqueueIdentity, MergeEnqueueRegistry, MergeFinalOutcome,
+    MergeFinalStatus, MergeOutcomeObservation, MergeOutcomeOperation, MergeOutcomeWrite,
+    MergeQueueEvent, MergeRegistryIdentity, MergeRetryOutcome, MergeStatusFields, PrClearOutcome,
+    PrRemoval, RepoIssueLink, WorktreeAuxStore,
 };
 pub use zone::{ZoneDeleteOutcome, ZoneRow, ZoneStore};

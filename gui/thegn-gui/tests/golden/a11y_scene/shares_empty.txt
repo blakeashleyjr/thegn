@@ -1,0 +1,4 @@
+window "thegn"
+  dialog "Shares" [modal]
+    button "Close" (actionable)
+    text "Unknown: Shares data freshness is not reported by this daemon"

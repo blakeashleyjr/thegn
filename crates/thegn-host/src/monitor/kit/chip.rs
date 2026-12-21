@@ -4,6 +4,7 @@ use crate::{
     seg::{StyleTok, Tok},
 };
 use thegn_core::numfmt::{NumFmt, Reading, Unit};
+use unicode_width::UnicodeWidthChar;
 
 pub fn draw(
     grid: &mut CellGrid,
@@ -21,7 +22,11 @@ pub fn draw(
     let mut text = String::with_capacity(label.len() + unit.default_width() + 1);
     text.push_str(label);
     text.push(' ');
-    let width = v.rect().cols.saturating_sub(text.len());
+    let label_width: usize = text
+        .chars()
+        .map(|ch| UnicodeWidthChar::width(ch).unwrap_or(0))
+        .sum();
+    let width = v.rect().cols.saturating_sub(label_width);
     super::edge_fmt(fmt).reading_into(&mut text, reading, unit, width);
     v.put_str(
         0,

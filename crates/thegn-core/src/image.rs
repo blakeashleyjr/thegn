@@ -16,10 +16,25 @@ pub const DEFAULT_BASE_IMAGE: &str = "ghcr.io/thegn/thegn-sandbox:v1";
 /// resolves its digest at `ImageResolving` time.
 pub const DEFAULT_BASE_DIGEST: &str = "";
 
-/// A validated `sha256:<64 hex>` content digest.
+/// A validated `sha256:<64 hex>` content digest. Deserialization goes
+/// through [`Digest::parse`], so a decoded value upholds the same invariant
+/// (and [`Digest::short`] cannot panic on it).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "String", try_from = "String")]
 pub struct Digest(String);
+
+impl TryFrom<String> for Digest {
+    type Error = String;
+    fn try_from(s: String) -> Result<Digest, String> {
+        Digest::parse(&s)
+    }
+}
+
+impl From<Digest> for String {
+    fn from(d: Digest) -> String {
+        d.0
+    }
+}
 
 impl Digest {
     pub fn parse(s: &str) -> Result<Digest, String> {
@@ -75,7 +90,13 @@ impl ImageRef {
         // The tag separator is a ':' AFTER the last '/', so registry ports
         // (`reg:5000/img`) survive.
         let (name, tag) = match rest.rfind(':') {
-            Some(i) if i > rest.rfind('/').unwrap_or(0) => (&rest[..i], rest[i + 1..].to_string()),
+            Some(i) if rest.rfind('/').is_none_or(|slash| i > slash) => {
+                let tag = &rest[i + 1..];
+                if tag.is_empty() {
+                    return Err(format!("image reference {s:?} has an empty tag"));
+                }
+                (&rest[..i], tag.to_string())
+            }
             _ => (rest, String::new()),
         };
         if name.is_empty() {
@@ -350,6 +371,18 @@ mod tests {
     }
 
     #[test]
+    fn digest_deserialize_validates_like_parse() {
+        let digest = Digest::parse(D1).unwrap();
+        assert_eq!(serde_json::to_string(&digest).unwrap(), format!("\"{D1}\""));
+
+        let ok: Digest = serde_json::from_str(&format!("\"{}\"", D1.to_uppercase())).unwrap();
+        assert_eq!(ok.as_str(), D1, "deserialize case-folds like parse");
+        for bad in ["\"\"", "\"sha256:short\"", "\"md5:abc\"", "\"é\""] {
+            assert!(serde_json::from_str::<Digest>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn image_ref_parse_forms() {
         let plain = ImageRef::parse("ghcr.io/x/base").unwrap();
         assert_eq!(
@@ -378,6 +411,12 @@ mod tests {
         assert!(ImageRef::parse("").is_err());
         assert!(ImageRef::parse(&format!("@{DL}")).is_err());
         assert!(ImageRef::parse("img@sha256:junk").is_err());
+
+        // An empty name before the tag, or an empty tag, is rejected.
+        let no_name = ImageRef::parse(":v1").unwrap_err();
+        assert!(no_name.contains("has no name"), "{no_name}");
+        assert!(ImageRef::parse("img:").is_err());
+        assert!(ImageRef::parse("reg.local:5000/base:").is_err());
     }
 
     #[test]

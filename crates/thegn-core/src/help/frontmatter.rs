@@ -83,6 +83,8 @@ impl fmt::Display for FrontmatterError {
     }
 }
 
+impl std::error::Error for FrontmatterError {}
+
 /// A page id: non-empty kebab-case (`[a-z0-9-]`, no leading `-`).
 pub fn valid_id(s: &str) -> bool {
     !s.is_empty()
@@ -163,17 +165,24 @@ pub fn parse(src: &str) -> Result<(PageMeta, &str), FrontmatterError> {
             });
         };
         let (key, mut value) = (key.trim(), value.trim().to_string());
+        // Errors name the line the key is on, even when its value folds.
+        let key_line = lineno;
         // The list keys may fold across lines (prettier's multi-line bracket
-        // style, `actions:\n  [\n    a,\n  ]`): keep consuming to the `]`.
+        // style, `actions:\n  [\n    a,\n  ]`): keep consuming to the `]`,
+        // but never past the closing `---` fence into the body.
         if matches!(key, "contexts" | "actions") {
             while !value.contains(']') {
-                let Some(cont) = lines.next() else {
-                    return Err(FrontmatterError::BadValue {
-                        line: lineno,
-                        key: key.to_string(),
-                        reason: "unterminated bracket list".to_string(),
-                    });
+                let unterminated = || FrontmatterError::BadValue {
+                    line: key_line,
+                    key: key.to_string(),
+                    reason: "unterminated bracket list".to_string(),
                 };
+                let Some(cont) = lines.next() else {
+                    return Err(unterminated());
+                };
+                if cont.trim_end() == "---" {
+                    return Err(unterminated());
+                }
                 off += cont.len();
                 lineno += 1;
                 if !value.is_empty() {
@@ -185,13 +194,13 @@ pub fn parse(src: &str) -> Result<(PageMeta, &str), FrontmatterError> {
         let value = value.as_str();
         if seen.iter().any(|k| k == key) {
             return Err(FrontmatterError::DuplicateKey {
-                line: lineno,
+                line: key_line,
                 key: key.to_string(),
             });
         }
         seen.push(key.to_string());
         let bad = |reason: &str| FrontmatterError::BadValue {
-            line: lineno,
+            line: key_line,
             key: key.to_string(),
             reason: reason.to_string(),
         };
@@ -221,8 +230,8 @@ pub fn parse(src: &str) -> Result<(PageMeta, &str), FrontmatterError> {
                         .map_err(|_| bad("expected an integer"))?,
                 );
             }
-            "contexts" => meta.contexts = parse_list(value, key, lineno)?,
-            "actions" => meta.actions = parse_list(value, key, lineno)?,
+            "contexts" => meta.contexts = parse_list(value, key, key_line)?,
+            "actions" => meta.actions = parse_list(value, key, key_line)?,
             "generated" => {
                 meta.generated = match value {
                     "true" => true,
@@ -320,6 +329,41 @@ mod tests {
         // Unterminated fold is an error, not a hang.
         let err = parse("---\nid: x\ntitle: X\nactions:\n  [\n    a,\n").unwrap_err();
         assert!(matches!(err, FrontmatterError::BadValue { .. }), "{err:?}");
+    }
+
+    /// An unclosed folded list must stop at the closing fence: before the fix
+    /// the fold swallowed `---` and the body up to the first `]` in it, and
+    /// the page parsed with body text as action ids (or a body cut short).
+    #[test]
+    fn unterminated_fold_never_crosses_the_closing_fence() {
+        let src = "---\nid: x\ntitle: X\nactions:\n  [\n    palette,\n---\nsee [x]\n";
+        let err = parse(src).unwrap_err();
+        assert_eq!(
+            err,
+            FrontmatterError::BadValue {
+                line: 4,
+                key: "actions".into(),
+                reason: "unterminated bracket list".into(),
+            }
+        );
+    }
+
+    /// A bad item inside a folded list is reported on the key's line, not on
+    /// the last continuation line the fold consumed.
+    #[test]
+    fn folded_list_errors_name_the_key_line() {
+        let src = "---\nid: x\ntitle: X\nactions:\n  [\n    Bad Item,\n  ]\n---\n";
+        let err = parse(src).unwrap_err();
+        assert!(
+            matches!(&err, FrontmatterError::BadValue { line: 4, key, .. } if key == "actions"),
+            "{err:?}"
+        );
+        let src = "---\nid: x\ntitle: X\nactions: [a]\nactions:\n  [\n    b,\n  ]\n---\n";
+        let err = parse(src).unwrap_err();
+        assert!(
+            matches!(&err, FrontmatterError::DuplicateKey { line: 5, key } if key == "actions"),
+            "{err:?}"
+        );
     }
 
     #[test]

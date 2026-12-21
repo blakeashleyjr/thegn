@@ -65,3 +65,13 @@ changed row as it is.
 - **WHEN** a recorded attempt names a team the provider is not bound to
 - **THEN** reconcile and cancel refuse before any request and leave the record
   unchanged
+
+#### Scenario: A stale Reserved sandbox is cleaned and its priced commitment is settled
+
+- **WHEN** a stale `Reserved` row names a sandbox, has cleanup pending, and has
+  no recorded command handles
+- **THEN** the pending recovery pass verifies and deletes the sandbox; after
+  deletion is confirmed, a configured price settles the reservation to the
+  elapsed spend estimate so later reservations can use the unused commitment
+- **AND** when pricing is unknown or deletion is unconfirmed, the whole cap
+  remains committed

@@ -83,7 +83,23 @@ pub fn ordered_rows(panel: &crate::panel::PanelData) -> Vec<WorkRow> {
 
 pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
     let cols = ctx.cols;
-    let rows_data = ordered_rows(&ctx.model.panel);
+    let mut rows_data = ordered_rows(&ctx.model.panel);
+    if let Some(paths) = super::pipeline::selected_worktree_paths(ctx) {
+        rows_data.retain(|row| {
+            row.worktree_path
+                .as_deref()
+                .is_some_and(|path| paths.contains(&crate::sidebar_pipeline::path_identity(path)))
+                || row.issue_id.as_deref().is_some_and(|issue_id| {
+                    ctx.pipeline_lane.as_deref().is_some_and(|key| {
+                        issue_id.eq_ignore_ascii_case(key)
+                            || issue_id
+                                .rsplit(':')
+                                .next()
+                                .is_some_and(|issue_key| issue_key.eq_ignore_ascii_case(key))
+                    })
+                })
+        });
+    }
     let shared = thegn_core::issue::ids_shared_across_accounts(
         rows_data
             .iter()
@@ -147,17 +163,26 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
                 .is_some_and(|id| shared.contains(id)),
             row.account.as_deref(),
         );
-        let repo_part = if row.repo.is_empty() {
+        let fixed_prefix_len =
+            UnicodeWidthStr::width(sigil.as_str()) + 1 + UnicodeWidthStr::width(link_mark) + 1;
+        let title_reserve = if row.title.is_empty() { 0 } else { 1 };
+        let labels_budget = cols.saturating_sub(fixed_prefix_len + title_reserve);
+        let repo_budget = (cols / 2).min(labels_budget);
+        let repo_label = display_clip(&repo, repo_budget.saturating_sub(1));
+        let repo_part = if repo_label.is_empty() {
             String::new()
         } else {
-            format!("{repo} ")
+            format!("{repo_label} ")
         };
-        let prefix_len = 2
-            + link_mark.len()
-            + repo_part.chars().count()
-            + number.chars().count()
-            + UnicodeWidthStr::width(account_tag.as_str())
-            + 1;
+        let number_budget =
+            labels_budget.saturating_sub(UnicodeWidthStr::width(repo_part.as_str()));
+        let number = display_clip(&number, number_budget);
+        let account_budget = number_budget.saturating_sub(UnicodeWidthStr::width(number.as_str()));
+        let account_tag = display_clip(&account_tag, account_budget);
+        let prefix_len = fixed_prefix_len
+            + UnicodeWidthStr::width(repo_part.as_str())
+            + UnicodeWidthStr::width(number.as_str())
+            + UnicodeWidthStr::width(account_tag.as_str());
         let title = display_clip(&row.title, cols.saturating_sub(prefix_len));
 
         let mut segs = vec![seg(kind_hue(row.kind), sigil), seg(g(), " ".to_string())];
@@ -185,6 +210,7 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
 
     out.push(hint_row(&[
         ("↵", "go"),
+        ("s", "start"),
         ("b", "branch"),
         ("o", "browser"),
         ("a", if all { "this repo" } else { "all repos" }),
@@ -314,6 +340,7 @@ mod spec {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -341,6 +368,123 @@ mod spec {
     }
 
     #[test]
+    fn content_clips_long_repo_and_keeps_title_within_panel_width() {
+        let mut work = row(WorkGroup::Assigned, "#1", 1);
+        work.repo = format!("owner/{}", "r".repeat(120));
+        work.title = "A title that should remain visible".into();
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ui = crate::panel::PanelUi {
+            open: Section::Mine,
+            width: crate::layout::PanelWidth::Half,
+            ..Default::default()
+        };
+        let cols = 40;
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        });
+        let rendered = rows
+            .iter()
+            .filter(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .flat_map(|row| match &row.line {
+                Line::Segs(segs) => segs.iter().map(|seg| seg.text.as_str()).collect::<Vec<_>>(),
+                _ => Vec::new(),
+            })
+            .collect::<Vec<_>>()
+            .join("");
+
+        assert!(rendered.contains('…'), "{rendered:?}");
+        assert!(rendered.contains("A title"), "{rendered:?}");
+        assert!(
+            UnicodeWidthStr::width(rendered.as_str()) <= cols,
+            "{rendered:?}"
+        );
+
+        let mut narrow = row(WorkGroup::Assigned, "#1234567", 1);
+        narrow.repo = format!("owner/{}", "r".repeat(120));
+        narrow.title = "Narrow title".into();
+        narrow.issue_id = Some("linear:THE-1".into());
+        narrow.account = Some("build-host-1".into());
+        let mut narrow_duplicate = narrow.clone();
+        narrow_duplicate.account = Some("example-host".into());
+        let narrow_model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![narrow, narrow_duplicate],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let narrow_rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &narrow_model,
+            ui: &ui,
+            cols: 20,
+            rows: 24,
+        });
+        let narrow_rendered = narrow_rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .and_then(|row| match &row.line {
+                Line::Segs(segs) => {
+                    Some(segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("the narrow My Work row is rendered");
+        assert!(
+            UnicodeWidthStr::width(narrow_rendered.as_str()) <= 20,
+            "{narrow_rendered:?}"
+        );
+        assert!(narrow_rendered.ends_with('…'), "{narrow_rendered:?}");
+
+        let mut tagged = row(WorkGroup::Assigned, "#1234567", 1);
+        tagged.repo.clear();
+        tagged.title = "Tagged title".into();
+        tagged.issue_id = Some("linear:THE-2".into());
+        tagged.account = Some("build-host-1".into());
+        let mut tagged_duplicate = tagged.clone();
+        tagged_duplicate.account = Some("example-host".into());
+        let tagged_model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![tagged, tagged_duplicate],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let tagged_rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &tagged_model,
+            ui: &ui,
+            cols: 20,
+            rows: 24,
+        });
+        let tagged_rendered = tagged_rows
+            .iter()
+            .find(|row| row.hit == Some(PanelHit::Row(Section::Mine, 0)))
+            .and_then(|row| match &row.line {
+                Line::Segs(segs) => {
+                    Some(segs.iter().map(|seg| seg.text.as_str()).collect::<String>())
+                }
+                _ => None,
+            })
+            .expect("the tagged My Work row is rendered");
+        assert!(tagged_rendered.contains("(build…"), "{tagged_rendered:?}");
+        assert!(
+            UnicodeWidthStr::width(tagged_rendered.as_str()) <= 20,
+            "{tagged_rendered:?}"
+        );
+    }
+
+    #[test]
     fn account_tag_distinguishes_same_key_rows() {
         let shared = |account: &str| WorkRow {
             kind: WorkKind::Issue,
@@ -363,6 +507,7 @@ mod spec {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -389,6 +534,7 @@ mod spec {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &single,
             ui: &ui,
             cols: 75,
@@ -428,6 +574,7 @@ mod spec {
                 ..Default::default()
             };
             let rows = content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 75,
@@ -467,6 +614,68 @@ mod spec {
                 .unwrap();
             assert!(pr_line < issue_line, "{lines:?}");
         }
+    }
+
+    fn row_texts(model: &crate::chrome::FrameModel, cols: usize) -> Vec<(String, usize)> {
+        let ui = crate::panel::PanelUi {
+            open: Section::Mine,
+            width: crate::layout::PanelWidth::Normal,
+            ..Default::default()
+        };
+        content(&SectionCtx {
+            pipeline_lane: None,
+            model,
+            ui: &ui,
+            cols,
+            rows: 24,
+        })
+        .into_iter()
+        .filter(|row| matches!(row.hit, Some(PanelHit::Row(Section::Mine, _))))
+        .filter_map(|row| match row.line {
+            Line::Segs(segs) => Some((
+                segs.iter().map(|s| s.text.as_str()).collect::<String>(),
+                crate::seg::seg_width(&segs),
+            )),
+            _ => None,
+        })
+        .collect()
+    }
+
+    #[test]
+    fn linked_row_title_budget_counts_cells_not_bytes() {
+        // `⊙ ◈ #1 abcdef` is exactly 13 cells; the `◈` marker is 3 bytes but
+        // one cell, so the title must not be clipped.
+        let mut work = row(WorkGroup::Assigned, "#1", 1);
+        work.title = "abcdef".into();
+        work.worktree_path = Some("/wt".into());
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = row_texts(&model, 13);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].0.ends_with("abcdef"), "{:?}", rows[0]);
+        assert_eq!(rows[0].1, 13);
+    }
+
+    #[test]
+    fn wide_repo_and_key_never_push_the_row_past_cols() {
+        let mut work = row(WorkGroup::Assigned, "#課題", 1);
+        work.repo = "acme/倉庫倉庫".into();
+        work.title = "a long title that must be clipped to fit".into();
+        let model = crate::chrome::FrameModel {
+            panel: PanelData {
+                my_work: vec![work],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rows = row_texts(&model, 30);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].1 <= 30, "{:?}", rows[0]);
     }
 
     #[test]

@@ -101,6 +101,43 @@ fn acquire_container_lease(
     acquire_container_lease_in(&lock_dir, env_name, container)
 }
 
+/// The skip warning when the host's exec channel cannot be opened or probed;
+/// carries the cause so an auth refusal is not reported as a bare "unreachable".
+fn exec_unreachable_warning(error: &thegn_core::transport_error::ClassifiedErr) -> String {
+    format!("host worktree pipeline: host unreachable for exec: {error}")
+}
+
+trait ExecChannelProbe {
+    fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr>;
+    fn probe_exec(
+        &mut self,
+    ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>;
+}
+
+impl<T: HostRunner> ExecChannelProbe for T {
+    fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
+        self.connect()
+    }
+
+    fn probe_exec(
+        &mut self,
+    ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr> {
+        self.probe()
+    }
+}
+
+fn check_exec_channel(runner: &mut impl ExecChannelProbe, mut warn: impl FnMut(String)) -> bool {
+    if let Err(error) = runner
+        .connect_exec()
+        .and_then(|()| runner.probe_exec().map(drop))
+    {
+        warn(exec_unreachable_warning(&error));
+        false
+    } else {
+        true
+    }
+}
+
 fn container_home(probe: Result<(bool, String, String), String>) -> Result<String, String> {
     let (ok, out, stderr) =
         probe.map_err(|error| format!("container HOME probe failed: {error}"))?;
@@ -109,7 +146,13 @@ fn container_home(probe: Result<(bool, String, String), String>) -> Result<Strin
         return Err(format!("container HOME probe failed: {last_stderr}"));
     }
     let home = out.strip_suffix('\n').unwrap_or(&out).to_string();
-    let normalized = home == "/"
+    let is_root = home == "/";
+    let home = if !is_root {
+        home.strip_suffix('/').unwrap_or(&home).to_string()
+    } else {
+        home
+    };
+    let normalized = is_root
         || (home.starts_with('/')
             && !home.chars().any(char::is_control)
             && home
@@ -205,8 +248,7 @@ pub(crate) fn provision_worktree_on_host(
             return None;
         }
     };
-    if owned.connect().is_err() || owned.probe().is_err() {
-        thegn_core::msg::warn("host worktree pipeline: host unreachable for exec");
+    if !check_exec_channel(&mut owned, |warning| thegn_core::msg::warn(&warning)) {
         return None;
     }
     let runner: &OciRunner = &owned;
@@ -225,19 +267,28 @@ pub(crate) fn provision_worktree_on_host(
     //    worktree is already there), no provider-only steps.
     let home_cfg = &cfg.sandbox.home;
     let host_home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let (dotfiles, _roots) =
-        crate::agent_home::resolve_personal_dotfiles(&host_home, home_cfg, env_name);
+    let (dotfiles, _roots, selected_dotfiles) =
+        crate::agent_home::resolve_personal_dotfiles_selected(&host_home, home_cfg, env_name);
     // Warned below, only once provisioning actually runs (not on every open).
     let host_dotfiles = if sealed { dotfiles.clone() } else { Vec::new() };
     let dropped_dotfiles = host_dotfiles.len();
     let (dotfiles, atuin) = personal_host_layer(sealed, dotfiles, home_cfg.atuin);
+    let (setup, setup_resolution_error) =
+        if home_cfg.strategy == thegn_core::config::ShellStrategy::Clean {
+            (Vec::new(), None)
+        } else {
+            match crate::agent_home::resolve_setup(home_cfg) {
+                Ok(setup) => (setup, None),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            }
+        };
     let opts = envplan::PlanOpts {
         workdir: worktree.to_string(),
         origin: None,
         dotfiles,
         tools: home_cfg.tools.clone(),
         dotfiles_repo: home_cfg.dotfiles_repo.clone(),
-        setup: crate::agent_home::resolve_setup(home_cfg),
+        setup,
         agents: crate::agent::provisioned_agent_kinds(cfg),
         allow_nix: true,
         checkpoint: false,
@@ -247,6 +298,16 @@ pub(crate) fn provision_worktree_on_host(
         ..envplan::PlanOpts::default()
     };
     let mut plan = envplan::plan(&req, &opts);
+    if let Some(error) = setup_resolution_error {
+        plan.steps.insert(
+            0,
+            envplan::ProvisionStep {
+                id: "personal_setup_resolution".into(),
+                label: "Resolve personal setup".into(),
+                kind: StepKind::Exec(error),
+            },
+        );
+    }
     // `envplan` intentionally contains no vendor command. A ToolVersions tier
     // therefore gets a typed-in-practice provider step here, after target
     // detection and before personal files. A detection failure is retained as
@@ -283,27 +344,36 @@ pub(crate) fn provision_worktree_on_host(
         &mut plan,
         sealed,
         home.as_ref().map(String::as_str).map_err(String::as_str),
-        &host_dotfile_digests(&host_home, &host_dotfiles),
+        &host_dotfile_digests(&host_home, &host_dotfiles, &selected_dotfiles),
     );
 
+    // The pane-entry hook is derived purely — compute it even when the marker
+    // probe refuses an unexpected marker or short-circuits the replay.
+    let init = synth_init(&req, cfg, worktree);
     let marker_generation = provision_generation(&plan, toolchain_digest.as_deref());
-    let marker_value = thegn_core::util::sh_quote(&marker_generation);
     let already = if let Ok(home) = &home {
-        let marker_path = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-        let marker_probe = format!(
-            "test -f {marker_path} && grep -Fxq {marker_value} {marker_path} && echo HAVE || echo NEED"
-        );
-        matches!(
-            runner.exec_in_container(&container, &marker_probe, secs(30)),
-            Ok((true, ref out, _)) if out.contains("HAVE")
-        )
+        match runner.exec_in_container(
+            &container,
+            &marker_probe_script(home, &marker_generation),
+            secs(30),
+        ) {
+            Ok((true, out, _)) if out.trim() == "HAVE" => true,
+            Ok((true, out, _)) if out.trim() == "NEED" => false,
+            result => {
+                let reason = match result {
+                    Ok((_, _, err)) => err,
+                    Err(error) => error,
+                };
+                thegn_core::msg::warn(&format!(
+                    "host worktree pipeline: could not safely inspect provisioning marker: {reason}"
+                ));
+                return init;
+            }
+        }
     } else {
         false
     };
 
-    // The pane-entry hook is derived purely — compute it even when the marker
-    // short-circuits the replay (a fresh thegn process still needs it).
-    let init = synth_init(&req, cfg, worktree);
     if already {
         return init;
     }
@@ -334,9 +404,12 @@ pub(crate) fn provision_worktree_on_host(
     for (i, step) in plan.steps.iter().enumerate() {
         views[i].state = ProvisionState::Active;
         progress(&views);
-        let result: Result<(), String> = if let Some(refusal) =
-            host_credential_step_refusal(&step.kind, sealed)
-        {
+        let result: Result<(), String> = if step.id == "personal_setup_resolution" {
+            Err(match &step.kind {
+                StepKind::Exec(error) => error.clone(),
+                _ => "personal setup resolution failed".to_string(),
+            })
+        } else if let Some(refusal) = host_credential_step_refusal(&step.kind, sealed) {
             Err(refusal)
         } else if step.id == TOOLCHAIN_PROVIDER_STEP {
             detect_error.clone().map_or_else(
@@ -367,27 +440,24 @@ pub(crate) fn provision_worktree_on_host(
                         Err(e) => Err(e),
                     }
                 }
-                StepKind::Dotfiles(names) => match home.as_deref() {
-                    Ok(home) => stage_and_push(runner, &container, home, false, |staging| {
-                        for name in names {
-                            let rel = safe_relative_path(name)?;
-                            let source = host_home.join(&rel);
-                            let mut roots: Vec<&std::path::Path> = vec![host_home.as_path()];
-                            let nix_store = std::path::Path::new("/nix/store");
-                            if nix_store.is_dir() {
-                                roots.push(nix_store);
+                StepKind::Dotfiles(names) => {
+                    match home.as_deref() {
+                        Ok(home) => stage_and_push(runner, &container, home, false, |staging| {
+                            for name in names {
+                                let rel = safe_relative_path(name)?;
+                                let resolved = selected_dotfiles.get(name).ok_or_else(|| {
+                                format!("selected dotfile {name:?} could not be verified during scan")
+                            })?;
+                                stage_selected_file(staging, resolved, &staging.join(rel), false)?;
                             }
-                            let resolved = resolve_source_beneath(&source, &roots)
-                                .map_err(|e| format!("resolve {}: {e}", source.display()))?;
-                            stage_file(staging, &resolved, &staging.join(rel), false)?;
+                            Ok(())
+                        }),
+                        Err(reason) => {
+                            home_error_reported = true;
+                            Err(format!("container HOME unusable: {reason}"))
                         }
-                        Ok(())
-                    }),
-                    Err(reason) => {
-                        home_error_reported = true;
-                        Err(format!("container HOME unusable: {reason}"))
                     }
-                },
+                }
                 StepKind::AgentConfigs(_) => match home.as_deref() {
                     Ok(home) => stage_and_push(runner, &container, home, true, |staging| {
                         fill_agent_config_staging(staging)
@@ -408,6 +478,7 @@ pub(crate) fn provision_worktree_on_host(
                 },
                 // Provider-only machinery: no meaning on a plain OCI host.
                 StepKind::Checkpoint
+                | StepKind::AgentIntegrations(_)
                 | StepKind::HomeClosurePush(_)
                 | StepKind::LocalParity { .. }
                 | StepKind::SnapshotRestore { .. }
@@ -432,16 +503,37 @@ pub(crate) fn provision_worktree_on_host(
         }
         progress(&views);
     }
-    if all_succeeded && let Ok(home) = &home {
-        let marker_path = thegn_core::util::sh_quote(&format!("{home}/{MARKER}"));
-        let marker_write = format!("printf '%s\\n' {marker_value} > {marker_path}");
-        let _ = runner.exec_in_container(&container, &marker_write, secs(30)); // best-effort: marker write: a failed write just re-runs init on the next claim
-    } else if let Err(reason) = &home
-        && !home_error_reported
-    {
-        thegn_core::msg::warn(&format!(
-            "host worktree pipeline: container HOME unusable: {reason}; provisioning marker not recorded"
-        ));
+    let publication = publish_marker_after_delivery(
+        if all_succeeded {
+            Ok(())
+        } else {
+            Err("a provisioning step failed".to_string())
+        },
+        home.is_ok(),
+        || {
+            let home = home.as_ref().map_err(|error| error.clone())?;
+            let marker_write = marker_publish_script(home, &marker_generation);
+            runner.exec_in_container(&container, &marker_write, secs(30))
+        },
+    );
+    match publication {
+        Ok(Some((true, _, _))) => {}
+        Ok(Some((false, _, error))) => thegn_core::msg::warn(&format!(
+            "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {}",
+            error.lines().last().unwrap_or("failed")
+        )),
+        Err(error) => thegn_core::msg::warn(&format!(
+            "host worktree pipeline: could not publish provisioning marker; this generation will retry on the next open: {error}"
+        )),
+        Ok(None) => {
+            if let Err(reason) = &home
+                && !home_error_reported
+            {
+                thegn_core::msg::warn(&format!(
+                    "host worktree pipeline: container HOME unusable: {reason}; provisioning marker not recorded"
+                ));
+            }
+        }
     }
     init
 }
@@ -457,11 +549,21 @@ fn synth_init(req: &envplan::EnvRequirements, cfg: &Config, worktree: &str) -> O
     {
         return None;
     }
-    let packages = toolchain::packages_for(&req.languages, &cfg.toolchain);
+    let packages = match toolchain::packages_for(&req.languages, &cfg.toolchain) {
+        Ok(packages) => packages,
+        Err(reason) => {
+            return Some(format!(
+                "echo {} >&2; false",
+                thegn_core::util::sh_quote(&format!("thegn-synth: rejected: {reason}"))
+            ));
+        }
+    };
     if packages.is_empty() {
         return None;
     }
-    let dir = toolchain::synth_dir(&packages);
+    let Ok(dir) = toolchain::synth_dir(&packages) else {
+        return Some("echo 'thegn-synth: rejected: invalid package request' >&2; false".into());
+    };
     let ready = toolchain::synth_ready_test(&packages);
     // Best-effort eval: a cold/missing devshell leaves the base-image shell.
     Some(format!(
@@ -488,7 +590,7 @@ const SEALED_SCRUB_STEP: &str = "sealed_scrub";
 
 /// One-time marker (inside the container home) written only after a fully
 /// verified scrub, so the scrub runs once per container.
-const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v1";
+const SEALED_SCRUB_DONE: &str = ".thegn-sealed-scrub-v2";
 
 /// Always single-quote: the script and its tests agree on one exact form.
 fn sh_single(value: &str) -> String {
@@ -498,19 +600,22 @@ fn sh_single(value: &str) -> String {
 /// `(relative name, sha256 hex)` for each host dotfile an older provision could
 /// have carried into a sealed container. A file that cannot be read or hashed
 /// is left out: nothing can be proven to match it, so it is never removed.
-fn host_dotfile_digests(host_home: &std::path::Path, names: &[String]) -> Vec<(String, String)> {
+fn host_dotfile_digests(
+    host_home: &std::path::Path,
+    names: &[String],
+    selections: &crate::agent_home::SelectedDotfiles,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if host_home.as_os_str().is_empty() {
         // Unknown host home: a relative join would hash files under the cwd.
         return out;
     }
     for name in names {
-        let digest = safe_relative_path(name)
-            .and_then(|rel| {
-                let source = host_home.join(rel);
-                let resolved = std::fs::canonicalize(&source)
-                    .map_err(|e| format!("resolve {}: {e}", source.display()))?;
-                std::fs::read(&resolved).map_err(|e| format!("read {}: {e}", resolved.display()))
+        let digest = selections
+            .get(name)
+            .ok_or_else(|| format!("selected dotfile {name:?} could not be verified during scan"))
+            .and_then(|selected| {
+                read_selected_source(selected).map_err(|e| format!("read {}: {e}", name))
             })
             .map(|bytes| {
                 Sha256::digest(&bytes)
@@ -620,7 +725,14 @@ fn sealed_scrub_script_with(home: &str, dotfiles: &[(String, String)], mountinfo
         "  scrub \"$1\" \"$2\"".into(),
         "}".into(),
     ];
-    for rel in [".local/share/atuin/key", ".local/share/atuin/session"] {
+    for rel in [
+        ".atuin/data/key",
+        ".atuin/data/session",
+        ".atuin/data/meta.db",
+        ".local/share/atuin/key",
+        ".local/share/atuin/session",
+        ".local/share/atuin/meta.db",
+    ] {
         lines.push(format!("scrub {}", sh_single(rel)));
     }
     for (rel, digest) in named {
@@ -686,7 +798,9 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
         if step.id == SEALED_SCRUB_STEP {
             // A constant tag, not the script: editing `[sandbox.home] dotfiles`
             // (never applied when sealed) must not reprovision every container.
-            hash.update(b"sealed_scrub:v2");
+            hash.update(b"sealed_scrub:v3");
+        } else if matches!(&step.kind, StepKind::AtuinSync) {
+            hash.update(b"atuin_sync:v2");
         } else {
             hash.update(format!("{:?}", step.kind).as_bytes());
         }
@@ -703,6 +817,141 @@ fn provision_generation(plan: &EnvPlan, toolchain_digest: Option<&str>) -> Strin
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("{MARKER_VERSION}:{hex}")
+}
+
+const MARKER_PROBE_PY: &str = r#"import os, stat, sys
+home, marker, generation = sys.argv[1:]
+flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+try:
+    home_fd = os.open(home, flags)
+    try:
+        try:
+            fd = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+        except FileNotFoundError:
+            print("NEED")
+            raise SystemExit(0)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit(73)
+            if info.st_mode & 0o077:
+                print("NEED")
+                raise SystemExit(0)
+            content = os.read(fd, 4096)
+            if content == (generation + "\n").encode():
+                try:
+                    os.fsync(home_fd)
+                except OSError:
+                    print("NEED")
+                    raise SystemExit(0)
+                print("HAVE")
+            else:
+                print("NEED")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(home_fd)
+except OSError as error:
+    if error.errno in (getattr(os, "ELOOP", 40), getattr(os, "ENOTDIR", 20)):
+        raise SystemExit(73)
+    raise
+"#;
+
+const MARKER_PUBLISH_PY: &str = r#"import os, secrets, stat, sys
+home, marker, generation, interrupt = sys.argv[1:]
+directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+home_fd = os.open(home, directory_flags)
+while True:
+    temporary_dir = ".thegn-marker-" + secrets.token_hex(16)
+    try:
+        os.mkdir(temporary_dir, 0o700, dir_fd=home_fd)
+        break
+    except FileExistsError:
+        continue
+temporary_fd = os.open(temporary_dir, directory_flags, dir_fd=home_fd)
+temporary = "marker"
+fd = -1
+try:
+    try:
+        existing = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+    except FileNotFoundError:
+        existing = -1
+    if existing >= 0:
+        try:
+            info = os.fstat(existing)
+            if not stat.S_ISREG(info.st_mode):
+                raise SystemExit(73)
+        finally:
+            os.close(existing)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600, dir_fd=temporary_fd)
+    data = (generation + "\n").encode()
+    while data:
+        data = data[os.write(fd, data):]
+    os.fchmod(fd, 0o600)
+    os.fsync(fd)
+    os.close(fd)
+    fd = -1
+    if interrupt == "symlink-before-rename":
+        os.symlink("/etc/passwd", marker, dir_fd=home_fd)
+    try:
+        current = os.open(marker, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=home_fd)
+    except FileNotFoundError:
+        current = -1
+    if current >= 0:
+        try:
+            if not stat.S_ISREG(os.fstat(current).st_mode):
+                raise SystemExit(73)
+        finally:
+            os.close(current)
+    os.replace(temporary, marker, src_dir_fd=temporary_fd, dst_dir_fd=home_fd)
+    if interrupt == "after-rename":
+        raise SystemExit(1)
+    os.fsync(home_fd)
+finally:
+    if fd >= 0:
+        os.close(fd)
+    try:
+        os.unlink(temporary, dir_fd=temporary_fd)
+    except FileNotFoundError:
+        pass
+    os.close(temporary_fd)
+    try:
+        os.rmdir(temporary_dir, dir_fd=home_fd)
+    except OSError:
+        pass
+    os.close(home_fd)
+"#;
+
+fn marker_probe_script(home: &str, generation: &str) -> String {
+    let python = thegn_core::util::sh_quote(MARKER_PROBE_PY);
+    let home_arg = thegn_core::util::sh_quote(home);
+    let marker_arg = thegn_core::util::sh_quote(MARKER);
+    let generation_arg = thegn_core::util::sh_quote(generation);
+    format!("python3 -c {python} {home_arg} {marker_arg} {generation_arg}")
+}
+
+fn marker_publish_script(home: &str, generation: &str) -> String {
+    marker_publish_script_with_interrupt(home, generation, "")
+}
+
+fn marker_publish_script_with_interrupt(home: &str, generation: &str, interrupt: &str) -> String {
+    let python = thegn_core::util::sh_quote(MARKER_PUBLISH_PY);
+    let home_arg = thegn_core::util::sh_quote(home);
+    let marker_arg = thegn_core::util::sh_quote(MARKER);
+    let generation_arg = thegn_core::util::sh_quote(generation);
+    let interrupt_arg = thegn_core::util::sh_quote(interrupt);
+    format!("python3 -c {python} {home_arg} {marker_arg} {generation_arg} {interrupt_arg}")
+}
+
+fn publish_marker_after_delivery<T>(
+    delivery: Result<(), String>,
+    home_usable: bool,
+    publish: impl FnOnce() -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    if delivery.is_err() || !home_usable {
+        return Ok(None);
+    }
+    publish().map(Some)
 }
 
 /// Stage files into a private, exclusive temp dir via `fill`, then tar-push
@@ -852,46 +1101,152 @@ fn fill_atuin_staging(
     staging: &std::path::Path,
     host_home: &std::path::Path,
 ) -> Result<(), String> {
-    // Atuin runs on defaults without config.toml; its encryption key is required.
-    let config = safe_relative_path(".config/atuin/config.toml")?;
-    let config_source = host_home.join(&config);
-    match resolve_source_beneath(&config_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(config), false)?,
+    // Keep both supported config layouts available; neither block transfers a
+    // history database. Prefer the 18.26 home/data layout when it is installed.
+    let modern_home =
+        env_path_beneath_home("ATUIN_HOME", host_home).unwrap_or_else(|| host_home.join(".atuin"));
+    let modern_data = modern_home.join("data");
+    let legacy_data = env_path_beneath_home("XDG_DATA_HOME", host_home)
+        .unwrap_or_else(|| host_home.join(".local/share"))
+        .join("atuin");
+    let modern_key = modern_data.join("key");
+    let (data_dir, target_data_dir) = if modern_key.is_file() {
+        (modern_data, safe_relative_path(".atuin/data")?)
+    } else {
+        (legacy_data, safe_relative_path(".local/share/atuin")?)
+    };
+
+    let modern_config = modern_home.join("config.toml");
+    let legacy_config = host_home.join(".config/atuin/config.toml");
+    let (config_source, config_target) = if modern_config.is_file() {
+        (modern_config, safe_relative_path(".atuin/config.toml")?)
+    } else {
+        (
+            legacy_config,
+            safe_relative_path(".config/atuin/config.toml")?,
+        )
+    };
+    match discover_optional_source(&config_source, &[host_home]) {
+        Ok(Some(resolved)) => {
+            stage_selected_file(staging, &resolved, &staging.join(config_target), false)?
+        }
+        Ok(None) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("resolve {}: {error}", config_source.display())),
     }
 
-    let key = safe_relative_path(".local/share/atuin/key")?;
-    let key_source = host_home.join(&key);
+    let key = data_dir.join("key");
+    let target_key = target_data_dir.join("key");
+    let key_source = key;
     let resolved_key = resolve_source_beneath(&key_source, &[host_home])
         .map_err(|error| format!("resolve {}: {error}", key_source.display()))?;
-    stage_file(staging, &resolved_key, &staging.join(key), false)?;
+    stage_selected_file(staging, &resolved_key, &staging.join(target_key), false)?;
 
     // Session exists only while logged in.
-    let session = safe_relative_path(".local/share/atuin/session")?;
-    let session_source = host_home.join(&session);
-    match resolve_source_beneath(&session_source, &[host_home]) {
-        Ok(resolved) => stage_file(staging, &resolved, &staging.join(session), false),
+    let session_source = data_dir.join("session");
+    let session_target = target_data_dir.join("session");
+    match discover_optional_source(&session_source, &[host_home]) {
+        Ok(Some(resolved)) => {
+            stage_selected_file(staging, &resolved, &staging.join(session_target), false)
+        }
+        Ok(None) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("resolve {}: {error}", session_source.display())),
     }
 }
 
+fn discover_optional_source(
+    source: &std::path::Path,
+    roots: &[&std::path::Path],
+) -> std::io::Result<Option<crate::platform::open_beneath::SelectedRegularFile>> {
+    match std::fs::symlink_metadata(source) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+        Ok(_) => resolve_source_beneath(source, roots)
+            .map(Some)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("candidate disappeared after discovery: {error}"),
+                    )
+                } else {
+                    error
+                }
+            }),
+    }
+}
+
+fn env_path_beneath_home(name: &str, host_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let value = std::env::var_os(name)?;
+    let path = std::path::PathBuf::from(value);
+    (path.is_absolute()
+        && std::fs::canonicalize(&path)
+            .ok()
+            .zip(std::fs::canonicalize(host_home).ok())
+            .is_some_and(|(resolved, home)| resolved.starts_with(home)))
+    .then_some(path)
+}
+
 fn resolve_source_beneath(
     source: &std::path::Path,
     roots: &[&std::path::Path],
-) -> std::io::Result<std::path::PathBuf> {
+) -> std::io::Result<crate::platform::open_beneath::SelectedRegularFile> {
     let resolved = std::fs::canonicalize(source)?;
-    let contained = roots.iter().any(|root| {
-        std::fs::canonicalize(root).is_ok_and(|canonical_root| resolved.starts_with(canonical_root))
-    });
-    if !contained {
+    if !std::fs::metadata(&resolved)?.is_file() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            "resolved source escapes its allowed roots",
+            std::io::ErrorKind::InvalidInput,
+            "resolved source is not a regular file",
         ));
     }
-    Ok(resolved)
+    for root in roots {
+        let Ok(canonical_root) = std::fs::canonicalize(root) else {
+            continue;
+        };
+        if let Ok(relative) = resolved.strip_prefix(&canonical_root) {
+            return crate::platform::open_beneath::select_regular_beneath(
+                &canonical_root,
+                relative,
+            );
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "resolved source escapes its allowed roots",
+    ))
+}
+
+fn read_selected_source(
+    selected: &crate::platform::open_beneath::SelectedRegularFile,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = selected.open()?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn stage_selected_file(
+    staging_root: &std::path::Path,
+    source: &crate::platform::open_beneath::SelectedRegularFile,
+    dst: &std::path::Path,
+    executable: bool,
+) -> Result<(), String> {
+    let bytes =
+        read_selected_source(source).map_err(|error| format!("read selected source: {error}"))?;
+    create_staging_parents(staging_root, dst)?;
+    let mut output = thegn_core::fsperm::create_owner_only_exclusive(dst)
+        .map_err(|e| format!("create staged file {}: {e}", dst.display()))?;
+    use std::io::Write;
+    output
+        .write_all(&bytes)
+        .and_then(|()| output.sync_all())
+        .map_err(|e| format!("write staged file {}: {e}", dst.display()))?;
+    if executable {
+        crate::platform::set_owner_executable(dst)
+            .map_err(|e| format!("set staged mode {}: {e}", dst.display()))?;
+    }
+    Ok(())
 }
 
 fn with_private_staging(
@@ -971,38 +1326,6 @@ fn safe_relative_path(value: &str) -> Result<std::path::PathBuf, String> {
     Ok(path.to_path_buf())
 }
 
-/// Read an existing regular file and create its staged copy exclusively with
-/// owner-only permissions. Agent hooks marked executable retain that bit only
-/// for the in-container copy path that depends on it.
-fn stage_file(
-    staging_root: &std::path::Path,
-    src: &std::path::Path,
-    dst: &std::path::Path,
-    executable: bool,
-) -> Result<(), String> {
-    use std::io::{Read, Write};
-    let mut source = match thegn_core::fsperm::open_regular_file_nofollow(src) {
-        Ok(source) => source,
-        Err(error) => return Err(format!("read {}: {error}", src.display())),
-    };
-    let mut bytes = Vec::new();
-    source
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("read {}: {e}", src.display()))?;
-    create_staging_parents(staging_root, dst)?;
-    let mut output = thegn_core::fsperm::create_owner_only_exclusive(dst)
-        .map_err(|e| format!("create staged file {}: {e}", dst.display()))?;
-    output
-        .write_all(&bytes)
-        .and_then(|()| output.sync_all())
-        .map_err(|e| format!("write staged file {}: {e}", dst.display()))?;
-    if executable {
-        crate::platform::set_owner_executable(dst)
-            .map_err(|e| format!("set staged mode {}: {e}", dst.display()))?;
-    }
-    Ok(())
-}
-
 /// Create each staged directory component without accepting a pre-existing
 /// symlink as a directory. The private temporary root is the only parent.
 fn create_staging_parents(
@@ -1062,6 +1385,9 @@ pub(crate) fn plan_summary(req: &envplan::EnvRequirements, cfg: &Config) -> (Str
 }
 
 #[cfg(test)]
+pub(crate) use tests::assert_private_staging_modes_under_test_umask;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1077,6 +1403,69 @@ mod tests {
                 ..envplan::PlanOpts::default()
             },
         )
+    }
+
+    #[test]
+    fn exec_channel_failures_emit_cause_and_skip_or_fail_probe() {
+        struct FakeExec {
+            connect: Result<(), thegn_core::transport_error::ClassifiedErr>,
+            probe: Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>,
+            connects: usize,
+            probes: usize,
+        }
+        impl ExecChannelProbe for FakeExec {
+            fn connect_exec(&mut self) -> Result<(), thegn_core::transport_error::ClassifiedErr> {
+                self.connects += 1;
+                self.connect
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|error| error.clone())
+            }
+
+            fn probe_exec(
+                &mut self,
+            ) -> Result<thegn_core::host::HostCaps, thegn_core::transport_error::ClassifiedErr>
+            {
+                self.probes += 1;
+                self.probe.clone().map_err(|error| error.clone())
+            }
+        }
+
+        let failure = || {
+            thegn_core::transport_error::ClassifiedErr::transient(
+                "ssh: Permission denied (publickey)",
+            )
+        };
+        let caps = thegn_core::host::HostCaps::parse_probe("ARCH=x86_64\nOS=linux\n").unwrap();
+        let mut connect_failure = FakeExec {
+            connect: Err(failure()),
+            probe: Ok(caps.clone()),
+            connects: 0,
+            probes: 0,
+        };
+        let mut warnings = Vec::new();
+        assert!(!check_exec_channel(&mut connect_failure, |warning| {
+            warnings.push(warning)
+        }));
+        assert_eq!((connect_failure.connects, connect_failure.probes), (1, 0));
+        assert!(
+            warnings[0].contains("Permission denied (publickey)"),
+            "{warnings:?}"
+        );
+
+        let mut probe_failure = FakeExec {
+            connect: Ok(()),
+            probe: Err(failure()),
+            connects: 0,
+            probes: 0,
+        };
+        warnings.clear();
+        assert!(!check_exec_channel(&mut probe_failure, |warning| warnings.push(warning)));
+        assert_eq!((probe_failure.connects, probe_failure.probes), (1, 1));
+        assert!(
+            warnings[0].contains("Permission denied (publickey)"),
+            "{warnings:?}"
+        );
     }
 
     #[test]
@@ -1135,6 +1524,9 @@ mod tests {
         );
         for want in [
             "H='/home/u'",
+            "scrub '.atuin/data/key'",
+            "scrub '.atuin/data/session'",
+            "scrub '.atuin/data/meta.db'",
             "scrub '.local/share/atuin/key'",
             "scrub '.local/share/atuin/session'",
             "rm -f -- \"$p\"",
@@ -1176,6 +1568,31 @@ mod tests {
     }
 
     #[test]
+    fn sealed_scrub_ignores_old_completion_marker_and_uses_new_generation() {
+        let script = sealed_scrub_script("/home/u", &[]);
+        assert!(script.contains(".thegn-sealed-scrub-v2"));
+        assert!(!script.contains(".thegn-sealed-scrub-v1"));
+        let old = personal_plan(vec![], false);
+        let mut current = old.clone();
+        with_sealed_scrub(&mut current, true, Ok("/home/u"), &[]);
+        assert_ne!(
+            provision_generation(&old, None),
+            provision_generation(&current, None)
+        );
+        let atuin = personal_plan(vec![], true);
+        assert!(
+            atuin
+                .steps
+                .iter()
+                .any(|step| matches!(&step.kind, StepKind::AtuinSync))
+        );
+        assert_ne!(
+            provision_generation(&old, None),
+            provision_generation(&atuin, None)
+        );
+    }
+
+    #[test]
     fn sealed_scrub_changes_the_provision_generation_by_tag_only() {
         let without = personal_plan(vec![], false);
         let mut with = without.clone();
@@ -1202,9 +1619,12 @@ mod tests {
     fn sealed_scrub_hashes_host_dotfiles_and_skips_unreadable_ones() {
         let host = tempfile::tempdir().unwrap();
         std::fs::write(host.path().join(".zshrc"), "host-zsh").unwrap();
+        let selected = resolve_source_beneath(&host.path().join(".zshrc"), &[host.path()]).unwrap();
+        let selections = std::collections::HashMap::from([(".zshrc".to_string(), selected)]);
         let got = host_dotfile_digests(
             host.path(),
             &[".zshrc".into(), ".missing".into(), "../evil".into()],
+            &selections,
         );
         assert_eq!(got, vec![(".zshrc".to_string(), hex_of("host-zsh"))]);
     }
@@ -1212,7 +1632,14 @@ mod tests {
     #[test]
     fn sealed_scrub_computes_no_digests_for_an_unknown_host_home() {
         // An empty host home must never hash relative names against the current directory.
-        assert!(host_dotfile_digests(std::path::Path::new(""), &["Cargo.toml".into()]).is_empty());
+        assert!(
+            host_dotfile_digests(
+                std::path::Path::new(""),
+                &["Cargo.toml".into()],
+                &std::collections::HashMap::new(),
+            )
+            .is_empty()
+        );
     }
 
     fn run_scrub(script: &str, state: &std::path::Path) -> std::process::ExitStatus {
@@ -1276,8 +1703,12 @@ mod tests {
         let (_mi, mountinfo) = mountinfo_fixture("");
         let home = dir.path().to_str().unwrap();
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
+            ".local/share/atuin/meta.db",
             ".config/atuin/config.toml",
             ".zshrc",
             "keep.txt",
@@ -1288,6 +1719,9 @@ mod tests {
         let script = sealed_scrub_script_with(home, &[entry(".zshrc", "x")], &mountinfo);
         assert!(run_scrub(&script, dir.path()).success());
         for rel in [
+            ".atuin/data/key",
+            ".atuin/data/session",
+            ".atuin/data/meta.db",
             ".local/share/atuin/key",
             ".local/share/atuin/session",
             ".zshrc",
@@ -1656,6 +2090,282 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_container_open_skips_and_failed_delivery_retries_under_lease() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let worker_dir = dir.path().to_path_buf();
+        let worker_gate = Arc::clone(&gate);
+        let worker_release = Arc::clone(&release);
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let lease = match acquire_container_lease_in(&worker_dir, "smoke-env", "smoke-box") {
+                Ok(Some(lease)) => {
+                    acquired_tx.send(Ok(())).unwrap();
+                    lease
+                }
+                Ok(None) => {
+                    acquired_tx
+                        .send(Err("lease unexpectedly unavailable".to_string()))
+                        .unwrap();
+                    return;
+                }
+                Err(error) => {
+                    acquired_tx.send(Err(error.to_string())).unwrap();
+                    return;
+                }
+            };
+            worker_gate.wait();
+            worker_release.wait();
+
+            let mut marker_attempted = false;
+            let failed = publish_marker_after_delivery(
+                Err::<(), _>("injected transfer failure".into()),
+                true,
+                || {
+                    marker_attempted = true;
+                    Ok(())
+                },
+            );
+            assert_eq!(failed.unwrap(), None);
+            assert!(!marker_attempted, "failed delivery must withhold marker");
+            drop(lease);
+        });
+
+        acquired_rx
+            .recv()
+            .expect("worker acquisition result")
+            .unwrap();
+        gate.wait();
+        assert!(
+            acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
+                .unwrap()
+                .is_none(),
+            "overlapping open must skip while the first open owns the lease"
+        );
+        release.wait();
+        worker.join().unwrap();
+
+        let retry_lease = acquire_container_lease_in(dir.path(), "smoke-env", "smoke-box")
+            .unwrap()
+            .expect("retry acquires the released lease");
+        let mut marker_published = false;
+        let retry = publish_marker_after_delivery(Ok(()), true, || {
+            marker_published = true;
+            Ok("generation-smoke")
+        });
+        assert_eq!(retry.unwrap(), Some("generation-smoke"));
+        assert!(
+            marker_published,
+            "successful retry publishes its generation"
+        );
+        drop(retry_lease);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "live: requires THEGN_HOST_PROVISION_OCI_IMAGE and a local OCI runtime"]
+    fn live_oci_host_provision_transfer_under_permissive_umask() {
+        use std::os::unix::process::CommandExt;
+
+        const CHILD_ENV: &str = "THEGN_HOST_PROVISION_OCI_CHILD";
+        const TEST_NAME: &str =
+            "host_provision::tests::live_oci_host_provision_transfer_under_permissive_umask";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let executable = std::env::current_exe().expect("test executable path");
+            let mut command = std::process::Command::new(executable);
+            command
+                .args(["--exact", TEST_NAME, "--ignored", "--nocapture"])
+                .env(CHILD_ENV, "1");
+            // SAFETY: the pre-exec closure only invokes async-signal-safe umask.
+            unsafe {
+                command.pre_exec(|| {
+                    // SAFETY: this changes only the child test process creation mask.
+                    libc::umask(0);
+                    Ok(())
+                });
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "live smoke re-runs itself with a permissive umask"
+            )]
+            let output = command
+                .output()
+                .expect("run permissive-umask OCI smoke child");
+            assert!(
+                output.status.success(),
+                "status={} stdout={} stderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let image = std::env::var("THEGN_HOST_PROVISION_OCI_IMAGE").expect(
+            "set THEGN_HOST_PROVISION_OCI_IMAGE to a Linux image with sh, tar, stat, and python3",
+        );
+        let mut runner =
+            oci_runner_for(&thegn_core::host::Reach::Local).expect("construct local OCI runner");
+        runner.connect().expect("connect to local OCI runtime");
+        let caps = runner.probe().expect("probe local OCI runtime");
+        let runtime = caps.runtime.expect("local OCI runtime is available");
+        assert_ne!(runtime.kind, thegn_core::host::RuntimeKind::CloudManaged);
+
+        let container = format!("tg-host-provision-smoke-{}", std::process::id());
+        let create = format!(
+            "{} run --detach --name {} --entrypoint /bin/sh {} -c 'while :; do sleep 3600; done'",
+            runtime.kind.as_str(),
+            sh_single(&container),
+            sh_single(&image),
+        );
+        let (created, _, error) = runner
+            .host_exec(&create, secs(120))
+            .expect("run disposable smoke container");
+        assert!(created, "create disposable container: {error}");
+
+        struct ContainerCleanup<'a> {
+            runner: &'a OciRunner,
+            container: String,
+            engine: &'static str,
+        }
+        impl Drop for ContainerCleanup<'_> {
+            fn drop(&mut self) {
+                let command = format!("{} rm --force {}", self.engine, sh_single(&self.container));
+                if let Err(error) = self.runner.host_exec(&command, secs(30)) {
+                    tracing::debug!(target: "thegn::host", %error, "OCI smoke container cleanup failed");
+                }
+            }
+        }
+        let _cleanup = ContainerCleanup {
+            runner: &runner,
+            container: container.clone(),
+            engine: runtime.kind.as_str(),
+        };
+        thegn_core::msg::info(&format!(
+            "host-provision OCI smoke: engine={} version={} runner=thegn_svc::host::OciRunner placement=Local image={}",
+            runtime.kind.as_str(),
+            runtime.version,
+            image
+        ));
+
+        let home =
+            container_home(runner.exec_in_container(&container, "printf %s \"$HOME\"", secs(30)))
+                .expect("container reports a usable HOME");
+        let host = tempfile::tempdir().expect("synthetic host home");
+        let source = host.path().join(".fixture-dotfile");
+        std::fs::write(&source, b"synthetic host-provision smoke\n")
+            .expect("write synthetic dotfile");
+        let selected = resolve_source_beneath(&source, &[host.path()])
+            .expect("select synthetic dotfile beneath fixture home");
+        let lock_dir = host.path().join("leases");
+        let lease = acquire_container_lease_in(&lock_dir, "smoke-env", &container)
+            .expect("create smoke lease")
+            .expect("first open owns lease");
+
+        let retry_lease_dir = lock_dir.clone();
+        let retry_container = container.clone();
+        let (overlap_tx, overlap_rx) = std::sync::mpsc::channel();
+        let overlap = std::thread::spawn(move || {
+            let result =
+                acquire_container_lease_in(&retry_lease_dir, "smoke-env", &retry_container);
+            overlap_tx
+                .send(result.map(|lease| lease.is_none()))
+                .unwrap();
+        });
+        assert!(
+            overlap_rx.recv().expect("overlapping open result").unwrap(),
+            "second open skips while the first owns the lease"
+        );
+        overlap.join().unwrap();
+
+        let failed = stage_and_push(&runner, &container, &home, false, |staging| {
+            stage_selected_file(staging, &selected, &staging.join(".fixture-dotfile"), false)?;
+            Err("injected post-staging delivery failure".into())
+        });
+        assert!(
+            failed.is_err(),
+            "injected delivery failure must be returned"
+        );
+        let plan = EnvPlan {
+            steps: vec![envplan::ProvisionStep {
+                id: "dotfiles".into(),
+                label: "Synthetic dotfile".into(),
+                kind: StepKind::Dotfiles(vec![".fixture-dotfile".into()]),
+            }],
+            tier: envplan::Tier::Bare,
+        };
+        let generation = provision_generation(&plan, None);
+        assert_eq!(
+            runner
+                .exec_in_container(
+                    &container,
+                    &marker_probe_script(&home, &generation),
+                    secs(30)
+                )
+                .unwrap()
+                .1
+                .trim(),
+            "NEED",
+            "failed delivery must not publish the generation marker"
+        );
+
+        drop(lease);
+        let lease = acquire_container_lease_in(&lock_dir, "smoke-env", &container)
+            .expect("reacquire lease for retry")
+            .expect("retry owns released lease");
+        stage_and_push(&runner, &container, &home, false, |staging| {
+            stage_selected_file(staging, &selected, &staging.join(".fixture-dotfile"), false)
+        })
+        .expect("successful retry transfers and attests the synthetic dotfile");
+        let content = runner
+            .exec_in_container(
+                &container,
+                &format!("cat -- {}", sh_single(&format!("{home}/.fixture-dotfile"))),
+                secs(30),
+            )
+            .expect("read transferred dotfile");
+        assert!(content.0, "read transferred dotfile: {}", content.2);
+        assert_eq!(content.1, "synthetic host-provision smoke\n");
+        let attested = runner
+            .exec_in_container(
+                &container,
+                &attestation_script(&home, &[".fixture-dotfile".into()]),
+                secs(30),
+            )
+            .expect("independently inspect extracted file");
+        thegn_core::msg::info(&format!(
+            "host-provision OCI smoke extraction: success={} stdout={} stderr={}",
+            attested.0,
+            attested.1.trim(),
+            attested.2.trim()
+        ));
+        assert!(attested.0, "file attestation: {}", attested.2);
+        check_delivery(&attested.1, &[".fixture-dotfile".into()])
+            .expect("regular file, mode 0600, and container ownership");
+        let published = runner
+            .exec_in_container(
+                &container,
+                &marker_publish_script(&home, &generation),
+                secs(30),
+            )
+            .expect("publish successful retry generation");
+        assert!(published.0, "publish marker: {}", published.2);
+        let marker = runner
+            .exec_in_container(
+                &container,
+                &marker_probe_script(&home, &generation),
+                secs(30),
+            )
+            .expect("verify published generation");
+        assert!(marker.0, "probe generation: {}", marker.2);
+        assert_eq!(marker.1.trim(), "HAVE");
+        drop(lease);
+    }
+
+    #[test]
     fn container_lease_file_is_owner_only() {
         let dir = tempfile::tempdir().unwrap();
         let lease = acquire_container_lease_in(dir.path(), "box", "tg-a").unwrap();
@@ -1780,6 +2490,162 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[cfg(unix)]
+    #[expect(clippy::disallowed_methods, reason = "isolated marker script fixture")]
+    fn run_marker_script(script: &str) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .expect("run marker fixture script")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn marker_probe_recognizes_the_existing_generation_and_rejects_symlinks() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home.path().join(MARKER);
+        std::fs::write(&marker, "generation-a\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let home_path = home.path().to_str().unwrap();
+        let existing = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+        assert!(existing.status.success());
+        assert_eq!(String::from_utf8_lossy(&existing.stdout).trim(), "HAVE");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let permissive = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+            assert!(permissive.status.success());
+            assert_eq!(String::from_utf8_lossy(&permissive.stdout).trim(), "NEED");
+        }
+
+        std::fs::remove_file(&marker).unwrap();
+        let unexpected = tempfile::tempdir().unwrap();
+        std::fs::write(unexpected.path().join("target"), "generation-a\n").unwrap();
+        crate::platform::test_symlink(&unexpected.path().join("target"), &marker).unwrap();
+        let refused = run_marker_script(&marker_probe_script(home_path, "generation-a"));
+        assert!(!refused.status.success());
+        let refused_publication =
+            run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(!refused_publication.status.success());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_delivery_does_not_qualify_for_marker_publication() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap();
+        let marker = home.path().join(MARKER);
+        let mut publication_attempted = false;
+        let failed =
+            publish_marker_after_delivery(Err("delivery attestation failed".into()), true, || {
+                publication_attempted = true;
+                let output = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+                output
+                    .status
+                    .success()
+                    .then_some(())
+                    .ok_or_else(|| "publication failed".to_string())
+            });
+        assert_eq!(failed.unwrap(), None);
+        assert!(!publication_attempted);
+        assert!(!marker.exists());
+
+        let retry = publish_marker_after_delivery(Ok(()), true, || {
+            let output = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+            output
+                .status
+                .success()
+                .then_some(())
+                .ok_or_else(|| "publication failed".to_string())
+        });
+        assert_eq!(retry.unwrap(), Some(()));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "generation-a\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn marker_publication_is_private_atomic_and_retryable_after_interruption() {
+        let home = tempfile::tempdir().unwrap();
+        let home_path = home.path().to_str().unwrap();
+        let marker = home.path().join(MARKER);
+
+        // A leftover temporary file represents interruption before rename.
+        std::fs::write(
+            home.path().join(format!("{MARKER}.tmp.interrupted")),
+            "partial",
+        )
+        .unwrap();
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-a\n");
+
+        // An interruption after rename leaves a visible marker. The next
+        // same-generation probe syncs HOME before accepting it.
+        let interrupted = run_marker_script(&marker_publish_script_with_interrupt(
+            home_path,
+            "generation-b",
+            "after-rename",
+        ));
+        assert!(!interrupted.status.success());
+        let recovered = run_marker_script(&marker_probe_script(home_path, "generation-b"));
+        assert!(recovered.status.success());
+        assert_eq!(String::from_utf8_lossy(&recovered.stdout).trim(), "HAVE");
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-b"));
+        assert!(retry.status.success());
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-b\n");
+
+        std::fs::remove_file(&marker).unwrap();
+        let target_mode_before = std::fs::metadata("/etc/passwd").map(|m| m.permissions());
+        let substituted = run_marker_script(&marker_publish_script_with_interrupt(
+            home_path,
+            "generation-c",
+            "symlink-before-rename",
+        ));
+        assert!(!substituted.status.success());
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        #[cfg(unix)]
+        {
+            // The planted link is left in place and never followed: its
+            // target keeps the mode it had before publication ran.
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+                target_mode_before.unwrap().mode() & 0o777
+            );
+        }
+
+        // A directory at the destination fails publication without replacing it.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        let failed = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(!failed.status.success());
+        assert!(marker.is_dir());
+        std::fs::remove_dir(&marker).unwrap();
+        let retry = run_marker_script(&marker_publish_script(home_path, "generation-a"));
+        assert!(
+            retry.status.success(),
+            "{}",
+            String::from_utf8_lossy(&retry.stderr)
+        );
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), "generation-a\n");
     }
 
     #[test]
@@ -2011,45 +2877,67 @@ mod tests {
         file.write_all(bytes).map_err(|e| e.to_string())
     }
 
+    /// THE-441: assert staging modes while called from a child with umask 0.
+    pub(crate) fn assert_private_staging_modes_under_test_umask() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::write(&source, b"secret").unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir(&staging).unwrap();
+        let nested = staging.join("a").join("b").join("key");
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        stage_selected_file(&staging, &selected, &nested, false).unwrap();
+        let mode = |path: &std::path::Path| {
+            thegn_core::fsperm::mode_bits(path)
+                .unwrap()
+                .expect("Unix mode bits are available")
+        };
+        assert_eq!(mode(&nested), 0o600);
+        assert_eq!(mode(&staging.join("a")), 0o700);
+        assert_eq!(mode(&staging.join("a").join("b")), 0o700);
+        let seen = std::cell::RefCell::new(None);
+        with_private_staging(
+            |dir| {
+                *seen.borrow_mut() = Some(mode(dir));
+                stage_file_from_bytes_for_test(dir, "k", b"x")
+            },
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(seen.borrow().unwrap(), 0o700);
+    }
+
     #[test]
-    fn stage_file_is_exclusive_owner_only_and_rejects_symlinks() {
+    #[cfg(target_os = "linux")]
+    fn stage_selected_file_is_exclusive_owner_only_and_rejects_symlinked_parents() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         let destination = root.path().join("staging").join("secret");
         std::fs::write(&source, b"secret bytes").unwrap();
         let staging = root.path().join("staging");
         std::fs::create_dir(&staging).unwrap();
-        stage_file(&staging, &source, &destination, false).unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        stage_selected_file(&staging, &selected, &destination, false).unwrap();
         assert_eq!(std::fs::read(&destination).unwrap(), b"secret bytes");
         if let Some(mode) = thegn_core::fsperm::mode_bits(&destination).unwrap() {
             assert_eq!(mode, 0o600);
         }
-        assert!(stage_file(&staging, &source, &destination, false).is_err());
+        assert!(stage_selected_file(&staging, &selected, &destination, false).is_err());
         let executable = staging.join("hook");
-        stage_file(&staging, &source, &executable, true).unwrap();
+        stage_selected_file(&staging, &selected, &executable, true).unwrap();
         if let Some(mode) = thegn_core::fsperm::mode_bits(&executable).unwrap() {
             assert_eq!(mode, 0o700);
         }
 
         if crate::platform::test_symlink_supported() {
-            let link = root.path().join("source-link");
-            crate::platform::test_symlink(&source, &link).unwrap();
-            assert!(
-                stage_file(
-                    &staging,
-                    &link,
-                    &root.path().join("staging/link-copy"),
-                    false
-                )
-                .is_err()
-            );
             let external = root.path().join("external");
             std::fs::create_dir(&external).unwrap();
             crate::platform::test_symlink(&external, &staging.join("linked-parent")).unwrap();
             assert!(
-                stage_file(
+                stage_selected_file(
                     &staging,
-                    &source,
+                    &selected,
                     &staging.join("linked-parent/escaped"),
                     false
                 )
@@ -2064,9 +2952,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging");
         std::fs::create_dir(&staging).unwrap();
-        let error = stage_file(
+        let source = dir.path().join("selected-dotfile");
+        std::fs::write(&source, b"selected").unwrap();
+        let selected = resolve_source_beneath(&source, &[dir.path()]).unwrap();
+        std::fs::remove_file(source).unwrap();
+        let error = stage_selected_file(
             &staging,
-            &dir.path().join("selected-dotfile"),
+            &selected,
             &staging.join("selected-dotfile"),
             false,
         )
@@ -2075,6 +2967,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn resolved_sources_must_remain_under_an_allowed_root() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -2082,16 +2975,74 @@ mod tests {
         std::fs::create_dir_all(source.parent().unwrap()).unwrap();
         std::fs::write(&source, "secret").unwrap();
 
-        assert_eq!(
-            resolve_source_beneath(&source, &[root.path()]).unwrap(),
-            source.canonicalize().unwrap()
-        );
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        assert_eq!(read_selected_source(&selected).unwrap(), b"secret");
         if crate::platform::test_symlink_supported() {
+            let allowed_alias = root.path().join(".config/atuin/allowed-key");
+            crate::platform::test_symlink(&source, &allowed_alias).unwrap();
+            let selected_alias = resolve_source_beneath(&allowed_alias, &[root.path()]).unwrap();
+            assert_eq!(read_selected_source(&selected_alias).unwrap(), b"secret");
+
             let link = root.path().join(".config/atuin/linked-key");
             crate::platform::test_symlink(&outside.path().join("outside-key"), &link).unwrap();
             std::fs::write(outside.path().join("outside-key"), "outside secret").unwrap();
             assert!(resolve_source_beneath(&link, &[root.path()]).is_err());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn selected_source_disappearance_fails_at_open() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected");
+        std::fs::write(&source, b"selected bytes").unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        std::fs::remove_file(source).unwrap();
+        assert!(selected.open().is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn selected_source_identity_change_fails_at_open() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("selected");
+        std::fs::write(&source, b"original bytes").unwrap();
+        let selected = resolve_source_beneath(&source, &[root.path()]).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, b"replacement bytes").unwrap();
+        let error = selected.open().unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn dotfile_replaced_after_scan_is_rejected_by_staging() {
+        use thegn_core::config::{HomeConfig, ShellStrategy};
+
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let source = home.path().join(".gitconfig");
+        std::fs::write(&source, "scanned bytes").unwrap();
+        let config = HomeConfig {
+            strategy: ShellStrategy::HostParity,
+            dotfiles: vec![".gitconfig".into()],
+            ..HomeConfig::default()
+        };
+        let (names, _, selections) =
+            crate::agent_home::resolve_personal_dotfiles_selected(home.path(), &config, "test");
+        assert_eq!(names, vec![".gitconfig"]);
+
+        std::fs::remove_file(&source).unwrap();
+        std::fs::write(&source, "replacement bytes").unwrap();
+        let selected = selections.get(".gitconfig").unwrap();
+        let error = stage_selected_file(
+            staging.path(),
+            selected,
+            &staging.path().join(".gitconfig"),
+            false,
+        )
+        .unwrap_err();
+        assert!(error.contains("read selected source"));
     }
 
     #[test]
@@ -2111,6 +3062,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn atuin_session_and_config_are_optional_but_key_is_required() {
         let home = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
@@ -2134,6 +3086,32 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn atuin_optional_file_discovered_then_disappearing_is_an_error() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/share/atuin")).unwrap();
+        std::fs::create_dir_all(home.path().join(".config/atuin")).unwrap();
+        std::fs::write(home.path().join(".local/share/atuin/key"), "key").unwrap();
+        let missing_target = home.path().join("vanished-config");
+        if crate::platform::test_symlink_supported() {
+            crate::platform::test_symlink(
+                &missing_target,
+                &home.path().join(".config/atuin/config.toml"),
+            )
+            .unwrap();
+            let error = fill_atuin_staging(staging.path(), home.path()).unwrap_err();
+            assert!(error.contains("config.toml"));
+        }
+        let absent = tempfile::tempdir().unwrap();
+        let absent_staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(absent.path().join(".local/share/atuin")).unwrap();
+        std::fs::write(absent.path().join(".local/share/atuin/key"), "key").unwrap();
+        assert!(fill_atuin_staging(absent_staging.path(), absent.path()).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
     fn atuin_config_symlink_is_resolved_and_config_may_be_missing() {
         let home = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(home.path().join(".config/atuin")).unwrap();
@@ -2182,6 +3160,29 @@ mod tests {
     }
 
     #[test]
+    fn atuin_modern_staging_copies_auth_files_but_never_history_databases() {
+        let home = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".atuin/data")).unwrap();
+        std::fs::write(home.path().join(".atuin/data/key"), "key\n").unwrap();
+        std::fs::write(home.path().join(".atuin/data/session"), "session\n").unwrap();
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            std::fs::write(home.path().join(".atuin/data").join(db), "history").unwrap();
+        }
+
+        fill_atuin_staging(staging.path(), home.path()).unwrap();
+
+        assert!(staging.path().join(".atuin/data/key").is_file());
+        assert!(staging.path().join(".atuin/data/session").is_file());
+        for db in ["history.db", "records.db", "meta.db", "kv.db", "scripts.db"] {
+            assert!(
+                !staging.path().join(".atuin/data").join(db).exists(),
+                "provisioning copied {db}"
+            );
+        }
+    }
+
+    #[test]
     fn provisioning_paths_must_be_normalized_relative_paths() {
         for bad in [
             "",
@@ -2208,7 +3209,9 @@ mod tests {
             ("/", "/"),
             ("/home/a b", "/home/a b"),
             ("/home/x;$(y)", "/home/x;$(y)"),
+            ("/home/x/", "/home/x"),
             ("/home/thegn\n", "/home/thegn"),
+            ("/home/thegn/", "/home/thegn"),
         ] {
             assert_eq!(
                 container_home(Ok((true, raw.to_string(), String::new()))).unwrap(),
@@ -2219,7 +3222,8 @@ mod tests {
             "",
             "relative",
             "/home//x",
-            "/home/x/",
+            "/home/x//",
+            "//",
             "/home/./x",
             "/home/../etc",
             "/home/x\ty",

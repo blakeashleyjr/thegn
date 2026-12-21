@@ -6,11 +6,13 @@
 - [x] 1.2 Sprites destroy proof, exec deadline, close snapshot
 - [x] 1.3 Literal search default and `Alt+f`
 - [x] 1.4 Per-project one-time model-credential question for unset Sprites (THE-2448)
+- [x] 1.5 Validate and publish selected Claude credentials to sprite-local homes (THE-3125)
 
 ## 2. Docs
 
 - [x] 2.1 Help pages, config example, CHANGELOG
 - [x] 2.2 Document the unset Sprites question and the headless hint
+- [x] 2.3 Document default and configured Claude login sync failures (THE-3125)
 
 ## 3. Live verification
 

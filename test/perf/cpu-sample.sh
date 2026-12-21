@@ -22,7 +22,7 @@
 # memory ceiling has to be fixed from a measured number, not an invented one.
 #
 # Usage:
-#   cpu-sample.sh [--scenario idle|steady-workload|soak|soak-daemon] [--bin PATH]
+#   cpu-sample.sh [--scenario idle|idle-remote|steady-workload|soak|soak-daemon] [--bin PATH]
 #                 [--worktrees N] [--dirty N] [--settle-ms MS] [--window-ms MS]
 #                 [--ceiling CORES] [--record] [--json] [--baseline-dir DIR]
 #                 [--wake-ceiling WAKES_PER_S]
@@ -32,7 +32,7 @@
 #                 [--fd-growth-ceiling N] [--thread-growth-ceiling N]
 #                 [--syscr-rate-ceiling N] [--db-fd-ceiling N]
 #                 [--thread-peak-ceiling N] [--rss-ceiling KB]
-#                 [--no-lfs-fixture]
+#                 [--no-lfs-fixture] [--sample-daemon] [--darwin-resources]
 #
 # Exit status: 0 ok; 2 over a ceiling (CPU or resource); 1 harness error.
 # TG_PERF_DROP_KEYS=1 is a negative control: discard workload keys and verify
@@ -71,8 +71,14 @@ esac
 source "$HERE/lib/env.sh"
 # shellcheck source=test/perf/lib/rss.sh disable=SC1091
 source "$HERE/lib/rss.sh"
+# shellcheck source=test/perf/lib/darwin-resources.sh disable=SC1091
+source "$HERE/lib/darwin-resources.sh"
+# shellcheck source=test/perf/lib/idle-cpu.sh disable=SC1091
+source "$HERE/lib/idle-cpu.sh"
 # shellcheck source=test/perf/lib/fixture.sh disable=SC1091
 source "$HERE/lib/fixture.sh"
+# shellcheck source=test/perf/lib/remote-idle-gate.sh disable=SC1091
+source "$HERE/lib/remote-idle-gate.sh"
 # Portable `script`/`timeout` wrapping — the util-linux vs BSD split.
 # shellcheck source=test/lib/pty.sh disable=SC1091
 source "$HERE/../lib/pty.sh"
@@ -87,7 +93,7 @@ WINDOW_MS=8000 # long enough to average the dashboard's 4s sysinfo cadence
 # on the 14-worktree fixture (release) is ~0.056 cores, dominated by the
 # pre-warmed dashboard collector; a true event-loop spin regression would be
 # 0.5-1.5 cores, far past this. Tighten once the dashboard poll is visibility-gated.
-CEILING=0.12
+CEILING="$PERF_IDLE_CPU_CEILING"
 WAKE_CEILING=""
 CONTEXT_SWITCH_CEILING=""
 DB_WRITE_CEILING=""
@@ -119,6 +125,7 @@ THREAD_GROWTH_CEILING=2
 # The thread ceiling sits under the incident's 71 so it would have caught it.
 DB_FD_CEILING=16
 THREAD_PEAK_CEILING=64
+DARWIN_FD_PEAK_CEILING=256
 # Resident-memory ceiling, in KiB, applied to the host and to the daemon
 # independently. DELIBERATELY EMPTY: every other ceiling here was fixed from a
 # measured number, and there is no recorded RSS value yet (THE-2664 reports it
@@ -157,6 +164,8 @@ RECORD=0
 JSON_ONLY=0
 BASELINE_DIR="$HERE/baselines"
 THREAD_GROWTH_CEILING_GIVEN=0
+SAMPLE_DAEMON=0
+DARWIN_RESOURCES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -238,6 +247,14 @@ while [ $# -gt 0 ]; do
     NO_LFS_FIXTURE=1
     shift
     ;;
+  --sample-daemon)
+    SAMPLE_DAEMON=1
+    shift
+    ;;
+  --darwin-resources)
+    DARWIN_RESOURCES=1
+    shift
+    ;;
   --record)
     RECORD=1
     shift
@@ -257,6 +274,20 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [[ ! $WORKTREES =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo 'cpu-sample: --worktrees must be a non-negative decimal count' >&2
+  exit 1
+fi
+
+case "$RSS_CEILING" in
+'' | *[!0-9]*)
+  if [ -n "$RSS_CEILING" ]; then
+    echo 'cpu-sample: --rss-ceiling must be a non-negative integer in KiB' >&2
+    exit 1
+  fi
+  ;;
+esac
+
 # A Tokio worker can be created lazily for each available CPU. Use the host's
 # online CPU count as the daemon growth ceiling unless a caller explicitly
 # supplies one. This is intentionally scoped to the daemon gate below.
@@ -266,11 +297,17 @@ THREAD_GROWTH_CEILING="$(perf_thread_growth_ceiling "$SCENARIO" \
 SPAWN_ENABLED=0
 SPAWN_JSON="null"
 SPAWN_FAIL=0
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+SPAWN_IDLE_GATE=0
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
   SPAWN_ENABLED=1
+elif [ "$SCENARIO" = idle ] && [ "$WINDOW_MS" -eq 300000 ]; then
+  SPAWN_ENABLED=1
+fi
+if [ "$SCENARIO" = idle ] && [ "$WINDOW_MS" -eq 300000 ]; then SPAWN_IDLE_GATE=1; fi
+if [ "$SPAWN_ENABLED" = 1 ]; then
   case "$SAMPLER" in
   top)
-    SPAWN_JSON='{"status":"unsupported","method":"unsupported","count":null,"ceiling":0,"offenders":[]}'
+    SPAWN_JSON='{"status":"pending","method":"eslogger","count":null,"ceiling":0,"offenders":[]}'
     ;;
   proc)
     if ! command -v strace >/dev/null 2>&1; then
@@ -284,13 +321,21 @@ if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
     ;;
   esac
 fi
+if [ "$SAMPLER" = top ] && [ "$SPAWN_ENABLED" = 1 ] && [ "$SPAWN_IDLE_GATE" != 1 ]; then
+  # Endpoint Security collection belongs to the native five-minute idle gate.
+  # Short Darwin soak runs keep their CPU/resource measurements independent.
+  SPAWN_JSON='{"status":"not_measured","method":"eslogger","count":null,"ceiling":0,"offenders":[]}'
+  SPAWN_ENABLED=0
+fi
 
 # `soak` is `steady-workload` given room to accumulate: the resource counters are
 # deltas, so a leak of one child per diff is only visible if enough diffs happen
 # and enough worktrees exist to keep the scan lanes busy. Scenario defaults apply
 # only where the caller did not ask for a value, so an explicit flag always wins.
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
-  [ "$NO_LFS_FIXTURE" = 1 ] || LFS_FIXTURE=1
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
+  if [ "$SCENARIO" != idle-remote ]; then
+    [ "$NO_LFS_FIXTURE" = 1 ] || LFS_FIXTURE=1
+  fi
   [ "$WORKTREES" = "${TG_PERF_WORKTREES:-14}" ] && WORKTREES=40
   [ "$WINDOW_MS" = 8000 ] && WINDOW_MS=60000
 fi
@@ -318,6 +363,7 @@ perf_trap_cleanup
 PERF_SOCK_DIR=""
 trap perf_cleanup EXIT
 HOST_TAG="$(perf_host_tag)"
+OS_TAG="$(uname -s) $(uname -m)"
 REPO="$(perf_build_fixture "$WORKTREES" "$DIRTY")"
 if [ "$LFS_FIXTURE" = 1 ]; then perf_add_lfs_fixture "$REPO"; fi
 
@@ -347,7 +393,7 @@ SETTLE_MAX_MS=$((SETTLE_MS > 20000 ? SETTLE_MS : 20000))
 # Includes the paced input phase (~1.7 s for the seventeen-event steady file,
 # ~0.7 s for soak-daemon); the 30 s tail absorbs the difference.
 KEY_PHASE_MAX_MS=41000
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   RUN_MS=$((SETTLE_MAX_MS + 1000 + WINDOW_MS + KEY_PHASE_MAX_MS + 30000))
 else
   RUN_MS=$((SETTLE_MAX_MS + 1000 + WINDOW_MS + 30000))
@@ -372,13 +418,13 @@ DEADLINE_S=$(((RUN_MS / 1000) + 10)) # hard safety net
 # is safe to enable only because `perf_make_tmp` now isolates XDG_RUNTIME_DIR;
 # without that the daemon socket resolves into the developer's real
 # /run/user/<uid> and this would attach to their live session's daemon.
-if [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; then
   NO_DAEMON=""
 else
   NO_DAEMON="THEGN_NO_DAEMON=1"
 fi
 WORKLOAD=0
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   WORKLOAD=1
   FIFO="$PERF_TMP/input.fifo"
   mkfifo "$FIFO"
@@ -388,14 +434,18 @@ if [ "$WORKLOAD" = 1 ]; then
   LOG_ENV=THEGN_LOG=thegn::input=debug
 fi
 if [ -n "$WAKE_CEILING" ]; then
-  LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=info,thegn::hydrate=debug'
+  if [ "$SCENARIO" = idle-remote ]; then
+    LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=debug,thegn::perf::rt=info,thegn::hydrate=debug'
+  else
+    LOG_ENV='THEGN_PERF=1 THEGN_PERF_INTERVAL_MS=2000 THEGN_LOG=thegn::perf=debug,thegn::hydrate=debug'
+  fi
 fi
 
 # Resolve and configure the isolated daemon socket before the UI starts: config
 # is read once at startup, and the UI must see the same path the harness binds.
 DAEMON_LAUNCHER=""
 DAEMON_SOCK=""
-if [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; then
   mkdir -p "$XDG_RUNTIME_DIR/thegn"
   DAEMON_SOCK="$XDG_RUNTIME_DIR/thegn/perf.sock"
   if [ "${#DAEMON_SOCK}" -gt 100 ]; then
@@ -411,7 +461,13 @@ if [ "$SCENARIO" = soak-daemon ]; then
   printf '[daemon]\nsocket = "%s"\n' "$DAEMON_SOCK_CONFIG" >"$XDG_CONFIG_HOME/thegn/config.toml"
 fi
 perf_sandbox_off_default
-if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle-remote ]; then
+  perf_configure_remote_idle
+  SCENARIO_ENV="$PERF_REMOTE_TOKENS PATH=$PERF_REMOTE_PATH"
+else
+  SCENARIO_ENV=""
+fi
+if [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
   # The first auto-fetch's per-worktree remote probes belong outside the soak window.
   printf '\n[git]\nauto_fetch = false\n' >>"$XDG_CONFIG_HOME/thegn/config.toml"
 fi
@@ -487,21 +543,26 @@ MEASURE_LOG_LINE_START=0
 if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
   MEASURE_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
 fi
+if [ "$SCENARIO" = idle-remote ]; then
+  # The fixture registry warm-up starts plugins too; discard its marker so only
+  # the measured client can satisfy the resident-plugin admission check.
+  rm -f -- "$XDG_STATE_HOME/thegn/plugins/idle-fixture/fixture.pid"
+fi
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   # `$1`/`$@` are the bash -c positionals passed after `$0`, not outer values.
   # shellcheck disable=SC2016
   printf -v INNER \
-    'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %q %s -o %q bash -c '\''echo $$ > "$1"; shift; exec "$@"'\'' _ %q %q & echo $! > %q; wait' \
-    "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$STRACE_BIN" "$SPAWN_STRACE_FLAGS" "$TRACE_UI_FILE" "$PIDFILE" "$BIN_ABS" "$TRACE_UI_PIDFILE"
+    'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %s %q %s -o %q bash -c '\''echo $$ > "$1"; shift; exec "$@"'\'' _ %q %q & echo $! > %q; wait' \
+    "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$SCENARIO_ENV" "$STRACE_BIN" "$SPAWN_STRACE_FLAGS" "$TRACE_UI_FILE" "$PIDFILE" "$BIN_ABS" "$TRACE_UI_PIDFILE"
 else
   if [ "$WORKLOAD" = 1 ]; then
     printf -v INNER \
-      'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %q & echo $! > %q; wait' \
-      "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$BIN_ABS" "$PIDFILE"
+      'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %s %q & echo $! > %q; wait' \
+      "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$SCENARIO_ENV" "$BIN_ABS" "$PIDFILE"
   else
     printf -v INNER \
-      'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %q & echo $! > %q; wait' \
-      "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$BIN_ABS" "$PIDFILE"
+      'cd %q; stty rows 50 cols 200; env THEGN_BENCH_RUN_MS=%q %s %s %s %q & echo $! > %q; wait' \
+      "$REPO" "$RUN_MS" "$NO_DAEMON" "$LOG_ENV" "$SCENARIO_ENV" "$BIN_ABS" "$PIDFILE"
   fi
 fi
 TIMEOUT_BIN="$(pty_timeout_bin)"
@@ -540,7 +601,7 @@ fi
 
 # `soak-daemon` starts an isolated daemon and the workload input opens panes on
 # it. Use the configured socket so the UI and daemon resolve the same path.
-if [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; then
   if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
     TRACE_DAEMON_FILE="$PERF_TMP/daemon.execve"
     DAEMON_PIDFILE="$PERF_TMP/daemon.pid"
@@ -549,12 +610,13 @@ if [ "$SCENARIO" = soak-daemon ]; then
     # and 1 thread, passing every ceiling the daemon exists to be held to. Same
     # trampoline as the UI: the daemon records its OWN pid, then exec()s into it.
     # shellcheck disable=SC2016,SC2086
-    "$STRACE_BIN" $SPAWN_STRACE_FLAGS -o "$TRACE_DAEMON_FILE" \
+    env $SCENARIO_ENV $LOG_ENV "$STRACE_BIN" $SPAWN_STRACE_FLAGS -o "$TRACE_DAEMON_FILE" \
       bash -c 'echo $$ > "$1"; shift; exec "$@"' _ "$DAEMON_PIDFILE" \
       "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
   else
     DAEMON_PIDFILE=""
-    "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
+    # shellcheck disable=SC2086
+    env $SCENARIO_ENV $LOG_ENV "$BIN_ABS" daemon --socket "$DAEMON_SOCK" </dev/null >/dev/null 2>&1 &
   fi
   DAEMON_LAUNCHER=$!
   # The socket is the readiness signal; the UI attaches to the same path.
@@ -573,6 +635,7 @@ if [ "$SCENARIO" = soak-daemon ]; then
     wait "$DAEMON_LAUNCHER" 2>/dev/null || true
     exit 1
   fi
+  DAEMON_READY_EPOCH="$(date +%s.%N)"
 fi
 
 # Wait for the PID file (thegn up).
@@ -600,12 +663,6 @@ if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
   exit 1
 fi
 
-# /proc/<pid>/stat fields 14,15 = utime,stime (in CLK_TCK). The comm field (2)
-# may contain spaces/parens, so split on the LAST ')'.
-proc_jiffies() { # $1 = pid -> utime+stime
-  awk '{ s=$0; sub(/^.*\) /,"",s); split(s,a," "); print a[12]+a[13] }' "/proc/$1/stat" 2>/dev/null || echo 0
-}
-
 proc_running() { # true only for a live, non-zombie process
   local state
   kill -0 "$1" 2>/dev/null || return 1
@@ -618,6 +675,23 @@ proc_running() { # true only for a live, non-zombie process
     [ -n "$state" ] && [ "${state#Z}" = "$state" ]
   fi
 }
+
+REMOTE_FIXTURE_STATE=not-applicable
+REMOTE_PLUGIN_PIDFILE="$XDG_STATE_HOME/thegn/plugins/idle-fixture/fixture.pid"
+if [ "$SCENARIO" = idle-remote ]; then
+  REMOTE_FIXTURE_STATE=skipped
+  for _ in $(seq 1 100); do
+    [ -s "$REMOTE_PLUGIN_PIDFILE" ] && break
+    sleep 0.1
+  done
+  REMOTE_PLUGIN_PID="$(cat "$REMOTE_PLUGIN_PIDFILE" 2>/dev/null || true)"
+  if [ -z "$REMOTE_PLUGIN_PID" ] || ! proc_running "$REMOTE_PLUGIN_PID"; then
+    echo 'FAIL: remote-idle resident plugin was skipped or exited before measurement' >&2
+    SPAWN_FAIL=1
+  else
+    REMOTE_FIXTURE_STATE=ready
+  fi
+fi
 
 # --- resource accumulation --------------------------------------------------
 # One awk pass over the whole process table rather than a `cat` per pid: this runs
@@ -705,17 +779,7 @@ res_sample() { # $1 = pid -> "children zombies fdtotal fddb fdproc fdsock fdpipe
 # exactly the shape it exists to catch. The loop is bounded by the sample count,
 # so a killed run cannot leave it spinning, and it forks (costing the harness
 # CPU, never thegn's) rather than touching the target.
-rss_peak_sampler() { # $1 = pid, $2 = 1s samples, $3 = file to receive the peak
-  local pid="$1" samples="$2" out="$3" peak=0 v i
-  for ((i = 0; i < samples; i++)); do
-    v="$(proc_rss_kb "$pid")"
-    if [ "$v" -gt "$peak" ]; then peak="$v"; fi
-    sleep 1
-  done
-  printf '%s\n' "$peak" >"$out"
-}
-
-if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
+if [ "$SCENARIO" = idle ] || [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" = soak-daemon ]; then
   # Allow a first frame, then dismiss onboarding before counting dispatcher
   # output: onboarding-consumed keys do not reach the keymap logger.
   KEYS="$HERE/scenarios/steady-workload.keys"
@@ -795,7 +859,7 @@ if [ "$SCENARIO" = steady-workload ] || [ "$SCENARIO" = soak ] || [ "$SCENARIO" 
     fi
     exit 1
   fi
-  if [ "$EXPECTED_CHARS" -gt 0 ] && { [ "$CHAR_FORWARDED" -lt "$EXPECTED_CHARS" ] || [ "$CHAR_OTHER" -gt 0 ]; }; then
+  if [ "$EXPECTED_CHARS" -gt 0 ] && { ! perf_live_pane_input_ready "$EXPECTED_CHARS" "$CHAR_FORWARDED" || [ "$CHAR_OTHER" -gt 0 ]; }; then
     echo "FAIL: echo keys did not reach the pane ($CHAR_FORWARDED of $EXPECTED_CHARS forwarded, $CHAR_OTHER consumed by a keymap)" >&2
     if [ "$JSON_ONLY" = 1 ]; then
       printf '{"input":{"status":"failed","keys_bytes":%s,"dispatch_lines":%s,"matched":%s,"sessions":null,"forwarded_chars":%s}}\n' "$KEYS_BYTES" "$DISPATCH_LINES" "$MATCHED_LINES" "$CHAR_FORWARDED"
@@ -852,11 +916,13 @@ THREAD_TABLE=""
 # Absent on darwin: none of these counters has a procfs-free equivalent, and
 # reporting an invented zero would read as "no leak" rather than "not measured".
 RES_JSON="null"
+DARWIN_RES_JSON="null"
 # RSS is sampled on both platforms. The Linux path uses procfs and the Darwin
 # path uses `ps -o rss=` through `proc_rss_kb` below.
 RSS_HOST_JSON="null"
 RSS_DAEMON_JSON="null"
 PERF_LOG_LINE_START=0
+SAMPLE_ERROR=""
 
 if [ "$SAMPLER" = proc ]; then
   # Settle, then capture the process + per-thread baseline at the SAME instant
@@ -882,14 +948,13 @@ if [ "$SAMPLER" = proc ]; then
   QUIESCENT_CORES="$(awk "BEGIN{print $CEILING/2}")"
   SETTLE_USED_MS="$SETTLE_MS"
   while [ "$SETTLE_USED_MS" -lt "$SETTLE_CAP_MS" ]; do
-    Q0="$(proc_jiffies "$PID")"
+    Q0="$(perf_proc_jiffies "$PID")"
     sleep 1
-    Q1="$(proc_jiffies "$PID")"
+    Q1="$(perf_proc_jiffies "$PID")"
     SETTLE_USED_MS=$((SETTLE_USED_MS + 1000))
     awk "BEGIN{exit !(($Q1-$Q0)/$CLK_TCK <= $QUIESCENT_CORES)}" && break
   done
 
-  J0="$(proc_jiffies "$PID")"
   PERF_LOG_LINE_START=0
   if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
     PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
@@ -897,9 +962,6 @@ if [ "$SAMPLER" = proc ]; then
   # Resources at window start — AFTER the settle, so hydration and the lazy opens
   # it triggers are already accounted and any growth from here is accumulation.
   read -r C0 Z0 FD0 FDDB0 FDPR0 FDSK0 FDPI0 TH0 SR0 <<<"$(res_sample "$PID")"
-  # Resident memory at the same window start. Sampled through the lib helper
-  # (procfs VmRSS; `ps -o rss=` on a platform without procfs).
-  RSS0="$(proc_rss_kb "$PID")"
   # The daemon, when this scenario started one. Sampled on the SAME axes: it is
   # the longest-lived process thegn runs, so it is the one where a per-event
   # leak compounds — and the one every other scenario is blind to.
@@ -916,6 +978,9 @@ if [ "$SAMPLER" = proc ]; then
       echo "FAIL: soak-daemon would sample pid $DPID comm='$DCOMM', not the thegn daemon" >&2
       DAEMON_WRONG_PID=1
     fi
+  elif [ "$SAMPLE_DAEMON" = 1 ]; then
+    echo 'FAIL: requested daemon process was not found for sampling' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_process_missing"
   fi
   if [ -n "$DPID" ]; then
     # Tokio's multi-thread runtime creates workers lazily as the first pane
@@ -928,7 +993,6 @@ if [ "$SAMPLER" = proc ]; then
       echo 'note: daemon thread count did not stabilize within 20s; measuring growth from the latest count' >&2
     fi
     read -r DC0 DZ0 DFD0 _ _ _ _ DTH0 _ <<<"$(res_sample "$DPID")"
-    DRSS0="$(proc_rss_kb "$DPID")"
   fi
   # Per-thread CPU **and** per-thread reads. Both, because they answer different
   # questions and the second one is what settled this investigation: the
@@ -952,20 +1016,35 @@ if [ "$SAMPLER" = proc ]; then
       echo 'FAIL: spawn-rate UI strace exited before the idle window' >&2
       SPAWN_FAIL=1
     fi
-    if [ "$SCENARIO" = soak-daemon ] && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; } && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
       echo 'FAIL: spawn-rate daemon strace exited before the idle window' >&2
       SPAWN_FAIL=1
     fi
-    SPAWN_START_EPOCH="$(date +%s.%N)"
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && {
+      [ -z "${DPID:-}" ] || ! proc_running "$DPID"
+    }; then
+      echo 'FAIL: requested daemon root missing at the spawn window boundary' >&2
+      SPAWN_FAIL=1
+    fi
   fi
-  # One in-window RSS sampler per process, in the background so the CPU window
-  # stays exactly WINDOW_S long. Each writes its high-water to a file the end of
-  # the window reads; the jobs are bounded by the sample count and waited for.
-  RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
-  rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
+  # Start the measured interval only after setup. Both CPU and RSS use the same
+  # monotonic end deadline, so reader latency cannot extend the RSS window.
+  MEASURE_START="$(perf_monotonic_seconds)"
+  J0="$(perf_proc_jiffies "$PID")" || {
+    echo 'FAIL: could not read thegn CPU counter at the sample start' >&2
+    SAMPLE_ERROR="linux_cpu_start_sample_missing"
+  }
+  # Boundary RSS is read alongside the CPU start, after resource and thread setup.
+  RSS0="$(proc_rss_kb "$PID")"
+  if [ -n "${DPID:-}" ]; then
+    DRSS0="$(proc_rss_kb "$DPID")"
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then SPAWN_START_EPOCH="$(date +%s.%N)"; fi
+  MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
+  perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
   RSS_HOST_JOB=$!
   if [ -n "${DPID:-}" ]; then
-    rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
+    perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
     RSS_DAEMON_JOB=$!
   fi
   IDLE_IO_JSON='null'
@@ -975,6 +1054,16 @@ if [ "$SAMPLER" = proc ]; then
     IDLE_IO_JOB=$!
   fi
   sleep "$WINDOW_S"
+  if [ "$SPAWN_ENABLED" = 1 ]; then SPAWN_END_EPOCH="$(date +%s.%N)"; fi
+  J1="$(perf_proc_jiffies "$PID")" || {
+    echo 'FAIL: could not read thegn CPU counter at the sample end' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}linux_cpu_end_sample_missing"
+  }
+  MEASURE_STOP="$(perf_monotonic_seconds)"
+  RSS1="$(proc_rss_kb "$PID")"
+  if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
+    DRSS1="$(proc_rss_kb "$DPID")"
+  fi
   if [ -n "${IDLE_IO_JOB:-}" ]; then
     wait "$IDLE_IO_JOB"
     IDLE_IO_JSON="$(cat "$PERF_TMP/idle-io.json")"
@@ -989,7 +1078,6 @@ if [ "$SAMPLER" = proc ]; then
     SPAWN_FAIL=1
   fi
   if [ "$SPAWN_ENABLED" = 1 ]; then
-    SPAWN_END_EPOCH="$(date +%s.%N)"
     if ! proc_running "$PID"; then
       echo 'FAIL: thegn exited before the spawn-rate idle window ended' >&2
       SPAWN_FAIL=1
@@ -998,20 +1086,34 @@ if [ "$SAMPLER" = proc ]; then
       echo 'FAIL: spawn-rate UI strace exited before the idle window ended' >&2
       SPAWN_FAIL=1
     fi
-    if [ "$SCENARIO" = soak-daemon ] && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; } && ! proc_running "${DAEMON_LAUNCHER:-0}"; then
       echo 'FAIL: spawn-rate daemon strace exited before the idle window ended' >&2
       SPAWN_FAIL=1
     fi
+    if { [ "$SCENARIO" = soak-daemon ] || [ "$SAMPLE_DAEMON" = 1 ]; } && {
+      [ -z "${DPID:-}" ] || ! proc_running "$DPID"
+    }; then
+      echo 'FAIL: requested daemon root exited before the spawn window ended' >&2
+      SPAWN_FAIL=1
+    fi
+    if [ "$SCENARIO" = idle-remote ] && ! awk -v due="$(awk -v ready="$DAEMON_READY_EPOCH" 'BEGIN { printf "%.9f", ready + 60 }')" \
+      -v start="$SPAWN_START_EPOCH" -v end="$SPAWN_END_EPOCH" \
+      'BEGIN { exit !(due >= start && due <= end) }'; then
+      echo 'FAIL: daemon pipeline reaper first-pass deadline fell outside the measured window' >&2
+      SPAWN_FAIL=1
+    fi
   fi
-  J1="$(proc_jiffies "$PID")"
   read -r C1 Z1 FD1 FDDB1 FDPR1 FDSK1 FDPI1 TH1 SR1 <<<"$(res_sample "$PID")"
-  RSS1="$(proc_rss_kb "$PID")"
   if [ -n "${DPID:-}" ] && [ -d "/proc/$DPID" ]; then
     read -r DC1 DZ1 DFD1 _ _ _ _ DTH1 _ <<<"$(res_sample "$DPID")"
-    DRSS1="$(proc_rss_kb "$DPID")"
   fi
-  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", ($J1-$J0)/($CLK_TCK*$WINDOW_S)}")"
-  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$WINDOW_S}")"
+  MEASURED_SECONDS="$(awk -v start="$MEASURE_START" -v stop="$MEASURE_STOP" 'BEGIN { printf "%.9f", stop-start }')"
+  if [ -n "$J0" ] && [ -n "$J1" ]; then
+    CORES_TOTAL="$(perf_proc_cores "$J0" "$J1" "$CLK_TCK" "$MEASURED_SECONDS")"
+  else
+    CORES_TOTAL="null"
+  fi
+  SYSCR_RATE="$(awk "BEGIN{printf \"%.1f\", ($SR1-$SR0)/$MEASURED_SECONDS}")"
   # High-water, not end-of-window: a child reaped just before the second sample
   # still happened, and the peak is what sizes the process table.
   CHILD_PEAK=$((C1 > C0 ? C1 : C0))
@@ -1059,36 +1161,38 @@ if [ "$SAMPLER" = proc ]; then
   # Collect the in-window RSS peaks only now: `wait` costs up to one sample, and
   # doing it before the per-thread loop would push that loop's window past the
   # process-level one, inflating every per-thread `cores` it reports. A sampler
-  # that could not write (the process vanished, the temp dir went away) leaves
-  # the file empty; the peak then rests on the two boundary samples, which is
-  # what an unmeasured window deserves.
-  wait "$RSS_HOST_JOB" 2>/dev/null || true
-  RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || true)"
-  if [ -n "${DPID:-}" ]; then
-    wait "${RSS_DAEMON_JOB:-}" 2>/dev/null || true
-    RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || true)"
+  # that cannot write (the process vanished, the temp dir went away) leaves the
+  # file empty, and a missing in-window peak fails the run instead of hiding in
+  # the boundary readings.
+  if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
+    echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
   fi
-  RSS_PEAK="$RSS0"
-  if [ "$RSS1" -gt "$RSS_PEAK" ]; then RSS_PEAK="$RSS1"; fi
-  case "${RSS_HOST_SAMPLED:-}" in
-  '' | *[!0-9]*) : ;;
-  *)
-    if [ "$RSS_HOST_SAMPLED" -gt "$RSS_PEAK" ]; then RSS_PEAK="$RSS_HOST_SAMPLED"; fi
-    ;;
-  esac
+  if [ -n "${DPID:-}" ]; then
+    if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
+      echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
+    fi
+  fi
+  if [ -n "${RSS_HOST_SAMPLED:-}" ]; then
+    RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
+  else
+    RSS_HOST_JSON=null
+  fi
   # Same for the daemon, when one was sampled.
   if [ -n "${DRSS0:-}" ]; then
-    DRSS_PEAK="$DRSS0"
-    if [ "${DRSS1:-0}" -gt "$DRSS_PEAK" ]; then DRSS_PEAK="$DRSS1"; fi
-    case "${RSS_DAEMON_SAMPLED:-}" in
-    '' | *[!0-9]*) : ;;
-    *)
-      if [ "$RSS_DAEMON_SAMPLED" -gt "$DRSS_PEAK" ]; then DRSS_PEAK="$RSS_DAEMON_SAMPLED"; fi
-      ;;
-    esac
+    if [ -n "${RSS_DAEMON_SAMPLED:-}" ]; then
+      RSS_DAEMON_JSON="$(perf_rss_peak_kb "$DRSS0" "$DRSS1" "$RSS_DAEMON_SAMPLED")"
+    else
+      RSS_DAEMON_JSON=null
+    fi
   fi
-  RSS_HOST_JSON="${RSS_PEAK:-null}"
-  RSS_DAEMON_JSON="${DRSS_PEAK:-null}"
 else
   # darwin: `top -l 2 -s <window>` prints two samples; the SECOND is CPU%
   # averaged over the interval between them, which is the windowed measurement
@@ -1098,44 +1202,208 @@ else
   #
   # /usr/bin/top explicitly: nix profiles on macOS can shadow `top` with procps'
   # Linux build, which has neither `-l` nor these `-stats`.
-  sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"
+  if [ "$SPAWN_ENABLED" != 1 ]; then sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"; fi
   if [ -n "$WAKE_CEILING" ] && [ -f "$LOG_FILE" ]; then
     PERF_LOG_LINE_START="$(wc -l <"$LOG_FILE")"
   fi
   # Sample RSS across the same settled window. proc_rss_kb uses `ps -o rss=`
   # when procfs is unavailable, preserving the harness's peak-over-window
   # semantics on macOS too.
-  RSS_SAMPLES="$(awk "BEGIN{ n = int(($WINDOW_MS + 999) / 1000); print (n < 1 ? 1 : n) }")"
-  rss_peak_sampler "$PID" "$RSS_SAMPLES" "$PERF_TMP/rss.host.peak" &
-  RSS_HOST_JOB=$!
-  if [ "$SCENARIO" = soak-daemon ] && [ -n "${DAEMON_LAUNCHER:-}" ]; then
-    DPID="$DAEMON_LAUNCHER"
-    rss_peak_sampler "$DPID" "$RSS_SAMPLES" "$PERF_TMP/rss.daemon.peak" &
-    RSS_DAEMON_JOB=$!
+  TOP_INTERVAL="$(awk -v seconds="$WINDOW_S" 'BEGIN { n = int(seconds + 0.5); print (n < 1 ? 1 : n) }')"
+  RSS0="$(proc_rss_kb "$PID")"
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    DARWIN_SPAWN_FILE="$PERF_TMP/darwin-spawns.jsonl"
+    DARWIN_SPAWN_READY="$PERF_TMP/darwin-spawns.ready"
+    set +m
+    python3 "$HERE/lib/darwin-spawn.py" capture --output "$DARWIN_SPAWN_FILE" \
+      --ready "$DARWIN_SPAWN_READY" >"$PERF_TMP/darwin-spawn.out" 2>"$PERF_TMP/darwin-spawn.err" &
+    DARWIN_SPAWN_JOB=$!
+    perf_register_collector "$DARWIN_SPAWN_JOB"
+    for _ in $(seq 1 30); do
+      [ -f "$DARWIN_SPAWN_READY" ] && break
+      if ! kill -0 "$DARWIN_SPAWN_JOB" 2>/dev/null; then break; fi
+      sleep 0.1
+    done
+    if [ ! -f "$DARWIN_SPAWN_READY" ]; then
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_spawn_collector_unavailable"
+      SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"collector unavailable"}'
+      SPAWN_ERROR="$(cat "$PERF_TMP/darwin-spawn.err")"
+      echo "FAIL: Darwin spawn collector unavailable: ${SPAWN_ERROR:-startup timeout}" >&2
+    fi
   fi
-  PCT="$(/usr/bin/top -l 2 -s "$(awk "BEGIN{printf \"%d\", ($WINDOW_S + 0.5)}")" \
-    -pid "$PID" -stats cpu 2>/dev/null |
-    awk '/^%CPU/ { seen = 1; next } seen && NF { last = $1 } END { print last }')"
-  wait "$RSS_HOST_JOB" 2>/dev/null || true
-  RSS_HOST_JSON="$(cat "$PERF_TMP/rss.host.peak" 2>/dev/null || echo null)"
-  if [ -n "${RSS_DAEMON_JOB:-}" ]; then
-    wait "$RSS_DAEMON_JOB" 2>/dev/null || true
-    RSS_DAEMON_JSON="$(cat "$PERF_TMP/rss.daemon.peak" 2>/dev/null || echo null)"
-  fi
-  [ -n "$PCT" ] || PCT=0
-  # Same rule as the /proc path: a process that died inside the window measured
-  # nothing (top prints a stale/zero sample), so fail rather than report it.
+  # Keep Darwin's collector alive through settle so pre-existing descendant
+  # lineage can be reconstructed before the measured window opens.
+  if [ "$SPAWN_ENABLED" = 1 ]; then sleep "$(awk "BEGIN{print $SETTLE_MS/1000}")"; fi
   if ! proc_running "$PID"; then
-    echo 'FAIL: thegn exited before the sample window ended — the numbers below are not a measurement' >&2
+    echo 'FAIL: Darwin host root missing at the spawn window boundary' >&2
     SPAWN_FAIL=1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_start_missing"
   fi
-  CORES_TOTAL="$(awk "BEGIN{printf \"%.4f\", $PCT/100}")"
+  if { [ "$SAMPLE_DAEMON" = 1 ] || [ "$SCENARIO" = soak-daemon ]; } && {
+    [ -z "${DAEMON_LAUNCHER:-}" ] || ! proc_running "$DAEMON_LAUNCHER"
+  }; then
+    echo 'FAIL: requested Darwin daemon root missing at the spawn window boundary' >&2
+    SPAWN_FAIL=1
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_start_missing"
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    DARWIN_SEED_ARGS=(--host-pid "$PID")
+    [ -z "${DAEMON_LAUNCHER:-}" ] || DARWIN_SEED_ARGS+=(--daemon-pid "$DAEMON_LAUNCHER")
+    if ! python3 "$HERE/lib/darwin-spawn.py" seed "${DARWIN_SEED_ARGS[@]}" \
+      >"$PERF_TMP/darwin-spawn-seed.json" 2>"$PERF_TMP/darwin-spawn-seed.err"; then
+      echo "FAIL: could not seed Darwin descendant lineage: $(cat "$PERF_TMP/darwin-spawn-seed.err")" >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_ancestry_seed_missing"
+    fi
+  fi
+  MEASURE_START="$(perf_monotonic_seconds)"
+  MEASURE_END="$(awk -v start="$MEASURE_START" -v seconds="$WINDOW_S" 'BEGIN { printf "%.9f", start+seconds }')"
+  perf_rss_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/rss.host.peak" &
+  RSS_HOST_JOB=$!
+  if [ "$DARWIN_RESOURCES" = 1 ]; then
+    perf_darwin_resource_sample_until "$PID" "$MEASURE_END" "$PERF_TMP/darwin.host.samples" &
+    DARWIN_HOST_JOB=$!
+  fi
+  if [ "$SAMPLE_DAEMON" = 1 ] || [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
+    if [ -n "${DAEMON_LAUNCHER:-}" ]; then
+      DPID="$DAEMON_LAUNCHER"
+      DRSS0="$(proc_rss_kb "$DPID")"
+      perf_rss_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/rss.daemon.peak" &
+      RSS_DAEMON_JOB=$!
+      if [ "$DARWIN_RESOURCES" = 1 ]; then
+        perf_darwin_resource_sample_until "$DPID" "$MEASURE_END" "$PERF_TMP/darwin.daemon.samples" &
+        DARWIN_DAEMON_JOB=$!
+      fi
+    else
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_process_missing"
+    fi
+  fi
+  CORES_TOTAL="$(perf_darwin_cores "$PID" "$TOP_INTERVAL")" || CORES_TOTAL=""
+  MEASURE_STOP="$(perf_monotonic_seconds)"
+  if [ -n "${DARWIN_SPAWN_JOB:-}" ]; then
+    kill -TERM "$DARWIN_SPAWN_JOB" 2>/dev/null || true
+    if ! wait "$DARWIN_SPAWN_JOB"; then
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_spawn_collector_failed"
+      SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"collector failed"}'
+      SPAWN_ERROR="$(cat "$PERF_TMP/darwin-spawn.err")"
+      echo "FAIL: Darwin spawn collector failed: ${SPAWN_ERROR:-unknown collector failure}" >&2
+    elif [ -f "$DARWIN_SPAWN_READY" ]; then
+      DARWIN_SPAWN_ARGS=(--input "$DARWIN_SPAWN_FILE" --start "$MEASURE_START"
+        --end "$MEASURE_END" --host-pid "$PID" --seed-pids "$PERF_TMP/darwin-spawn-seed.json")
+      if [ -n "${DAEMON_LAUNCHER:-}" ]; then
+        DARWIN_SPAWN_ARGS+=(--daemon-pid "$DAEMON_LAUNCHER")
+      fi
+      DARWIN_SPAWN_ARGS+=(--window-seconds 60)
+      DARWIN_SUMMARY_STATUS=0
+      DARWIN_SPAWN_RESULT="$(python3 "$HERE/lib/darwin-spawn.py" summarize \
+        "${DARWIN_SPAWN_ARGS[@]}" 2>"$PERF_TMP/darwin-spawn-summary.err")" || DARWIN_SUMMARY_STATUS=$?
+      if [ -z "$DARWIN_SPAWN_RESULT" ] || [ "$DARWIN_SUMMARY_STATUS" -gt 2 ]; then
+        SPAWN_FAIL=1
+        SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_spawn_evidence_invalid"
+        SPAWN_JSON='{"status":"failed","method":"eslogger","count":null,"ceiling":0,"offenders":[],"error":"invalid collector evidence"}'
+        echo "FAIL: Darwin spawn evidence invalid: $(cat "$PERF_TMP/darwin-spawn-summary.err")" >&2
+      fi
+      if [ -n "${DARWIN_SPAWN_RESULT:-}" ]; then
+        SPAWN_JSON="$(python3 -c 'import json,sys; d=json.load(sys.stdin); counts=d["host"]+d["daemon"]; print(json.dumps({"status":d["status"],"method":"eslogger","count":sum(counts),"ceiling":0,"offenders":[],"per_minute":{"host":d["host"],"daemon":d["daemon"]},"gate":d["gate"]},separators=(",",":")))' <<<"$DARWIN_SPAWN_RESULT")"
+        SPAWN_COUNT="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
+        if [ "$DARWIN_SUMMARY_STATUS" != 0 ] || [ "$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["gate"]).lower())')" != true ]; then
+          SPAWN_FAIL=1
+          SPAWN_JSON="$(python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="nonzero per-minute spawn count"; print(json.dumps(d,separators=(",",":")))' <<<"$SPAWN_JSON")"
+          echo "FAIL: Darwin spawn_rate=$SPAWN_COUNT; every measured minute requires zero host and daemon spawns" >&2
+        fi
+      fi
+    fi
+  fi
+  RSS1="$(proc_rss_kb "$PID")"
+  if [ -n "${RSS_DAEMON_JOB:-}" ]; then
+    DRSS1="$(proc_rss_kb "$DPID")"
+  fi
+  if [ -z "$CORES_TOTAL" ] || ! proc_running "$PID"; then
+    echo 'FAIL: Darwin CPU sampler did not observe thegn through the end of the sample window' >&2
+    CORES_TOTAL="null"
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_cpu_end_sample_missing"
+  fi
+  if [ "$SPAWN_ENABLED" = 1 ]; then
+    if ! proc_running "$PID"; then
+      echo 'FAIL: Darwin host root did not survive the spawn window' >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_host_missing"
+    fi
+    if { [ "$SAMPLE_DAEMON" = 1 ] || [ "$SCENARIO" = soak-daemon ]; } && {
+      [ -z "${DAEMON_LAUNCHER:-}" ] || ! proc_running "$DAEMON_LAUNCHER"
+    }; then
+      echo 'FAIL: requested Darwin daemon root did not survive the spawn window' >&2
+      SPAWN_FAIL=1
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}darwin_daemon_missing"
+    fi
+  fi
+  if ! wait "$RSS_HOST_JOB" || [ ! -s "$PERF_TMP/rss.host.peak" ]; then
+    echo 'FAIL: host RSS sampler did not produce an in-window sample' >&2
+    SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_rss_window_sample_missing"
+    RSS_HOST_SAMPLED=""
+  else
+    RSS_HOST_SAMPLED="$(cat "$PERF_TMP/rss.host.peak")"
+  fi
+  if [ -n "$RSS_HOST_SAMPLED" ]; then
+    RSS_HOST_JSON="$(perf_rss_peak_kb "$RSS0" "$RSS1" "$RSS_HOST_SAMPLED")"
+  else
+    RSS_HOST_JSON=null
+  fi
+  if [ "$DARWIN_RESOURCES" = 1 ]; then
+    if ! wait "$DARWIN_HOST_JOB" || [ ! -s "$PERF_TMP/darwin.host.samples" ] ||
+      ! DARWIN_HOST_VALUES="$(perf_darwin_resource_peaks "$PERF_TMP/darwin.host.samples")"; then
+      echo 'FAIL: Darwin host thread/descriptor window sample missing or malformed' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}host_threads_fds_window_sample_missing"
+      DARWIN_HOST_THREADS0=null DARWIN_HOST_FDS0=null DARWIN_HOST_THREADS1=null DARWIN_HOST_FDS1=null
+      DARWIN_HOST_THREADS_PEAK=null DARWIN_HOST_FDS_PEAK=null
+    else
+      read -r DARWIN_HOST_THREADS0 DARWIN_HOST_FDS0 DARWIN_HOST_THREADS1 DARWIN_HOST_FDS1 \
+        DARWIN_HOST_THREADS_PEAK DARWIN_HOST_FDS_PEAK <<<"$DARWIN_HOST_VALUES"
+    fi
+    DARWIN_HOST_JSON="$(perf_darwin_resource_owner_json "$DARWIN_HOST_THREADS0" "$DARWIN_HOST_FDS0" \
+      "$DARWIN_HOST_THREADS1" "$DARWIN_HOST_FDS1" "$DARWIN_HOST_THREADS_PEAK" "$DARWIN_HOST_FDS_PEAK")"
+    DARWIN_DAEMON_JSON=null
+    if [ -n "${DARWIN_DAEMON_JOB:-}" ]; then
+      if ! wait "$DARWIN_DAEMON_JOB" || [ ! -s "$PERF_TMP/darwin.daemon.samples" ] ||
+        ! DARWIN_DAEMON_VALUES="$(perf_darwin_resource_peaks "$PERF_TMP/darwin.daemon.samples")"; then
+        echo 'FAIL: Darwin daemon thread/descriptor window sample missing or malformed' >&2
+        SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_threads_fds_window_sample_missing"
+        DARWIN_DAEMON_THREADS0=null DARWIN_DAEMON_FDS0=null DARWIN_DAEMON_THREADS1=null DARWIN_DAEMON_FDS1=null
+        DARWIN_DAEMON_THREADS_PEAK=null DARWIN_DAEMON_FDS_PEAK=null
+      else
+        read -r DARWIN_DAEMON_THREADS0 DARWIN_DAEMON_FDS0 DARWIN_DAEMON_THREADS1 DARWIN_DAEMON_FDS1 \
+          DARWIN_DAEMON_THREADS_PEAK DARWIN_DAEMON_FDS_PEAK <<<"$DARWIN_DAEMON_VALUES"
+      fi
+      DARWIN_DAEMON_JSON="$(perf_darwin_resource_owner_json "$DARWIN_DAEMON_THREADS0" "$DARWIN_DAEMON_FDS0" \
+        "$DARWIN_DAEMON_THREADS1" "$DARWIN_DAEMON_FDS1" "$DARWIN_DAEMON_THREADS_PEAK" "$DARWIN_DAEMON_FDS_PEAK")"
+    fi
+    DARWIN_RES_JSON="$(perf_darwin_resources_json "$DARWIN_HOST_JSON" "$DARWIN_DAEMON_JSON" \
+      "$THREAD_PEAK_CEILING" "$FD_GROWTH_CEILING" "$DARWIN_FD_PEAK_CEILING")"
+  fi
+  if [ -n "${RSS_DAEMON_JOB:-}" ]; then
+    if ! wait "$RSS_DAEMON_JOB" || [ ! -s "$PERF_TMP/rss.daemon.peak" ]; then
+      echo 'FAIL: daemon RSS sampler did not produce an in-window sample' >&2
+      SAMPLE_ERROR="${SAMPLE_ERROR:+$SAMPLE_ERROR,}daemon_rss_window_sample_missing"
+      RSS_DAEMON_SAMPLED=""
+    else
+      RSS_DAEMON_SAMPLED="$(cat "$PERF_TMP/rss.daemon.peak")"
+    fi
+    if [ -n "$RSS_DAEMON_SAMPLED" ]; then
+      RSS_DAEMON_JSON="$(perf_rss_peak_kb "$DRSS0" "$DRSS1" "$RSS_DAEMON_SAMPLED")"
+    else
+      RSS_DAEMON_JSON=null
+    fi
+  fi
 fi
 
 WAKE_RATE_MAX="null"
 WAKE_ROLLUPS=0
+WAKE_SOURCE_TABLE=""
 if [ -n "$WAKE_CEILING" ]; then
-  WAKE_STATS="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE" | awk '
+  WAKE_LOG="$(tail -n +$((PERF_LOG_LINE_START + 1)) "$LOG_FILE")"
+  WAKE_STATS="$(printf '%s\n' "$WAKE_LOG" | awk '
     index($0, "perf rollup") && match($0, /wakes_per_s=[0-9.]+/) {
       rate = substr($0, RSTART + 12, RLENGTH - 12) + 0
       if (count == 0 || rate > max) max = rate
@@ -1144,6 +1412,18 @@ if [ -n "$WAKE_CEILING" ]; then
     END { if (count > 0) printf "%d %.3f", count, max; else print "0 0" }
   ')"
   read -r WAKE_ROLLUPS WAKE_RATE_MAX <<<"$WAKE_STATS"
+  WAKE_SOURCE_TABLE="$(printf '%s\n' "$WAKE_LOG" | awk '
+    index($0, "perf source") && match($0, /source="?[^", ]+/) {
+      source = substr($0, RSTART + 7, RLENGTH - 7)
+      gsub(/"/, "", source)
+      if (match($0, /wakeups_per_s=[0-9.]+/)) {
+        rate = substr($0, RSTART + 14, RLENGTH - 14) + 0
+        if (!(source in seen) || rate > max[source]) max[source] = rate
+        seen[source] = 1
+      }
+    }
+    END { for (source in seen) printf "%s %.3f\n", source, max[source] }
+  ')"
   if [ "$WAKE_ROLLUPS" -eq 0 ]; then
     echo 'FAIL: no event-loop wakeup rollup was emitted during the idle window' >&2
     exit 1
@@ -1152,6 +1432,23 @@ fi
 
 # Every measurement is taken. Stop thegn now instead of waiting out the bench
 # window's (deliberately generous) tail, then reap the launcher.
+if [ "$SCENARIO" = idle-remote ] && { [ -z "${REMOTE_PLUGIN_PID:-}" ] || ! proc_running "$REMOTE_PLUGIN_PID"; }; then
+  echo 'FAIL: remote-idle resident plugin did not remain alive through the measured window' >&2
+  REMOTE_FIXTURE_STATE=skipped
+fi
+THREAD_OWNER_FILE="$PERF_TMP/thread-owners"
+if [ "$SCENARIO" = idle-remote ] && [ "$(uname -s)" = Linux ]; then
+  : >"$THREAD_OWNER_FILE"
+  for process_pair in "host:$PID" "daemon:${DPID:-}"; do
+    owner="${process_pair%%:*}"
+    process_id="${process_pair#*:}"
+    [ -n "$process_id" ] || continue
+    for task in "/proc/$process_id/task"/*; do
+      [ -d "$task" ] || continue
+      printf '%s %s\n' "${task##*/}" "$owner" >>"$THREAD_OWNER_FILE"
+    done
+  done
+fi
 if [ "$WORKLOAD" = 1 ]; then
   exec 3>&-
 fi
@@ -1181,7 +1478,7 @@ fi
 
 if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   TRACE_FILES=("$TRACE_UI_FILE")
-  if [ "$SCENARIO" = soak-daemon ]; then
+  if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; then
     TRACE_FILES+=("$TRACE_DAEMON_FILE")
   fi
   # Opt-in forensics (default behaviour unchanged): TG_PERF_KEEP_TRACE=1 keeps the
@@ -1198,10 +1495,26 @@ if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
     cp -r "$XDG_CONFIG_HOME" "$KEEP_DIR/config" 2>/dev/null || true                                                                                                                                            # best-effort: forensics only
     echo "kept spawn trace + full-argv grouping in $KEEP_DIR" >&2
   fi
-  if SPAWN_RESULT="$(python3 "$HERE/lib/spawn-trace.py" --pane-shell "$PERF_PANE_SHELL" "$SPAWN_START_EPOCH" "$SPAWN_END_EPOCH" "${TRACE_FILES[@]}" 2>"$PERF_TMP/spawn-trace.err")"; then
+  SPAWN_BUCKET_END="$SPAWN_END_EPOCH"
+  SPAWN_ARGS=()
+  if [ "$SPAWN_IDLE_GATE" = 1 ]; then
+    SPAWN_BUCKET_END="$(awk -v start="$SPAWN_START_EPOCH" 'BEGIN { printf "%.9f", start+300 }')"
+    SPAWN_ARGS+=(--five-minute-gate --include-pane-shell)
+  fi
+  SPAWN_ARGS+=(--pane-shell "$PERF_PANE_SHELL")
+  SPAWN_RESULT_STATUS=0
+  SPAWN_RESULT="$(python3 "$HERE/lib/spawn-trace.py" "${SPAWN_ARGS[@]}" "$SPAWN_START_EPOCH" "$SPAWN_BUCKET_END" "${TRACE_FILES[@]}" 2>"$PERF_TMP/spawn-trace.err")" || SPAWN_RESULT_STATUS=$?
+  if [ -n "$SPAWN_RESULT" ] && [ "$SPAWN_RESULT_STATUS" -le 2 ]; then
     SPAWN_JSON="${SPAWN_RESULT%\}} ,\"roots\":${#TRACE_FILES[@]}}"
     SPAWN_COUNT="$(printf '%s' "$SPAWN_RESULT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])')"
-    if [ "$BUILD" != debug ] && [ "$SPAWN_COUNT" -gt "$SPAWN_RATE_CEILING" ]; then
+    if [ "$SPAWN_IDLE_GATE" = 1 ]; then
+      if [ "$SPAWN_RESULT_STATUS" != 0 ]; then
+        echo 'FAIL: Linux per-minute spawn evidence is incomplete or nonzero' >&2
+        SPAWN_FAIL=1
+        SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="incomplete or nonzero per-minute evidence"; print(json.dumps(d,separators=(",",":")))')"
+      fi
+    fi
+    if [ "$BUILD" != debug ] && [ "$SCENARIO" != idle ] && [ "$SPAWN_COUNT" -gt "$SPAWN_RATE_CEILING" ]; then
       echo "FAIL: spawn_rate=$SPAWN_COUNT exceeds fixed ceiling=$SPAWN_RATE_CEILING" >&2
       SPAWN_FAIL=1
       SPAWN_JSON="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["status"]="failed"; d["error"]="ceiling exceeded"; print(json.dumps(d,separators=(",",":")))')"
@@ -1222,9 +1535,27 @@ if [ "$SPAWN_ENABLED" = 1 ] && [ "$SAMPLER" = proc ]; then
   fi
 fi
 
+if [ "$SCENARIO" = idle-remote ]; then
+  SPAWN_STATUS=unavailable
+  if [ "$SPAWN_JSON" != null ]; then
+    SPAWN_STATUS="$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')"
+  fi
+  if ! perf_remote_idle_gate "$SPAWN_STATUS" "${SPAWN_COUNT:-unavailable}" \
+    "$WAKE_RATE_MAX" "$WAKE_CEILING" "$REMOTE_FIXTURE_STATE"; then
+    SPAWN_FAIL=1
+  fi
+  if [ -n "${SPAWN_COUNT:-}" ]; then
+    SPAWN_ATTRIBUTION_JSON="$(python3 "$HERE/lib/spawn-trace.py" --full-argv --pane-shell "$PERF_PANE_SHELL" \
+      "$SPAWN_START_EPOCH" "$SPAWN_END_EPOCH" "${TRACE_FILES[@]}" 2>/dev/null || true)"
+  else
+    SPAWN_ATTRIBUTION_JSON=""
+  fi
+fi
+
 INPUT_JSON="${INPUT_JSON:-null}"
 perf_check_systemd_calls
-RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="{\"scenario\":\"$SCENARIO\",\"build\":\"$BUILD\",\"os\":\"$OS_TAG\",\"worktrees\":$WORKTREES,\"worktrees_collected\":$WORKTREES_COLLECTED,\"window_ms\":$WINDOW_MS,\"settle_used_ms\":${SETTLE_USED_MS:-$SETTLE_MS},\"cores_total\":$CORES_TOTAL,\"rss_host_kb\":$RSS_HOST_JSON,\"rss_daemon_kb\":$RSS_DAEMON_JSON,\"threads\":$THREAD_JSON,\"resources\":$RES_JSON,\"darwin_resources\":$DARWIN_RES_JSON,\"spawn_rate\":$SPAWN_JSON,\"input\":$INPUT_JSON,\"git_sha\":\"$GIT_SHA\",\"host_tag\":\"$HOST_TAG\"}"
+RESULT="$(perf_result_with_sample_error "$RESULT" "$SAMPLE_ERROR")"
 if [ -n "$WAKE_CEILING" ]; then
   RESULT="${RESULT%\}} ,\"wakes_per_s_max\":$WAKE_RATE_MAX,\"wake_rollups\":$WAKE_ROLLUPS,\"wake_ceiling\":$WAKE_CEILING}"
 fi
@@ -1239,7 +1570,7 @@ if [ "$RECORD" = 1 ]; then
 fi
 
 if [ "$JSON_ONLY" = 1 ]; then
-  printf '%s\n' "$RESULT"
+  perf_emit_result "$RESULT"
 else
   echo "scenario=$SCENARIO build=$BUILD worktrees=$WORKTREES window=${WINDOW_MS}ms settle=${SETTLE_USED_MS:-$SETTLE_MS}ms"
   echo "input: $INPUT_JSON"
@@ -1247,6 +1578,46 @@ else
   echo "cores_total=$CORES_TOTAL  (host=$HOST_TAG sha=$GIT_SHA)"
   if [ -n "$WAKE_CEILING" ]; then
     echo "wakes_per_s_max=$WAKE_RATE_MAX rollups=$WAKE_ROLLUPS ceiling=$WAKE_CEILING"
+    if [ "$SCENARIO" = idle-remote ] && [ "$(uname -s)" = Linux ]; then
+      python3 - "$LOG_FILE" "$MEASURE_LOG_LINE_START" "$THREAD_OWNER_FILE" <<'PY'
+import re
+import sys
+
+log_path, start_line, owners_path = sys.argv[1:]
+fields = re.compile(r'\b(tid|comm|wakes_per_s|cpu_ms_per_s|syscall|fd_target|wchan)=("[^"]*"|[^ ]+)')
+owners = {}
+with open(owners_path, encoding="utf-8") as owner_file:
+    owners = {tid: owner for tid, owner in (line.split() for line in owner_file)}
+seen = 0
+with open(log_path, encoding="utf-8", errors="replace") as log:
+    for line_number, line in enumerate(log, 1):
+        if line_number <= int(start_line) or "thread census" not in line or "thread census summary" in line:
+            continue
+        values = dict(fields.findall(line))
+        if "tid" not in values:
+            continue
+        tid = values["tid"]
+        context = owners.get(tid, "ended-before-census-snapshot")
+        comm = values.get("comm", "?").strip('"')
+        print(
+            f"  thread context={context} tid={tid} comm={comm} "
+            f"context_switch_derived_wakes_per_s={values.get('wakes_per_s', '?')} "
+            f"cpu_ms_per_s={values.get('cpu_ms_per_s', '?')} "
+            f"syscall={values.get('syscall', '?')} fd={values.get('fd_target', '?')} "
+            f"wchan={values.get('wchan', '?')}"
+        )
+        seen += 1
+if not seen:
+    print("  no per-thread context-switch census rows in measured log")
+PY
+    fi
+    if [ -n "$WAKE_SOURCE_TABLE" ]; then
+      while read -r source rate; do
+        [ -n "$source" ] && echo "  wake-source=$source max_wakeups_per_s=$rate"
+      done <<<"$WAKE_SOURCE_TABLE"
+    else
+      echo "  no attributed wake sources in measured window"
+    fi
   fi
   if [ -n "$CONTEXT_SWITCH_CEILING" ] || [ -n "$DB_WRITE_CEILING" ]; then
     echo "context_switches_per_s=$CONTEXT_SWITCH_RATE ceiling=${CONTEXT_SWITCH_CEILING:-unset}; wal_updates=$DB_WRITE_COUNT ceiling=${DB_WRITE_CEILING:-unset}"
@@ -1268,22 +1639,47 @@ else
     echo "  fds=$FD0 -> $FD1 (peak $FD_PEAK)"
     echo "    db=$FDDB0 -> $FDDB1   procfs=$FDPR0 -> $FDPR1   sock=$FDSK0 -> $FDSK1   pipe=$FDPI0 -> $FDPI1"
     echo "  threads=$TH0 -> $TH1 (peak $THREAD_PEAK)"
-    echo "  rss: host peak=${RSS_PEAK:-?} KiB   daemon peak=${DRSS_PEAK:-n/a} KiB"
+    echo "  rss: host peak=${RSS_HOST_JSON} KiB   daemon peak=${RSS_DAEMON_JSON} KiB"
     echo "  ceilings: db fd=$DB_FD_CEILING  thread peak=$THREAD_PEAK_CEILING  rss=${RSS_CEILING:-unset}  lfs fixture=$LFS_FIXTURE"
     echo "  read syscalls=${SYSCR_RATE}/s"
     if [ -n "${DPID:-}" ]; then
       echo "  daemon pid=$DPID comm=${DCOMM:-?}: children=${DC0:-?} -> ${DC1:-?}   zombies=${DZ0:-?} -> ${DZ1:-?}   fds=${DFD0:-?} -> ${DFD1:-?}   threads=${DTH0:-?} -> ${DTH1:-?}"
-    elif [ "$SCENARIO" = soak-daemon ]; then
+    elif [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
       echo "  daemon: NOT FOUND (see the check below)"
     fi
   else
-    echo "resources: not measured on $(uname -s)"
+    if [ "$DARWIN_RES_JSON" != "null" ]; then
+      echo "resources (Darwin threads and descriptors):"
+      python3 -c 'import json,sys; d=json.loads(sys.argv[1]);
+for owner in ("host","daemon"):
+ x=d.get(owner)
+ if x: print("  Darwin %s: threads %s -> %s (peak %s), fds %s -> %s (peak %s)" % (owner,x["threads"]["start"],x["threads"]["end"],x["threads"]["peak"],x["fds"]["start"],x["fds"]["end"],x["fds"]["peak"]))
+print("  Darwin ceilings: threads=%s fd_growth=%s fd_peak=%s" % (d["ceilings"]["thread_peak"],d["ceilings"]["fd_growth"],d["ceilings"]["fd_peak"]))' "$DARWIN_RES_JSON"
+    else
+      echo "resources: not measured on $(uname -s)"
+    fi
   fi
   if [ "$SPAWN_ENABLED" = 1 ]; then
     if [ "$SAMPLER" = top ]; then
-      echo 'spawn rate: unsupported on macOS (no Linux strace axis in this lane)'
+      echo "spawn rate: status=$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])') method=eslogger count=${SPAWN_COUNT:-unavailable} ceiling=$SPAWN_RATE_CEILING"
+      printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  %s per-minute: %s" % (owner, counts)) for owner,counts in d.get("per_minute",{}).items()]'
     elif [ "$SPAWN_JSON" != 'null' ]; then
       echo "spawn rate: status=$(printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])') method=strace count=${SPAWN_COUNT:-unavailable} ceiling=$SPAWN_RATE_CEILING roots=${#TRACE_FILES[@]}"
+      printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); print("  per-minute: %s" % d["per_minute"]) if "per_minute" in d else None'
+      if [ "$SCENARIO" = idle-remote ]; then
+        if [[ ${SPAWN_COUNT:-} =~ ^[0-9]+$ ]]; then
+          echo "idle spawns/min: $(awk "BEGIN{printf \"%.3f\", $SPAWN_COUNT*60000/$WINDOW_MS}") (ceiling 0)"
+        else
+          echo 'idle spawns/min: unavailable (trace failed) (ceiling 0)'
+        fi
+        if [ -n "${SPAWN_ATTRIBUTION_JSON:-}" ]; then
+          python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  spawn-subsystem parent=%s forking-tids=%s argv=%s x%d" % (",".join(g["parents"].keys()),",".join(map(str,g["forking_tids"].keys())),g["argv"],g["count"])) for g in d.get("groups",[]) if not g["argv"].startswith("pane: ")]' <<<"$SPAWN_ATTRIBUTION_JSON"
+        elif [ "$SPAWN_STATUS" = measured ]; then
+          echo '  spawn-subsystem: none counted'
+        else
+          echo '  spawn-subsystem: unavailable (trace failed)'
+        fi
+      fi
       printf '%s' "$SPAWN_JSON" | python3 -c 'import json,sys; d=json.load(sys.stdin); [print("  %s x%d" % (x["command"],x["count"])) for x in d.get("offenders",[])]; [print("  (pane subtree, not counted) %s x%d" % (x["command"],x["count"])) for x in d.get("excluded",[])]'
     fi
   fi
@@ -1293,12 +1689,11 @@ else
   fi
 fi
 
-# The idle scenario encodes the 0%-idle invariant against a FIXED ceiling so a
-# regressed baseline can never silently raise the bar.
-if [ "$SCENARIO" = idle ] && [ "$BUILD" != debug ]; then
-  if awk "BEGIN{exit !($CORES_TOTAL > $CEILING)}"; then
-    echo "FAIL: idle cores_total=$CORES_TOTAL exceeds ceiling=$CEILING cores" >&2
-    exit 2
+perf_idle_result_status "$SCENARIO" "$BUILD" "$CORES_TOTAL" "$CEILING" "$SAMPLE_ERROR" || exit $?
+if [ -n "$RSS_CEILING" ] && [ "$BUILD" != debug ]; then
+  perf_check_rss_ceiling rss_host_kb "$RSS_HOST_JSON" "$RSS_CEILING"
+  if [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ] || [ "$SAMPLE_DAEMON" = 1 ]; then
+    perf_check_rss_ceiling rss_daemon_kb "$RSS_DAEMON_JSON" "$RSS_CEILING"
   fi
 fi
 if [ -n "$WAKE_CEILING" ] && [ "$BUILD" != debug ]; then
@@ -1342,17 +1737,6 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
     "thegn.db descriptors (main + WAL + shm) over the absolute ceiling (THE-700: 74 in the incident)"
   res_check thread_peak "$THREAD_PEAK" "$THREAD_PEAK_CEILING" \
     "thread high-water over the absolute ceiling (THE-700)"
-  # Memory is gated only once a real number fixes the ceiling: `RSS_CEILING` is
-  # empty by default because inventing one would either fail a healthy run or
-  # pass a leak. `--rss-ceiling KB` enforces it on both processes independently.
-  if [ -n "$RSS_CEILING" ]; then
-    res_check rss_host_kb "${RSS_PEAK:-0}" "$RSS_CEILING" \
-      "host resident memory over the fixed ceiling (THE-2664; fix the ceiling from a measured run, never from a failing one)"
-    if [ -n "${DRSS_PEAK:-}" ]; then
-      res_check rss_daemon_kb "$DRSS_PEAK" "$RSS_CEILING" \
-        "pane daemon resident memory over the fixed ceiling (THE-2664)"
-    fi
-  fi
   if awk "BEGIN{exit !($SYSCR_RATE > $SYSCR_RATE_CEILING)}"; then
     echo "FAIL: syscr_per_s=$SYSCR_RATE exceeds ceiling=$SYSCR_RATE_CEILING — a scan lane is probably saturated" >&2
     RES_FAIL=1
@@ -1369,7 +1753,7 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
       "daemon descriptors accumulating across a settled window"
     res_check daemon_thread_growth "$((${DTH1:-0} - ${DTH0:-0}))" "$THREAD_GROWTH_CEILING" \
       "daemon threads accumulating beyond the online-CPU worker allowance across a settled window"
-  elif [ "$SCENARIO" = soak-daemon ]; then
+  elif [ "$SCENARIO" = soak-daemon ] || [ "$SCENARIO" = idle-remote ]; then
     # A gate that silently measures nothing is worse than no gate: this scenario
     # exists ONLY to watch the daemon, so not finding one is a failure of the
     # harness, and saying so beats reporting a clean run.
@@ -1379,6 +1763,28 @@ if [ "$RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
   [ "$SPAWN_FAIL" = 0 ] || RES_FAIL=1
   [ "${DAEMON_WRONG_PID:-0}" = 0 ] || RES_FAIL=1
   [ "$RES_FAIL" = 0 ] || exit 2
+fi
+
+if [ "$DARWIN_RES_JSON" != "null" ] && [ "$BUILD" != debug ]; then
+  DARWIN_RES_FAIL=0
+  for owner in host daemon; do
+    if [ "$owner" = daemon ]; then
+      [ -n "${DARWIN_DAEMON_JOB:-}" ] || continue
+      thread_peak="${DARWIN_DAEMON_THREADS_PEAK:-0}"
+      fd_start="${DARWIN_DAEMON_FDS0:-0}"
+      fd_end="${DARWIN_DAEMON_FDS1:-0}"
+      fd_peak="${DARWIN_DAEMON_FDS_PEAK:-0}"
+    else
+      thread_peak="${DARWIN_HOST_THREADS_PEAK:-0}"
+      fd_start="${DARWIN_HOST_FDS0:-0}"
+      fd_end="${DARWIN_HOST_FDS1:-0}"
+      fd_peak="${DARWIN_HOST_FDS_PEAK:-0}"
+    fi
+    perf_check_darwin_resource_ceilings "$owner" "$thread_peak" "$fd_start" "$fd_end" \
+      "$fd_peak" "$THREAD_PEAK_CEILING" "$FD_GROWTH_CEILING" \
+      "$DARWIN_FD_PEAK_CEILING" || DARWIN_RES_FAIL=1
+  done
+  [ "$DARWIN_RES_FAIL" = 0 ] || exit 2
 fi
 
 if [ "$SPAWN_FAIL" != 0 ]; then

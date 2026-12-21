@@ -14,7 +14,7 @@
 //! id is used, and only after re-validation; it never chooses the repo (that
 //! must be a registered workspace root), the path (the worktree is a
 //! registered one linked to the issue, or a fresh `wt new --from-issue` whose
-//! branch comes from the sanitized `issue_branch_seed`), the agent (the
+//! branch comes from the validated `issue_branch_seed`), the agent (the
 //! stage's configured agent), or the stage (the rule's `stage` param or the
 //! first configured stage). The launch is the normal daemon `sessions.open`
 //! agent path with no event-derived argv or env, behind the same fail-closed
@@ -245,16 +245,21 @@ pub(crate) fn autopilot_owns(
     key: &thegn_core::autopilot::AutopilotIssueKey,
 ) -> Result<bool> {
     use thegn_core::store::{AutopilotStore, WorkspaceStore};
+    // Refuse an ambiguous repository key before reading any journal row.
+    let mut repos = std::collections::HashSet::new();
     for ws in db.workspaces()?.into_iter().filter(|w| w.kind == "repo") {
-        if db
-            .list_autopilot_runs(&ws.repo_path, 1_000)?
-            .iter()
-            .any(|run| autopilot_run_matches(run, key))
-        {
-            return Ok(true);
-        }
+        let Some(repo_key) = crate::autopilot_driver::autopilot_repo_key(Path::new(&ws.repo_path))
+        else {
+            anyhow::bail!("pipeline.start refused: repository path has an ambiguous autopilot key");
+        };
+        repos.insert(repo_key);
     }
-    Ok(false)
+    // Query the live runs directly: a bounded "newest N" scan would miss an
+    // old non-terminal run behind a long autopilot history.
+    let live = db.list_active_autopilot_runs(&key.provider, &key.account)?;
+    Ok(live
+        .iter()
+        .any(|run| repos.contains(&run.repo_root) && autopilot_run_matches(run, key)))
 }
 
 fn autopilot_run_matches(
@@ -648,6 +653,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn autopilot_ownership_rejects_ambiguous_workspace_keys() {
+        use thegn_core::autopilot::AutopilotIssueKey;
+        use thegn_core::store::WorkspaceStore;
+
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo/with-\u{fffd}", "broken", "repo")
+            .unwrap();
+        let error = autopilot_owns(
+            &db,
+            &AutopilotIssueKey::new("linear", "work", "THE-1"),
+        )
+        .expect_err("pipeline admission must not read an ambiguous legacy journal key");
+        assert!(error.to_string().contains("ambiguous autopilot key"));
+    }
+
+    #[test]
     fn pipeline_start_creates_new_lane_with_the_stage_exec_env() {
         use thegn_core::config_pipeline::PipelineStage;
         use thegn_core::store::WorkspaceStore;
@@ -746,6 +767,27 @@ mod tests {
                 StartPlan::Refuse(r) if r.contains("issue_matched")
             ));
         }
+    }
+
+    #[test]
+    fn autopilot_owns_sees_a_live_run_behind_long_history() {
+        use thegn_core::autopilot::AutopilotIssueKey;
+        use thegn_core::store::{AutopilotStore, WorkspaceStore};
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        db.put_workspace("/repo", "repo", "repo").unwrap();
+        let key = AutopilotIssueKey::new("linear", "work", "THE-1");
+        db.claim_autopilot(&key, "/repo", 10_000, 3, 1).unwrap();
+        // 1000 newer runs push the live THE-1 run out of any newest-1000 scan.
+        for n in 0..1_000 {
+            let other = AutopilotIssueKey::new("linear", "work", format!("THE-{}", n + 2));
+            db.claim_autopilot(&other, "/repo", 10_000, 3, 2 + n)
+                .unwrap();
+        }
+        assert!(autopilot_owns(&db, &key).unwrap());
+        let unclaimed = AutopilotIssueKey::new("linear", "work", "THE-99999");
+        assert!(!autopilot_owns(&db, &unclaimed).unwrap());
+        let other_account = AutopilotIssueKey::new("linear", "home", "THE-1");
+        assert!(!autopilot_owns(&db, &other_account).unwrap());
     }
 
     #[test]

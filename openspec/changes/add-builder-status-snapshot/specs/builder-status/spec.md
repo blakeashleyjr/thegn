@@ -53,3 +53,113 @@ rejected rather than read as an empty queue.
 
 - **WHEN** the probe output contains `RUNNING=` but no `QUEUED=`
 - **THEN** the job-count parser returns an error
+
+### Requirement: Builder image state follows its desired key and bake record
+
+Each builder image record SHALL be keyed by builder, workspace and platform.
+The record SHALL preserve the last successfully baked key independently from
+the in-flight or failed key. Image state SHALL be derived from the desired key
+and record as `unsupported`, `current`, `stale`, `baking`, `unbuilt` or
+`failed`. A completion or failure SHALL affect a record only when it belongs to
+the current bake attempt for that target. No desired key SHALL yield
+`unsupported`. Otherwise, a matching in-flight key SHALL yield `baking`, even
+when it matches the baked key. Next, a matching baked key SHALL yield `current`,
+including when it also matches the failed key. Next, a matching failed key
+SHALL yield `failed`. A different baked key SHALL yield `stale` only when no
+matching in-flight or failed key takes precedence. Otherwise, the state SHALL
+be `unbuilt`.
+The lifecycle record SHALL be persisted in a process-shared SQLite store, and
+its active attempt identity SHALL be persisted with the exact image key. A
+completion or failure from any process SHALL update the record only while that
+attempt remains active. Storage calls SHALL run outside the host event loop.
+
+#### Scenario: Independent handles observe a started and completed bake
+
+- **WHEN** one handle begins and completes a bake for a target
+- **THEN** another handle opened on the same store observes `baking` and then
+  `current` for that exact image key
+
+#### Scenario: A failed refresh retains the last successful image key
+
+- **WHEN** a bake of a new key fails after an earlier key succeeded
+- **THEN** the record reports the new key as failed and retains the earlier
+  successful key
+
+#### Scenario: A superseded process cannot complete or fail the active attempt
+
+- **WHEN** a second attempt starts for the same target and image key
+- **THEN** completion or failure from the first attempt has no effect
+
+#### Scenario: A desired image key changes after a successful bake with no matching attempt
+
+- **WHEN** the successfully baked key differs from the desired key and there is
+  no matching in-flight or failed key
+- **THEN** the image state is `stale`
+
+#### Scenario: An active bake takes precedence over a matching baked key
+
+- **WHEN** the desired key matches both the in-flight and successfully baked keys
+- **THEN** the image state is `baking`
+
+#### Scenario: A matching failed attempt takes precedence over a different baked key
+
+- **WHEN** the desired key matches the failed key and differs from the successfully baked key
+- **THEN** the image state is `failed`
+
+#### Scenario: An older bake completes after a newer attempt starts
+
+- **WHEN** a completion arrives for a superseded bake attempt
+- **THEN** it does not replace the current attempt or successfully baked key
+
+### Requirement: Doctor reports configured builder host status (THE-2759)
+
+`thegn doctor` SHALL report each configured `[host.*]` builder's SSH
+reachability when a probe result is available, its saved heartbeat age and
+headroom sample age, effective image from its resolved host binding, and saved
+host checkpoint. The checkpoint SHALL be labeled separately from the effective
+image so that an older checkpoint does not imply that the current image
+reference was verified. Missing or unprobed values SHALL remain unknown rather
+than being reported as healthy. The JSON report SHALL include the same rows in
+a `builders` array.
+
+#### Scenario: Doctor reports a provisioned builder
+
+- **WHEN** doctor has a saved host row and an SSH reachability result
+- **THEN** the row includes reachability, heartbeat age, headroom sample and
+  age, effective image, and saved host checkpoint as separate facts
+
+#### Scenario: Doctor reports a host without saved samples
+
+- **WHEN** a configured builder has no saved host row or live reachability
+  result
+- **THEN** the missing facts remain unknown and are not inferred from config
+
+### Requirement: Agents can inspect and request admission from the CLI
+
+The CLI SHALL expose `thegn builder status [ENV]`, `thegn builder list`, and
+`thegn builder admit <ENV>`, each with a `--json` form. Status and list JSON
+SHALL use schema version 1 with a `builders` array of rows containing `env`,
+`host`, `state`, `heartbeat_age_ms`, `headroom`, `jobs`, and `reason`. Admission
+JSON SHALL contain schema version 1, `env`, `host`, `decision`, `reason`,
+`headroom`, and `jobs`. A failed probe or configured floor violation SHALL
+return `refuse` with a reason; existing running or queued jobs SHALL return
+`queue`; an idle builder meeting its floors SHALL return `admit`. These commands
+SHALL use the configured SSH transport without requiring a private key in the
+worktree.
+
+#### Scenario: An idle builder admits work
+
+- **WHEN** `thegn builder admit <ENV> --json` probes an SSH builder whose queue
+  is empty and configured resource floors are met
+- **THEN** it returns decision `admit` with the headroom and job sample
+
+#### Scenario: Existing work queues a new job
+
+- **WHEN** `thegn builder admit <ENV> --json` probes an SSH builder with at least
+  one running or queued job
+- **THEN** it returns decision `queue` with the observed counts
+
+#### Scenario: A failed probe refuses admission
+
+- **WHEN** `thegn builder admit <ENV> --json` cannot probe the SSH builder
+- **THEN** it returns decision `refuse` and a reason

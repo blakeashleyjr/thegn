@@ -58,13 +58,16 @@ fn map_proposal(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProposalRow> {
 
 impl Db {
     /// Insert a proposal (`p.id` is ignored). `Ok(false)` when a proposal
-    /// with the same approval triple already exists (INSERT OR IGNORE).
+    /// with the same approval triple already exists. Only that uniqueness
+    /// conflict is ignored: any other constraint failure (an unknown `state`)
+    /// is an error, not a silent "duplicate".
     pub fn put_proposal(&self, p: &ProposalRow) -> Result<bool> {
         let inserted = self.conn().execute(
-            "INSERT OR IGNORE INTO automation_proposals \
+            "INSERT INTO automation_proposals \
              (approval_issue, approval_stage, approval_sha, rule_id, repo_root, issue_id, \
               provider, account, stage, base_sha, created_at_ms, expires_at_ms, state) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13) \
+             ON CONFLICT (approval_issue, approval_stage, approval_sha) DO NOTHING",
             params![
                 p.approval_issue,
                 p.approval_stage,
@@ -165,7 +168,23 @@ impl Db {
     ) -> Result<usize> {
         Ok(self.conn().execute(
             "UPDATE approval_push_nonces SET used_at_ms=?4 \
-             WHERE issue_id=?1 AND stage=?2 AND commit_sha=?3 AND used_at_ms IS NULL",
+             WHERE issue_id=?1 AND stage=?2 AND lower(commit_sha)=lower(?3) \
+             AND used_at_ms IS NULL",
+            params![issue, stage, sha, now_ms],
+        )?)
+    }
+
+    /// Burn unused nonce rows for a hex identity, ignoring ASCII letter case.
+    pub fn void_push_nonces_case_insensitive(
+        &self,
+        issue: &str,
+        stage: &str,
+        sha: &str,
+        now_ms: i64,
+    ) -> Result<usize> {
+        Ok(self.conn().execute(
+            "UPDATE approval_push_nonces SET used_at_ms=?4 \
+             WHERE issue_id=?1 AND stage=?2 AND lower(commit_sha)=lower(?3) AND used_at_ms IS NULL",
             params![issue, stage, sha, now_ms],
         )?)
     }
@@ -224,6 +243,24 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn proposal_put_reports_constraint_failures_instead_of_a_duplicate() {
+        let db = Db::open_memory().unwrap();
+        let mut bad = row("aaaaaaa", 1);
+        bad.state = "bogus".into();
+        assert!(
+            db.put_proposal(&bad).is_err(),
+            "a CHECK failure is an error, not Ok(false)"
+        );
+        assert!(
+            db.proposal_for("linear:THE-1", "start.coder", "aaaaaaa")
+                .unwrap()
+                .is_none()
+        );
+        // The triple is still free for a valid write.
+        assert!(db.put_proposal(&row("aaaaaaa", 1)).unwrap());
     }
 
     #[test]
@@ -299,6 +336,19 @@ mod tests {
             db.consume_push_nonce("b1", 160).unwrap(),
             Some(("linear:THE-2".into(), "coder".into(), "abc1234".into()))
         );
+    }
+
+    #[test]
+    fn voiding_a_triple_burns_nonces_with_equivalent_hex_case() {
+        let db = Db::open_memory().unwrap();
+        db.put_push_nonce("upper", "rule:lead:x", "arm", "A1B2C3D", 100, 1_000)
+            .unwrap();
+        assert_eq!(
+            db.void_push_nonces_case_insensitive("rule:lead:x", "arm", "a1b2c3d", 150)
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.consume_push_nonce("upper", 160).unwrap(), None);
     }
 
     #[test]

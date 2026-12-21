@@ -349,6 +349,19 @@ impl TestPanelState {
             .iter()
             .filter(|n| n.kind == TestNodeKind::Test && !n.placeholder)
             .collect();
+        if self
+            .task
+            .as_ref()
+            .is_some_and(|task| matches!(task.matcher.as_str(), "dart" | "flutter"))
+        {
+            let upgraded_names: std::collections::BTreeSet<&str> = real
+                .iter()
+                .filter_map(|node| node.id.rsplit_once("::").map(|(_, name)| name))
+                .collect();
+            self.by_id.retain(|id, node| {
+                !(upgraded_names.contains(id.as_str()) && node.label.as_str() == id.as_str())
+            });
+        }
         if !real.is_empty() {
             self.by_id.retain(|_, n| !n.placeholder);
         }
@@ -860,6 +873,46 @@ mod tests {
             test_nodes(&st.nodes).iter().all(|n| !n.placeholder),
             "real results suppress re-seeded placeholders"
         );
+    }
+
+    #[test]
+    fn dart_results_retire_matching_legacy_cache_rows_on_partial_run() {
+        let mut state = TestPanelState {
+            task: Some(TestTask::new("dart test", "dart test", "dart")),
+            ..Default::default()
+        };
+        state.apply_cache(TestCache {
+            task: Some(TestTask::new("dart test", "dart test", "dart")),
+            nodes: vec![
+                test_node("works", TestState::Fail, None, None),
+                test_node("untouched", TestState::Fail, None, None),
+            ],
+            summary: TestSummary::default(),
+            discovered: true,
+            fingerprint: String::new(),
+            history: Vec::new(),
+        });
+
+        state.merge_results(&[test_node(
+            "test/a_test.dart::works",
+            TestState::Pass,
+            None,
+            None,
+        )]);
+
+        let tests = test_nodes(&state.nodes);
+        assert_eq!(tests.len(), 2);
+        assert!(
+            tests.iter().any(|node| {
+                node.id == "test/a_test.dart::works" && node.state == TestState::Pass
+            })
+        );
+        assert!(
+            tests
+                .iter()
+                .any(|node| { node.id == "untouched" && node.state == TestState::Fail })
+        );
+        assert!(!tests.iter().any(|node| node.id == "works"));
     }
 
     #[test]

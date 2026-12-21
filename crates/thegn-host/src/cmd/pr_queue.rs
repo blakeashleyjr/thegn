@@ -123,13 +123,13 @@ fn repo_root() -> Result<PathBuf> {
 
 fn rows(root: &Path) -> Result<Vec<PrQueueRow>> {
     let db = Db::open()?;
-    Ok(pr_driver::rows_for_repo(&db, root))
+    pr_driver::rows_for_repo(&db, root)
 }
 
 fn list(json: bool) -> Result<()> {
     let root = repo_root()?;
     let db = Db::open()?;
-    let rows = pr_driver::rows_for_repo(&db, &root);
+    let rows = pr_driver::rows_for_repo(&db, &root)?;
     let listed = listed_rows(&db, &rows)?;
     if json {
         return super::emit_json(&listed);
@@ -144,10 +144,14 @@ fn list(json: bool) -> Result<()> {
         // to the typed refusal so a row that was never refreshed still explains
         // itself instead of reading as an unexplained hold.
         let detail = r
-            .detail
-            .as_deref()
-            .filter(|s| !s.is_empty())
+            .headless_hold_reason()
             .map(str::to_owned)
+            .or_else(|| {
+                r.detail
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
             .or_else(|| r.admission_refusal.as_ref().map(ToString::to_string))
             .unwrap_or_default();
         let wt = match r.worktree.as_deref() {
@@ -160,10 +164,17 @@ fn list(json: bool) -> Result<()> {
             r.status,
             thegn_core::pipeline_report::display_fit(&r.branch, 18),
             wt,
-            if detail.is_empty() {
+            if detail.is_empty() && r.headless_hold_code().is_none() {
                 String::new()
             } else {
-                format!(" — {}", thegn_core::terminal_text::display_text(&detail))
+                let code = r
+                    .headless_hold_code()
+                    .map(|code| format!("[{}] ", code.as_str()))
+                    .unwrap_or_default();
+                format!(
+                    " — {code}{}",
+                    thegn_core::terminal_text::display_text(&detail)
+                )
             },
             outcome_suffix(entry.agent_outcome.as_ref())
         );
@@ -252,8 +263,8 @@ fn add(cfg: &Config, pr: Option<u64>, worktree: Option<String>) -> Result<()> {
     outln!(
         "Queued PR #{} ({} → {}){}.",
         status.number,
-        status.head_ref_name,
-        status.base_ref_name,
+        thegn_core::terminal_text::display_text(&status.head_ref_name),
+        thegn_core::terminal_text::display_text(&status.base_ref_name),
         if bound_worktree.is_some() {
             String::new()
         } else {
@@ -315,7 +326,7 @@ fn rm(number: u64) -> Result<()> {
         .canonicalize()
         .context("canonicalize repo root")?;
     let db = Db::open()?;
-    let mut matches: Vec<_> = pr_driver::rows_for_repo(&db, &root)
+    let mut matches: Vec<_> = pr_driver::rows_for_repo(&db, &root)?
         .into_iter()
         .filter(|row| row.number == number)
         .collect();
@@ -345,7 +356,7 @@ fn rebind(number: u64, worktree: Option<String>, no_worktree: bool) -> Result<()
         .canonicalize()
         .context("canonicalize repo root")?;
     let db = Db::open()?;
-    let rows = pr_driver::rows_for_repo(&db, &root);
+    let rows = pr_driver::rows_for_repo(&db, &root)?;
     let old = rebind_target(&rows, number)?;
     let explicit = worktree.is_some();
     let wt_path = if no_worktree {
@@ -458,6 +469,13 @@ fn status(json: bool) -> Result<()> {
     let root = repo_root()?;
     let rows = rows(&root)?;
     let count = |s: &str| rows.iter().filter(|r| r.status == s).count();
+    let unsupported_headless = rows
+        .iter()
+        .filter(|row| {
+            row.headless_hold_code()
+                == Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        })
+        .count();
     let blocked = rows
         .iter()
         .filter(|r| r.status.starts_with("blocked_"))
@@ -467,16 +485,19 @@ fn status(json: bool) -> Result<()> {
             "total": rows.len(),
             "watching": count("watching"),
             "blocked": blocked,
+            "unsupported_headless_platform": unsupported_headless,
             "agent_running": count("agent_running"),
             "ready": count("ready"),
             "needs_human": count("needs_human"),
         }));
     }
     outln!(
-        "{} queued: {} watching, {} blocked, {} with an agent, {} ready, {} need a human.",
+        "{} queued: {} watching, {} blocked ({} unsupported headless), \
+         {} with an agent, {} ready, {} need a human.",
         rows.len(),
         count("watching"),
         blocked,
+        unsupported_headless,
         count("agent_running"),
         count("ready"),
         count("needs_human")
@@ -489,7 +510,7 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
     let pq = cfg.repo_pr_queue(&root);
     let db = Db::open()?;
 
-    let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)
+    let items: Vec<PrItem> = pr_driver::rows_for_repo(&db, &root)?
         .iter()
         // Settled rows are done with — re-queue one explicitly to look again.
         .filter(|r| !matches!(r.status.as_str(), "merged" | "closed" | "needs_human"))
@@ -524,18 +545,8 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         if json {
             return;
         }
-        // Only settled transitions are worth a line; `merging`/`agent_running`
-        // are transient and would just be noise before the outcome.
-        match step.status {
-            "merged" | "ready" | "needs_human" | "closed" => {
-                let d = if step.detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", step.detail)
-                };
-                outln!("  #{} {}{}", step.number, step.status, d);
-            }
-            _ => {}
+        if let Some(line) = drain_step_line(step) {
+            outln!("{line}");
         }
     });
 
@@ -543,7 +554,7 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
         return super::emit_json(&drain_json(&out));
     }
     for w in &out.warnings {
-        outln!("Warning: {w}");
+        outln!("Warning: {}", thegn_core::terminal_text::display_text(w));
     }
     outln!(
         "Done: {} merged (confirmed), {} merge requested, {} auto-merge armed, {} queued, {} unknown, {} ready, {} still blocked, {} need a human, {} left the queue.",
@@ -560,6 +571,26 @@ fn drain(cfg: &Config, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// The human log line for one drain transition, or `None` for a transient one.
+/// Only settled transitions are worth a line; `merging`/`agent_running` are
+/// transient and would just be noise before the outcome. The detail can carry
+/// forge-supplied text (check names, PR URLs, forge errors), so it is made
+/// inert the same way `list` does.
+fn drain_step_line(step: &PrStep) -> Option<String> {
+    if !matches!(step.status, "merged" | "ready" | "needs_human" | "closed") {
+        return None;
+    }
+    let d = if step.detail.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " — {}",
+            thegn_core::terminal_text::display_text(step.detail)
+        )
+    };
+    Some(format!("  #{} {}{}", step.number, step.status, d))
+}
+
 /// The `drain --json` document. One shape for every exit path, including the
 /// empty queue — scripts must not have to special-case the common no-op.
 fn drain_json(out: &pr_driver::PrOutcome) -> serde_json::Value {
@@ -572,6 +603,7 @@ fn drain_json(out: &pr_driver::PrOutcome) -> serde_json::Value {
         "merge_unknown": out.merge_unknown,
         "ready": out.ready,
         "blocked": out.blocked,
+        "unsupported_headless_platform": out.unsupported_headless_platform,
         "needs_human": out.needs_human,
         "dropped": out.dropped,
         // Non-fatal problems (an unreachable forge, an unresolvable agent), so a
@@ -827,8 +859,33 @@ mod typed_branch_tests {
 
 #[cfg(test)]
 mod drain_json_tests {
-    use super::drain_json;
-    use crate::pr_driver::PrOutcome;
+    use super::{drain_json, drain_step_line};
+    use crate::pr_driver::{PrOutcome, PrStep};
+
+    #[test]
+    fn drain_step_line_makes_forge_text_inert() {
+        let step = PrStep {
+            key: "/repo#7",
+            number: 7,
+            branch: "feat",
+            status: "needs_human",
+            detail: "identity mismatch: https://forge.example/pr/7\u{1b}]52;c;cHduZWQ=\u{7}\nfake line",
+        };
+        let line = drain_step_line(&step).expect("settled transitions are logged");
+        assert!(
+            line.starts_with("  #7 needs_human — identity mismatch"),
+            "{line}"
+        );
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains('\u{7}'), "{line:?}");
+        assert!(!line.contains('\n'), "{line:?}");
+
+        let transient = PrStep {
+            status: "agent_running",
+            ..step
+        };
+        assert!(drain_step_line(&transient).is_none());
+    }
 
     #[test]
     fn auto_merge_armed_is_additive_and_not_reported_as_merged() {
@@ -865,6 +922,19 @@ mod drain_json_tests {
         assert_eq!(json["merge_requested"], serde_json::json!([]));
         assert_eq!(json["confirmed"], serde_json::json!([]));
         assert_eq!(json["merged"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn drain_json_projects_unsupported_headless_holds_as_a_typed_list() {
+        let out = PrOutcome {
+            unsupported_headless_platform: vec![8],
+            ..Default::default()
+        };
+        let reply = drain_json(&out);
+        assert_eq!(
+            reply["unsupported_headless_platform"],
+            serde_json::json!([8])
+        );
     }
 }
 

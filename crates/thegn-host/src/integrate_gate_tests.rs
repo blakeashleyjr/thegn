@@ -1,7 +1,30 @@
 use super::*;
 use crate::integrate::{gate_tip, run_fold};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 use thegn_core::fold::Branch;
+
+#[test]
+fn post_leader_cancellation_keeps_the_gate_held_and_classified_as_cancelled() {
+    let (verdict, keep) = capture_verdict_inner(
+        crate::gate_capture::CaptureResult::CancelledPoisoned {
+            reason: "descendant remained active".into(),
+            log: String::new(),
+        },
+        false,
+        true,
+        false,
+    );
+    assert!(keep, "unresolved descendants must keep the workspace quarantined");
+    assert!(matches!(
+        verdict,
+        GateVerdict::Error {
+            class: GateErrorClass::Cancelled,
+            phase: GatePhase::Gate,
+            ..
+        }
+    ));
+}
 
 #[test]
 fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
@@ -10,6 +33,172 @@ fn sealed_gates_use_the_private_workspace_even_with_default_reuse_settings() {
     let sealed = sealed_workspace_config(&default);
     assert!(!sealed.gate_reuse_worktree);
     assert!(sealed.gate_target_dir.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn reusable_gate_fallback_warning_renders_the_full_directory_error_chain() {
+    use std::io::{self, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(temporary.path(), std::fs::Permissions::from_mode(0o775)).unwrap();
+    let metadata = std::fs::metadata(temporary.path()).unwrap();
+    let requested = temporary.path().join("gate");
+    let error = match Directory::open(&requested, Some(&requested))
+        .context("gate state directory unavailable")
+    {
+        Err(error) => error,
+        Ok(_) => panic!("unsafe ancestor was admitted"),
+    };
+
+    let capture = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(capture.clone())
+        .finish();
+
+    tracing::subscriber::with_default(subscriber, || {
+        warn_reusable_gate_admission_unavailable(temporary.path(), &error);
+    });
+
+    let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.contains("reused gate admission unavailable"),
+        "log: {log}"
+    );
+    assert!(
+        log.contains("gate state directory unavailable"),
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!("path {:?}", temporary.path())),
+        "log: {log}"
+    );
+    assert!(
+        log.contains(&format!(
+            "owner uid {}",
+            std::os::unix::fs::MetadataExt::uid(&metadata)
+        )),
+        "log: {log}"
+    );
+    assert!(log.contains("mode 775"), "log: {log}");
+}
+
+#[test]
+fn gate_checkout_uses_absolute_registration_paths_when_git_prefers_relative_paths() {
+    if !crate::platform::gate_path::verified_workspace_supported() {
+        // Verified workspaces are unsupported on this platform: skip.
+        return;
+    }
+    let f = Fixture::new();
+    git(&f.repo, &["config", "worktree.useRelativePaths", "true"]);
+
+    // Verify that this Git honors the setting before testing the gate override.
+    // Older Git silently ignores the unknown key, which would make a passing
+    // gate a false positive for the regression.
+    let baseline = f.root.path().join("relative-path-probe");
+    let baseline_s = baseline.to_str().unwrap();
+    git(
+        &f.repo,
+        &["worktree", "add", "--detach", baseline_s, &f.first],
+    );
+    let gitfile = std::fs::read_to_string(baseline.join(".git")).unwrap();
+    let gitdir_value = gitfile.strip_prefix("gitdir: ").unwrap().trim();
+    let admin = if Path::new(gitdir_value).is_absolute() {
+        PathBuf::from(gitdir_value)
+    } else {
+        baseline.join(gitdir_value)
+    };
+    let backlink = std::fs::read_to_string(admin.join("gitdir")).unwrap();
+    let relative_paths_written =
+        !Path::new(gitdir_value).is_absolute() && !Path::new(backlink.trim()).is_absolute();
+    git(&f.repo, &["worktree", "remove", "--force", baseline_s]);
+    if !relative_paths_written {
+        // The test Git ignored worktree.useRelativePaths=true: skip.
+        return;
+    }
+
+    let mut config = f.config.clone();
+    config.gate_reuse_worktree = false;
+
+    let workspace = Workspace::prepare(&f.repo, &f.first, &config).unwrap();
+    let gate_gitfile =
+        std::fs::read_to_string(workspace.checkout.worktree.path().join(".git")).unwrap();
+    let gate_gitdir = gate_gitfile.strip_prefix("gitdir: ").unwrap().trim();
+    let gate_backlink = std::fs::read_to_string(Path::new(gate_gitdir).join("gitdir")).unwrap();
+    assert!(Path::new(gate_gitdir).is_absolute());
+    assert!(Path::new(gate_backlink.trim()).is_absolute());
+    drop(workspace);
+
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &config).unwrap(),
+        GateVerdict::Passed
+    ));
+}
+
+#[test]
+fn failed_native_prepare_records_the_registered_worktree_for_quarantine() {
+    let f = Fixture::new();
+    let result = NativeWorkspace::prepare_with(&f.repo, &f.first, |_repo, _parent, _worktree| {
+        Err(anyhow::anyhow!("injected native preparation failure"))
+    });
+    assert!(matches!(
+        result,
+        Err(error) if error.to_string().contains("injected native preparation failure")
+    ));
+    let (canonical_worktree, reason) = poisoned_gate_workspaces()
+        .into_iter()
+        .find(|(_, reason)| reason.contains("injected native preparation failure"))
+        .expect("failed preparation path must be quarantined");
+    assert!(reason.contains("after worktree registration"));
+    let registrations = git(&f.repo, &["worktree", "list", "--porcelain"]);
+    assert!(registrations.lines().any(|line| {
+        line.strip_prefix("worktree ")
+            .is_some_and(|path| Path::new(path) == canonical_worktree.as_path())
+    }));
+    assert!(poisoned_gate_workspaces().iter().any(|(path, reason)| {
+        path == &canonical_worktree && reason.contains("injected native preparation failure")
+    }));
+    assert!(
+        crate::integrate::gate_quarantines()
+            .iter()
+            .any(|(path, reason)| {
+                path == &canonical_worktree
+                    && reason.contains("injected native preparation failure")
+            })
+    );
+    let canonical_worktree_s = canonical_worktree.to_str().unwrap();
+    git(
+        &f.repo,
+        &["worktree", "remove", "--force", canonical_worktree_s],
+    );
+    std::fs::remove_dir_all(canonical_worktree.parent().unwrap()).unwrap();
 }
 
 #[test]
@@ -382,6 +571,29 @@ fn native_gate_command_rewriting_tracked_file_is_rejected_by_snapshot() {
 }
 
 #[test]
+fn native_isolated_snapshot_error_records_quarantine_for_retained_workspace() {
+    let f = Fixture::new();
+    if !posix_shell_gate_only() {
+        return;
+    }
+    let mut config = f.config.clone();
+    config.gate_setup_command = String::new();
+    config.gate_command = "printf rewritten > value".into();
+    let error = run_native_isolated(&f.repo, &f.first, &config, GateExec::Host)
+        .unwrap_err()
+        .to_string();
+    let quarantines = poisoned_gate_workspaces();
+    let (workspace, reason) = quarantines
+        .iter()
+        .find(|(_, reason)| reason.contains("tracked file(s) under test"))
+        .unwrap_or_else(|| panic!("retained native gate was not quarantined: {quarantines:?}"));
+    f.own_temp_parent(workspace.parent().unwrap());
+    assert!(error.contains("tracked file(s) under test"), "{error}");
+    assert!(workspace.ends_with("wt"), "{}", workspace.display());
+    assert!(workspace.exists(), "{reason}");
+}
+
+#[test]
 fn native_gate_unchanged_tracked_tree_passes_snapshot() {
     let f = Fixture::new();
     if !posix_shell_gate_only() {
@@ -718,6 +930,7 @@ fn oversized_configuration_probe_holds_without_echoing_values_or_mutating_checko
 struct Fixture {
     _env: crate::testenv::EnvVarGuard,
     root: tempfile::TempDir,
+    owned_temp_parents: RefCell<Vec<PathBuf>>,
     repo: PathBuf,
     first: String,
     second: String,
@@ -760,6 +973,7 @@ impl Fixture {
             ("GIT_CONFIG_COUNT", "0"),
             ("GIT_CONFIG_PARAMETERS", ""),
             ("GIT_TEMPLATE_DIR", template.to_str().unwrap()),
+            ("SHELL", "/bin/sh"),
         ]);
         let repo = root.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
@@ -792,11 +1006,16 @@ impl Fixture {
         Self {
             _env,
             root,
+            owned_temp_parents: RefCell::new(Vec::new()),
             repo,
             first,
             second,
             config,
         }
+    }
+
+    fn own_temp_parent(&self, path: &Path) {
+        self.owned_temp_parents.borrow_mut().push(path.to_owned());
     }
 
     fn supported_or_refused(&self) -> bool {
@@ -831,6 +1050,22 @@ impl Fixture {
         match gate_tip(&self.repo, oid, &self.config).unwrap() {
             GateVerdict::Error { log, .. } => log,
             other => panic!("expected infrastructure refusal: {other:?}"),
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for path in self.owned_temp_parents.get_mut().drain(..) {
+            if let Err(error) = std::fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "failed to clean retained native gate fixture"
+                );
+            }
         }
     }
 }
@@ -2070,7 +2305,7 @@ fn host_mode_gate_command_is_unchanged() {
     let (command, exec_confirmed, env_file, _) = workspace.command_for("printf gate").unwrap();
     assert!(env_file.is_none());
     let (expected, wrap) = thegn_core::sandbox_cpucap::wrap_background_argv_tagged_reporting(
-        thegn_core::shellinv::direct_argv("printf gate").unwrap(),
+        thegn_core::shellinv::direct_argv("printf gate", "/bin/sh").unwrap(),
         &thegn_core::sandbox_cpucap::ScopeTag {
             kind: thegn_core::sandbox_cpucap::ScopeKind::Gate,
             worktree: workspace.repo.root.path().to_string_lossy().into_owned(),
@@ -2078,7 +2313,11 @@ fn host_mode_gate_command_is_unchanged() {
     );
     assert_eq!(
         exec_confirmed,
-        wrap != thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+        !matches!(
+            wrap,
+            thegn_core::sandbox_cpucap::BackgroundWrap::Wrapped
+                | thegn_core::sandbox_cpucap::BackgroundWrap::NotInSlice
+        )
     );
     let mut actual = vec![command.get_program().to_string_lossy().into_owned()];
     actual.extend(
@@ -2118,4 +2357,43 @@ fn host_mode_gate_command_is_unchanged() {
             .iter()
             .any(|(k, v)| k == "SSH_AUTH_SOCK" && v.is_none())
     );
+}
+
+#[test]
+fn windows_host_gate_resolves_shell_commands_and_preserves_spawn_verdicts() {
+    if thegn_core::sandbox_backend::host_os() != thegn_core::sandbox_backend::HostOs::Windows
+        || thegn_core::shellinv::flavor_of(&thegn_core::util::shell())
+            != thegn_core::shellinv::ShellFlavor::Pwsh
+    {
+        return;
+    }
+    let f = Fixture::new();
+    if !f.supported_or_refused() {
+        return;
+    }
+
+    let mut resolved = f.config.clone();
+    resolved.gate_command = "Write-Output gate".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &resolved).unwrap(),
+        GateVerdict::Passed
+    ));
+
+    let mut missing = f.config.clone();
+    missing.gate_command = "thegn-command-that-does-not-exist".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &missing).unwrap(),
+        GateVerdict::Error {
+            phase: crate::integrate::GatePhase::Gate,
+            class: crate::integrate::GateErrorClass::Spawn,
+            ..
+        }
+    ));
+
+    let mut failed = f.config.clone();
+    failed.gate_command = "Write-Output gate; exit 1".into();
+    assert!(matches!(
+        gate_tip(&f.repo, &f.first, &failed).unwrap(),
+        GateVerdict::Failed { .. }
+    ));
 }

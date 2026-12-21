@@ -2,7 +2,7 @@
 //! opens it when no external `diff` tool is configured; a configured tool still
 //! wins so power users keep their delta/difftastic setup.
 //!
-//! It is a read-only slice of [`crate::pr_view`]'s Files tab: the same
+//! It is a read-only slice of `crate::pr_view`'s Files tab: the same
 //! file-list ↔ expanded-file navigation, the same `diff_line` renderer, the
 //! same async load pattern (the diff lands over `diff_view_tx` after the modal
 //! opens, so the loop never blocks on git). It shows the worktree's full delta
@@ -139,10 +139,14 @@ impl DiffView {
             }
             self.structural = Some(structural);
         }
+        // The worktree fetch carries no review facts (`review` and
+        // `review_status` both `None`); it must not erase the review status
+        // seeded from the panel when the view opened.
         if let Some(review) = data.review {
-            self.set_review(Some(review), data.review_status.clone());
+            self.set_review(Some(review), data.review_status);
+        } else if data.review_status.is_some() {
+            self.review_status = data.review_status;
         }
-        self.review_status = data.review_status;
         let n = self.row_count();
         if self.sel >= n {
             self.sel = n.saturating_sub(1);
@@ -156,6 +160,21 @@ impl DiffView {
     ) -> bool {
         let source_changed = review.is_none() && self.source == DiffSource::PrReview;
         let changed = self.review != review || self.review_status != status || source_changed;
+        let projection_changed = self
+            .review
+            .as_ref()
+            .map(|snapshot| (&snapshot.diff, &snapshot.conversation))
+            != review
+                .as_ref()
+                .map(|snapshot| (&snapshot.diff, &snapshot.conversation));
+        let open_path = self.open_file.and_then(|index| {
+            self.review
+                .as_ref()?
+                .diff
+                .files
+                .get(index)
+                .map(|file| file.path.clone())
+        });
         if source_changed {
             self.source = DiffSource::Worktree;
             self.open_file = None;
@@ -164,6 +183,20 @@ impl DiffView {
         }
         self.review = review;
         self.review_status = status;
+        if self.source == DiffSource::PrReview && projection_changed {
+            // Preserve the expanded path across file removal or reordering.
+            if self.open_file.is_some() {
+                self.open_file = open_path.and_then(|path| {
+                    self.active_diff()
+                        .and_then(|diff| diff.files.iter().position(|file| file.path == path))
+                });
+                if self.open_file.is_none() {
+                    self.sel = 0;
+                    self.scroll.set(0);
+                }
+            }
+            self.sel = self.sel.min(self.row_count().saturating_sub(1));
+        }
         changed
     }
 
@@ -282,23 +315,9 @@ impl DiffView {
     /// `include_current` a match at `sel` counts. No matches: leave `sel`.
     fn step_match(&mut self, forward: bool, include_current: bool) {
         let m = self.search_matches();
-        if m.is_empty() {
-            return;
+        if let Some(next) = search_target(&m, self.sel, forward, include_current) {
+            self.sel = next;
         }
-        let sel = self.sel;
-        let next = if forward {
-            m.iter()
-                .copied()
-                .find(|&i| if include_current { i >= sel } else { i > sel })
-                .unwrap_or(m[0])
-        } else {
-            m.iter()
-                .rev()
-                .copied()
-                .find(|&i| i < sel)
-                .unwrap_or(m[m.len() - 1])
-        };
-        self.sel = next;
     }
 
     fn move_sel(&mut self, delta: isize) {
@@ -619,8 +638,12 @@ impl DiffView {
             let text = if m.is_empty() {
                 format!("/{} no match", search.query)
             } else {
-                let pos = m.iter().position(|&i| i >= self.sel).unwrap_or(0);
-                format!("/{} {}/{}", search.query, pos + 1, m.len())
+                // Only claim a position when the cursor is on a match.
+                match m.iter().position(|&i| i == self.sel) {
+                    Some(pos) => format!("/{} {}/{}", search.query, pos + 1, m.len()),
+                    None if m.len() == 1 => format!("/{} 1 match", search.query),
+                    None => format!("/{} {} matches", search.query, m.len()),
+                }
             };
             return Line::segs(vec![seg(Tok::Slot(S::Dim), text)]);
         }
@@ -699,7 +722,9 @@ impl DiffView {
         };
         let mut out = vec![(Line::Blank, false)];
         // A structural failure shows the internal view under a one-line notice.
-        if let Some(Err(notice)) = &self.structural {
+        if self.source == DiffSource::Worktree
+            && let Some(Err(notice)) = &self.structural
+        {
             out.push((
                 Line::segs(vec![seg(
                     Tok::Hue(thegn_core::theme::Hue::Amber),
@@ -858,9 +883,41 @@ impl DiffView {
     }
 }
 
+/// Select a wrapped search result from an ordered set of row indices.
+pub(crate) fn search_target(
+    matches: &[usize],
+    selected: usize,
+    forward: bool,
+    include_current: bool,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    Some(if forward {
+        matches
+            .iter()
+            .copied()
+            .find(|&index| {
+                if include_current {
+                    index >= selected
+                } else {
+                    index > selected
+                }
+            })
+            .unwrap_or(matches[0])
+    } else {
+        matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&index| index < selected)
+            .unwrap_or(matches[matches.len() - 1])
+    })
+}
+
 /// Bold the case-insensitive occurrences of `query` inside a line's segs
 /// (left cluster of a split row). Lines it cannot split safely pass through.
-fn emphasise_line(line: Line, query: &str) -> Line {
+pub(crate) fn emphasise_line(line: Line, query: &str) -> Line {
     match line {
         Line::Segs(segs) => Line::Segs(emphasise_segs(segs, query)),
         Line::Split { l, r } => Line::Split {
@@ -879,18 +936,32 @@ fn emphasise_segs(segs: Vec<crate::seg::Seg>, query: &str) -> Vec<crate::seg::Se
     let mut out = Vec::with_capacity(segs.len());
     for s in segs {
         let lower = s.text.to_lowercase();
-        let found = (lower.len() == s.text.len())
-            .then(|| lower.find(&q))
-            .flatten()
-            .filter(|&a| {
-                let b = a + q.len();
-                s.text.is_char_boundary(a) && s.text.is_char_boundary(b)
-            });
-        let Some(a) = found else {
+        let Some(lower_start) = lower.find(&q) else {
             out.push(s);
             continue;
         };
-        let b = a + q.len();
+        let lower_end = lower_start + q.len();
+        let mut lower_offset = 0;
+        let mut source_start = None;
+        let mut source_end = None;
+        for (source_offset, character) in s.text.char_indices() {
+            let lowered: String = character.to_lowercase().collect();
+            let next_lower_offset = lower_offset + lowered.len();
+            if source_start.is_none()
+                && lower_offset <= lower_start
+                && lower_start < next_lower_offset
+            {
+                source_start = Some(source_offset);
+            }
+            if lower_offset < lower_end && lower_end <= next_lower_offset {
+                source_end = Some(source_offset + character.len_utf8());
+            }
+            lower_offset = next_lower_offset;
+        }
+        let (Some(a), Some(b)) = (source_start, source_end) else {
+            out.push(s);
+            continue;
+        };
         if a > 0 {
             let mut before = s.clone();
             before.text = s.text[..a].to_string();
@@ -1713,6 +1784,184 @@ mod tests {
         assert!(footer_text(&v).starts_with("/rs 1/2"));
         v.handle_key(&KeyCode::Char('n'), Modifiers::NONE);
         assert!(footer_text(&v).starts_with("/rs 2/2"));
+    }
+
+    #[test]
+    fn search_footer_does_not_claim_a_match_position_off_match() {
+        let mut v = loaded();
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('/'), Modifiers::NONE);
+        type_str(&mut v, "ctx");
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert!(footer_text(&v).starts_with("/ctx 1/1"));
+        // Moving onto "+new" leaves the only match behind.
+        v.handle_key(&KeyCode::Char('j'), Modifiers::NONE);
+        assert_eq!(v.sel, 1);
+        let footer = footer_text(&v);
+        assert!(!footer.contains("1/1"), "footer claimed a match: {footer}");
+        assert!(footer.starts_with("/ctx 1 match"));
+    }
+
+    #[test]
+    fn worktree_delivery_keeps_the_review_status_seeded_at_open() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        // `open_diff_view` seeds the panel's review facts before the fetch.
+        v.set_review(None, Some("stale PR review snapshot".into()));
+        // `spawn_diff_view_fetch` never carries review facts.
+        v.apply_data(DiffViewData {
+            generation: 1,
+            diff: Some(sample()),
+            structural: None,
+            review: None,
+            review_status: None,
+        });
+        assert_eq!(v.review_status.as_deref(), Some("stale PR review snapshot"));
+        assert!(footer_text(&v).contains("stale PR review snapshot"));
+    }
+
+    #[test]
+    fn refreshed_review_with_fewer_files_does_not_strand_the_open_file() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            None,
+        );
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('j'), Modifiers::NONE);
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert_eq!(v.open_file, Some(1));
+        let mut shorter = sample();
+        shorter.files.truncate(1);
+        assert!(v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: shorter.clone(),
+                ..Default::default()
+            }),
+            None,
+        ));
+        assert_eq!(v.open_file, None, "file 1 no longer exists");
+        assert!(v.sel < v.row_count());
+        // A shrinking expanded file clamps the cursor onto a real row.
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        v.handle_key(&KeyCode::Char('G'), Modifiers::NONE);
+        assert_eq!(v.sel, v.row_count() - 1, "cursor on the last diff line");
+        shorter.files[0].hunks[0].lines.truncate(1);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: shorter,
+                ..Default::default()
+            }),
+            None,
+        );
+        assert_eq!(v.open_file, Some(0));
+        assert_eq!(v.sel, v.row_count() - 1, "clamped onto the surviving line");
+        assert!(matches!(
+            v.handle_key(&KeyCode::Char('e'), Modifiers::NONE),
+            DiffViewOutcome::OpenInIde { line: Some(1), .. }
+        ));
+    }
+
+    #[test]
+    fn refreshed_review_collapses_when_the_expanded_path_disappears() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            None,
+        );
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert_eq!(v.open_file, Some(0));
+
+        let mut remaining = sample();
+        remaining.files.remove(0);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: remaining,
+                ..Default::default()
+            }),
+            None,
+        );
+
+        assert_eq!(v.open_file, None);
+        assert!(format!("{:?}", v.body_lines(80)).contains("b.rs"));
+    }
+
+    #[test]
+    fn refreshed_review_keeps_the_expanded_path_when_files_reorder() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            None,
+        );
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        v.handle_key(&KeyCode::Enter, Modifiers::NONE);
+        assert_eq!(v.open_file, Some(0));
+
+        let mut reordered = sample();
+        reordered.files.reverse();
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: reordered,
+                ..Default::default()
+            }),
+            None,
+        );
+
+        assert_eq!(v.open_file, Some(1));
+        // The cursor is still on the hunk header of the same file (`a.rs`).
+        let outcome = v.handle_key(&KeyCode::Char('e'), Modifiers::NONE);
+        assert!(
+            matches!(&outcome, DiffViewOutcome::OpenInIde { path: Some(path), .. } if path == "a.rs"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn worktree_failure_does_not_hide_pr_review_source() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        v.apply_data(DiffViewData {
+            generation: 1,
+            diff: None,
+            structural: Some(Err("unavailable: branch-point diff failed".into())),
+            review: None,
+            review_status: None,
+        });
+        v.set_review(
+            Some(thegn_core::review::PrReviewSnapshot {
+                diff: sample(),
+                ..Default::default()
+            }),
+            None,
+        );
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+
+        let rendered = format!("{:?}", v.body_lines(80));
+        assert!(rendered.contains("a.rs"));
+        assert!(!rendered.contains("branch-point diff failed"));
+    }
+
+    #[test]
+    fn status_only_review_update_does_not_recount_or_clamp_rows() {
+        let mut v = DiffView::with_structural("t".into(), 1, false);
+        let review = thegn_core::review::PrReviewSnapshot {
+            diff: sample(),
+            ..Default::default()
+        };
+        v.set_review(Some(review.clone()), None);
+        v.handle_key(&KeyCode::Tab, Modifiers::NONE);
+        v.sel = 17;
+
+        assert!(v.set_review(Some(review), Some("refreshing".into())));
+        assert_eq!(v.sel, 17);
     }
 
     #[test]

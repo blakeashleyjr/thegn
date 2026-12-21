@@ -103,6 +103,17 @@ pub(crate) fn visible_indices(
     idx
 }
 
+/// Resolve the selected notification through the same order the section
+/// renders, including read visibility and approval pinning.
+pub(crate) fn selected_notification<'a>(
+    panel: &'a crate::panel::PanelData,
+    ui: &crate::panel::PanelUi,
+) -> Option<&'a Notification> {
+    visible_indices(panel, ui)
+        .get(ui.notifications_cursor)
+        .and_then(|&i| panel.notifications.get(i))
+}
+
 /// True for an approval-request row (`agent_attention` with a well-formed
 /// `approval:` source ref).
 pub(crate) fn is_approval(n: &Notification) -> bool {
@@ -332,10 +343,10 @@ fn normal_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     hints.extend([
         ("x", "read"),
         ("d", "delete"),
-        ("a", "clear"),
+        ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"
@@ -464,10 +475,10 @@ fn half_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         ("/ ", "search"),
         ("x", "read"),
         ("d", "delete"),
-        ("a", "clear"),
+        ("a", "clear all"),
         (
             "g",
-            if crate::panel::scope::system_all() {
+            if ctx.model.panel.scope.system_all {
                 "this repo"
             } else {
                 "all worktrees"
@@ -496,7 +507,10 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     if counts.info > 0 {
         count_parts.push(format!("{} low", counts.info));
     }
-    count_parts.push(format!("{} shown", ctx.model.panel.notifications.len()));
+    // "shown" is the rows the list actually renders: the loaded set also holds
+    // up to the retained read rows, which the show-read toggle and `/` filter
+    // hide.
+    count_parts.push(format!("{} shown", items.len()));
     if ctx.ui.notifications_show_read && ctx.model.panel.notifications_hidden_read > 0 {
         count_parts.push(format!(
             "+{} older read",
@@ -570,6 +584,7 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
             )
         })
         .collect();
+    let has_approvals = items.iter().any(|n| is_approval(n));
 
     // Right column: detail for cursor item
     let detail_rows: Vec<Vec<Seg>> = if let Some(n) = items.get(cursor) {
@@ -582,6 +597,9 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
         vec![vec![seg(f(), "select a notification")]]
     };
 
+    if has_approvals {
+        rows.push(approvals_header());
+    }
     rows.extend(list_detail(
         Section::Notifications,
         &list_rows,
@@ -592,16 +610,23 @@ fn full_view(ctx: &SectionCtx) -> Vec<PanelRow> {
     ));
 
     rows.push(rule());
-    rows.push(hint_row(&[
+    let mut hints = Vec::new();
+    if has_approvals {
+        hints.extend([("y", "approve"), ("n", "reject")]);
+    }
+    hints.extend([
         ("↵", "jump"),
         ("space", "expand"),
         ("o", "open"),
         ("/ ", "search"),
+    ]);
+    hints.extend([
         ("x", "read"),
         ("d", "delete"),
         ("a", "clear all"),
         ("A", "show all"),
-    ]));
+    ]);
+    rows.push(hint_row(&hints));
     rows
 }
 
@@ -699,6 +724,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 60,
@@ -731,6 +757,7 @@ mod tests {
             ..Default::default()
         };
         let ctx = SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 70,
@@ -832,6 +859,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -866,6 +894,7 @@ mod tests {
             ..Default::default()
         };
         let rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &expanded,
             cols: 39,
@@ -888,6 +917,7 @@ mod tests {
             ..Default::default()
         };
         let compact_rows = content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &compact,
             cols: 39,
@@ -914,6 +944,7 @@ mod tests {
                 ..Default::default()
             };
             let text = rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 75,
@@ -937,6 +968,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 75,
@@ -970,6 +1002,7 @@ mod tests {
             ..Default::default()
         };
         let text = rendered_text(&content(&SectionCtx {
+            pipeline_lane: None,
             model: &model,
             ui: &ui,
             cols: 150,
@@ -981,5 +1014,166 @@ mod tests {
             .map(|part| part.text.as_str())
             .collect::<String>();
         assert!(chip.contains("⚑ 2"));
+    }
+
+    #[test]
+    fn full_header_shown_counts_only_listed_rows() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = vec![
+            test_notification(NotificationKind::AgentFailed, false, "alpha unread"),
+            Notification {
+                id: 2,
+                ..test_notification(NotificationKind::Assigned, false, "beta unread")
+            },
+            Notification {
+                id: 3,
+                ..test_notification(NotificationKind::AgentDone, true, "alpha read")
+            },
+        ];
+        let render = |ui: &crate::panel::PanelUi| {
+            rendered_text(&content(&SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui,
+                cols: 150,
+                rows: 20,
+            }))
+        };
+        let base = || crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        // The retained read row is hidden while show-read is off.
+        let text = render(&base());
+        assert!(text.contains("2 shown"), "{text}");
+        // Show-read lists it.
+        let text = render(&crate::panel::PanelUi {
+            notifications_show_read: true,
+            ..base()
+        });
+        assert!(text.contains("3 shown"), "{text}");
+        // A committed filter narrows what is listed.
+        let text = render(&crate::panel::PanelUi {
+            notifications_filter: "beta".into(),
+            ..base()
+        });
+        assert!(text.contains("1 shown"), "{text}");
+    }
+
+    #[test]
+    fn full_view_labels_approval_group_and_shows_approval_hints() {
+        let mut model = crate::chrome::FrameModel::default();
+        model
+            .panel
+            .notifications
+            .push(approval_row(2, "abcdef1", "untrusted message"));
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+        let text = rendered_text(&rows);
+        assert!(text.contains("Approvals  y approve · n reject"), "{text}");
+        let hint = rows.last().expect("full view hints");
+        let Line::Segs(hint_segs) = &hint.line else {
+            panic!("full view hint row should contain segments");
+        };
+        let hint_text = hint_segs
+            .iter()
+            .map(|seg| seg.text.as_str())
+            .collect::<String>();
+        assert!(hint_text.contains("y approve") && hint_text.contains("n reject"));
+        assert!(rows.iter().any(|row| {
+            row.hit.is_none()
+                && matches!(
+                    &row.line,
+                    Line::Segs(segs) if segs.iter().any(|seg| seg.text == "Approvals  ")
+                )
+        }));
+    }
+
+    #[test]
+    fn full_scrolled_approval_window_keeps_heading_and_original_hits() {
+        let mut model = crate::chrome::FrameModel::default();
+        model.panel.notifications = (0..30)
+            .map(|i| approval_row(i, "abcdef1", "approval request"))
+            .collect();
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            notifications_cursor: 20,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 150,
+            rows: 20,
+        });
+
+        let heading = rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    &row.line,
+                    Line::Segs(segs) if segs.iter().any(|seg| seg.text == "Approvals  ")
+                )
+            })
+            .expect("approval heading remains visible");
+        let selected = rows
+            .iter()
+            .position(|row| row.hit == Some(PanelHit::Row(Section::Notifications, 20)))
+            .expect("selected approval keeps its original hit index");
+        assert!(heading < selected, "heading must precede selected approval");
+        assert!(rows[heading].hit.is_none(), "heading is not actionable");
+        let text = rendered_text(&rows);
+        assert!(text.contains("↑14 above"), "{text}");
+        assert!(text.contains("+3 more"), "{text}");
+    }
+
+    #[test]
+    fn full_narrow_footer_paints_approval_shortcuts_before_clipping() {
+        let mut model = crate::chrome::FrameModel::default();
+        model
+            .panel
+            .notifications
+            .push(approval_row(2, "abcdef1", "approval request"));
+        let ui = crate::panel::PanelUi {
+            open: Section::Notifications,
+            width: crate::layout::PanelWidth::Full,
+            ..Default::default()
+        };
+        let rows = content(&SectionCtx {
+            pipeline_lane: None,
+            model: &model,
+            ui: &ui,
+            cols: 40,
+            rows: 20,
+        });
+        let footer = rows.last().expect("full view footer");
+        let mut surface = termwiz::surface::Surface::new(40, 1);
+        crate::seg::draw_line(
+            &mut surface,
+            0,
+            0,
+            40,
+            &footer.line,
+            crate::seg::Tok::Slot(crate::chrome::S::Panel),
+        );
+        let painted = surface.screen_cells()[0]
+            .iter()
+            .map(|cell| cell.str())
+            .collect::<String>();
+        assert!(painted.contains("y approve"), "{painted}");
+        assert!(painted.contains("n reject"), "{painted}");
     }
 }

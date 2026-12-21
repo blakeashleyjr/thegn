@@ -89,10 +89,21 @@ pub type RateLimiter = TokenBucket;
 /// window. Invalid or absent values use the same conservative one-second
 /// delay as a typical webhook service.
 pub fn parse_retry_after(value: Option<&str>) -> Duration {
+    parse_retry_after_within_budget(value).0
+}
+
+/// Parse and clamp `Retry-After`, retaining whether the advertised delay was
+/// beyond the supported retry window so callers can drop instead of retrying
+/// before the upstream permits another request.
+pub fn parse_retry_after_within_budget(value: Option<&str>) -> (Duration, bool) {
     let seconds = value
         .and_then(|value| value.trim().parse::<u64>().ok())
         .unwrap_or(1);
-    Duration::from_secs(seconds).min(MAX_RETRY_AFTER)
+    let advertised = Duration::from_secs(seconds);
+    (
+        advertised.min(MAX_RETRY_AFTER),
+        advertised > MAX_RETRY_AFTER,
+    )
 }
 
 #[cfg(test)]
@@ -129,6 +140,14 @@ mod tests {
         assert_eq!(parse_retry_after(Some("999999")), MAX_RETRY_AFTER);
         assert_eq!(parse_retry_after(Some("garbage")), Duration::from_secs(1));
         assert_eq!(parse_retry_after(None), Duration::from_secs(1));
+        assert_eq!(
+            parse_retry_after_within_budget(Some("120")),
+            (MAX_RETRY_AFTER, true)
+        );
+        assert_eq!(
+            parse_retry_after_within_budget(Some("30")),
+            (MAX_RETRY_AFTER, false)
+        );
     }
 
     #[test]

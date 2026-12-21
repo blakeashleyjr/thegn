@@ -298,6 +298,9 @@ fn serve_proxy_with(
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return response(client, "431 Request Header Fields Too Large");
         }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return response(client, "400 Bad Request");
+        }
         Err(error) => return Err(error),
     };
     let request = match parse_request(&header) {
@@ -364,9 +367,10 @@ fn read_header(reader: &mut impl Read) -> std::io::Result<Vec<u8>> {
             return Ok(bytes);
         }
     }
+    // Only EOF ends the loop early: the oversized case returned above.
     Err(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "HTTP proxy header too large or incomplete",
+        std::io::ErrorKind::UnexpectedEof,
+        "HTTP proxy header incomplete",
     ))
 }
 
@@ -390,9 +394,7 @@ fn parse_request(header: &[u8]) -> Result<Request, &'static str> {
         (host, port, String::new())
     } else {
         let rest = target.strip_prefix("http://").ok_or("400 Bad Request")?;
-        let split = rest
-            .find('/')
-            .unwrap_or(rest.find('?').unwrap_or(rest.len()));
+        let split = rest.find(['/', '?']).unwrap_or(rest.len());
         let authority = &rest[..split];
         let tail = &rest[split..];
         let path = if tail.is_empty() {
@@ -460,6 +462,9 @@ trait CloneStream: Read + Write + Send + 'static {
     fn try_clone_stream(&self) -> std::io::Result<Self>
     where
         Self: Sized;
+
+    /// Half-close the write side so the peer reads EOF.
+    fn shutdown_write(&self) -> std::io::Result<()>;
 }
 
 trait ProxyStream: CloneStream {
@@ -493,11 +498,19 @@ impl CloneStream for TcpStream {
     fn try_clone_stream(&self) -> std::io::Result<Self> {
         self.try_clone()
     }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
+    }
 }
 
 impl CloneStream for UnixStream {
     fn try_clone_stream(&self) -> std::io::Result<Self> {
         self.try_clone()
+    }
+
+    fn shutdown_write(&self) -> std::io::Result<()> {
+        self.shutdown(std::net::Shutdown::Write)
     }
 }
 
@@ -511,13 +524,26 @@ where
     let forward = thegn_core::thread_name::spawn_named("thegn-l-copy", move || {
         // QoS: background; copies bytes for an active socket relay.
         crate::platform::qos::set_self(crate::platform::qos::Qos::Background);
-        std::io::copy(&mut a_read, &mut b_write)
+        let copied = std::io::copy(&mut a_read, &mut b_write);
+        // Pass the EOF on: without it the peer waits for the idle timeout.
+        half_close(&b_write);
+        copied
     });
     let reverse = std::io::copy(&mut b, &mut a);
+    half_close(&a);
     forward
         .join()
         .map_err(|_| std::io::Error::other("Lead relay copy thread panicked"))??;
     reverse.map(|_| ())
+}
+
+/// Best-effort write-side shutdown; the peer may already be gone.
+fn half_close(stream: &impl CloneStream) {
+    if let Err(error) = stream.shutdown_write()
+        && error.kind() != std::io::ErrorKind::NotConnected
+    {
+        tracing::debug!(%error, "could not half-close a Lead relay stream");
+    }
 }
 
 fn run_sandbox(
@@ -625,6 +651,9 @@ fn serve_tcp_proxy(mut client: TcpStream, mut unix: UnixStream) -> std::io::Resu
         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
             return response(&mut client, "431 Request Header Fields Too Large");
         }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return response(&mut client, "400 Bad Request");
+        }
         Err(error) => return Err(error),
     };
     unix.write_all(&header)?;
@@ -698,6 +727,13 @@ mod tests {
     }
 
     #[test]
+    fn absolute_http_query_cannot_extend_the_authority() {
+        let result =
+            parse_request(b"GET http://example.test?a=/b HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        assert!(matches!(result, Err("400 Bad Request")));
+    }
+
+    #[test]
     fn connect_proxy_tunnels_bytes_both_directions() {
         let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = upstream.local_addr().unwrap().port();
@@ -729,6 +765,84 @@ mod tests {
         drop(client);
         echo.join().unwrap();
         proxy.join().unwrap();
+    }
+
+    /// Read a proxy response header byte by byte.
+    fn read_response_header(client: &mut impl Read) -> Vec<u8> {
+        let mut response = Vec::new();
+        let mut byte = [0];
+        while !response.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            response.push(byte[0]);
+        }
+        response
+    }
+
+    #[test]
+    fn upstream_close_reaches_the_client_without_waiting_for_the_idle_timeout() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            let mut request = [0; 4];
+            stream.read_exact(&mut request).unwrap();
+            // A close-delimited reply: the body ends when the server closes.
+            stream.write_all(b"pong").unwrap();
+        });
+        let (mut client, mut server_side) = UnixStream::pair().unwrap();
+        let proxy = thread::spawn(move || serve_proxy_with(&mut server_side, allowed));
+        write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(read_response_header(&mut client).starts_with(b"HTTP/1.1 200"));
+        client.write_all(b"ping").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut body = Vec::new();
+        client
+            .read_to_end(&mut body)
+            .expect("the client reads EOF once the upstream closes");
+        assert_eq!(body, b"pong");
+        server.join().unwrap();
+        drop(client);
+        proxy.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn client_half_close_reaches_the_upstream() {
+        let upstream = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = upstream.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            stream
+                .read_to_end(&mut request)
+                .expect("the upstream reads EOF once the client half-closes");
+            assert_eq!(request, b"upload");
+            stream.write_all(b"done").unwrap();
+        });
+        let (mut client, mut server_side) = UnixStream::pair().unwrap();
+        let proxy = thread::spawn(move || serve_proxy_with(&mut server_side, allowed));
+        write!(client, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(read_response_header(&mut client).starts_with(b"HTTP/1.1 200"));
+        client.write_all(b"upload").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"done");
+        server.join().unwrap();
+        proxy.join().unwrap().unwrap();
     }
 
     #[test]
@@ -780,6 +894,60 @@ mod tests {
         client.read_to_end(&mut response).unwrap();
         assert!(response.starts_with(b"HTTP/1.1 431"));
         proxy.join().unwrap();
+    }
+
+    #[test]
+    fn truncated_proxy_header_is_a_bad_request_not_an_oversized_one() {
+        let (mut client, mut proxy_side) = UnixStream::pair().unwrap();
+        let proxy = thread::spawn(move || serve_proxy_with(&mut proxy_side, allowed).unwrap());
+        client.write_all(b"CONNECT 127.0.0.1:").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        proxy.join().unwrap();
+    }
+
+    fn tcp_proxy_client() -> (TcpStream, thread::JoinHandle<std::io::Result<()>>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let (unix, _peer) = UnixStream::pair().unwrap();
+        let proxy = thread::spawn(move || serve_tcp_proxy(server, unix));
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        (client, proxy)
+    }
+
+    #[test]
+    fn truncated_sandbox_tcp_proxy_header_returns_400() {
+        let (mut client, proxy) = tcp_proxy_client();
+        client.write_all(b"CONNECT 127.0.0.1:").unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.starts_with(b"HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        proxy.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn oversized_sandbox_tcp_proxy_header_returns_431() {
+        let (mut client, proxy) = tcp_proxy_client();
+        client.write_all(&vec![b'A'; HEADER_LIMIT + 1]).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 431"));
+        proxy.join().unwrap().unwrap();
     }
 
     #[test]

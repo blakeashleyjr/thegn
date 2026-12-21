@@ -244,7 +244,7 @@ fn host_discovery_probes(cfg: &Config, detail: IdentityDetail) -> Vec<ProbeRepor
 
 fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
     use crate::ci::{client_for_system_with_config, system_for_kind};
-    use crate::ci_credential_report::{self, CredentialMode, Placement, Provider};
+    use crate::ci_credential_report;
     use thegn_core::config::CiProviderKind;
 
     let gitlab_mode = || {
@@ -257,13 +257,12 @@ fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
             ),
         )
     };
-    let with_credential_notes =
-        |mut report: ProbeReport, provider: Provider, mode: CredentialMode| {
-            for placement in Placement::ALL {
-                report = report.note(ci_credential_report::report(provider, mode, placement).note);
-            }
-            report
-        };
+    let with_credential_notes = |mut report: ProbeReport, kind: CiProviderKind| {
+        for row in ci_credential_report::placement_rows(kind, gitlab_mode) {
+            report = report.note(row.note());
+        }
+        report
+    };
     let kind = cfg.ci.provider;
     if kind.is_reserved() {
         return vec![ProbeReport::reserved("ci", kind.as_str())];
@@ -272,27 +271,16 @@ fn ci_probes(cfg: &Config) -> Vec<ProbeReport> {
         CiProviderKind::None => {
             vec![ProbeReport::new("ci", "none", Availability::Ready).note("CI inspection disabled")]
         }
+        // `auto` resolves per worktree, so both providers' placement rows show.
         CiProviderKind::Auto => vec![with_credential_notes(
             ProbeReport::new("ci", "auto", Availability::Ready)
                 .note("resolved per worktree from the origin host / CI files"),
-            Provider::Gitlab,
-            gitlab_mode(),
+            CiProviderKind::Auto,
         )],
         explicit => match system_for_kind(explicit)
             .and_then(|system| client_for_system_with_config(system, &cfg.ci))
         {
-            Some(c) => {
-                let provider = match explicit {
-                    CiProviderKind::Github => Provider::Github,
-                    CiProviderKind::Gitlab => Provider::Gitlab,
-                    _ => return vec![c.probe()],
-                };
-                let mode = match provider {
-                    Provider::Github => CredentialMode::GithubCliManaged,
-                    Provider::Gitlab => gitlab_mode(),
-                };
-                vec![with_credential_notes(c.probe(), provider, mode)]
-            }
+            Some(c) => vec![with_credential_notes(c.probe(), explicit)],
             None => vec![ProbeReport::new(
                 "ci",
                 explicit.as_str(),
@@ -379,18 +367,11 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
             match a.provider {
                 CalendarProviderKind::None => ProbeReport::new("calendar", id, Availability::Ready),
-                CalendarProviderKind::Ics => {
-                    let ok = !a.path.trim().is_empty() && std::path::Path::new(&a.path).exists();
-                    ProbeReport::new(
-                        "calendar",
-                        id,
-                        if ok {
-                            Availability::Ready
-                        } else {
-                            Availability::Unavailable(format!("ics file not found: {}", a.path))
-                        },
-                    )
-                }
+                CalendarProviderKind::Ics => ProbeReport::new(
+                    "calendar",
+                    id,
+                    ics_availability(&a.path, &thegn_core::util::home()),
+                ),
                 CalendarProviderKind::IcsUrl | CalendarProviderKind::CalDav => {
                     ProbeReport::new("calendar", id, Availability::Ready)
                         .note("network provider; not probed offline")
@@ -413,6 +394,22 @@ fn calendar_probes(cfg: &Config) -> Vec<ProbeReport> {
             }
         })
         .collect()
+}
+
+/// An `ics` account's path as the backend reads it: a leading `~` expands
+/// against `home` (the backend's `expand_tilde`), so `path = "~/cal.ics"` is
+/// not reported missing while the calendar itself loads fine.
+fn ics_availability(path: &str, home: &std::path::Path) -> Availability {
+    let expanded = thegn_core::util::expand_tilde_in(path, home);
+    let is_file_or_dir = std::fs::symlink_metadata(&expanded).is_ok_and(|metadata| {
+        let kind = metadata.file_type();
+        kind.is_file() || kind.is_dir()
+    });
+    if !path.trim().is_empty() && is_file_or_dir {
+        Availability::Ready
+    } else {
+        Availability::Unavailable(format!("ics file not found: {path}"))
+    }
 }
 
 /// The weather seam. Nothing is reported while `[weather] enabled = false` —
@@ -1005,6 +1002,53 @@ mod tests {
     }
 
     #[test]
+    fn configured_ics_probe_expands_home_and_rejects_symlink_sources() {
+        use thegn_core::config_calendar::{CalendarAccount, CalendarProviderKind};
+
+        let home = thegn_core::util::home();
+        let temp = tempfile::Builder::new()
+            .prefix("thegn-ics-probe-")
+            .tempdir_in(&home)
+            .expect("temporary directory inside the configured home");
+        std::fs::write(temp.path().join("cal.ics"), "BEGIN:VCALENDAR\n").expect("calendar fixture");
+        let target = temp.path().join("target.ics");
+        std::fs::write(&target, "BEGIN:VCALENDAR\n").expect("symlink target fixture");
+        let link = temp.path().join("linked.ics");
+        thegn_core::fsperm::create_symlink(&target, &link, false).expect("symlink fixture");
+        let relative_home_path = temp
+            .path()
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .join("cal.ics");
+        let symlink_home_path = link
+            .strip_prefix(&home)
+            .expect("fixture is under home")
+            .to_string_lossy()
+            .into_owned();
+        let mut cfg = hermetic_config();
+        cfg.calendar.accounts = vec![
+            CalendarAccount {
+                name: "valid".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{}", relative_home_path.display()),
+                ..Default::default()
+            },
+            CalendarAccount {
+                name: "linked".into(),
+                provider: CalendarProviderKind::Ics,
+                path: format!("~/{symlink_home_path}"),
+                ..Default::default()
+            },
+        ];
+
+        let reports = calendar_probes(&cfg);
+        let valid = reports.iter().find(|r| r.id == "ics:valid").unwrap();
+        assert!(valid.availability.is_ready(), "{valid:?}");
+        let linked = reports.iter().find(|r| r.id == "ics:linked").unwrap();
+        assert!(linked.availability.is_unavailable(), "{linked:?}");
+    }
+
+    #[test]
     fn binary_availability_names_the_missing_binary() {
         match binary_availability("thegn-definitely-not-a-binary-xyz") {
             Availability::Unavailable(w) => {
@@ -1036,7 +1080,13 @@ mod tests {
                 .iter()
                 .filter(|note| note.starts_with("credential placement:"))
                 .count(),
-            3
+            6,
+            "auto shows both GitHub and GitLab placement rows"
+        );
+        assert!(
+            auto.notes
+                .iter()
+                .any(|note| note.starts_with("credential placement: github/local"))
         );
         assert!(
             auto.notes

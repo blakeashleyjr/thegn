@@ -1,7 +1,9 @@
 //! Host-local filesystem snapshot store — the zero-config default. Layout:
 //! `<root>/<repo>/<worktree>/<env>/<snapshot-id>/{manifest.json,bundle,patch,tar}`
 //! with `<root>` = `[lifecycle.snapshot] dir` or
-//! `$XDG_STATE_HOME/thegn/snapshots`.
+//! `$XDG_STATE_HOME/thegn/snapshots`. A relative `dir` resolves against
+//! `$XDG_STATE_HOME/thegn`, never the process working directory, so the host
+//! and a CLI restore started elsewhere agree on one root.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -11,7 +13,7 @@ use anyhow::{Context, Result};
 use thegn_core::config_env_tables::SnapshotStoreConfig;
 use thegn_core::snapshot_meta::{SnapshotKey, SnapshotManifest};
 
-use super::SnapshotStore;
+use super::{SnapshotAlreadyExists, SnapshotStore};
 
 const MAX_SNAPSHOT_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -20,16 +22,13 @@ pub struct FsSnapshotStore {
 }
 
 impl FsSnapshotStore {
-    pub fn new(cfg: &SnapshotStoreConfig) -> Self {
-        let dir = cfg.dir.trim();
-        let root = if dir.is_empty() {
-            thegn_core::util::xdg_state_home()
-                .join("thegn")
-                .join("snapshots")
-        } else {
-            PathBuf::from(dir)
-        };
-        FsSnapshotStore { root }
+    pub fn new(cfg: &SnapshotStoreConfig) -> Result<Self> {
+        let state_home = thegn_core::util::xdg_state_home();
+        let fallback_home = thegn_core::util::home();
+        Ok(FsSnapshotStore {
+            root: resolve_configured_root(&cfg.dir, &state_home, &fallback_home)
+                .context("resolve local snapshot store root")?,
+        })
     }
 
     /// Root for one snapshot id. `id` and artifact names come from manifests
@@ -42,8 +41,7 @@ impl FsSnapshotStore {
     fn prepare_dir(&self, dir: &Path) -> Result<()> {
         // Do not chmod ancestors such as /tmp or /home. Validate the configured
         // root, then each store-owned component below it independently.
-        thegn_core::fsperm::ensure_private_dir(&self.root)
-            .with_context(|| format!("prepare private snapshot root {}", self.root.display()))?;
+        self.prepare_root()?;
         let relative = dir
             .strip_prefix(&self.root)
             .context("snapshot path escaped store root")?;
@@ -76,6 +74,43 @@ impl FsSnapshotStore {
                 format!("prepare private snapshot directory {}", current.display())
             })?;
         }
+        Ok(())
+    }
+
+    fn prepare_root(&self) -> Result<()> {
+        let root = if self.root.is_absolute() {
+            self.root.clone()
+        } else {
+            std::env::current_dir()?.join(&self.root)
+        };
+        let mut current = PathBuf::from(std::path::MAIN_SEPARATOR.to_string());
+        for component in root.components().skip(1) {
+            current.push(component.as_os_str());
+            match fs::symlink_metadata(&current) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    anyhow::bail!(
+                        "refusing non-directory snapshot root component {}",
+                        current.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&current).with_context(|| {
+                        format!("create snapshot root component {}", current.display())
+                    })?;
+                    if let Some(parent) = current.parent() {
+                        sync_directory(parent)?;
+                    }
+                    sync_directory(&current)?;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("stat {}", current.display()));
+                }
+            }
+        }
+        thegn_core::fsperm::ensure_private_dir(&root)
+            .with_context(|| format!("prepare private snapshot root {}", root.display()))?;
+        sync_directory(&root)?;
         Ok(())
     }
 
@@ -112,10 +147,7 @@ impl FsSnapshotStore {
                     dst.display()
                 );
             }
-            Ok(_) => anyhow::bail!(
-                "snapshot object {} already exists; refusing to overwrite a published snapshot",
-                dst.display()
-            ),
+            Ok(_) => return Err(already_exists(&dst)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).with_context(|| format!("stat {}", dst.display())),
         }
@@ -127,10 +159,9 @@ impl FsSnapshotStore {
             drop(file);
             match fs::hard_link(&tmp, &dst) {
                 Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => anyhow::bail!(
-                    "snapshot object {} already exists; refusing to overwrite a published snapshot",
-                    dst.display()
-                ),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(already_exists(&dst))
+                }
                 Err(error) => Err(error.into()),
             }
         })();
@@ -167,6 +198,7 @@ impl FsSnapshotStore {
     fn read_file(path: &Path) -> Result<Vec<u8>> {
         let mut file = thegn_core::fsperm::open_regular_file_nofollow(path)
             .with_context(|| format!("open snapshot file {}", path.display()))?;
+        check_private_file(&file, path)?;
         let mut bytes = Vec::new();
         Read::by_ref(&mut file)
             .take(MAX_SNAPSHOT_FILE_BYTES + 1)
@@ -181,6 +213,58 @@ impl FsSnapshotStore {
         }
         Ok(bytes)
     }
+}
+
+/// Use an absolute XDG state home, falling back to the home directory when
+/// the environment value is malformed.
+fn resolve_state_dir(state_home: &Path, fallback_home: &Path) -> Result<PathBuf> {
+    if state_home.is_absolute() {
+        return Ok(state_home.to_path_buf());
+    }
+    if fallback_home.is_absolute() {
+        return Ok(fallback_home.join(".local/state"));
+    }
+    anyhow::bail!(
+        "XDG_STATE_HOME must be absolute and the home directory fallback is not absolute"
+    )
+}
+
+/// Resolve an explicit absolute override without consulting XDG state. All
+/// other roots use a validated absolute state home before joining `thegn`.
+fn resolve_configured_root(dir: &str, state_home: &Path, fallback_home: &Path) -> Result<PathBuf> {
+    let dir = dir.trim();
+    if Path::new(dir).is_absolute() {
+        return Ok(PathBuf::from(dir));
+    }
+    let state_dir = resolve_state_dir(state_home, fallback_home)?.join("thegn");
+    resolve_root(dir, &state_dir)
+}
+
+/// The store root: empty ⇒ `<state_dir>/snapshots`; a relative `dir` is
+/// anchored at the absolute state directory so the result never depends on cwd.
+fn resolve_root(dir: &str, state_dir: &Path) -> Result<PathBuf> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        Ok(state_dir.join("snapshots"))
+    } else {
+        // `join` keeps an absolute `dir` as is.
+        if Path::new(dir).is_absolute() {
+            Ok(PathBuf::from(dir))
+        } else if state_dir.is_absolute() {
+            Ok(state_dir.join(dir))
+        } else {
+            anyhow::bail!("snapshot state directory must be absolute to resolve relative dir")
+        }
+    }
+}
+
+/// Create-only conflict, typed so callers can tell a generation collision
+/// from a retryable failure (see [`SnapshotAlreadyExists`]).
+fn already_exists(dst: &Path) -> anyhow::Error {
+    anyhow::Error::new(SnapshotAlreadyExists {
+        object: dst.display().to_string(),
+    })
+    .context("refusing to overwrite a published snapshot")
 }
 
 fn create_staging_file(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
@@ -201,6 +285,7 @@ fn create_staging_file(dir: &Path, name: &str) -> Result<(PathBuf, File)> {
                 if !thegn_core::fsperm::owned_by_current_user(&meta) {
                     anyhow::bail!("snapshot staging file is owned by another user");
                 }
+                check_private_file(&file, &path)?;
                 return Ok((path, file));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -230,11 +315,45 @@ fn check_private_directory(path: &Path, meta: &fs::Metadata) -> Result<()> {
             path.display()
         );
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 {
+            anyhow::bail!(
+                "snapshot directory {} is group- or world-writable",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
     if thegn_core::fsperm::mode_bits(path)?.is_some_and(|mode| mode & 0o022 != 0) {
         anyhow::bail!(
             "snapshot directory {} is group- or world-writable",
             path.display()
         );
+    }
+    Ok(())
+}
+
+fn check_private_file(file: &File, path: &Path) -> Result<()> {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat opened snapshot file {}", path.display()))?;
+    if !metadata.is_file() || !thegn_core::fsperm::owned_by_current_user(&metadata) {
+        anyhow::bail!(
+            "snapshot file {} is not an owner-owned regular file",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 || metadata.nlink() != 1 {
+            anyhow::bail!(
+                "snapshot file {} is not private or has multiple links",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -313,18 +432,36 @@ impl SnapshotStore for FsSnapshotStore {
         };
         for entry in entries {
             let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+            let meta = match fs::symlink_metadata(entry.path()) {
+                Ok(meta) => meta,
+                // Pruned by a concurrent delete after read_dir saw it.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("stat {}", entry.path().display()));
+                }
+            };
+            if meta.file_type().is_symlink() {
+                // A symlink could redirect restore outside the private root.
+                anyhow::bail!(
+                    "refusing symlinked snapshot entry {}",
+                    entry.path().display()
+                );
+            }
+            if !meta.is_dir() {
+                // Stray files (.DS_Store, editor backups) are not snapshots;
+                // they must not block restore or retention for the worktree.
+                tracing::warn!(
+                    target: "thegn::lifecycle",
+                    path = %entry.path().display(),
+                    "skipping non-directory entry in snapshot prefix"
+                );
+                continue;
+            }
             let id = entry
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("non-UTF-8 snapshot directory name"))?;
             check_component(&id)?;
-            let meta = fs::symlink_metadata(entry.path())?;
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                anyhow::bail!(
-                    "refusing non-directory snapshot entry {}",
-                    entry.path().display()
-                );
-            }
             match self.get_manifest(key, &id) {
                 Ok(manifest) => out.push(manifest),
                 Err(error)
@@ -361,7 +498,12 @@ impl SnapshotStore for FsSnapshotStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
         }
-        fs::remove_dir_all(&dir).with_context(|| format!("delete {}", dir.display()))?;
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            // A concurrent delete removed it after the stat above.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("delete {}", dir.display())),
+        }
         sync_directory(dir.parent().unwrap_or(&self.root))
             .context("sync snapshot directory after delete")
     }
@@ -547,6 +689,95 @@ mod tests {
     }
 
     #[test]
+    fn configured_absolute_dir_is_kept_verbatim() {
+        // Relative and `~` dirs are anchored at the state dir (see
+        // `resolve_configured_root`); an absolute dir is used as is.
+        let absolute = SnapshotStoreConfig {
+            dir: "/srv/snaps".into(),
+            ..SnapshotStoreConfig::default()
+        };
+        assert_eq!(
+            FsSnapshotStore::new(&absolute).unwrap().root,
+            PathBuf::from("/srv/snaps")
+        );
+    }
+
+    #[test]
+    fn concurrent_deletes_of_one_snapshot_all_succeed() {
+        // `delete` documents that a missing snapshot is not an error because
+        // retention pruning races with itself. Every racer must succeed.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        for round in 0..300 {
+            let id = format!("gen-{round}");
+            for name in ["bundle", "patch", "tar", "manifest.json"] {
+                s.put(&k, &id, name, b"data").unwrap();
+            }
+            let barrier = std::sync::Barrier::new(8);
+            let failures = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let (s, k, id, barrier) = (&s, &k, &id, &barrier);
+                        scope.spawn(move || {
+                            barrier.wait();
+                            s.delete(k, id).err().map(|error| format!("{error:#}"))
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(failures.is_empty(), "round {round}: {failures:?}");
+            assert!(!s.snap_dir(&k, &id).unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn list_concurrent_with_retention_delete_never_fails() {
+        // Retention listing races with pruning; a snapshot that disappears
+        // mid-listing is simply absent, never an error.
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        let keeper = manifest(1);
+        s.put_manifest(&k, &keeper).unwrap();
+        for round in 0..300 {
+            let ids: Vec<String> = (0..16).map(|n| format!("gen-{round}-{n:02}")).collect();
+            for id in &ids {
+                s.put(&k, id, "bundle", b"data").unwrap();
+            }
+            let barrier = std::sync::Barrier::new(5);
+            let failures = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in ids.chunks(4) {
+                    let (s, k, barrier) = (&s, &k, &barrier);
+                    handles.push(scope.spawn(move || {
+                        barrier.wait();
+                        chunk
+                            .iter()
+                            .find_map(|id| s.delete(k, id).err())
+                            .map(|error| format!("delete: {error:#}"))
+                    }));
+                }
+                let (s, k, barrier) = (&s, &k, &barrier);
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    (0..4).find_map(|_| s.list(k).err().map(|e| format!("list: {e:#}")))
+                }));
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert!(failures.is_empty(), "round {round}: {failures:?}");
+        }
+        assert_eq!(s.list(&k).unwrap(), vec![keeper]);
+    }
+
+    #[test]
     fn path_shaped_ids_and_names_are_rejected() {
         let tmp = tempfile::tempdir().unwrap();
         let s = store(tmp.path());
@@ -570,6 +801,89 @@ mod tests {
         .unwrap();
         assert!(s.get_manifest(&k, "directory-id").is_err());
         assert!(s.list(&k).is_err());
+    }
+
+    #[test]
+    fn create_only_conflicts_are_typed_snapshot_already_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        s.put(&k, "gen-1", "bundle", b"data").unwrap();
+        let m = manifest(10);
+        s.put_manifest(&k, &m).unwrap();
+
+        let artifact = s.put(&k, "gen-1", "bundle", b"evil").unwrap_err();
+        let manifest_error = s.put_manifest(&k, &m).unwrap_err();
+
+        let artifact_conflict = artifact.downcast_ref::<SnapshotAlreadyExists>().unwrap();
+        let expected_artifact = s
+            .snap_dir(&k, "gen-1")
+            .unwrap()
+            .join("bundle")
+            .display()
+            .to_string();
+        assert_eq!(artifact_conflict.object, expected_artifact);
+        let manifest_conflict = manifest_error
+            .downcast_ref::<SnapshotAlreadyExists>()
+            .unwrap();
+        let expected_manifest = s
+            .snap_dir(&k, &m.id)
+            .unwrap()
+            .join("manifest.json")
+            .display()
+            .to_string();
+        assert_eq!(manifest_conflict.object, expected_manifest);
+    }
+
+    #[test]
+    fn relative_dir_resolves_against_absolute_state_dir_not_cwd() {
+        let state = Path::new("/state/thegn");
+        assert_eq!(resolve_root("", state).unwrap(), state.join("snapshots"));
+        assert_eq!(resolve_root("  ", state).unwrap(), state.join("snapshots"));
+        assert_eq!(resolve_root("snaps", state).unwrap(), state.join("snaps"));
+        assert_eq!(
+            resolve_root("/srv/thegn-snaps", state).unwrap(),
+            PathBuf::from("/srv/thegn-snaps")
+        );
+        assert_eq!(
+            resolve_state_dir(Path::new("state"), Path::new("/home/test")).unwrap(),
+            Path::new("/home/test/.local/state")
+        );
+        assert!(resolve_state_dir(Path::new("state"), Path::new("home")).is_err());
+        assert_eq!(
+            resolve_configured_root("snaps", Path::new("state"), Path::new("/home/test"))
+                .unwrap(),
+            Path::new("/home/test/.local/state/thegn/snaps")
+        );
+        assert!(
+            resolve_configured_root("snaps", Path::new("state"), Path::new("home")).is_err()
+        );
+        assert_eq!(
+            resolve_configured_root("/srv/snaps", Path::new("state"), Path::new("home"))
+                .unwrap(),
+            Path::new("/srv/snaps")
+        );
+        let cfg = SnapshotStoreConfig {
+            dir: "snaps".into(),
+            ..SnapshotStoreConfig::default()
+        };
+        let root = FsSnapshotStore::new(&cfg).unwrap().root;
+        assert_ne!(root, Path::new("snaps"));
+        assert!(root.ends_with("thegn/snaps"));
+    }
+
+    #[test]
+    fn list_skips_stray_non_directory_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = store(tmp.path());
+        let k = key();
+        let m = manifest(10);
+        s.put_manifest(&k, &m).unwrap();
+        let prefix = tmp.path().join(k.prefix());
+        fs::write(prefix.join(".DS_Store"), b"junk").unwrap();
+        fs::write(prefix.join("notes.txt~"), b"junk").unwrap();
+
+        assert_eq!(s.list(&k).unwrap(), vec![m]);
     }
 
     #[test]

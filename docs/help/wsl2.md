@@ -7,10 +7,11 @@ order: 45
 
 # Windows (WSL2)
 
-thegn has no Windows binary. On Windows, run the Linux x86_64 build inside
-WSL2. The steps below use Ubuntu 24.04 and the release tarball. Everything
-runs in the Linux distribution: thegn, git, your repositories and the sandbox.
-Only the terminal window is a Windows program.
+thegn has no published Windows binary. Native Windows is under development
+and is not a supported install path. On Windows, run the Linux x86_64 build
+inside WSL2. The steps below use Ubuntu 24.04 and the release tarball.
+Everything runs in the Linux distribution: thegn, git, your repositories and
+the sandbox. Only the terminal window is a Windows program.
 
 WSL2 is not yet verified by the maintainers. Treat this page as the install
 procedure for the Linux build under WSL2, not as a tested Windows path. For

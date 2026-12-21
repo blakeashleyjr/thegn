@@ -31,6 +31,7 @@ fn loopback(
 #[derive(Clone)]
 struct Script {
     caps: &'static str,
+    continuation: &'static str,
     login_ok: bool,
     search: &'static str,
     /// (uid, header block)
@@ -45,6 +46,7 @@ impl Default for Script {
     fn default() -> Self {
         Script {
             caps: "AUTH=PLAIN SASL-IR",
+            continuation: "+ go on\r\n",
             login_ok: true,
             search: "3 5 9",
             messages: vec![
@@ -97,7 +99,28 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
         }
-        let line = line.trim_end_matches("\r\n").to_owned();
+        let mut line = line.trim_end_matches("\r\n").to_owned();
+        // Synchronizing literals: `{n}` ends the line; ask for the bytes,
+        // then read the rest of the command line after them.
+        while let Some(n) = line
+            .strip_suffix('}')
+            .and_then(|head| head.rsplit_once('{'))
+            .and_then(|(_, n)| n.parse::<usize>().ok())
+        {
+            if write.write_all(script.continuation.as_bytes()).await.is_err() {
+                return log;
+            }
+            let mut literal = vec![0u8; n];
+            if read.read_exact(&mut literal).await.is_err() {
+                return log;
+            }
+            let mut rest = String::new();
+            if read.read_line(&mut rest).await.is_err() {
+                return log;
+            }
+            line.push_str(&format!("<literal {}>", String::from_utf8_lossy(&literal)));
+            line.push_str(rest.trim_end_matches("\r\n"));
+        }
         log.push(line.clone());
         let mut words = line.split(' ');
         let tag = words.next().unwrap_or_default().to_owned();
@@ -172,9 +195,13 @@ struct Fixture {
 }
 
 async fn fixture(script: Script, unseen_only: bool) -> Fixture {
+    fixture_with(script, unseen_only, PASSWORD, "").await
+}
+
+async fn fixture_with(script: Script, unseen_only: bool, password: &str, mailbox: &str) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("imap-password");
-    std::fs::write(&path, PASSWORD).expect("write password");
+    std::fs::write(&path, password).expect("write password");
     thegn_core::fsperm::restrict_to_owner(&path).expect("restrict password file");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -186,6 +213,7 @@ async fn fixture(script: Script, unseen_only: bool) -> Fixture {
         username: USER.into(),
         password: format!("file:{}", path.display()),
         unseen_only,
+        mailbox: mailbox.into(),
         timeout_secs: 10,
         ..Default::default()
     };
@@ -305,6 +333,99 @@ async fn login_fallback_quotes_credentials_and_since_search() {
     assert!(log[3].starts_with("A4 UID SEARCH SINCE "), "{}", log[3]);
     assert!(!page.truncated);
     assert_eq!(page.items.len(), 3);
+}
+
+#[tokio::test]
+async fn a_non_ascii_password_goes_as_a_literal_and_the_mailbox_as_utf7() {
+    let script = Script {
+        caps: "IDLE",
+        ..Script::default()
+    };
+    let f = fixture_with(script, false, "pässwörd", "Entwürfe").await;
+    let page = f.backend.fetch("", 50).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    assert_eq!(
+        log[1],
+        format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>")
+    );
+    assert_eq!(log[2], "A3 EXAMINE \"Entw&APw-rfe\"");
+    assert_eq!(page.items.len(), 3);
+}
+
+#[tokio::test]
+async fn login_accepts_literal_shaped_continuation_text() {
+    let script = Script {
+        caps: "IDLE",
+        continuation: "+ Ready for literal {10}\r\n",
+        ..Script::default()
+    };
+    let f = fixture_with(script, false, "pässwörd", "").await;
+    let page = f.backend.fetch("", 50).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    assert_eq!(log[1], format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>"));
+    assert_eq!(page.items.len(), 3);
+}
+
+#[tokio::test]
+async fn max_items_above_one_fetch_batch_is_fetched_in_batches() {
+    let uids: Vec<u32> = (1..=450).collect();
+    let search: &'static str = Box::leak(
+        uids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into_boxed_str(),
+    );
+    let script = Script {
+        search,
+        messages: uids
+            .iter()
+            .map(|uid| {
+                (
+                    *uid,
+                    format!("From: u{uid}@x.org\r\nSubject: S{uid}\r\n\r\n"),
+                )
+            })
+            .collect(),
+        ..Script::default()
+    };
+    let f = fixture(script, true).await;
+    let page = f.backend.fetch("", 500).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    let fetches = verbs(&log)
+        .iter()
+        .filter(|verb| verb.as_str() == "UID FETCH")
+        .count();
+    assert_eq!(fetches, 3, "450 UIDs in batches of {}", proto::MAX_UIDS);
+    assert_eq!(page.items.len(), 450, "max_items 500 is not capped at 200");
+    assert!(!page.truncated);
+    assert_eq!(page.items[0].id, "77-450", "newest first");
+    assert_eq!(page.items[449].id, "77-1");
+
+    // max_items still caps the total.
+    let uids: Vec<u32> = (1..=450).collect();
+    let script = Script {
+        search,
+        messages: uids
+            .iter()
+            .map(|uid| {
+                (
+                    *uid,
+                    format!("From: u{uid}@x.org\r\nSubject: S{uid}\r\n\r\n"),
+                )
+            })
+            .collect(),
+        ..Script::default()
+    };
+    let f = fixture(script, true).await;
+    let page = f.backend.fetch("", 300).await.expect("fetch");
+    drop(f.server.await.expect("server"));
+    assert_eq!(page.items.len(), 300);
+    assert!(page.truncated);
+    assert_eq!(page.items[299].id, "77-151");
 }
 
 #[tokio::test]

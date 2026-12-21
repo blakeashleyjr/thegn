@@ -9,18 +9,18 @@
 //!    as a tiny scope-keyed file under `~/.thegn/drawer/` so it survives
 //!    restarts. The global drawer slot is process-local because its PTY is
 //!    local to this process and cannot be restored after restart. The loop only
-//!    ever reads the in-process cache ([`desired_occupant`]); worktree writes
-//!    are write-through ([`set_desired_occupant`]: cache now, file off-loop),
+//!    ever reads the in-process cache (`desired_occupant`); worktree writes
+//!    are write-through (`set_desired_occupant`: cache now, file off-loop),
 //!    and the latest request for a scope key wins.
 //!    Before this cache every tab/worktree switch paid a synchronous
 //!    `read_to_string` on the loop.
 //! 2. **Cold spawns resolve off-loop.** Materializing a drawer pane means
 //!    resolving the manager's spawn spec + private config — so a cold
-//!    runtime transition only *requests* a spec ([`request_occupant_spawn`]); a
+//!    runtime transition only *requests* a spec (`request_occupant_spawn`); a
 //!    blocking task resolves it and the loop's drawer drain opens the pane when
 //!    it lands (or stashes it in the pool when the user has moved on).
 //! 3. **Panes are pooled.** Hiding stashes the live manager pane (position
-//!    survives); showing takes it back instantly ([`DrawerPool`]).
+//!    survives); showing takes it back instantly (`DrawerPool`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -36,6 +36,169 @@ use thegn_core::config_drawer::{
     DrawerOccupant, DrawerPolicy, FILES_OCCUPANT_ID, GLOBAL_SCOPE_KEY, drawer_scope_key,
     resolve_drawer_cwd,
 };
+
+/// Capture only the local identity authorized by the selected registry row.
+/// The native paths come from the creator or from hydration, not from a drawer
+/// worker that might observe a replacement checkout later.
+pub(crate) fn capture_registered_identity(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    tab: &str,
+    repo_root: &Path,
+    worktree: &Path,
+) -> Option<thegn_core::worktree::GitWorktreeIdentity> {
+    use thegn_core::store::WorkspaceStore;
+
+    let rows = db.worktrees().ok()?;
+    let worktree_display = worktree.to_string_lossy();
+    let repo_display = repo_root.to_string_lossy();
+    let row = rows.iter().find(|row| {
+        row.tab_name == tab
+            && row.worktree.as_str() == worktree_display.as_ref()
+            && row.repo_root.as_str() == repo_display.as_ref()
+    })?;
+    let mut ambient = HashMap::new();
+    if crate::hydrate::row_is_remote_effective(
+        db,
+        cfg,
+        &row.location,
+        row.env_name.as_deref(),
+        &row.repo_root,
+        &mut ambient,
+    ) {
+        return None;
+    }
+    let expected_common = thegn_core::repo::canonical_common_dir(repo_root).ok()?;
+    let identity = thegn_core::worktree::inspect_registered(repo_root, worktree).ok()?;
+    (identity.common_dir() == &expected_common).then_some(identity)
+}
+
+#[derive(Default)]
+pub(crate) struct GroupIdentityCapturePlan {
+    by_root: HashMap<String, Vec<usize>>,
+}
+
+pub(crate) fn prepare_group_identity_capture(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    groups: &mut [crate::session::WorktreeGroup],
+) -> GroupIdentityCapturePlan {
+    use thegn_core::store::WorkspaceStore;
+
+    let Ok(rows) = db.worktrees() else {
+        return GroupIdentityCapturePlan::default();
+    };
+    let mut rows_by_key = HashMap::new();
+    for row in &rows {
+        rows_by_key
+            .entry((row.tab_name.as_str(), row.worktree.as_str()))
+            .or_insert(row);
+    }
+    let mut ambient = HashMap::new();
+    // Group indexes to inspect, batched per repository root so a session with
+    // thousands of worktrees costs a constant number of git spawns per repo.
+    let mut by_root: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, group) in groups.iter_mut().enumerate() {
+        group.git_identity = None;
+        if group.kind == crate::session::GroupKind::Terminal || group.path.is_empty() {
+            continue;
+        }
+        let Some(row) = rows_by_key
+            .get(&(group.name.as_str(), group.path.as_str()))
+            .copied()
+        else {
+            if group.kind == crate::session::GroupKind::Home {
+                let path = Path::new(&group.path);
+                let env = crate::wizard::ambient_env_name(Some(db), cfg, path);
+                if cfg.env.get(&env).is_some_and(|entry| {
+                    !matches!(entry.placement, thegn_core::config::PlacementMode::Local)
+                }) {
+                    continue;
+                }
+                by_root.entry(group.path.clone()).or_default().push(index);
+            }
+            continue;
+        };
+        if crate::hydrate::row_is_remote_effective(
+            db,
+            cfg,
+            &row.location,
+            row.env_name.as_deref(),
+            &row.repo_root,
+            &mut ambient,
+        ) {
+            continue;
+        }
+        by_root
+            .entry(row.repo_root.clone())
+            .or_default()
+            .push(index);
+    }
+    GroupIdentityCapturePlan { by_root }
+}
+
+pub(crate) fn run_group_identity_capture(
+    groups: &mut [crate::session::WorktreeGroup],
+    plan: GroupIdentityCapturePlan,
+) {
+    for (root, indexes) in plan.by_root {
+        let paths: Vec<&Path> = indexes
+            .iter()
+            .map(|&index| Path::new(groups[index].path.as_str()))
+            .collect();
+        // The batch verifies every identity against `root`'s common dir.
+        let Ok(identities) =
+            thegn_core::worktree::inspect_registered_many(Path::new(&root), &paths)
+        else {
+            continue;
+        };
+        for (index, identity) in indexes.into_iter().zip(identities) {
+            groups[index].git_identity = identity.ok();
+        }
+    }
+}
+
+pub(crate) fn capture_group_identities(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    groups: &mut [crate::session::WorktreeGroup],
+) {
+    let plan = prepare_group_identity_capture(db, cfg, groups);
+    run_group_identity_capture(groups, plan);
+}
+
+pub(crate) fn capture_renamed_identity(
+    db: &thegn_core::db::Db,
+    cfg: &thegn_core::config::Config,
+    old_path: &str,
+    repo_root: &Path,
+    new_path: &Path,
+) -> Option<thegn_core::worktree::GitWorktreeIdentity> {
+    use thegn_core::store::WorkspaceStore;
+
+    let row = db
+        .worktrees()
+        .ok()?
+        .into_iter()
+        .find(|row| row.worktree == old_path)?;
+    if row.repo_root.as_str() != repo_root.to_string_lossy().as_ref() {
+        return None;
+    }
+    let mut ambient = HashMap::new();
+    if crate::hydrate::row_is_remote_effective(
+        db,
+        cfg,
+        &row.location,
+        row.env_name.as_deref(),
+        &row.repo_root,
+        &mut ambient,
+    ) {
+        return None;
+    }
+    let expected = thegn_core::repo::canonical_common_dir(repo_root).ok()?;
+    let identity = thegn_core::worktree::inspect_registered(repo_root, new_path).ok()?;
+    (identity.common_dir() == &expected).then_some(identity)
+}
 
 // ── open-flag cache ──────────────────────────────────────────────────────────
 
@@ -77,7 +240,13 @@ impl FlagCache {
                 if key == GLOBAL_SCOPE_KEY {
                     continue;
                 }
-                if let Ok(s) = std::fs::read_to_string(path) {
+                // Values are tiny occupant ids; a large stray file in this
+                // user-writable directory must not stall startup or be held
+                // in memory, so only small files are read, and through a cap.
+                if metadata.len() > STATE_FILE_MAX_BYTES {
+                    continue;
+                }
+                if let Some(s) = read_capped(&path, STATE_FILE_MAX_BYTES) {
                     let value = match s.trim() {
                         "true" => Some(FILES_OCCUPANT_ID.to_string()),
                         "false" | "" => None,
@@ -95,6 +264,28 @@ impl FlagCache {
     pub(crate) fn set_key(&mut self, key: &str, occupant: Option<String>) {
         self.map.insert(key.to_string(), occupant);
     }
+}
+
+/// Upper bound on one persisted drawer state value. The values are short
+/// occupant ids (`files`, `tool:<name>`); anything larger is not ours.
+// Configured tool names are persisted verbatim as `tool:<name>`. Keep enough
+// room for long valid names while retaining a strict bound for stray files.
+const STATE_FILE_MAX_BYTES: u64 = 4096;
+
+/// Read `path` as UTF-8 if it holds at most `max` bytes. The read itself is
+/// bounded, so a file that grows after its metadata was checked still cannot
+/// make the caller read more than `max + 1` bytes.
+fn read_capped(path: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let file = thegn_core::fsperm::open_regular_file_nofollow(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 fn store_dir() -> PathBuf {
@@ -379,9 +570,9 @@ pub(crate) enum DrawerLaunch {
         env: Vec<(String, String)>,
     },
     /// No runnable manager (binary missing, or an empty custom command): fall
-    /// back to a worktree shell pane. Rare, config-degraded; resolved
-    /// synchronously at the drain (as before).
-    ShellFallback,
+    /// back to a worktree shell pane. Rare, config-degraded; resolution
+    /// retains the verified worktree cwd for the loop-side spawn.
+    ShellFallback { cwd: PathBuf },
 }
 
 /// A scope-aware cold-spawn request. Both fields are required to reject a
@@ -392,19 +583,29 @@ pub(crate) struct DrawerRequest {
     pub scope_key: String,
     pub occupant_id: String,
     pub worktree: PathBuf,
+    /// Exact Git authority captured off-loop for worktree-scoped launches.
+    /// A missing identity prevents resolving a worktree-scoped occupant.
+    pub git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
     /// The scope's lifecycle generation when the launch was requested.
     pub generation: u64,
 }
 
 impl DrawerRequest {
     /// Build a request stamped with the scope's current generation.
-    fn new(scope: DrawerScope, scope_key: String, occupant_id: &str, dir: &Path) -> Self {
+    fn new(
+        scope: DrawerScope,
+        scope_key: String,
+        occupant_id: &str,
+        dir: &Path,
+        git_identity: Option<thegn_core::worktree::GitWorktreeIdentity>,
+    ) -> Self {
         let generation = scope_generation(&scope_key);
         DrawerRequest {
             scope,
             scope_key,
             occupant_id: occupant_id.to_string(),
             worktree: dir.to_path_buf(),
+            git_identity,
             generation,
         }
     }
@@ -434,12 +635,16 @@ fn resolve_launch(cfg: &thegn_core::config::Config, dir: &Path) -> Result<Drawer
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Ok(DrawerLaunch::ShellFallback);
+        return Ok(DrawerLaunch::ShellFallback {
+            cwd: dir.to_path_buf(),
+        });
     };
     // A manager binary that does not resolve degrades to a shell — no dead pane,
     // and the doctor probe already names what is missing.
     if !manager_available(&program) {
-        return Ok(DrawerLaunch::ShellFallback);
+        return Ok(DrawerLaunch::ShellFallback {
+            cwd: dir.to_path_buf(),
+        });
     }
     let argv = contain_drawer_argv(cfg, spawn.argv, thegn_core::util::have("systemd-run"));
     Ok(DrawerLaunch::Manager {
@@ -461,7 +666,7 @@ fn manager_available(program: &str) -> bool {
 
 struct RegistrySpawner {
     tx: tokio_mpsc::UnboundedSender<DrawerRegistryMsg>,
-    waker: TerminalWaker,
+    waker: Option<TerminalWaker>,
     pending: Mutex<HashSet<(String, String, u64)>>,
 }
 
@@ -474,7 +679,7 @@ pub(crate) fn install_registry_spawner(
 ) {
     let _ = REGISTRY_SPAWNER.set(RegistrySpawner {
         tx,
-        waker,
+        waker: Some(waker),
         pending: Mutex::new(HashSet::new()),
     });
 }
@@ -486,33 +691,80 @@ pub(crate) fn request_occupant_spawn(
     scope: DrawerScope,
     occupant_id: &str,
     dir: &Path,
+    git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
 ) {
     let Some(spawner) = REGISTRY_SPAWNER.get() else {
         return;
     };
-    let request = DrawerRequest::new(scope, drawer_scope_key(scope, dir), occupant_id, dir);
+    let request = DrawerRequest::new(
+        scope,
+        drawer_scope_key(scope, dir),
+        occupant_id,
+        dir,
+        git_identity
+            .filter(|_| scope == DrawerScope::Worktree)
+            .cloned(),
+    );
+    request_occupant_spawn_with(
+        cfg,
+        request,
+        &spawner.pending,
+        spawner.tx.clone(),
+        spawner.waker.clone(),
+        resolve_registry_launch,
+    );
+}
+
+fn request_occupant_spawn_with(
+    cfg: &thegn_core::config::Config,
+    request: DrawerRequest,
+    pending: &Mutex<HashSet<(String, String, u64)>>,
+    tx: tokio_mpsc::UnboundedSender<DrawerRegistryMsg>,
+    waker: Option<TerminalWaker>,
+    resolve: impl FnOnce(&thegn_core::config::Config, &DrawerRequest) -> Result<DrawerLaunch, String>
+    + Send
+    + 'static,
+) {
     let pending_key = (
         request.scope_key.clone(),
         request.occupant_id.clone(),
         request.generation,
     );
     {
-        let Ok(mut pending) = spawner.pending.lock() else {
+        let Ok(mut pending) = pending.lock() else {
             return;
         };
         if !pending.insert(pending_key) {
             return;
         }
     }
-    let tx = spawner.tx.clone();
-    let waker = spawner.waker.clone();
     let cfg = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        let result = resolve_registry_launch(&cfg, &request);
-        if tx.send((request, result)).is_ok() {
+        // Always send a result: the loop clears the dedupe entry only in
+        // `apply_result`, so a panic here must still produce an Err.
+        let result = resolve_catching_panics(&request, |request| resolve(&cfg, request));
+        if tx.send((request, result)).is_ok()
+            && let Some(waker) = waker
+        {
             let _ = waker.wake(); // best-effort: wake a waiting loop to drain the result
         }
     });
+}
+
+/// Run a cold resolve, turning a panic (e.g. inside a file manager's
+/// `prepare()`) into an `Err` so the caller still reports a result.
+fn resolve_catching_panics(
+    request: &DrawerRequest,
+    resolve: impl FnOnce(&DrawerRequest) -> Result<DrawerLaunch, String>,
+) -> Result<DrawerLaunch, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resolve(request))).unwrap_or_else(
+        |_| {
+            Err(format!(
+                "resolving drawer occupant {:?} panicked",
+                request.occupant_id
+            ))
+        },
+    )
 }
 
 pub(crate) fn request_done_occupant(request: &DrawerRequest) {
@@ -531,6 +783,20 @@ fn resolve_registry_launch(
     cfg: &thegn_core::config::Config,
     request: &DrawerRequest,
 ) -> Result<DrawerLaunch, String> {
+    if request.scope == DrawerScope::Worktree && request.git_identity.is_none() {
+        return Err("worktree identity unavailable; drawer launch refused".into());
+    }
+    let worktree = if let Some(captured) = request.git_identity.as_ref() {
+        let registered = captured.registered_path().as_path();
+        let current = thegn_core::worktree::inspect_registered(registered, registered)
+            .map_err(|_| "captured worktree registration is no longer valid".to_string())?;
+        if &current != captured {
+            return Err("captured worktree registration changed before launch".into());
+        }
+        registered
+    } else {
+        request.worktree.as_path()
+    };
     let policy = DrawerPolicy::from_config(cfg);
     let occupant = policy
         .occupant(&request.occupant_id)
@@ -542,9 +808,9 @@ fn resolve_registry_launch(
         ));
     }
     if request.occupant_id == FILES_OCCUPANT_ID {
-        return resolve_launch(cfg, &request.worktree);
+        return resolve_launch(cfg, worktree);
     }
-    resolve_tool_launch(occupant, request.scope, &request.worktree, cfg)
+    resolve_tool_launch(occupant, request.scope, worktree, cfg)
 }
 
 fn resolve_tool_launch(
@@ -592,8 +858,8 @@ pub(crate) fn open_resolved(
         DrawerLaunch::Tool { argv, cwd, env } => panes
             .spawn_argv_env_local(&argv, Some(&cwd), &env, rect)
             .ok(),
-        DrawerLaunch::ShellFallback => {
-            crate::run::spawn_worktree_shell_pane(panes, cfg, Some(dir), rect).ok()
+        DrawerLaunch::ShellFallback { cwd } => {
+            crate::run::spawn_worktree_shell_pane(panes, cfg, Some(&cwd), rect).ok()
         }
     }
 }
@@ -656,11 +922,88 @@ pub(crate) struct VisibleDrawer {
 pub(crate) struct DrawerRuntime {
     pub visible: Option<VisibleDrawer>,
     pub pool: DrawerPool,
-    last: HashMap<String, String>,
+    /// Last remembered occupant per scope key, stamped with `last_seq` so a
+    /// reopen can prefer the most recently selected or closed scope occupant.
+    last: HashMap<String, LastOccupant>,
+    last_seq: u64,
     prewarming: HashSet<DrawerPoolKey>,
+    /// Control-channel decoder for the drawer pane whose output is being
+    /// scanned, keyed by pane id so a partial `OSC 5379` carried from one
+    /// drawer pane is never prepended to another's output.
+    control: Option<(u32, thegn_core::file_manager::DrawerControlStream)>,
+}
+
+#[derive(Debug, Clone)]
+struct LastOccupant {
+    id: String,
+    seq: u64,
 }
 
 impl DrawerRuntime {
+    /// Decode drawer pane `id`'s output chunk for a control command, carrying
+    /// an unterminated `OSC` tail across PTY reads.
+    pub(crate) fn decode_control(
+        &mut self,
+        id: u32,
+        cfg: &thegn_core::config::Config,
+        bytes: &[u8],
+    ) -> Vec<thegn_core::file_manager::DrawerCmd> {
+        if self.control.as_ref().map(|(pane, _)| *pane) != Some(id) {
+            self.control = Some((id, Default::default()));
+        }
+        let Some((_, stream)) = self.control.as_mut() else {
+            return Vec::new();
+        };
+        stream.feed(cfg, bytes)
+    }
+
+    fn reset_control(&mut self, id: u32) {
+        if self.control.as_ref().is_some_and(|(pane, _)| *pane == id) {
+            self.control = None;
+        }
+    }
+
+    fn remember(&mut self, scope_key: String, occupant_id: &str) {
+        self.last_seq = self.last_seq.wrapping_add(1);
+        self.last.insert(
+            scope_key,
+            LastOccupant {
+                id: occupant_id.to_string(),
+                seq: self.last_seq,
+            },
+        );
+    }
+
+    /// The most recently remembered occupant that remains available under the
+    /// current policy, else the built-in files occupant.
+    fn reopen_occupant(&self, scope: DrawerScope, dir: &Path, policy: &DrawerPolicy) -> String {
+        let scoped = self.last.get(&drawer_scope_key(scope, dir));
+        let global = self.last.get(GLOBAL_SCOPE_KEY);
+        let candidates = match (scoped, global) {
+            (Some(a), Some(b)) => {
+                if b.seq > a.seq {
+                    [(Some(b), DrawerScope::Global), (Some(a), scope)]
+                } else {
+                    [(Some(a), scope), (Some(b), DrawerScope::Global)]
+                }
+            }
+            (Some(one), None) => [(Some(one), scope), (None, scope)],
+            (None, Some(one)) => [(Some(one), DrawerScope::Global), (None, scope)],
+            (None, None) => [(None, scope), (None, scope)],
+        };
+        for (candidate, expected_scope) in candidates {
+            if let Some(candidate) = candidate
+                && ((candidate.id == FILES_OCCUPANT_ID && expected_scope == DrawerScope::Worktree)
+                    || policy
+                        .occupant(&candidate.id)
+                        .is_some_and(|occupant| occupant.scope == Some(expected_scope)))
+            {
+                return candidate.id.clone();
+            }
+        }
+        FILES_OCCUPANT_ID.into()
+    }
+
     fn selection_scope(
         policy: &DrawerPolicy,
         requested: DrawerScope,
@@ -727,6 +1070,7 @@ impl DrawerRuntime {
 
     fn stash_visible(&mut self, cfg: &thegn_core::config::Config, panes: &mut Panes) {
         if let Some(visible) = self.visible.take() {
+            self.reset_control(visible.pane_id);
             self.pool
                 .stash_key(visible.key, visible.pane_id, cfg.drawer.pool_limit, panes);
         }
@@ -739,8 +1083,10 @@ impl DrawerRuntime {
         key: DrawerPoolKey,
         occupant_id: String,
         dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
     ) {
         if let Some(pane_id) = self.pool.take_key(&key) {
+            self.reset_control(pane_id);
             self.visible = Some(VisibleDrawer {
                 key,
                 scope,
@@ -748,7 +1094,7 @@ impl DrawerRuntime {
                 pane_id,
             });
         } else {
-            request_occupant_spawn(cfg, scope, &occupant_id, dir);
+            request_occupant_spawn(cfg, scope, &occupant_id, dir, git_identity);
         }
     }
 
@@ -762,7 +1108,28 @@ impl DrawerRuntime {
         panes: &mut Panes,
         _rect: Rect,
     ) {
+        self.reconcile_with_identity(cfg, dir, None, panes, _rect);
+    }
+
+    pub(crate) fn reconcile_with_identity(
+        &mut self,
+        cfg: &thegn_core::config::Config,
+        dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
+        panes: &mut Panes,
+        _rect: Rect,
+    ) {
         let wanted = Self::target(cfg, dir);
+        if git_identity.is_none()
+            && wanted
+                .as_ref()
+                .is_some_and(|(scope, _, _)| *scope == DrawerScope::Worktree)
+        {
+            if self.visible.is_some() {
+                self.stash_visible(cfg, panes);
+            }
+            return;
+        }
         if let Some((scope, key, id)) = wanted {
             if self
                 .visible
@@ -774,7 +1141,7 @@ impl DrawerRuntime {
             if self.visible.is_some() {
                 self.stash_visible(cfg, panes);
             }
-            self.show_target(cfg, scope, key, id, dir);
+            self.show_target(cfg, scope, key, id, dir, git_identity);
         } else if self.visible.is_some() {
             self.stash_visible(cfg, panes);
         }
@@ -784,6 +1151,7 @@ impl DrawerRuntime {
     /// lazy; this preserves the existing `[drawer].prewarm` contract while
     /// ensuring the request uses the same pool and async boundary as normal
     /// selection.
+    #[cfg(test)]
     pub(crate) fn prewarm_files(
         &mut self,
         cfg: &thegn_core::config::Config,
@@ -791,22 +1159,44 @@ impl DrawerRuntime {
         _panes: &mut Panes,
         _rect: Rect,
     ) {
+        self.prewarm_files_with_identity(cfg, dir, None, _panes, _rect);
+    }
+
+    pub(crate) fn prewarm_files_with_identity(
+        &mut self,
+        cfg: &thegn_core::config::Config,
+        dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
+        _panes: &mut Panes,
+        _rect: Rect,
+    ) {
+        if git_identity.is_none() {
+            return;
+        }
         let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
         if self.visible.is_none() && !self.pool.contains_key(&key) && cfg.drawer.pool_limit > 0 {
             self.prewarming.insert(key);
-            request_occupant_spawn(cfg, DrawerScope::Worktree, FILES_OCCUPANT_ID, dir);
+            request_occupant_spawn(
+                cfg,
+                DrawerScope::Worktree,
+                FILES_OCCUPANT_ID,
+                dir,
+                git_identity,
+            );
         }
     }
 
     /// Select an occupant from the active-worktree registry. Configured
     /// occupants persist under their declared scope, even though the picker
     /// itself is opened from worktree chrome.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn select(
         &mut self,
         cfg: &thegn_core::config::Config,
         scope: DrawerScope,
         occupant_id: &str,
         dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
         panes: &mut Panes,
         rect: Rect,
     ) -> bool {
@@ -818,8 +1208,7 @@ impl DrawerRuntime {
             return false;
         };
         let id = occupant_id;
-        self.last
-            .insert(drawer_scope_key(state_scope, dir), id.to_string());
+        self.remember(drawer_scope_key(state_scope, dir), id);
         if state_scope == DrawerScope::Global {
             // An explicit global picker/cycle choice must become visible even
             // when the active worktree has an older remembered occupant. The
@@ -827,7 +1216,7 @@ impl DrawerRuntime {
             set_desired_occupant(DrawerScope::Worktree, dir, None);
         }
         set_desired_occupant(state_scope, dir, Some(id));
-        self.reconcile(cfg, dir, panes, rect);
+        self.reconcile_with_identity(cfg, dir, git_identity, panes, rect);
         true
     }
 
@@ -842,6 +1231,17 @@ impl DrawerRuntime {
         panes: &mut Panes,
         rect: Rect,
     ) {
+        let visible = self.visible.as_ref().map(|visible| {
+            (
+                visible.key.scope_key.clone(),
+                visible.key.occupant_id.clone(),
+            )
+        });
+        if let Some((scope_key, occupant_id)) = visible {
+            self.remember(scope_key, &occupant_id);
+        } else if let Some((_, key, id)) = Self::target(cfg, dir) {
+            self.remember(key.scope_key, &id);
+        }
         set_desired_occupant(scope, dir, None);
         self.reconcile(cfg, dir, panes, rect);
     }
@@ -872,6 +1272,7 @@ impl DrawerRuntime {
         cfg: &thegn_core::config::Config,
         scope: DrawerScope,
         dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
         panes: &mut Panes,
         rect: Rect,
     ) {
@@ -883,14 +1284,9 @@ impl DrawerRuntime {
             self.close(cfg, target_scope, dir, panes, rect);
             return;
         }
-        let key = drawer_scope_key(scope, dir);
-        let id = self
-            .last
-            .get(&key)
-            .cloned()
-            .or_else(|| self.last.get(GLOBAL_SCOPE_KEY).cloned())
-            .unwrap_or_else(|| FILES_OCCUPANT_ID.into());
-        let _ = self.select(cfg, scope, &id, dir, panes, rect);
+        let policy = DrawerPolicy::from_config(cfg);
+        let id = self.reopen_occupant(scope, dir, &policy);
+        let _ = self.select(cfg, scope, &id, dir, git_identity, panes, rect);
     }
 
     /// Cycle through the effective registry in config order. The files row is
@@ -901,6 +1297,7 @@ impl DrawerRuntime {
         cfg: &thegn_core::config::Config,
         scope: DrawerScope,
         dir: &Path,
+        git_identity: Option<&thegn_core::worktree::GitWorktreeIdentity>,
         panes: &mut Panes,
         rect: Rect,
     ) -> Option<String> {
@@ -921,7 +1318,7 @@ impl DrawerRuntime {
             .position(|occupant| occupant.id == current)
             .unwrap_or(0);
         let next = occupants[(index + 1) % occupants.len()].id.clone();
-        self.select(cfg, scope, &next, dir, panes, rect);
+        self.select(cfg, scope, &next, dir, git_identity, panes, rect);
         Some(next)
     }
 
@@ -932,11 +1329,44 @@ impl DrawerRuntime {
         cfg: &thegn_core::config::Config,
         request: DrawerRequest,
         result: Result<DrawerLaunch, String>,
-        dir: &Path,
+        active: (&Path, Option<&thegn_core::worktree::GitWorktreeIdentity>),
         panes: &mut Panes,
         rect: Rect,
     ) {
-        request_done_occupant(&request);
+        self.apply_result_with_done(
+            cfg,
+            request,
+            result,
+            active,
+            panes,
+            rect,
+            request_done_occupant,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_result_with_done(
+        &mut self,
+        cfg: &thegn_core::config::Config,
+        request: DrawerRequest,
+        result: Result<DrawerLaunch, String>,
+        active: (&Path, Option<&thegn_core::worktree::GitWorktreeIdentity>),
+        panes: &mut Panes,
+        rect: Rect,
+        on_done: impl FnOnce(&DrawerRequest),
+    ) {
+        let (dir, active_identity) = active;
+        on_done(&request);
+        if request.scope == DrawerScope::Worktree
+            && request.git_identity.as_ref() != active_identity
+        {
+            tracing::debug!(
+                target: "thegn::drawer",
+                occupant = %request.occupant_id,
+                "dropped a drawer result for a different worktree instance"
+            );
+            return;
+        }
         if request.generation != scope_generation(&request.scope_key) {
             tracing::debug!(
                 target: "thegn::drawer",
@@ -952,14 +1382,18 @@ impl DrawerRuntime {
         };
         let prewarming = self.prewarming.remove(&key);
         let desired = desired_occupant(request.scope, &request.worktree);
-        if desired.as_deref() != Some(request.occupant_id.as_str()) && !prewarming {
+        if desired.as_deref() != Some(request.occupant_id.as_str())
+            && (!prewarming || desired.is_some())
+        {
             return;
         }
         let launch = match result {
             Ok(launch) => launch,
             Err(error) => {
                 thegn_core::msg::warn(&format!("drawer {}: {error}", request.occupant_id));
-                set_desired_key(&request.scope_key, None);
+                // Only close the slot when it still wants this occupant: a
+                // failed files prewarm must not clobber another selection.
+                clear_desired_if(&request.scope_key, &request.occupant_id);
                 if self
                     .visible
                     .as_ref()
@@ -967,10 +1401,12 @@ impl DrawerRuntime {
                 {
                     self.visible = None;
                 }
+                self.reconcile(cfg, dir, panes, rect);
                 return;
             }
         };
-        let active = (request.scope != DrawerScope::Worktree || request.worktree.as_path() == dir)
+        let active = (request.scope != DrawerScope::Worktree
+            || request.git_identity.as_ref() == active_identity)
             && Self::target(cfg, dir).is_some_and(|(_, active_key, _)| active_key == key);
         if active && self.visible.is_none() {
             if let Some(pane_id) = open_resolved(panes, launch, cfg, &request.worktree, rect) {
@@ -983,6 +1419,7 @@ impl DrawerRuntime {
             } else {
                 thegn_core::msg::warn(&format!("drawer {} failed to spawn", request.occupant_id));
                 set_desired_key(&request.scope_key, None);
+                self.reconcile(cfg, dir, panes, rect);
             }
         } else if cfg.drawer.pool_limit > 0
             && !self.pool.contains_key(&key)
@@ -1078,8 +1515,276 @@ impl DrawerRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use thegn_core::store::WorkspaceStore;
 
     const TEST_PANE_EVENT_CHANNEL_CAPACITY: usize = 256;
+
+    /// Identity capture runs on the DB writer for every group of a session.
+    /// With one git inspection per group, a repository with thousands of
+    /// worktrees held the writer for minutes; the per-repository batch keeps
+    /// `git worktree list` at a fixed count however many groups there are.
+    #[cfg(unix)]
+    #[test]
+    fn group_identity_capture_spawns_git_per_repository_not_per_group() {
+        // Spawn stats are attributed by thread name; a named thread keeps
+        // sibling tests' git spawns out of the count.
+        std::thread::Builder::new()
+            .name("groupidprobe".into())
+            .spawn(|| {
+                crate::platform::qos::set_self(crate::platform::qos::Qos::Utility);
+                group_identity_capture_spawn_probe();
+            })
+            .expect("spawn probe thread")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    }
+
+    #[cfg(unix)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn group_identity_capture_spawn_probe() {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = std::fs::canonicalize(temp.path())
+            .expect("canonical fixture directory")
+            .join("repo");
+        std::fs::create_dir_all(&root).expect("create repository directory");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let db = thegn_core::db::Db::open_memory().expect("temporary database");
+        let cfg = thegn_core::config::Config::default();
+        let root_s = root.to_string_lossy().into_owned();
+        let mut groups = Vec::new();
+        // Spawns this thread made during one capture, by git subcommand.
+        let capture = |groups: &mut Vec<crate::session::WorktreeGroup>| {
+            drop(thegn_core::git_spawn_stats::take_window());
+            capture_group_identities(&db, &cfg, groups);
+            thegn_core::git_spawn_stats::take_window()
+                .into_iter()
+                .filter(|(_, thread, _, _)| thread == "groupidprobe")
+                .map(|(_, _, sub, count)| (sub, count))
+                .collect::<Vec<_>>()
+        };
+        let mut observed = Vec::new();
+        for count in [2_usize, 12] {
+            while groups.len() < count {
+                let name = format!("feature-{}", groups.len());
+                let worktree = temp.path().join(&name);
+                let status = thegn_core::util::git_cmd(&root)
+                    .args(["worktree", "add", "-q", "-b", &name])
+                    .arg(&worktree)
+                    .arg("HEAD")
+                    .status()
+                    .expect("create linked checkout");
+                assert!(status.success());
+                let worktree_s = worktree.to_string_lossy().into_owned();
+                let tab = format!("repo/{name}");
+                db.put_worktree(&tab, &root_s, &worktree_s, &name, None, None)
+                    .expect("register fixture checkout");
+                groups.push(crate::session::WorktreeGroup::new(
+                    tab,
+                    crate::session::GroupKind::Branch,
+                    worktree_s,
+                ));
+            }
+            let spawns = capture(&mut groups);
+            assert!(
+                groups.iter().all(|group| group.git_identity.is_some()),
+                "every local registered group keeps a verified identity"
+            );
+            let worktree_lists: u64 = spawns
+                .iter()
+                .filter(|(sub, _)| sub == "worktree")
+                .map(|(_, n)| n)
+                .sum();
+            let total: u64 = spawns.iter().map(|(_, n)| n).sum();
+            observed.push((worktree_lists, total));
+        }
+        assert_eq!(observed[0].0, 2, "spawns per capture: {observed:?}");
+        assert_eq!(
+            observed[0], observed[1],
+            "git spawns must not grow with the group count"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn registered_snapshot_is_carried_by_request_and_changes_on_replacement() {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = temp.path().join("repo");
+        let worktree = temp.path().join("checkout");
+        std::fs::create_dir_all(&root).expect("create repository directory");
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["worktree", "add", "-q", "-b", "feature"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .status()
+            .expect("create linked checkout");
+        assert!(status.success());
+
+        let db = thegn_core::db::Db::open_memory().expect("temporary database");
+        let root_s = root.to_string_lossy();
+        let worktree_s = worktree.to_string_lossy();
+        db.put_worktree(
+            "repo/feature",
+            root_s.as_ref(),
+            worktree_s.as_ref(),
+            "feature",
+            None,
+            None,
+        )
+        .expect("register fixture checkout");
+        let cfg = thegn_core::config::Config::default();
+        let captured = capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree)
+            .expect("capture registered checkout");
+        let alias = temp.path().join("checkout-alias");
+        std::os::unix::fs::symlink(&worktree, &alias).expect("symlink alias");
+        let alias_identity =
+            thegn_core::worktree::inspect_registered(&root, &alias).expect("inspect symlink alias");
+        assert_eq!(captured, alias_identity);
+
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(captured.clone()),
+        );
+        assert_eq!(request.git_identity.as_ref(), Some(&captured));
+        assert_eq!(
+            request
+                .git_identity
+                .as_ref()
+                .map(|identity| identity.registered_path().as_path()),
+            Some(worktree.as_path())
+        );
+        let missing_identity = DrawerRequest::new(
+            DrawerScope::Worktree,
+            request.scope_key.clone(),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            None,
+        );
+        assert!(matches!(
+            resolve_registry_launch(&cfg, &missing_identity),
+            Err(error) if error.contains("worktree identity unavailable")
+        ));
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree)
+            .status()
+            .expect("remove linked checkout");
+        assert!(status.success());
+        let status = thegn_core::util::git_cmd(&root)
+            .args(["worktree", "add", "-q", "-B", "feature"])
+            .arg(&worktree)
+            .arg("HEAD")
+            .status()
+            .expect("recreate linked checkout");
+        assert!(status.success());
+        let replacement = capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree)
+            .expect("capture replacement checkout");
+        assert_ne!(captured.generation(), replacement.generation());
+        assert_ne!(captured, replacement);
+
+        // A result can finish after a checkout was replaced at the same path.
+        // Even an error from that stale resolve must not clear the new
+        // registration's desired drawer state.
+        let _state = crate::testenv::IsolatedState::new();
+        set_desired_occupant(DrawerScope::Worktree, &worktree, Some(FILES_OCCUPANT_ID));
+        let stale = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(captured),
+        );
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.apply_result(
+            &cfg,
+            stale,
+            Err("stale resolution".into()),
+            (&worktree, Some(&replacement)),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, &worktree).as_deref(),
+            Some(FILES_OCCUPANT_ID),
+            "a stale result must not mutate state for the replacement instance"
+        );
+        let stale_success = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, &worktree),
+            FILES_OCCUPANT_ID,
+            &worktree,
+            Some(alias_identity),
+        );
+        runtime.apply_result(
+            &cfg,
+            stale_success,
+            Ok(DrawerLaunch::ShellFallback {
+                cwd: worktree.clone(),
+            }),
+            (&worktree, Some(&replacement)),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert!(
+            runtime.visible.is_none(),
+            "a stale successful result is dropped"
+        );
+
+        db.put_worktree(
+            "repo/feature",
+            root_s.as_ref(),
+            worktree_s.as_ref(),
+            "feature",
+            Some("remote-placement"),
+            None,
+        )
+        .expect("mark fixture row remote");
+        assert!(capture_registered_identity(&db, &cfg, "repo/feature", &root, &worktree).is_none());
+    }
 
     #[test]
     fn drawer_alias_spellings_share_one_pool_key_and_flag_state() {
@@ -1281,6 +1986,8 @@ mod tests {
             tools: vec![
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "db".into(),
                     command: "psql".into(),
                     hints: Vec::new(),
@@ -1296,6 +2003,8 @@ mod tests {
                 },
                 thegn_core::config::NamedCommand {
                     backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
                     name: "local".into(),
                     command: "atac".into(),
                     hints: Vec::new(),
@@ -1420,6 +2129,60 @@ mod tests {
         (Panes::new(tx), DrawerRuntime::default())
     }
 
+    fn drawer_tool(name: &str, scope: DrawerScope) -> thegn_core::config::NamedCommand {
+        thegn_core::config::NamedCommand {
+            backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
+            name: name.into(),
+            command: "tool-command".into(),
+            hints: Vec::new(),
+            provider: None,
+            harness: None,
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: Some(scope),
+            drawer_cwd: None,
+        }
+    }
+
+    #[test]
+    fn hiding_and_restoring_a_drawer_discards_its_partial_control_frame() {
+        let (mut panes, mut runtime) = forget_fixture();
+        let cfg = thegn_core::config::Config::default();
+        let dir = Path::new("/tmp/drawer-carry-reset");
+        let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
+        runtime.visible = Some(VisibleDrawer {
+            key: key.clone(),
+            scope: DrawerScope::Worktree,
+            worktree: dir.to_path_buf(),
+            pane_id: 73,
+        });
+
+        assert!(
+            runtime
+                .decode_control(73, &cfg, b"\x1b]5379;clo")
+                .is_empty()
+        );
+        runtime.stash_visible(&cfg, &mut panes);
+        runtime.show_target(
+            &cfg,
+            DrawerScope::Worktree,
+            key,
+            FILES_OCCUPANT_ID.to_string(),
+            dir,
+            None,
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|visible| visible.pane_id),
+            Some(73)
+        );
+        assert!(runtime.decode_control(73, &cfg, b"se\x07").is_empty());
+    }
+
     #[test]
     fn workspace_removal_queue_evicts_only_the_requested_worktrees_on_drain() {
         let a = Path::new("/tmp/drawer-wsrm-a");
@@ -1432,7 +2195,7 @@ mod tests {
         runtime.pool.stash_key(b_files.clone(), 13, 8, &mut panes);
         runtime.pool.stash_key(global.clone(), 14, 8, &mut panes);
         let a_scope = drawer_scope_key(DrawerScope::Worktree, a);
-        runtime.last.insert(a_scope.clone(), "tool:db".into());
+        runtime.remember(a_scope.clone(), "tool:db");
 
         let before = scope_generation(&a_scope);
         request_worktree_eviction(a);
@@ -1468,11 +2231,9 @@ mod tests {
             .insert(DrawerPoolKey::worktree(a, "tool:x"));
         let a_scope = drawer_scope_key(DrawerScope::Worktree, a);
         let b_scope = drawer_scope_key(DrawerScope::Worktree, b);
-        runtime.last.insert(a_scope.clone(), "tool:db".into());
-        runtime.last.insert(b_scope.clone(), "tool:db".into());
-        runtime
-            .last
-            .insert(GLOBAL_SCOPE_KEY.to_string(), "tool:db".into());
+        runtime.remember(a_scope.clone(), "tool:db");
+        runtime.remember(b_scope.clone(), "tool:db");
+        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:db");
 
         assert!(runtime.forget_worktree_panes(a, &mut panes));
         assert!(!runtime.pool.contains_key(&a_files));
@@ -1543,12 +2304,35 @@ mod tests {
     fn generation_stamps_new_requests_and_alias_spellings_share_it() {
         let a = Path::new("/tmp/drawer-gen-stamp");
         let key = drawer_scope_key(DrawerScope::Worktree, a);
-        let first = DrawerRequest::new(DrawerScope::Worktree, key.clone(), FILES_OCCUPANT_ID, a);
+        let first = DrawerRequest::new(
+            DrawerScope::Worktree,
+            key.clone(),
+            FILES_OCCUPANT_ID,
+            a,
+            None,
+        );
         assert_eq!(first.generation, scope_generation(&key));
         let (mut panes, mut runtime) = forget_fixture();
         runtime.forget_worktree_panes(Path::new("/tmp/drawer-gen-stamp/"), &mut panes);
-        let second = DrawerRequest::new(DrawerScope::Worktree, key, FILES_OCCUPANT_ID, a);
+        let second = DrawerRequest::new(DrawerScope::Worktree, key, FILES_OCCUPANT_ID, a, None);
         assert!(second.generation > first.generation);
+    }
+
+    #[test]
+    fn worktree_launch_without_captured_git_identity_is_refused() {
+        let path = Path::new("/tmp/drawer-unverified-worktree");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, path),
+            FILES_OCCUPANT_ID,
+            path,
+            None,
+        );
+        let result = resolve_registry_launch(&thegn_core::config::Config::default(), &request);
+        assert!(matches!(
+            result,
+            Err(error) if error.contains("worktree identity unavailable")
+        ));
     }
 
     #[test]
@@ -1561,6 +2345,7 @@ mod tests {
             drawer_scope_key(DrawerScope::Worktree, p),
             FILES_OCCUPANT_ID,
             p,
+            None,
         );
         runtime.forget_worktree_panes(p, &mut panes);
         runtime.prewarming.insert(key.clone());
@@ -1568,7 +2353,7 @@ mod tests {
             &thegn_core::config::Config::default(),
             old,
             Err("boom".into()),
-            p,
+            (p, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -1590,6 +2375,7 @@ mod tests {
             drawer_scope_key(DrawerScope::Worktree, p),
             FILES_OCCUPANT_ID,
             p,
+            None,
         );
         assert_eq!(r.generation, scope_generation(&r.scope_key));
         let key = DrawerPoolKey::worktree(p, FILES_OCCUPANT_ID);
@@ -1599,7 +2385,7 @@ mod tests {
             &thegn_core::config::Config::default(),
             r,
             Err("boom".into()),
-            p,
+            (p, None),
             &mut panes,
             Rect {
                 x: 0,
@@ -1614,10 +2400,168 @@ mod tests {
     }
 
     #[test]
+    fn failed_files_prewarm_keeps_a_different_desired_occupant() {
+        let _state = crate::testenv::IsolatedState::new();
+        let p = Path::new("/tmp/drawer-prewarm-fail-other");
+        let scope_key = drawer_scope_key(DrawerScope::Worktree, p);
+        // The user selected a configured tool for this worktree; its cold
+        // launch is still in flight when an unrelated files prewarm fails.
+        flags()
+            .lock()
+            .unwrap()
+            .set_key(&scope_key, Some("tool:local".into()));
+        let request =
+            DrawerRequest::new(DrawerScope::Worktree, scope_key, FILES_OCCUPANT_ID, p, None);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime
+            .prewarming
+            .insert(DrawerPoolKey::worktree(p, FILES_OCCUPANT_ID));
+        // `tool:local` must be a configured worktree tool: an unknown occupant
+        // degrades to the built-in files drawer on reconcile.
+        let cfg = thegn_core::config::Config {
+            tools: vec![thegn_core::config::NamedCommand {
+                backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
+                name: "local".into(),
+                command: "atac".into(),
+                hints: Vec::new(),
+                provider: None,
+                harness: None,
+                model: None,
+                env: Default::default(),
+                permissions: Vec::new(),
+                resume: false,
+                route_via_proxy: false,
+                drawer_scope: Some(DrawerScope::Worktree),
+                drawer_cwd: None,
+            }],
+            ..Default::default()
+        };
+        runtime.apply_result(
+            &cfg,
+            request,
+            Err("boom".into()),
+            (p, None),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, p),
+            Some("tool:local".into()),
+            "a failed files prewarm must not close the selected tool"
+        );
+    }
+
+    #[test]
+    fn failed_worktree_launch_restores_pooled_global_drawer() {
+        let _state = crate::testenv::IsolatedState::new();
+        let worktree = tempfile::tempdir().unwrap();
+        let dir = worktree.path();
+        let cfg = thegn_core::config::Config {
+            tools: vec![
+                thegn_core::config::NamedCommand {
+                    backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
+                    name: "db".into(),
+                    command: "psql".into(),
+                    hints: Vec::new(),
+                    provider: None,
+                    harness: None,
+                    model: None,
+                    env: Default::default(),
+                    permissions: Vec::new(),
+                    resume: false,
+                    route_via_proxy: false,
+                    drawer_scope: Some(DrawerScope::Global),
+                    drawer_cwd: None,
+                },
+                thegn_core::config::NamedCommand {
+                    backends: Vec::new(),
+                    failover: Default::default(),
+                    params: Default::default(),
+                    name: "local".into(),
+                    command: "atac".into(),
+                    hints: Vec::new(),
+                    provider: None,
+                    harness: None,
+                    model: None,
+                    env: Default::default(),
+                    permissions: Vec::new(),
+                    resume: false,
+                    route_via_proxy: false,
+                    drawer_scope: Some(DrawerScope::Worktree),
+                    drawer_cwd: Some("missing-cwd".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        set_desired_occupant(DrawerScope::Global, dir, Some("tool:db"));
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.visible = Some(VisibleDrawer {
+            key: DrawerPoolKey::global("tool:db"),
+            scope: DrawerScope::Global,
+            worktree: dir.to_path_buf(),
+            pane_id: 41,
+        });
+
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            "tool:local",
+            dir,
+            None,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        ));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            "tool:local",
+            dir,
+            None,
+        );
+        let result = resolve_registry_launch(&cfg, &request);
+        assert!(result.is_err(), "the configured drawer cwd is missing");
+        runtime.apply_result(
+            &cfg,
+            request,
+            result,
+            (dir, None),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 24,
+            },
+        );
+
+        assert_eq!(
+            runtime.visible.as_ref().map(|visible| &visible.key),
+            Some(&DrawerPoolKey::global("tool:db")),
+            "the pooled global occupant becomes visible after the worktree launch fails"
+        );
+    }
+
+    #[test]
     fn active_worktree_selection_uses_configured_global_scope() {
         let mut cfg = thegn_core::config::Config::default();
         cfg.tools.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "db".into(),
             command: "psql".into(),
             hints: Vec::new(),
@@ -1643,7 +2587,7 @@ mod tests {
     }
 
     #[test]
-    fn files_prewarm_is_tracked_by_the_runtime_pool() {
+    fn files_prewarm_waits_for_a_verified_worktree_identity() {
         let (tx, _rx) = tokio_mpsc::channel(TEST_PANE_EVENT_CHANNEL_CAPACITY);
         let mut panes = Panes::new(tx);
         let mut runtime = DrawerRuntime::default();
@@ -1659,12 +2603,36 @@ mod tests {
                 rows: 10,
             },
         );
-        assert!(
-            runtime
-                .prewarming
-                .contains(&DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID))
-        );
+        assert!(runtime.prewarming.is_empty());
         assert!(runtime.pool.hidden.is_empty());
+    }
+
+    #[test]
+    fn open_worktree_drawer_selection_survives_pending_identity_capture() {
+        let (tx, _rx) = tokio_mpsc::channel(TEST_PANE_EVENT_CHANNEL_CAPACITY);
+        let mut panes = Panes::new(tx);
+        let mut runtime = DrawerRuntime::default();
+        let cfg = thegn_core::config::Config::default();
+        let dir = Path::new("/tmp/drawer-open-identity-pending");
+        set_desired_occupant(DrawerScope::Worktree, dir, Some(FILES_OCCUPANT_ID));
+        runtime.reconcile_with_identity(
+            &cfg,
+            dir,
+            None,
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 10,
+            },
+        );
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, dir).as_deref(),
+            Some(FILES_OCCUPANT_ID)
+        );
+        assert!(runtime.visible.is_none());
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
     }
 
     #[test]
@@ -1792,5 +2760,407 @@ mod tests {
         });
 
         assert_eq!(std::fs::read_to_string(file).unwrap(), "v16");
+    }
+
+    #[test]
+    fn flag_cache_skips_oversized_state_files() {
+        let store = tempfile::tempdir_in("/tmp").unwrap();
+        let store = store.path();
+        let small = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-small"));
+        let huge = drawer_scope_key(DrawerScope::Worktree, Path::new("/tmp/wt-huge"));
+        let long_name = "x".repeat(252);
+        let long_id = format!("tool:{long_name}");
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool(&long_name, DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        assert!(DrawerPolicy::from_config(&cfg).occupant(&long_id).is_some());
+        std::fs::write(store.join(&small), &long_id).unwrap();
+        let mut big = "tool:x".to_string();
+        big.push_str(&" ".repeat(STATE_FILE_MAX_BYTES as usize * 4));
+        std::fs::write(store.join(&huge), &big).unwrap();
+
+        let cache = FlagCache::load_from(store);
+        assert_eq!(cache.occupant_for_key(&small), Some(long_id));
+        assert!(
+            !cache.map.contains_key(&huge),
+            "a file over the cap is skipped, not read whole"
+        );
+        assert_eq!(read_capped(&store.join(&huge), STATE_FILE_MAX_BYTES), None);
+    }
+
+    #[test]
+    fn resolve_panic_becomes_an_error_result() {
+        let dir = Path::new("/tmp/drawer-resolve-panic");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
+            None,
+        );
+        let result = resolve_catching_panics(&request, |_| panic!("prepare() exploded"));
+        let Err(error) = result else {
+            panic!("a panicking resolve must yield an Err result");
+        };
+        assert!(error.contains("panicked"), "{error}");
+        let ok = resolve_catching_panics(&request, |_| {
+            Ok(DrawerLaunch::ShellFallback {
+                cwd: request.worktree.clone(),
+            })
+        });
+        assert!(matches!(ok, Ok(DrawerLaunch::ShellFallback { .. })));
+    }
+
+    #[tokio::test]
+    async fn dispatched_resolve_panic_clears_dedupe_and_allows_retry() {
+        let dir = Path::new("/tmp/drawer-dispatch-panic");
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
+            None,
+        );
+        let cfg = thegn_core::config::Config::default();
+        set_desired_occupant(DrawerScope::Worktree, dir, Some(FILES_OCCUPANT_ID));
+        let (tx, mut rx) = tokio_mpsc::unbounded_channel();
+        let pending = Mutex::new(HashSet::new());
+        assert!(
+            REGISTRY_SPAWNER
+                .set(RegistrySpawner {
+                    tx: tx.clone(),
+                    waker: None,
+                    pending,
+                })
+                .is_ok()
+        );
+        let spawner = REGISTRY_SPAWNER.get().expect("test spawner installed");
+        request_occupant_spawn_with(
+            &cfg,
+            request.clone(),
+            &spawner.pending,
+            tx.clone(),
+            spawner.waker.clone(),
+            |_, _| panic!("prepare() exploded"),
+        );
+        let (failed_request, result) = rx.recv().await.expect("panic result sent");
+        assert!(result.is_err());
+
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.apply_result(
+            &cfg,
+            failed_request,
+            result,
+            (dir, None),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(spawner.pending.lock().unwrap().is_empty());
+
+        request_occupant_spawn_with(
+            &cfg,
+            request.clone(),
+            &spawner.pending,
+            tx,
+            spawner.waker.clone(),
+            |_, request| {
+                Ok(DrawerLaunch::ShellFallback {
+                    cwd: request.worktree.clone(),
+                })
+            },
+        );
+        let (_, retry_result) = rx.recv().await.expect("retry request accepted");
+        assert!(retry_result.is_ok());
+        request_done_occupant(&request);
+        assert!(spawner.pending.lock().unwrap().is_empty());
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+    }
+
+    #[test]
+    fn stale_prewarm_error_does_not_clear_a_new_tool_selection() {
+        let dir = Path::new("/tmp/drawer-prewarm-new-selection");
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("local", DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        set_desired_occupant(DrawerScope::Worktree, dir, Some("tool:local"));
+        let request = DrawerRequest::new(
+            DrawerScope::Worktree,
+            drawer_scope_key(DrawerScope::Worktree, dir),
+            FILES_OCCUPANT_ID,
+            dir,
+            None,
+        );
+        let key = DrawerPoolKey::worktree(dir, FILES_OCCUPANT_ID);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.prewarming.insert(key.clone());
+        runtime.apply_result(
+            &cfg,
+            request,
+            Err("prewarm failed".into()),
+            (dir, None),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+
+        assert_eq!(
+            desired_occupant(DrawerScope::Worktree, dir).as_deref(),
+            Some("tool:local")
+        );
+        assert!(!runtime.prewarming.contains(&key));
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+    }
+
+    /// A verified Git identity for drawer tests that reveal pooled panes:
+    /// worktree drawers stay hidden until startup identity capture lands.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "fixture Git subprocesses run only in this unit test"
+    )]
+    fn fixture_git_identity() -> (tempfile::TempDir, thegn_core::worktree::GitWorktreeIdentity) {
+        let temp = tempfile::tempdir().expect("temporary fixture directory");
+        let root = temp.path().to_path_buf();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "fixture@example.test"],
+            &["config", "user.name", "fixture"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            let status = thegn_core::util::git_cmd(&root)
+                .args(args)
+                .status()
+                .expect("git command");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        let identity = thegn_core::worktree::inspect_registered(&root, &root)
+            .expect("inspect fixture checkout");
+        (temp, identity)
+    }
+
+    #[test]
+    fn toggling_remembers_the_occupant_reconciled_into_the_active_worktree() {
+        let (_identity_repo, identity) = fixture_git_identity();
+        let mut cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("db", DrawerScope::Global)],
+            ..Default::default()
+        };
+        // Keep both pooled panes (the fixture stashes them with limit 8): the
+        // default limit of 1 evicts the pooled global tool when the worktree
+        // switch stashes the visible files drawer.
+        cfg.drawer.pool_limit = 8;
+        let a = Path::new("/tmp/drawer-toggle-transition-a");
+        let b = Path::new("/tmp/drawer-toggle-transition-b");
+        set_desired_occupant(DrawerScope::Worktree, a, None);
+        set_desired_occupant(DrawerScope::Worktree, b, None);
+        set_desired_occupant(DrawerScope::Global, a, None);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.pool.stash_key(
+            DrawerPoolKey::worktree(a, FILES_OCCUPANT_ID),
+            61,
+            8,
+            &mut panes,
+        );
+        runtime
+            .pool
+            .stash_key(DrawerPoolKey::global("tool:db"), 62, 8, &mut panes);
+
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            FILES_OCCUPANT_ID,
+            a,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20
+            },
+        ));
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+
+        runtime.reconcile_with_identity(
+            &cfg,
+            b,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.select(
+            &cfg,
+            DrawerScope::Worktree,
+            "tool:db",
+            b,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20
+            },
+        ));
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:db")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:db")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            b,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+
+        runtime.reconcile_with_identity(
+            &cfg,
+            a,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            a,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert!(runtime.visible.is_none());
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            a,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("files")
+        );
+
+        set_desired_occupant(DrawerScope::Worktree, a, None);
+        set_desired_occupant(DrawerScope::Worktree, b, None);
+        set_desired_occupant(DrawerScope::Global, a, None);
+    }
+
+    #[test]
+    fn reopening_skips_a_removed_global_occupant_and_uses_valid_worktree_choice() {
+        let (_identity_repo, identity) = fixture_git_identity();
+        let cfg = thegn_core::config::Config {
+            tools: vec![drawer_tool("local", DrawerScope::Worktree)],
+            ..Default::default()
+        };
+        let dir = Path::new("/tmp/drawer-toggle-removed-global");
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
+        set_desired_occupant(DrawerScope::Global, dir, None);
+        let (mut panes, mut runtime) = forget_fixture();
+        runtime.remember(drawer_scope_key(DrawerScope::Worktree, dir), "tool:local");
+        runtime.remember(GLOBAL_SCOPE_KEY.to_string(), "tool:removed");
+        runtime.pool.stash_key(
+            DrawerPoolKey::worktree(dir, "tool:local"),
+            63,
+            8,
+            &mut panes,
+        );
+
+        runtime.toggle(
+            &cfg,
+            DrawerScope::Worktree,
+            dir,
+            Some(&identity),
+            &mut panes,
+            Rect {
+                x: 0,
+                y: 0,
+                cols: 80,
+                rows: 20,
+            },
+        );
+        assert_eq!(
+            runtime.visible.as_ref().map(|v| v.key.occupant_id.as_str()),
+            Some("tool:local")
+        );
+        set_desired_occupant(DrawerScope::Worktree, dir, None);
     }
 }

@@ -61,13 +61,59 @@ pub struct LoadedPlugin {
 impl LoadedPlugin {
     /// The working directory the plugin's process should run in: an explicit
     /// `cwd` wins, then the plugin's own directory, then the host cwd.
+    ///
+    /// A directory plugin's relative `cwd` is resolved against its plugin
+    /// directory, never against thegn's own working directory.
     pub fn effective_cwd(&self) -> Option<PathBuf> {
         let cwd = self.spec.cwd.trim();
         if !cwd.is_empty() {
-            return Some(PathBuf::from(cwd));
+            let cwd = PathBuf::from(cwd);
+            return Some(match &self.dir {
+                Some(dir) if cwd.is_relative() => absolute_path(dir).join(cwd),
+                Some(dir) => absolute_path(dir).join(cwd),
+                _ => cwd,
+            });
         }
-        self.dir.clone()
+        self.dir.as_deref().map(absolute_path)
     }
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    }
+}
+
+/// A directory plugin's relative cwd must stay inside its canonical plugin
+/// directory. This also rejects Windows drive-relative and root-relative forms.
+pub(crate) fn directory_cwd_problem(plugin: &LoadedPlugin) -> Option<String> {
+    let dir = plugin.dir.as_deref()?;
+    let cwd = Path::new(plugin.spec.cwd.trim());
+    if cwd.as_os_str().is_empty() || cwd.is_absolute() {
+        return None;
+    }
+    if cwd.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        )
+    }) {
+        return Some("directory plugin cwd must be relative to its plugin directory".into());
+    }
+    let canonical_dir = match std::fs::canonicalize(dir) {
+        Ok(path) => path,
+        Err(error) => return Some(format!("cannot resolve plugin directory: {error}")),
+    };
+    let candidate = match std::fs::canonicalize(absolute_path(dir).join(cwd)) {
+        Ok(path) => path,
+        Err(error) => return Some(format!("cannot resolve directory plugin cwd: {error}")),
+    };
+    if !candidate.starts_with(&canonical_dir) {
+        return Some("directory plugin cwd resolves outside its plugin directory".into());
+    }
+    None
 }
 
 /// A validation problem `thegn plugin check` reports.
@@ -121,13 +167,19 @@ pub fn clamp_sub_floor_intervals(plugin: &mut LoadedPlugin) -> Vec<(String, u64)
 }
 
 impl AdmittedPluginSet {
-    /// Return negotiated plugins only when all set-wide and enabled-plugin
-    /// validation passed. Disabled and untrusted plugins remain non-startable.
+    /// Return negotiated plugins when set-wide validation passed. Invalid dot
+    /// IDs are refused individually; disabled and untrusted plugins remain
+    /// non-startable.
     pub fn startable(&self) -> Result<Vec<(&LoadedPlugin, &NegotiatedManifest)>, Vec<SpecProblem>> {
         let mut problems = self.set_problems.clone();
         for admitted in &self.plugins {
             if let PluginDecision::Invalid(invalid) = &admitted.decision {
-                problems.extend(invalid.iter().cloned());
+                // Dot IDs are reported by `plugin check` and refused as
+                // individual plugins; they must not prevent valid siblings
+                // from starting.
+                if !matches!(admitted.plugin.spec.manifest.id.as_str(), "." | "..") {
+                    problems.extend(invalid.iter().cloned());
+                }
             }
         }
         if !problems.is_empty() {
@@ -611,13 +663,22 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
             problem,
         })
     };
+    if let Some(problem) = directory_cwd_problem(p) {
+        push(problem);
+    }
+
+    // The id names the plugin's private state directory (`plugins/<id>`), so
+    // the dot segments `ensure_plugin_state_dir` refuses at launch are refused
+    // here too rather than passing `plugin check` and never starting.
     if !(MIN_PLUGIN_ID_BYTES..=MAX_PLUGIN_ID_BYTES).contains(&id.len())
         || !id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        || id == "."
+        || id == ".."
     {
         push(format!(
-            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-]"
+            "plugin id must be {MIN_PLUGIN_ID_BYTES}..={MAX_PLUGIN_ID_BYTES} ASCII bytes using [A-Za-z0-9._-], and not \".\" or \"..\""
         ));
     }
     if !(MIN_PLUGIN_TIMEOUT_SECS..=MAX_PLUGIN_TIMEOUT_SECS).contains(&p.spec.timeout_secs) {
@@ -718,6 +779,11 @@ fn check_spec_fields(p: &LoadedPlugin) -> Vec<SpecProblem> {
         if !valid_env_key(key) {
             push(format!(
                 "env key {key:?} must be 1..={MAX_PLUGIN_ROUTING_ID_BYTES} bytes of [A-Za-z0-9_], not starting with a digit"
+            ));
+        }
+        if !p.spec.trusted_native && (key.starts_with("LD_") || key.starts_with("DYLD_")) {
+            push(format!(
+                "env key {key:?} is not allowed for a sandboxed plugin because it can affect the dynamic loader"
             ));
         }
         if value.contains('\0') {
@@ -833,7 +899,9 @@ pub fn containment(admitted: &AdmittedPlugin) -> &'static str {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use thegn_core::plugin_api::{ApiVersion, Contribution, ExtensionPoint, PluginManifest};
+    use thegn_core::plugin_api::{
+        ApiVersion, Contribution, ExtensionPoint, HOST_VERB_SUPPORT, PluginManifest,
+    };
 
     /// The missing-backend reason these tests admit against, so they behave
     /// the same on a host with a working bwrap (THE-536C).
@@ -965,6 +1033,40 @@ mod tests {
         assert_eq!(loaded[0].effective_cwd(), None);
     }
 
+    /// THE-3329: a directory plugin's relative `cwd` used to stay relative, so
+    /// the process ran (and `plugin check` resolved its program) against
+    /// whatever directory thegn was started in.
+    #[test]
+    fn directory_plugin_relative_cwd_resolves_against_the_plugin_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins/hello");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("bin/tool"), "").unwrap();
+        let mut s = spec("dir-hello", vec!["./tool".into()]);
+        s.cwd = "bin".into();
+        std::fs::write(dir.join("plugin.toml"), toml::to_string(&s).unwrap()).unwrap();
+
+        let (loaded, problems) = discover(&Config::default(), tmp.path());
+        assert!(problems.is_empty());
+        let plugin = &loaded[0];
+        assert_eq!(plugin.effective_cwd(), Some(dir.join("bin")));
+        let problems = check_spec_fields(plugin);
+        assert!(
+            !problems
+                .iter()
+                .any(|p| p.problem.contains("command not found")),
+            "{problems:?}"
+        );
+
+        let mut absolute = plugin.clone();
+        absolute.spec.cwd = tmp.path().display().to_string();
+        assert_eq!(absolute.effective_cwd().as_deref(), Some(tmp.path()));
+
+        let mut config_entry = plugin.clone();
+        config_entry.dir = None;
+        assert_eq!(config_entry.effective_cwd(), Some(PathBuf::from("bin")));
+    }
+
     #[test]
     fn check_flags_missing_command_bad_api_and_duplicates() {
         let tmp = tempfile::tempdir().unwrap();
@@ -995,6 +1097,8 @@ mod tests {
             "white space",
             "control\u{7}",
             "é",
+            ".",
+            "..",
             overlong.as_str(),
         ] {
             let loaded = LoadedPlugin {
@@ -1020,6 +1124,30 @@ mod tests {
                 .iter()
                 .any(|problem| problem.problem.contains("plugin id must be"))
         );
+    }
+
+    #[test]
+    fn dot_id_is_reported_without_blocking_a_valid_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut hello = spec("hello", vec!["true".into()]);
+        hello.trusted_native = true;
+        let cfg = Config {
+            plugins: vec![spec(".", vec!["true".into()]), hello],
+            ..Default::default()
+        };
+
+        let problems = check_specs(&cfg, tmp.path());
+        assert!(problems.iter().any(|problem| {
+            problem.plugin == "." && problem.problem.contains("plugin id must be")
+        }));
+
+        let admitted = admit(&cfg, tmp.path());
+        let startable = admitted.startable().unwrap();
+        assert_eq!(startable.len(), 1);
+        assert_eq!(startable[0].0.spec.manifest.id.as_str(), "hello");
+        assert!(admitted.problems().iter().any(|problem| {
+            problem.plugin == "." && problem.problem.contains("plugin id must be")
+        }));
     }
 
     #[test]
@@ -1689,6 +1817,69 @@ cadence = { kind = "interval", millis = 250 }
         assert!(developer_guide.contains("x-thegn-extension-support"));
         assert!(developer_guide.contains("x-thegn-host-verb-support"));
         assert!(developer_guide.contains("x-thegn-host-call-capabilities"));
+        assert!(help.contains("may subscribe to `thegn.worktree_scanned`"));
+        assert!(help.contains("accepted `WorktreeField` contribution and valid caps"));
+        assert!(help.contains("`emit` is reserved"));
+        assert!(help.contains("`io` and `host.value` are also reserved"));
+        assert!(!help.contains("64 event kinds"));
+        assert!(!help.contains("retained events"));
+
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../docs/api/plugin-api-0.6.json"))
+                .expect("API schema JSON");
+        let schema_verbs = schema["x-thegn-host-verb-support"]
+            .as_array()
+            .expect("host verb support rows");
+        for verb in ["subscribe", "io", "emit", "host.value"] {
+            let row = HOST_VERB_SUPPORT
+                .iter()
+                .find(|row| row.verb.method_name() == verb)
+                .unwrap_or_else(|| panic!("canonical support omits {verb}"));
+            let state = match row.state {
+                SupportState::Wired => "wired",
+                SupportState::SeparateAdapter => "separate adapter",
+                SupportState::Reserved => "reserved",
+            };
+            let modes = if row.modes.is_empty() {
+                "—".to_owned()
+            } else {
+                row.mode_names()
+                    .into_iter()
+                    .map(|mode| mode.replace('_', "-"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let documented = developer_guide.lines().find_map(|line| {
+                let cells = line
+                    .strip_prefix('|')?
+                    .split('|')
+                    .map(str::trim)
+                    .collect::<Vec<_>>();
+                (cells.len() >= 4 && cells[0].trim_matches('`') == verb).then_some(cells)
+            });
+            let documented = documented.unwrap_or_else(|| panic!("host verb docs omit {verb}"));
+            assert_eq!(documented[1], state, "wrong documented state for {verb}");
+            assert_eq!(
+                documented[2], row.authority,
+                "wrong documented authority for {verb}"
+            );
+            assert_eq!(documented[3], modes, "wrong documented modes for {verb}");
+
+            let schema_row = schema_verbs
+                .iter()
+                .find(|candidate| candidate["verb"].as_str() == Some(verb))
+                .unwrap_or_else(|| panic!("schema support omits {verb}"));
+            assert_eq!(schema_row["state"], state, "wrong schema state for {verb}");
+            assert_eq!(
+                schema_row["authority"], row.authority,
+                "wrong schema authority for {verb}"
+            );
+            assert_eq!(
+                schema_row["modes"],
+                serde_json::json!(row.mode_names()),
+                "wrong schema modes for {verb}"
+            );
+        }
 
         for (name, capability) in [
             ("Automation", "surface:automation"),
@@ -2146,6 +2337,41 @@ cadence = { kind = "interval", millis = 250 }
                 "key {key:?} should pass the env key grammar"
             );
         }
+    }
+
+    #[test]
+    fn sandboxed_plugins_cannot_set_dynamic_loader_environment() {
+        for key in ["LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES"] {
+            let mut plugin = spec("loader-env", vec!["true".into()]);
+            plugin.env.insert(key.into(), "/tmp/hook.dylib".into());
+            let loaded = LoadedPlugin {
+                spec: plugin,
+                dir: None,
+                trusted_native_ignored: false,
+            };
+            assert!(
+                check_spec(&loaded)
+                    .iter()
+                    .any(|problem| problem.problem.contains("dynamic loader")),
+                "key {key} should be refused for a sandboxed plugin"
+            );
+        }
+
+        let mut trusted = spec("trusted-loader-env", vec!["true".into()]);
+        trusted.trusted_native = true;
+        trusted
+            .env
+            .insert("LD_PRELOAD".into(), "/tmp/hook.so".into());
+        let loaded = LoadedPlugin {
+            spec: trusted,
+            dir: None,
+            trusted_native_ignored: false,
+        };
+        assert!(
+            !check_spec(&loaded)
+                .iter()
+                .any(|problem| problem.problem.contains("dynamic loader"))
+        );
     }
 
     #[test]

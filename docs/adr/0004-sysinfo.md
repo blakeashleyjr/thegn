@@ -12,8 +12,7 @@
 (`crates/thegn-core/Cargo.toml:88-93`). `StatsSampler` reuses
 one configured `System`, refreshes cheap fields each tick, and slow fields
 every fifth tick (`crates/thegn-metrics/src/sample.rs:1-23,46-88`). Sampling
-runs off the event loop (`crates/thegn-host/src/hydrate.rs:608-613`; the
-Observe path has its own sampler thread at `crates/gtui-query/src/host.rs:31-58`).
+runs off the event loop (`crates/thegn-host/src/hydrate.rs:608-613`).
 
 Targeted process refresh deduplicates PIDs after a prior duplicate-PID
 double-close abort (`crates/thegn-metrics/src/sample.rs:339-417`), while the

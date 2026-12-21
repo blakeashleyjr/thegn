@@ -7,8 +7,9 @@
 //! Engine scope (deliberately narrow): envs with an explicit `host = "..."`
 //! pin bypass the broker (recorded as `pinned` tenancy so capacity accounting
 //! stays truthful); inline-ssh / provider / k8s envs keep their own targets;
-//! only local-placement (or implicit) envs are engine-placed, and only while
-//! `[placement] enabled = true`. Engine off ⇒ every path is byte-identical.
+//! only implicit environments are engine-placed, and only while
+//! `[placement] enabled = true`. Explicit `placement = "local"` envs remain
+//! local. Engine off ⇒ every path is byte-identical.
 //!
 //! The tenancy key for a worktree's engine placement is the WORKTREE PATH
 //! (unique, stable, restart-safe); warm-pool spares key by their minted
@@ -56,10 +57,10 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Is this env engine-placeable? Only local-placement (or implicit) envs —
-/// inline ssh/k8s/provider envs carry their own targets.
+/// Is this env engine-placeable? Only an implicit environment; explicitly
+/// configured local envs stay local, and remote envs carry their own targets.
 pub(crate) fn engine_applicable(cfg: &Config, envc: Option<&EnvConfig>) -> bool {
-    cfg.placement.enabled && envc.is_none_or(|e| matches!(e.placement, PlacementMode::Local))
+    cfg.placement.enabled && envc.is_none()
 }
 
 /// The zone name a worktree belongs to ("" = unzoned).
@@ -134,14 +135,26 @@ fn inherit_pct(over: u32, fallback: u32) -> u32 {
     if over == 0 { fallback } else { over }
 }
 
+fn is_transport_probe_failure(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("exit 255")
+        || message.contains("ssh refused")
+        || message.contains("ssh transport")
+        || message.contains("ssh timed out")
+        || message.contains("host key verification failed")
+        || message.contains("connection refused")
+        || message.contains("could not resolve hostname")
+        || message.contains("no route to host")
+}
+
 /// Map a host's persisted lifecycle state to the broker's `(ready, failed,
-/// draining)` eligibility triple. A retryable failure is NOT terminal (the
-/// driver may recover it), so only a non-retryable `Failed` sets `failed`.
+/// draining)` eligibility triple. Retryable failures may be driven again,
+/// except a failed connect: the broker must not select a host it cannot reach.
 fn state_triple(state: Option<&HostState>) -> (bool, bool, bool) {
     match state {
         Some(HostState::Ready) => (true, false, false),
         Some(HostState::Draining) => (false, false, true),
-        Some(HostState::Failed(f)) => (false, !f.retryable, false),
+        Some(HostState::Failed(f)) => (false, !f.retryable || f.step == HostStep::Connect, false),
         _ => (false, false, false),
     }
 }
@@ -216,6 +229,7 @@ fn snapshot_host(
     // stale (never from the idle loop — this runs in blocking placement/CLI
     // contexts only). A failed probe fails CLOSED for packing below.
     let mut probe_failed = false;
+    let mut transport_failed = false;
     if refresh {
         let stale = row.as_ref().and_then(|r| r.last_headroom).is_none_or(|t| {
             !thegn_core::time_policy::is_fresh(
@@ -245,7 +259,10 @@ fn snapshot_host(
                     );
                     row = db.host_get(&id).ok().flatten();
                 }
-                Err(_) => probe_failed = true,
+                Err(error) => {
+                    probe_failed = true;
+                    transport_failed = is_transport_probe_failure(&error);
+                }
             }
         }
     }
@@ -288,7 +305,7 @@ fn snapshot_host(
             measured: cap.as_ref().and_then(|c| c.measured),
         },
         ready,
-        failed,
+        failed: failed || transport_failed,
         draining,
         trust,
         arch: row.as_ref().and_then(|r| r.arch),
@@ -384,7 +401,14 @@ fn record_event(db: &Db, worktree: &str, decision_tag: &str, chosen: &str, trace
     });
 }
 
-/// Reserve `worktree` on `host` (mode per the decision). `true` on success.
+/// Reserve `worktree` on `host` (mode per the decision). Returns the host the
+/// worktree's live tenancy is on afterwards, or `None` when the reservation was
+/// refused.
+///
+/// That host is NOT always `host`: when a concurrent placer already reserved
+/// this worktree, the guarded insert reports `AlreadyPlaced` with the host it
+/// chose, and the caller must bind to that one — binding to `host` instead
+/// would run the sandbox on a machine the ledger never charged.
 fn try_reserve(
     db: &Db,
     hosts: &[HostSnapshot],
@@ -393,10 +417,8 @@ fn try_reserve(
     zone: &str,
     mode: TenancyMode,
     resolved: &ResolvedPlacement,
-) -> bool {
-    let Some(snap) = hosts.iter().find(|h| &h.host == host) else {
-        return false;
-    };
+) -> Option<HostId> {
+    let snap = hosts.iter().find(|h| &h.host == host)?;
     // Dedicated placements on a spec-less host reserve against a nominal
     // ceiling (exclusivity is the real guarantee; the guarded insert still
     // enforces zone/dedicated conflicts).
@@ -413,9 +435,58 @@ fn try_reserve(
         activated_at: None,
         released_at: None,
     };
-    matches!(
-        db.tenancy_reserve(&row, ceilings, unix_now()),
-        Ok(ReserveOutcome::Reserved) | Ok(ReserveOutcome::AlreadyPlaced(_))
+    match db.tenancy_reserve(&row, ceilings, unix_now()) {
+        Ok(ReserveOutcome::Reserved) => Some(host.clone()),
+        Ok(ReserveOutcome::AlreadyPlaced(placed)) => Some(placed),
+        _ => None,
+    }
+}
+
+/// Bind to the host a concurrent placer already reserved this worktree on,
+/// resolved exactly like the sticky path at the top of `place`. Never
+/// releases a reservation it can still resolve, and never one this call did
+/// not make unless its host is gone from config and catalog alike.
+fn adopt_concurrent(
+    cfg: &Config,
+    db: &Db,
+    worktree: &str,
+    on_exhaustion: OnExhaustion,
+) -> Result<Option<HostBinding>, HostFailure> {
+    // Reserve diagnostics may race a release. Re-read a few times so a
+    // transiently missing row returns to the outer placement retry instead of
+    // falling through to unaccounted legacy provisioning.
+    for _ in 0..RESERVE_ROUNDS {
+        match db.tenancy_for(worktree) {
+            Ok(Some(t)) if t.state != TenancyState::Released => {
+                match sticky_binding(cfg, db, &t, on_exhaustion, PlaceIntent::Commit)? {
+                    StickyBinding::Found(binding) => return Ok(Some(binding)),
+                    StickyBinding::Missing => continue,
+                    StickyBinding::Unavailable => {
+                        return Err(HostFailure {
+                            step: HostStep::Connect,
+                            error: "placement: could not resolve concurrent reservation host"
+                                .into(),
+                            retryable: true,
+                        });
+                    }
+                }
+            }
+            Ok(_) => continue,
+            Err(error) => {
+                return Err(HostFailure {
+                    step: HostStep::Connect,
+                    error: format!(
+                        "placement: could not resolve concurrent reservation: {error:#}"
+                    ),
+                    retryable: true,
+                });
+            }
+        }
+    }
+    fresh_host_unreserved(
+        on_exhaustion,
+        "concurrent placement",
+        "its reservation disappeared",
     )
 }
 
@@ -473,25 +544,78 @@ enum StickyBinding {
     Unavailable,
 }
 
+fn sticky_binding_for_host(
+    db: &Db,
+    tenancy: &TenancyRow,
+    binding: HostBinding,
+    on_exhaustion: OnExhaustion,
+    intent: PlaceIntent,
+) -> Result<StickyBinding, HostFailure> {
+    match db.host_get(&binding.id) {
+        Ok(Some(row)) if matches!(&row.state, HostState::Failed(f) if f.step == HostStep::Connect) =>
+        {
+            if tenancy.state == TenancyState::Active {
+                return Ok(StickyBinding::Found(binding));
+            }
+            if intent == PlaceIntent::Query {
+                return Ok(StickyBinding::Unavailable);
+            }
+            // Release only the observed reservation row. Active workloads stay
+            // accounted until teardown confirms they no longer occupy the host.
+            match crate::autoscale::release_tenancy_if_matches(db, tenancy, unix_now()) {
+                Ok(true) => {}
+                Ok(false) => return Ok(StickyBinding::Unavailable),
+                Err(error) => {
+                    tracing::debug!(%error, "release tenancy after host connect failure");
+                    return Ok(StickyBinding::Unavailable);
+                }
+            }
+            Ok(StickyBinding::Missing)
+        }
+        Ok(_) => Ok(StickyBinding::Found(binding)),
+        Err(error) => {
+            let message = format!(
+                "placement: could not read host {} for live tenancy: {error:#}",
+                binding.id
+            );
+            match on_exhaustion {
+                OnExhaustion::Error => Err(HostFailure {
+                    step: HostStep::Connect,
+                    error: message,
+                    retryable: true,
+                }),
+                OnExhaustion::Queue | OnExhaustion::Reject => {
+                    thegn_core::msg::warn(&message);
+                    Ok(StickyBinding::Unavailable)
+                }
+            }
+        }
+    }
+}
+
 fn sticky_binding(
     cfg: &Config,
     db: &Db,
     tenancy: &TenancyRow,
     on_exhaustion: OnExhaustion,
+    intent: PlaceIntent,
 ) -> Result<StickyBinding, HostFailure> {
     if let Some(binding) = binding_for(cfg, &tenancy.host) {
-        return Ok(StickyBinding::Found(binding));
+        return sticky_binding_for_host(db, tenancy, binding, on_exhaustion, intent);
     }
     let Some(name) = tenancy.host.config_name() else {
-        if let Err(error) = db.tenancy_release(&tenancy.sandbox, unix_now()) {
+        if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now()) {
             tracing::debug!(%error, "release tenancy for host missing from config");
         }
         return Ok(StickyBinding::Missing);
     };
     match crate::autoscale::db_host_def(db, name) {
-        Ok(Some((_, binding))) => Ok(StickyBinding::Found(binding)),
+        Ok(Some((_, binding))) => {
+            sticky_binding_for_host(db, tenancy, binding, on_exhaustion, intent)
+        }
         Ok(None) => {
-            if let Err(error) = db.tenancy_release(&tenancy.sandbox, unix_now()) {
+            if let Err(error) = crate::autoscale::release_tenancy(db, &tenancy.sandbox, unix_now())
+            {
                 tracing::debug!(%error, "release tenancy for host missing from config");
             }
             Ok(StickyBinding::Missing)
@@ -535,7 +659,7 @@ pub(crate) fn place(
     if let Ok(Some(t)) = db.tenancy_for(worktree)
         && t.state != TenancyState::Released
     {
-        match sticky_binding(cfg, &db, &t, resolved.on_exhaustion)? {
+        match sticky_binding(cfg, &db, &t, resolved.on_exhaustion, intent)? {
             StickyBinding::Found(binding) => return Ok(Some(binding)),
             StickyBinding::Missing => {}
             StickyBinding::Unavailable => return Ok(None),
@@ -593,14 +717,22 @@ pub(crate) fn place(
                     _ => unreachable!("outer match arm"),
                 };
                 for candidate in std::iter::once(host.clone()).chain(alternates) {
-                    if try_reserve(&db, &hosts, &candidate, worktree, &zone, mode, &resolved) {
+                    if let Some(placed) =
+                        try_reserve(&db, &hosts, &candidate, worktree, &zone, mode, &resolved)
+                    {
+                        if placed != candidate {
+                            // A concurrent placer won this worktree on another
+                            // host: follow its reservation, never ours.
+                            return adopt_concurrent(cfg, &db, worktree, resolved.on_exhaustion);
+                        }
                         record_event(&db, worktree, mode_tag(mode), candidate.as_str(), &trace);
+                        crate::autoscale::forget_queued_worktree(worktree);
                         if let Some(b) = binding_for(cfg, &candidate) {
                             return Ok(Some(b));
                         }
                         // Unresolvable binding (config changed mid-flight):
                         // release + fall to the next candidate.
-                        let _ = db.tenancy_release(worktree, unix_now()); // best-effort: cache write: the DB is a cache; git/forge stays the source of truth
+                        let _ = crate::autoscale::release_tenancy(&db, worktree, unix_now()); // best-effort cache write
                     }
                 }
                 // Lost every race this round: re-snapshot + re-decide.
@@ -617,6 +749,9 @@ pub(crate) fn place(
                         }
                         record_event(&db, worktree, "queued", "budget", &trace);
                         return match verdict {
+                            ComputeVerdict::Allow => {
+                                unreachable!("Allow is handled by the outer match")
+                            }
                             ComputeVerdict::Refuse(why)
                                 if resolved.on_exhaustion == OnExhaustion::Error =>
                             {
@@ -630,10 +765,10 @@ pub(crate) fn place(
                                 thegn_core::msg::warn(&format!("placement: {why}"));
                                 Ok(None)
                             }
-                            _ => {
-                                thegn_core::msg::warn(
-                                    "placement: compute cap reached; queued (paid lanes paused)",
-                                );
+                            ComputeVerdict::Queue(why) => {
+                                thegn_core::msg::warn(&format!(
+                                    "placement: {why}; queued (paid lanes paused)"
+                                ));
                                 crate::autoscale::queue_worktree(worktree);
                                 Ok(None)
                             }
@@ -673,7 +808,7 @@ pub(crate) fn place(
                         );
                         let hosts =
                             with_fresh_host(build_snapshot(cfg, &db, &resolved, false), fresh);
-                        if try_reserve(
+                        if let Some(placed) = try_reserve(
                             &db,
                             &hosts,
                             &binding.id,
@@ -682,6 +817,15 @@ pub(crate) fn place(
                             TenancyMode::Packed,
                             &resolved,
                         ) {
+                            if placed != binding.id {
+                                return adopt_concurrent(
+                                    cfg,
+                                    &db,
+                                    worktree,
+                                    resolved.on_exhaustion,
+                                );
+                            }
+                            crate::autoscale::forget_queued_worktree(worktree);
                             record_event(
                                 &db,
                                 worktree,
@@ -780,7 +924,7 @@ fn effective_profile_of(
     let selection = db.effective_env_selection(worktree, &repo_root.to_string_lossy())?;
     let mut environment =
         cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
-    crate::handlers::repo_trust::apply_zone(db, cfg, worktree, &mut environment);
+    crate::handlers::repo_trust::apply_zone(db, cfg, worktree, &mut environment)?;
     Ok(environment.sandbox.profile)
 }
 
@@ -825,7 +969,7 @@ fn plan_selection(
 
 /// Pure dry-run for `thegn placement plan`. `None` ⇒ engine off / env not
 /// engine-placeable (pinned envs report a `pinned` plan); `Err` ⇒ selection
-/// or DB read failed.
+/// or DB read failed, or a pinned host resolves to no binding.
 pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOutput>> {
     let db = match Db::open() {
         Ok(db) => db,
@@ -852,10 +996,17 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
     let environment = cfg.resolve_env(&repo_root, &loc, std::path::Path::new(worktree), &selection);
     let envc = cfg.env.get(&environment.name);
     if let Some(e) = envc.filter(|e| !e.host.trim().is_empty()) {
-        let chosen = cfg
-            .resolve_host_binding(&environment.name, e)
-            .map(|b| b.id.to_string())
-            .unwrap_or_default();
+        // An unresolvable pin is a misconfiguration: say so instead of
+        // reporting `pinned` with an empty host.
+        let Some(binding) = cfg.resolve_host_binding(&environment.name, e) else {
+            let environment = terminal_safe_identifier(&environment.name);
+            let host = terminal_safe_identifier(e.host.trim());
+            return Err(crate::public_refusal(format!(
+                "[env.{environment}] is pinned to host = {host}, but the pin has no host binding \
+                 (no usable host entry and no inline placement to fall back to)"
+            )));
+        };
+        let chosen = binding.id.to_string();
         return Ok(Some(PlanOutput {
             decision: "pinned".into(),
             chosen,
@@ -914,6 +1065,27 @@ pub(crate) fn plan(cfg: &Config, worktree: &str) -> anyhow::Result<Option<PlanOu
     }))
 }
 
+/// Keep configured identifiers readable in a terminal refusal without
+/// allowing control characters or escape sequences into the message.
+fn terminal_safe_identifier(value: &str) -> String {
+    let safe = value
+        .chars()
+        .take(64)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    if safe.is_empty() {
+        "(empty)".to_owned()
+    } else {
+        safe
+    }
+}
+
 /// The paid-lane budget verdict for this worktree's zone.
 fn budget_verdict(db: &Db, zone: &str, on_exhaustion: OnExhaustion) -> ComputeVerdict {
     check_compute_budget(
@@ -968,6 +1140,7 @@ fn try_spillover(
     if db.set_worktree_env(worktree, &env).is_err() {
         return false;
     }
+    crate::autoscale::forget_queued_worktree(worktree);
     record_event(db, worktree, "spillover", &format!("env:{env}"), trace);
     thegn_core::msg::info(&format!(
         "placement: pool exhausted — spilling {worktree} to provider env {env}"
@@ -1025,9 +1198,10 @@ pub(crate) fn mark_active(worktree: &str) {
 
 /// Release this worktree's tenancy (provision failure / worktree delete).
 pub(crate) fn release(worktree: &str) {
+    crate::autoscale::forget_queued_worktree(worktree);
     if let Ok(db) = Db::open() {
         // best-effort: the sweep is the backstop
-        let _ = db.tenancy_release(worktree, unix_now());
+        let _ = crate::autoscale::release_tenancy(&db, worktree, unix_now());
     }
 }
 
@@ -1038,6 +1212,7 @@ pub(crate) fn sweep_stale() {
         && n > 0
     {
         tracing::info!(target: "thegn::placement", swept = n, "released stale reservations");
+        crate::autoscale::note_capacity_freed();
     }
 }
 
@@ -1188,16 +1363,23 @@ mod tests {
             state_triple(Some(&HostState::Draining)),
             (false, false, true)
         );
-        // Non-retryable failure is terminal ⇒ failed.
+        // Non-retryable failures are terminal ⇒ failed.
         let fatal = HostState::Failed(HostFailure {
             step: HostStep::Connect,
             error: "boom".into(),
             retryable: false,
         });
         assert_eq!(state_triple(Some(&fatal)), (false, true, false));
-        // Retryable failure is NOT terminal — the driver may recover it.
-        let transient = HostState::Failed(HostFailure {
+        // A retryable connect failure still excludes the unreachable host.
+        let connect_failure = HostState::Failed(HostFailure {
             step: HostStep::Connect,
+            error: "temporary".into(),
+            retryable: true,
+        });
+        assert_eq!(state_triple(Some(&connect_failure)), (false, true, false));
+        // Other retryable failures remain eligible for the driver to recover.
+        let transient = HostState::Failed(HostFailure {
+            step: HostStep::Probe,
             error: "temporary".into(),
             retryable: true,
         });
@@ -1208,6 +1390,44 @@ mod tests {
             (false, false, false)
         );
         assert_eq!(state_triple(None), (false, false, false));
+    }
+
+    #[test]
+    fn candidate_probe_distinguishes_ssh_transport_from_remote_command_failure() {
+        assert!(is_transport_probe_failure(
+            "headroom: ssh refused — Host key verification failed"
+        ));
+        assert!(is_transport_probe_failure(
+            "headroom: ssh transport dropped (exit 255, no stderr)"
+        ));
+        assert!(!is_transport_probe_failure(
+            "headroom: remote command failed (exit 1) — unsupported flag"
+        ));
+        assert!(!is_transport_probe_failure("headroom: malformed output"));
+    }
+
+    #[test]
+    fn explicit_local_env_bypasses_the_placement_engine() {
+        let cfg = Config {
+            placement: thegn_core::config::PlacementConfig {
+                enabled: true,
+                ..thegn_core::config::PlacementConfig::default()
+            },
+            ..Config::default()
+        };
+        let local = EnvConfig {
+            placement: PlacementMode::Local,
+            ..EnvConfig::default()
+        };
+        let ssh = EnvConfig {
+            placement: PlacementMode::Ssh,
+            ..EnvConfig::default()
+        };
+
+        assert!(!engine_applicable(&cfg, Some(&local)));
+        assert!(!engine_applicable(&cfg, Some(&ssh)));
+        assert!(engine_applicable(&cfg, None));
+        assert!(!engine_applicable(&Config::default(), None));
     }
 
     #[test]
@@ -1406,28 +1626,122 @@ mod tests {
         let (hc, binding) = crate::autoscale::db_host_def(&db, name).unwrap().unwrap();
         let resolved = resolve_placement(&Config::default(), None, None);
 
-        assert!(!try_reserve(
-            &db,
-            &[],
-            &binding.id,
-            "/wt/a",
-            "",
-            TenancyMode::Packed,
-            &resolved,
-        ));
+        assert_eq!(
+            try_reserve(
+                &db,
+                &[],
+                &binding.id,
+                "/wt/a",
+                "",
+                TenancyMode::Packed,
+                &resolved,
+            ),
+            None
+        );
         let hosts = with_fresh_host(
             Vec::new(),
             snapshot_host(&db, &hc, &binding, &resolved, 100, 60, false),
         );
-        assert!(try_reserve(
+        assert_eq!(
+            try_reserve(
+                &db,
+                &hosts,
+                &binding.id,
+                "/wt/a",
+                "",
+                TenancyMode::Packed,
+                &resolved,
+            ),
+            Some(binding.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_reservation_lost_to_a_concurrent_placer_reports_the_winners_host() {
+        // Another placer reserved this worktree on host-a between our snapshot
+        // and our insert. Our reserve on host-b must report host-a, not
+        // "success on host-b" — binding to host-b would run the sandbox on a
+        // machine the tenancy ledger never charged.
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let host_a = HostId::named("build-host-1");
+        let host_b = HostId::named("build-host-2");
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: host_a.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let hosts = vec![managed_snapshot(host_b.clone())];
+
+        let placed = try_reserve(
             &db,
             &hosts,
-            &binding.id,
-            "/wt/a",
+            &host_b,
+            "/wt/raced",
             "",
             TenancyMode::Packed,
             &resolved,
-        ));
+        );
+
+        assert_eq!(placed, Some(host_a.clone()));
+        assert_eq!(db.tenancy_for("/wt/raced").unwrap().unwrap().host, host_a);
+    }
+
+    #[test]
+    fn concurrent_adoption_returns_the_winning_host_binding() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let host_a_name = "build-host-1";
+        let host_a = HostId::named(host_a_name);
+        let resolved = resolve_placement(&Config::default(), None, None);
+        db.tenancy_force(
+            &TenancyRow {
+                sandbox: "/wt/raced".into(),
+                host: host_a.clone(),
+                worktree: "/wt/raced".into(),
+                zone: String::new(),
+                mode: TenancyMode::Packed,
+                req: resolved.req,
+                state: TenancyState::Reserved,
+                reserved_at: 1,
+                activated_at: None,
+                released_at: None,
+            },
+            1,
+        )
+        .unwrap();
+        let mut cfg = Config::default();
+        // A default host reaches over SSH and needs a target; a local host
+        // binds without one.
+        cfg.host.insert(
+            host_a_name.into(),
+            HostConfig {
+                reach: HostReach::Local,
+                ..HostConfig::default()
+            },
+        );
+
+        let binding = adopt_concurrent(&cfg, &db, "/wt/raced", OnExhaustion::Error)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(binding.id, host_a);
+        assert_eq!(
+            db.tenancy_for("/wt/raced").unwrap().unwrap().host,
+            binding.id
+        );
     }
 
     #[test]
@@ -1440,7 +1754,6 @@ mod tests {
             ..HostConfig::default()
         };
         db.put_host_def(name, &host_config, 1).unwrap();
-
         let cfg = Config::default();
         let resolved = resolve_placement(&cfg, None, None);
         let tenancy = TenancyRow {
@@ -1457,12 +1770,81 @@ mod tests {
         };
         db.tenancy_force(&tenancy, 1).unwrap();
 
-        let binding = sticky_binding(&cfg, &db, &tenancy, resolved.on_exhaustion).unwrap();
+        let binding = sticky_binding(
+            &cfg,
+            &db,
+            &tenancy,
+            resolved.on_exhaustion,
+            PlaceIntent::Query,
+        )
+        .unwrap();
 
         assert!(matches!(binding, StickyBinding::Found(found) if found.id == tenancy.host));
         assert_eq!(
             db.tenancy_for("/wt/fresh").unwrap().unwrap().state,
             TenancyState::Reserved
+        );
+    }
+
+    #[test]
+    fn failed_host_query_preserves_active_tenancy() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().unwrap();
+        let name = "build-host-1";
+        let host_config = HostConfig {
+            reach: HostReach::Local,
+            ..HostConfig::default()
+        };
+        db.put_host_def(name, &host_config, 1).unwrap();
+        let cfg = Config {
+            host: [(name.to_string(), host_config)].into(),
+            ..Config::default()
+        };
+        let host = HostId::named(name);
+        db.host_checkpoint(
+            &host,
+            name,
+            "local",
+            &HostState::Failed(HostFailure {
+                step: HostStep::Connect,
+                error: "connection refused".into(),
+                retryable: true,
+            }),
+            None,
+            2,
+        )
+        .unwrap();
+        let resolved = resolve_placement(&Config::default(), None, None);
+        let tenancy = TenancyRow {
+            sandbox: "/wt/active".into(),
+            host,
+            worktree: "/wt/active".into(),
+            zone: String::new(),
+            mode: TenancyMode::Packed,
+            req: resolved.req,
+            state: TenancyState::Reserved,
+            reserved_at: 1,
+            activated_at: None,
+            released_at: None,
+        };
+        db.tenancy_force(&tenancy, 1).unwrap();
+        db.tenancy_activate(&tenancy.sandbox, 2).unwrap();
+        let active_tenancy = db.tenancy_for(&tenancy.sandbox).unwrap().unwrap();
+        let binding = cfg.host_binding(name).unwrap();
+
+        let result = sticky_binding_for_host(
+            &db,
+            &active_tenancy,
+            binding,
+            OnExhaustion::Reject,
+            PlaceIntent::Query,
+        )
+        .unwrap();
+
+        assert!(matches!(result, StickyBinding::Found(found) if found.id == active_tenancy.host));
+        assert_eq!(
+            db.tenancy_for(&tenancy.sandbox).unwrap().unwrap().state,
+            TenancyState::Active
         );
     }
 
@@ -1524,13 +1906,79 @@ mod tests {
                     ..EnvConfig::default()
                 },
             )]),
+            host: std::collections::BTreeMap::from([(
+                "h1".to_string(),
+                thegn_core::host_config::HostConfig {
+                    reach: thegn_core::host_config::HostReach::Local,
+                    ..thegn_core::host_config::HostConfig::default()
+                },
+            )]),
             ..Config::default()
         };
 
-        assert_eq!(
-            plan(&cfg, &wt).unwrap().map(|plan| plan.decision),
-            Some("pinned".to_string())
-        );
+        let planned = plan(&cfg, &wt).unwrap().expect("a pinned env plans");
+        assert_eq!(planned.decision, "pinned");
+        assert!(!planned.chosen.is_empty(), "a resolved pin names its host");
+    }
+
+    #[test]
+    fn plan_refuses_a_pin_that_resolves_to_no_host() {
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+            .unwrap();
+        db.set_worktree_env(&wt, "pinned").unwrap();
+        drop(db);
+        // `host` names no [host.*] and the env's inline placement is local,
+        // so the pin binds nothing.
+        let cfg = Config {
+            env: std::collections::BTreeMap::from([(
+                "pinned".to_string(),
+                EnvConfig {
+                    host: "nowhere".into(),
+                    ..EnvConfig::default()
+                },
+            )]),
+            ..Config::default()
+        };
+
+        let error = match plan(&cfg, &wt) {
+            Err(error) => crate::user_error_message(&error),
+            Ok(out) => panic!(
+                "an unresolvable pin must not plan as pinned: {:?}",
+                out.map(|o| (o.decision, o.chosen))
+            ),
+        };
+        assert!(error.contains("pinned"), "{error}");
+        assert!(error.contains("nowhere"), "{error}");
+        assert!(error.contains("no host binding"), "{error}");
+    }
+
+    #[test]
+    fn terminal_safe_identifier_replaces_control_and_escape_characters() {
+        let identifier = terminal_safe_identifier("env\u{1b}[31mname");
+        assert_eq!(identifier, "env__31mname");
+    }
+
+    #[test]
+    fn placement_inspection_dry_run_does_not_reserve_or_record_a_decision() {
+        use thegn_core::store::{PlacementStore, WorkspaceStore};
+
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("wt").to_string_lossy().into_owned();
+        db.put_worktree("app/wt", "/x/app", &wt, "tg/wt", None, None)
+            .unwrap();
+        let before_events = db.placement_events(Some(&wt), 10).unwrap();
+        let before_tenancy = db.tenancy_for(&wt).unwrap();
+
+        assert!(plan(&Config::default(), &wt).unwrap().is_none());
+
+        assert_eq!(db.placement_events(Some(&wt), 10).unwrap(), before_events);
+        assert_eq!(db.tenancy_for(&wt).unwrap(), before_tenancy);
     }
 
     #[test]

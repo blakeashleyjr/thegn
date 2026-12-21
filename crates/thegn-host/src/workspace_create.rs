@@ -19,6 +19,8 @@ const CLONE_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CLONE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const CLONE_TERMINATE_GRACE: Duration = Duration::from_millis(300);
 static CLONE_GENERATION: AtomicU64 = AtomicU64::new(0);
+const MAX_CLASSIFICATION_JOBS: usize = 2;
+static CLASSIFICATION_JOBS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 /// The running clone's cancel flag. `shutdown_clones` and
 /// `next_clone_generation` raise it alongside the generation bump, so the
 /// supervised `git clone` is terminated without polling the generation.
@@ -419,10 +421,23 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
             && repo.len() <= 128,
         "unsafe or overlong repository name in git URL"
     );
+    // Strip one `.git`, as `repo` does: `repo.git.git` and `repo` are
+    // different repositories and must not share an origin identity.
+    let canonical_origin = canonical_origin.trim_end_matches('/');
     let canonical_origin = canonical_origin
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
+        .strip_suffix(".git")
+        .unwrap_or(canonical_origin)
         .to_owned();
+    let destination_name = workspace_destination_name(repo, &canonical_origin);
+    Ok(ParsedWorkspaceUrl {
+        clone_url,
+        canonical_origin,
+        label: repo.to_string(),
+        destination_name,
+    })
+}
+
+fn workspace_destination_name(repo: &str, canonical_origin: &str) -> String {
     let slug: String = repo
         .chars()
         .map(|c| {
@@ -441,12 +456,7 @@ fn parse_workspace_url(input: &str) -> Result<ParsedWorkspaceUrl> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
-    Ok(ParsedWorkspaceUrl {
-        clone_url,
-        canonical_origin,
-        label: repo.to_string(),
-        destination_name: format!("{slug}-{suffix}"),
-    })
+    format!("{slug}-{suffix}")
 }
 
 pub(crate) fn configured_origin(
@@ -537,34 +547,6 @@ fn map_probe(run: thegn_proc::Run, what: &str) -> Result<(ExitStatus, String)> {
     }
 }
 
-fn configured_clone_remote_name(dest: &std::path::Path) -> Result<String> {
-    clone_remote_name_with(thegn_core::util::git_cmd(dest))
-}
-
-fn clone_remote_name_with(mut command: Command) -> Result<String> {
-    command
-        .arg("config")
-        .arg("--get")
-        .arg("clone.defaultRemoteName");
-    let (status, output) = run_git_probe(
-        &mut command,
-        "read configured clone remote name",
-        PROBE_TIMEOUT,
-    )?;
-    if status.success() {
-        let name = output.trim();
-        anyhow::ensure!(
-            !name.is_empty() && !name.contains(['[', ']', '\n', '\r']),
-            "configured clone.defaultRemoteName is invalid"
-        );
-        Ok(name.to_string())
-    } else if status.code() == Some(1) {
-        Ok("origin".to_string())
-    } else {
-        anyhow::bail!("could not read clone.defaultRemoteName")
-    }
-}
-
 fn existing_origin_matches(dest: &std::path::Path, expected: &str) -> bool {
     let git_dir = dest.join(".git");
     let config = git_dir.join("config");
@@ -644,10 +626,69 @@ pub(crate) fn workspace_clone_dest(
     input: &str,
     cfg: &thegn_core::config::Config,
 ) -> Option<std::path::PathBuf> {
-    parse_workspace_url(input).ok().map(|parsed| {
+    parse_workspace_url(input)
+        .ok()
+        .map(|parsed| workspaces_root(cfg).join(parsed.destination_name))
+}
+
+/// The directory URL clones land in: the configured projects directory, with an
+/// empty or relative value resolved under the user's home directory.
+fn workspaces_root(cfg: &thegn_core::config::Config) -> std::path::PathBuf {
+    let configured = if cfg.workspaces_dir.trim().is_empty() {
+        thegn_core::util::home()
+    } else {
         std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
-            .join(parsed.destination_name)
-    })
+    };
+    if configured.is_absolute() {
+        configured
+    } else {
+        thegn_core::util::home().join(configured)
+    }
+}
+
+/// Destinations used by earlier versions of URL normalization, plus the
+/// original label-based location. Keep lookup shared by the picker and resolver.
+fn workspace_clone_dest_candidates(
+    cfg: &thegn_core::config::Config,
+    parsed: &ParsedWorkspaceUrl,
+) -> Vec<std::path::PathBuf> {
+    let workspaces_dir = workspaces_root(cfg);
+    let current = workspaces_dir.join(&parsed.destination_name);
+    let old_origin = parsed.canonical_origin.trim_end_matches(".git");
+    let old_hashed = workspaces_dir.join(workspace_destination_name(&parsed.label, old_origin));
+    let label = workspaces_dir.join(&parsed.label);
+    let mut candidates = vec![current];
+    for candidate in [old_hashed, label] {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+fn existing_workspace_clone(
+    cfg: &thegn_core::config::Config,
+    parsed: &ParsedWorkspaceUrl,
+) -> Result<Option<std::path::PathBuf>> {
+    for candidate in workspace_clone_dest_candidates(cfg, parsed) {
+        if !candidate.exists() {
+            continue;
+        }
+        if existing_origin_matches(&candidate, &parsed.canonical_origin) {
+            return Ok(Some(candidate));
+        }
+        if has_expected_origin_without_head(&candidate, &parsed.canonical_origin) {
+            anyhow::bail!(
+                "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
+                candidate.display()
+            );
+        }
+        anyhow::bail!(
+            "workspace destination already exists with a different or unreadable origin: {}",
+            candidate.display()
+        );
+    }
+    Ok(None)
 }
 
 fn clone_workspace_repo_with_deadline(
@@ -728,15 +769,7 @@ fn clone_workspace_repo_with_deadline(
         staging = Some(staging_path.clone());
         // Via the scrubbed git_cmd so a stray GIT_DIR can't redirect the
         // clone; the staging path is absolute, so the `-C` only sets the working dir.
-        let cwd = &parent;
-        // `--progress` forces git to emit its transfer counters even though stderr
-        // is a pipe, not a TTY; we stream them to the picker's cloning panel.
-        let mut command = thegn_core::util::git_cmd(cwd);
-        command
-            .arg("clone")
-            .arg("--progress")
-            .arg(url)
-            .arg(&staging_path);
+        let mut command = workspace_clone_command(&parent, url, &staging_path);
         // thegn_proc owns the group: it terminates it on cancel, idle or total
         // expiry, and terminates any pipe-holding helper as soon as git exits.
         let run_limits = thegn_proc::Limits {
@@ -810,6 +843,22 @@ fn clone_workspace_repo_with_deadline(
     result
 }
 
+/// The `git clone` for a workspace. `--progress` forces git to emit its
+/// transfer counters even though stderr is a pipe, not a TTY; we stream them to
+/// the picker's cloning panel. `--origin origin` pins the remote name: reuse
+/// (`existing_origin_matches`, `thegn repo provenance`) and the spec read
+/// `origin`, so a user's `clone.defaultRemoteName` must not rename it.
+fn workspace_clone_command(cwd: &std::path::Path, url: &str, staging: &std::path::Path) -> Command {
+    let mut command = thegn_core::util::git_cmd(cwd);
+    command
+        .arg("clone")
+        .arg("--progress")
+        .args(["--origin", "origin"])
+        .arg(url)
+        .arg(staging);
+    command
+}
+
 fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str>) -> Result<()> {
     let head = std::fs::symlink_metadata(staging.join(".git/HEAD"))
         .with_context(|| format!("staged clone has no .git/HEAD: {}", staging.display()))?;
@@ -839,9 +888,8 @@ fn validate_staged_clone(staging: &std::path::Path, expected_origin: Option<&str
         staging.display()
     );
     if let Some(expected) = expected_origin {
-        let remote_name = configured_clone_remote_name(staging)?;
         anyhow::ensure!(
-            configured_origin(staging, &remote_name)?.as_deref() == Some(expected),
+            configured_origin(staging, "origin")?.as_deref() == Some(expected),
             "staged clone origin does not match the requested origin: {}",
             staging.display()
         );
@@ -1326,11 +1374,17 @@ pub(crate) struct WorkspaceCloneOutcome {
     pub(crate) url: String,
     pub(crate) dest: std::path::PathBuf,
     pub(crate) result: Result<()>,
+    pub(crate) initialization_error: Option<String>,
 }
 
 /// What the background clone sends over `workspace_clone_rx`: streamed progress
 /// lines while it runs, then a terminal `Done`.
 pub(crate) enum CloneEvent {
+    Planned {
+        generation: u64,
+        input: String,
+        plan: SubmitPlan,
+    },
     Progress {
         generation: u64,
         url: String,
@@ -1375,37 +1429,10 @@ pub(crate) fn plan_new_workspace_input(
             Err(error) => return SubmitPlan::Invalid(error.to_string()),
         };
         let dest = workspace_clone_dest(input, cfg).expect("validated URL has a clone destination");
-        if dest.exists() {
-            if existing_origin_matches(&dest, &parsed.canonical_origin) {
-                return SubmitPlan::Local(input.to_string());
-            }
-            if has_expected_origin_without_head(&dest, &parsed.canonical_origin) {
-                return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
-                    dest.display()
-                ));
-            }
-            return SubmitPlan::Invalid(format!(
-                "workspace destination already exists with a different or unreadable origin: {}",
-                dest.display()
-            ));
-        }
-        let legacy = std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir))
-            .join(&parsed.label);
-        if legacy.exists() {
-            if existing_origin_matches(&legacy, &parsed.canonical_origin) {
-                return SubmitPlan::Local(input.to_string());
-            }
-            if has_expected_origin_without_head(&legacy, &parsed.canonical_origin) {
-                return SubmitPlan::Invalid(format!(
-                    "workspace destination is an incomplete clone (no HEAD): {}; remove it and retry",
-                    legacy.display()
-                ));
-            }
-            return SubmitPlan::Invalid(format!(
-                "workspace destination already exists with a different or unreadable origin: {}",
-                legacy.display()
-            ));
+        match existing_workspace_clone(cfg, &parsed) {
+            Ok(Some(_)) => return SubmitPlan::Local(input.to_string()),
+            Ok(None) => {}
+            Err(error) => return SubmitPlan::Invalid(error.to_string()),
         }
         return SubmitPlan::Clone {
             url: parsed.clone_url,
@@ -1516,6 +1543,7 @@ fn run_clone_supervisor() {
                     url,
                     dest,
                     result: Err(anyhow::anyhow!("workspace clone job panicked")),
+                    initialization_error: None,
                 }),
             );
             wake_clone_loop_best_effort(&waker);
@@ -1696,20 +1724,14 @@ fn run_clone_job(job: CloneJob) {
         );
         wake_clone_loop_best_effort(&progress_waker);
     }
-    if result.is_ok()
+    let initialization_error = if result.is_ok()
         && clone_event_is_current(generation, CLONE_GENERATION.load(Ordering::SeqCst))
         && let Err(error) = crate::git_worktree::initialize(&cfg, &dest, &dest, None)
     {
-        send_clone_event_best_effort(
-            &progress_tx,
-            CloneEvent::Progress {
-                generation,
-                url: progress_url,
-                line: thegn_core::ci_log::redact(&error.to_string()),
-            },
-        );
-        wake_clone_loop_best_effort(&progress_waker);
-    }
+        Some(thegn_core::ci_log::redact(&error.to_string()))
+    } else {
+        None
+    };
     send_clone_event_best_effort(
         &tx,
         CloneEvent::Done(WorkspaceCloneOutcome {
@@ -1717,6 +1739,7 @@ fn run_clone_job(job: CloneJob) {
             url,
             dest,
             result,
+            initialization_error,
         }),
     );
     wake_clone_loop_best_effort(&waker);
@@ -1732,23 +1755,18 @@ pub(crate) fn resolve_workspace_input(
     anyhow::ensure!(!input.is_empty(), "no project path or URL given");
 
     let root = if let Ok(parsed) = parse_workspace_url(input) {
-        let workspaces_dir =
-            std::path::PathBuf::from(thegn_core::util::expand_tilde(&cfg.workspaces_dir));
-        let dest = workspace_clone_dest(input, cfg).expect("parsed URL has a clone destination");
-        let legacy = workspaces_dir.join(&parsed.label);
-        let dest = if !dest.exists() && existing_origin_matches(&legacy, &parsed.canonical_origin) {
-            legacy
-        } else {
-            dest
-        };
+        let dest = existing_workspace_clone(cfg, &parsed)?;
         // URL inputs are cloned OFF the loop before this runs (NewWorkspace
         // handler → spawn_blocking → workspace_clone_rx drain); by the time
         // this is called the clone must already be on disk.
-        anyhow::ensure!(
-            dest.exists(),
-            "clone of {input} not materialized at {} (the clone runs off-loop first)",
-            dest.display()
-        );
+        let Some(dest) = dest else {
+            let expected =
+                workspace_clone_dest(input, cfg).expect("parsed URL has a clone destination");
+            anyhow::bail!(
+                "clone of {input} not materialized at {} (the clone runs off-loop first)",
+                expected.display()
+            );
+        };
         anyhow::ensure!(
             verified_existing_origin_matches(&dest, &parsed.canonical_origin),
             "clone of {input} is incomplete or its canonical origin does not match at {}",
@@ -1791,7 +1809,7 @@ pub(crate) fn seed_workspace_create(
     let root_s = root.to_string_lossy().into_owned();
     db.put_workspace(&root_s, name, "repo")?;
     db.touch_repo(&root_s, name)?;
-    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg)?;
+    let prepared = crate::session::Session::prepare_workspace_switch(&root_s, db, cfg, true)?;
     // Read the name back after preparing: preparing can rewrite the stored row,
     // and the entry must be exactly what hydration will show a moment later.
     let stored = match db.workspaces() {
@@ -1834,16 +1852,77 @@ pub(crate) fn seed_workspace_create(
 /// Apply one `CloneEvent` from the off-loop clone to the picker: stream a
 /// progress line, queue the created workspace switch, or park a visible error.
 /// Ignores results for a clone the user has since cancelled or moved past.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_clone_event(
     ev: CloneEvent,
     picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
     pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
     switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
+    clone_tx: &tokio::sync::mpsc::UnboundedSender<CloneEvent>,
+    active_menu: &mut Option<MenuOverlay>,
     waker: &termwiz::terminal::TerminalWaker,
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
 ) {
     match ev {
+        CloneEvent::Planned {
+            generation,
+            input,
+            plan,
+        } => {
+            let awaited =
+                clone_event_is_current(generation, CLONE_GENERATION.load(Ordering::SeqCst))
+                    && picker
+                        .as_ref()
+                        .is_some_and(|p| p.checking_input() == Some(input.as_str()));
+            if !awaited {
+                return;
+            }
+            match plan {
+                SubmitPlan::Clone { url, dest } => {
+                    model.status = format!("Cloning {}…", workspace_repo_display(&url));
+                    if let Some(p) = picker.as_mut() {
+                        p.begin_clone(url.clone());
+                    }
+                    spawn_workspace_clone(
+                        generation,
+                        url,
+                        dest,
+                        cfg.clone(),
+                        clone_tx.clone(),
+                        waker.clone(),
+                    );
+                }
+                SubmitPlan::Local(path) => {
+                    *picker = None;
+                    crate::workspace_switch_prep::request_workspace_create(
+                        &path,
+                        pending_switch,
+                        switch_tx,
+                        waker,
+                        cfg,
+                        &mut model.status,
+                    );
+                }
+                SubmitPlan::CreateNew { leaf } => {
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
+                    }
+                    *picker = None;
+                    *active_menu = Some(menu::create_project_menu(
+                        leaf.to_string_lossy().into_owned(),
+                    ));
+                }
+                SubmitPlan::Invalid(message) => {
+                    if let Some(p) = picker.as_mut() {
+                        p.set_error(message);
+                    }
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
+                    }
+                }
+            }
+        }
         CloneEvent::Progress {
             generation,
             url,
@@ -1872,8 +1951,13 @@ pub(crate) fn apply_clone_event(
                 Ok(()) => {
                     *picker = None;
                     let dest = o.dest.to_string_lossy().into_owned();
-                    crate::workspace_switch_prep::request_workspace_create(
+                    let landed_notice = o.initialization_error.map(|error| {
+                        tracing::warn!(%error, "workspace submodules were not initialized");
+                        format!("submodules were not initialized: {error}")
+                    });
+                    crate::workspace_switch_prep::request_workspace_create_with_notice(
                         &dest,
+                        landed_notice,
                         pending_switch,
                         switch_tx,
                         waker,
@@ -1894,7 +1978,7 @@ pub(crate) fn apply_clone_event(
     }
 }
 
-/// Map a [`crate::workspace_picker::PickerOutcome`] onto the shared workspace
+/// Map a `crate::workspace_picker::PickerOutcome` onto the shared workspace
 /// flows: cancel, queue a workspace open/create, clone, or offer new-project
 /// creation. Owns the picker's lifecycle through a clone or invalid input.
 #[allow(clippy::too_many_arguments)]
@@ -1905,9 +1989,45 @@ pub(crate) fn handle_picker_outcome(
     waker: &termwiz::terminal::TerminalWaker,
     pending_switch: &mut crate::workspace_switch_prep::PendingSwitch,
     switch_tx: &tokio::sync::mpsc::UnboundedSender<crate::workspace_switch_prep::SwitchResult>,
-    active_menu: &mut Option<MenuOverlay>,
     model: &mut FrameModel,
     cfg: &thegn_core::config::Config,
+) {
+    // Opening an existing repo needs the loop waker for its switch request;
+    // every other outcome goes through the testable worker path below.
+    if let crate::workspace_picker::PickerOutcome::OpenRepo(path) = outcome {
+        next_clone_generation();
+        *picker = None;
+        crate::workspace_switch_prep::request_workspace_create(
+            &path,
+            pending_switch,
+            switch_tx,
+            waker,
+            cfg,
+            &mut model.status,
+        );
+        return;
+    }
+    let wake = waker.clone();
+    handle_picker_outcome_with(
+        outcome,
+        picker,
+        clone_tx,
+        model,
+        cfg,
+        move || wake_clone_loop_best_effort(&wake),
+        |input, cfg| plan_new_workspace_input(&input, &cfg),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_picker_outcome_with(
+    outcome: crate::workspace_picker::PickerOutcome,
+    picker: &mut Option<crate::workspace_picker::WorkspacePicker>,
+    clone_tx: &tokio::sync::mpsc::UnboundedSender<CloneEvent>,
+    model: &mut FrameModel,
+    cfg: &thegn_core::config::Config,
+    wake_loop: impl FnOnce() + Send + 'static,
+    planner: impl FnOnce(String, thegn_core::config::Config) -> SubmitPlan + Send + 'static,
 ) {
     use crate::workspace_picker::PickerOutcome;
     match outcome {
@@ -1917,63 +2037,45 @@ pub(crate) fn handle_picker_outcome(
             *picker = None;
             model.status = "project creation cancelled".into();
         }
-        PickerOutcome::OpenRepo(path) => {
-            next_clone_generation();
-            *picker = None;
-            crate::workspace_switch_prep::request_workspace_create(
-                &path,
-                pending_switch,
-                switch_tx,
-                waker,
-                cfg,
-                &mut model.status,
-            );
+        // Handled by `handle_picker_outcome`, which owns the loop waker.
+        PickerOutcome::OpenRepo(_) => {}
+        PickerOutcome::Manual(input) => {
+            let generation = next_clone_generation();
+            if let Some(p) = picker.as_mut() {
+                p.begin_check(input.clone());
+            }
+            model.status = "Checking workspace path…".into();
+            let permits = CLASSIFICATION_JOBS
+                .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_CLASSIFICATION_JOBS)))
+                .clone();
+            let permit = match permits.try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(_) => {
+                    if let Some(p) = picker.as_mut() {
+                        p.set_error("workspace path checks are busy; try again shortly");
+                    }
+                    if model.status == "Checking workspace path…" {
+                        model.status.clear();
+                    }
+                    return;
+                }
+            };
+            let tx = clone_tx.clone();
+            let plan_cfg = cfg.clone();
+            tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let plan = planner(input.clone(), plan_cfg);
+                send_clone_event_best_effort(
+                    &tx,
+                    CloneEvent::Planned {
+                        generation,
+                        input,
+                        plan,
+                    },
+                );
+                wake_loop();
+            });
         }
-        PickerOutcome::Manual(input) => match plan_new_workspace_input(&input, cfg) {
-            SubmitPlan::Clone { url, dest } => {
-                // Keep the picker on screen in its cloning phase — apply_clone_event
-                // streams progress and closes it (or shows an error) on done.
-                model.status = format!("Cloning {}…", workspace_repo_display(&url));
-                if let Some(p) = picker.as_mut() {
-                    p.begin_clone(url.clone());
-                }
-                let generation = next_clone_generation();
-                spawn_workspace_clone(
-                    generation,
-                    url,
-                    dest,
-                    cfg.clone(),
-                    clone_tx.clone(),
-                    waker.clone(),
-                );
-            }
-            SubmitPlan::Local(input) => {
-                next_clone_generation();
-                *picker = None;
-                crate::workspace_switch_prep::request_workspace_create(
-                    &input,
-                    pending_switch,
-                    switch_tx,
-                    waker,
-                    cfg,
-                    &mut model.status,
-                );
-            }
-            SubmitPlan::CreateNew { leaf } => {
-                next_clone_generation();
-                *picker = None;
-                *active_menu = Some(menu::create_project_menu(
-                    leaf.to_string_lossy().into_owned(),
-                ));
-            }
-            SubmitPlan::Invalid(msg) => {
-                next_clone_generation();
-                // Stay open with the error inline so the input can be fixed.
-                if let Some(p) = picker.as_mut() {
-                    p.set_error(msg);
-                }
-            }
-        },
     }
 }
 
@@ -2130,27 +2232,6 @@ mod tests {
             format!("{err:#}").contains("big probe output too large"),
             "{err:#}"
         );
-    }
-
-    #[test]
-    fn configured_clone_remote_name_reads_config_or_defaults_to_origin() {
-        let temp = tempfile::tempdir().unwrap();
-        let repo = temp.path().join("repo");
-        std::fs::create_dir_all(&repo).unwrap();
-        let output = fixture_git(&repo, &["init", "-q"]);
-        assert!(output.status.success());
-        let isolated = || {
-            let mut command = thegn_core::util::git_cmd(&repo);
-            command
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-            command
-        };
-        let name = clone_remote_name_with(isolated()).unwrap();
-        assert_eq!(name, "origin");
-        let output = fixture_git(&repo, &["config", "clone.defaultRemoteName", "upstream"]);
-        assert!(output.status.success());
-        assert_eq!(clone_remote_name_with(isolated()).unwrap(), "upstream");
     }
 
     #[test]
@@ -2868,6 +2949,19 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
     }
 
     #[test]
+    fn parse_workspace_url_strips_only_one_git_suffix_from_the_origin() {
+        let plain = parse_workspace_url("https://github.com/acme/repo").unwrap();
+        let suffixed = parse_workspace_url("https://github.com/acme/repo.git").unwrap();
+        let doubled = parse_workspace_url("https://github.com/acme/repo.git.git").unwrap();
+        assert_eq!(plain.canonical_origin, suffixed.canonical_origin);
+        assert_eq!(doubled.label, "repo.git");
+        assert_eq!(doubled.canonical_origin, "https://github.com/acme/repo.git");
+        assert_ne!(doubled.canonical_origin, plain.canonical_origin);
+        let scp = parse_workspace_url("git@github.com:acme/repo.git.git").unwrap();
+        assert_eq!(scp.canonical_origin, "ssh://github.com/acme/repo.git");
+    }
+
+    #[test]
     fn parse_workspace_url_keeps_credentials_and_separators_out_of_identity() {
         for input in [
             "https://user:secret@github.com/acme/repo.git",
@@ -3008,6 +3102,49 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             plan_new_workspace_input(url, &cfg),
             SubmitPlan::Local(ref path) if path == url
         ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn repeated_git_url_reuses_its_pre_normalization_hashed_checkout() {
+        let mut cfg = thegn_core::config::Config::default();
+        let root = tmp("legacy-repeated-git-url");
+        std::fs::remove_dir_all(&root).unwrap_or(());
+        std::fs::create_dir_all(&root).unwrap();
+        cfg.workspaces_dir = root.to_string_lossy().into_owned();
+        let url = "https://github.com/acme/repo.git.git";
+        let source = committed_fixture_repo(&root);
+        let source_url = source.to_string_lossy().into_owned();
+        let old_dest = root.join("repo-git-956f17a0713660c5");
+        let old_dest_string = old_dest.to_string_lossy().into_owned();
+        assert!(
+            fixture_git(&root, &["clone", &source_url, &old_dest_string])
+                .status
+                .success()
+        );
+        assert!(
+            fixture_git(&old_dest, &["remote", "set-url", "origin", url])
+                .status
+                .success()
+        );
+        std::fs::write(old_dest.join("local-work.txt"), b"keep me\n").unwrap();
+        assert_ne!(workspace_clone_dest(url, &cfg).unwrap(), old_dest);
+
+        assert!(matches!(
+            plan_new_workspace_input(url, &cfg),
+            SubmitPlan::Local(ref path) if path == url
+        ));
+        let resolved = resolve_workspace_input(url, &cfg).unwrap();
+        assert!(matches!(
+            resolved,
+            WorkspaceResolution::Repo { ref root, .. }
+                if root == &std::fs::canonicalize(&old_dest).unwrap()
+        ));
+        assert_eq!(
+            std::fs::read_to_string(old_dest.join("local-work.txt")).unwrap(),
+            "keep me\n"
+        );
+
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -3526,6 +3663,8 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         assert!(validate_staged_clone(&staging, Some(&other_origin)).is_ok());
         let error = validate_staged_clone(&staging, Some(&acme_origin)).unwrap_err();
         assert!(error.to_string().contains("origin does not match"));
+        // Clones always name the remote `origin` now, so a configured
+        // `clone.defaultRemoteName` remote no longer satisfies validation.
         let output = fixture_git(&staging, &["config", "clone.defaultRemoteName", "upstream"]);
         assert!(output.status.success());
         let output = fixture_git(
@@ -3537,7 +3676,35 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
             ],
         );
         assert!(output.status.success());
-        assert!(validate_staged_clone(&staging, Some(&acme_origin)).is_ok());
+        assert!(validate_staged_clone(&staging, Some(&acme_origin)).is_err());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "run the workspace clone command against an isolated temporary fixture"
+    )]
+    fn workspace_clone_names_the_remote_origin_despite_default_remote_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = committed_fixture_repo(temp.path());
+        let source_url = source.to_string_lossy().into_owned();
+        let global = temp.path().join("gitconfig");
+        std::fs::write(&global, "[clone]\n\tdefaultRemoteName = upstream\n").unwrap();
+        let staging = temp.path().join("staging");
+        let output = workspace_clone_command(temp.path(), &source_url, &staging)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git clone: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let output = fixture_git(&staging, &["config", "--get", "remote.origin.url"]);
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), source_url);
+        let output = fixture_git(&staging, &["config", "--get", "remote.upstream.url"]);
+        assert!(!output.status.success(), "no `upstream` remote expected");
     }
 
     #[test]
@@ -3614,6 +3781,89 @@ Receiving objects: 100% (3/3)\r\n  \n\x1b[31mtail without terminator";
         assert!(matches!(
             plan_new_workspace_input("   ", &cfg),
             SubmitPlan::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn relative_workspace_clone_directory_resolves_under_home() {
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: "code".into(),
+            ..thegn_core::config::Config::default()
+        };
+        let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
+        assert_eq!(
+            dest.parent(),
+            Some(thegn_core::util::home().join("code").as_path())
+        );
+        let cfg = thegn_core::config::Config {
+            workspaces_dir: String::new(),
+            ..thegn_core::config::Config::default()
+        };
+        let dest = workspace_clone_dest("https://github.com/acme/project.git", &cfg).unwrap();
+        assert_eq!(dest.parent(), Some(thegn_core::util::home().as_path()));
+        assert!(
+            dest.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("project-")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_submit_returns_while_classification_stalls_and_drops_cancelled_result() {
+        use crate::workspace_picker::{PickerOutcome, WorkspacePicker};
+        use std::collections::HashSet;
+        use std::sync::mpsc;
+
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut picker = Some(WorkspacePicker::new(Vec::new(), HashSet::new()));
+        let mut model = FrameModel::default();
+        let cfg = thegn_core::config::Config::default();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let submit_started = Instant::now();
+        handle_picker_outcome_with(
+            PickerOutcome::Manual("stalled/path".into()),
+            &mut picker,
+            &event_tx,
+            &mut model,
+            &cfg,
+            || {},
+            move |_, _| {
+                started_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                SubmitPlan::Invalid("late result".into())
+            },
+        );
+        assert!(
+            submit_started.elapsed() < Duration::from_secs(1),
+            "manual submit must return while the planner is stalled"
+        );
+        assert_eq!(model.status, "Checking workspace path…");
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("planner started off-loop");
+
+        handle_picker_outcome_with(
+            PickerOutcome::Cancel,
+            &mut picker,
+            &event_tx,
+            &mut model,
+            &cfg,
+            || {},
+            |_, _| SubmitPlan::Invalid("unused".into()),
+        );
+        assert!(picker.is_none(), "Escape remains available while checking");
+        release_tx.send(()).unwrap();
+        let delivered = event_rx.recv().await.unwrap();
+        let generation = match delivered {
+            CloneEvent::Planned { generation, .. } => generation,
+            _ => panic!("expected classification result"),
+        };
+        assert!(!clone_event_is_current(
+            generation,
+            CLONE_GENERATION.load(Ordering::SeqCst)
         ));
     }
 

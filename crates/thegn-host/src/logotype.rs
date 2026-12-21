@@ -11,6 +11,7 @@
 //! color they have already filled. Everything draws in the normal dirty-frame
 //! scratch-surface pass — no timers, no animation.
 
+use finl_unicode::grapheme_clusters::Graphemes;
 use termwiz::color::ColorAttribute;
 use termwiz::surface::Surface;
 use unicode_width::UnicodeWidthStr;
@@ -417,6 +418,15 @@ pub fn splash_variant(cols: usize, rows: usize) -> SplashVariant {
 /// wordmark swaps for a letter-spaced text masthead. (It used to collapse the
 /// whole splash to the one-line Text variant, hiding all step progress.)
 pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::FrameModel) {
+    draw_splash_with_mascot(surface, rect, model, crate::owl::active_kind());
+}
+
+fn draw_splash_with_mascot(
+    surface: &mut Surface,
+    rect: Rect,
+    model: &crate::chrome::FrameModel,
+    mascot_kind: thegn_core::config::MascotKind,
+) {
     chrome::fill(surface, rect, col(S::Bg0));
     let accent = chrome::theme_color(model.accent_or_default());
     let bg = col(S::Bg0);
@@ -428,11 +438,23 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
 
     // Center one line made of (text, fg) parts.
     let centered_parts = |surface: &mut Surface, y: usize, parts: &[(&str, ColorAttribute)]| {
-        let w: usize = parts.iter().map(|(t, _)| UnicodeWidthStr::width(*t)).sum();
+        let w: usize = parts.iter().map(|(t, _)| paint_cols(t)).sum();
         let mut x = rect.x + rect.cols.saturating_sub(w) / 2;
         for (t, fg) in parts {
-            chrome::draw_text(surface, x, y, t, *fg, bg, rect.x + rect.cols - x);
-            x += UnicodeWidthStr::width(*t);
+            // Parts wider than the rect run `x` past its right edge; clip the
+            // remainder to zero instead of underflowing (a debug panic, and a
+            // wrapped huge budget that drew past the pane in release).
+            let room = (rect.x + rect.cols).saturating_sub(x);
+            if room == 0 {
+                break;
+            }
+            // `take_cols` measures a leading zero-width grapheme as zero, but
+            // termwiz reserves one cell to paint it. Budget that cell here.
+            let zero_width = Graphemes::new(t)
+                .filter(|grapheme| UnicodeWidthStr::width(*grapheme) == 0)
+                .count();
+            chrome::draw_text(surface, x, y, t, *fg, bg, room.saturating_sub(zero_width));
+            x += paint_cols(t);
         }
     };
 
@@ -454,7 +476,6 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
             // special cases, so the anchor stays stable while steps tick.
             // `[theme] mascot` picks the sprite (owl / knight / off); its
             // cell footprint feeds the same centering math either way.
-            let mascot_kind = crate::owl::active_kind();
             let (mcols, mrows) = match mascot_kind {
                 thegn_core::config::MascotKind::Owl => (crate::owl::COLS, crate::owl::ROWS),
                 thegn_core::config::MascotKind::Knight => {
@@ -463,8 +484,10 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
                 thegn_core::config::MascotKind::Off => (0, 0),
             };
             let mascot_block = mrows + 1; // sprite + 1-row gap
-            let with_mascot =
-                mrows > 0 && rect.cols >= mcols && rect.rows >= base_rows + mascot_block + 2;
+            let with_mascot = pixel_ok
+                && mrows > 0
+                && rect.cols >= mcols
+                && rect.rows >= base_rows + mascot_block + 2;
             let total_rows = base_rows + if with_mascot { mascot_block } else { 0 };
             let top = rect.y + rect.rows.saturating_sub(total_rows) / 2;
             if with_mascot {
@@ -569,6 +592,14 @@ pub fn draw_splash(surface: &mut Surface, rect: Rect, model: &crate::chrome::Fra
     }
 }
 
+/// Cell width as consumed by the surface painter, which reserves at least one
+/// cell for each grapheme, including a standalone combining mark.
+fn paint_cols(text: &str) -> usize {
+    Graphemes::new(text)
+        .map(|grapheme| UnicodeWidthStr::width(grapheme).max(1))
+        .sum()
+}
+
 /// A line painter: centers `(text, fg)` parts on a row (see `draw_splash`'s
 /// local `centered_parts`).
 type PartsPainter<'a> = dyn Fn(&mut Surface, usize, &[(&str, ColorAttribute)]) + 'a;
@@ -599,7 +630,15 @@ fn draw_idle_body(
     chrome::draw_text(surface, hx, y0 + 1, &rule, col(S::Ghost), bg, block_w);
     for (i, h) in hints.iter().enumerate() {
         let y = y0 + 2 + i;
-        chrome::draw_text(surface, hx, y, &h.chord, col(S::Dim), bg, rect.cols);
+        chrome::draw_text(
+            surface,
+            hx,
+            y,
+            &h.chord,
+            col(S::Dim),
+            bg,
+            (rect.x + rect.cols).saturating_sub(hx),
+        );
         let lx = hx + key_w + 2;
         chrome::draw_text(
             surface,
@@ -849,6 +888,40 @@ mod tests {
     }
 
     #[test]
+    fn ascii_splash_does_not_draw_or_reserve_knight_mascot() {
+        use thegn_core::config::MascotKind;
+        use thegn_core::termcaps::UnicodeLevel;
+
+        crate::caps::test_override::with_unicode(UnicodeLevel::Ascii, || {
+            let mut s = Surface::new(100, 40);
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                cols: 100,
+                rows: 40,
+            };
+            draw_splash_with_mascot(
+                &mut s,
+                rect,
+                &splash_model(crate::chrome::FrameModel::default()),
+                MascotKind::Knight,
+            );
+            let rendered = lines(&mut s);
+            let all = rendered.join("\n");
+            assert!(all.contains("T H E G N"), "ASCII masthead: {all}");
+            assert!(
+                !all.contains('▀') && !all.contains('▄') && !all.contains('█'),
+                "ASCII splash contains pixel glyphs: {all}"
+            );
+            assert!(
+                rendered[22].contains(&chord("palette")),
+                "mascot space is not reserved: {:?}",
+                rendered[22]
+            );
+        });
+    }
+
+    #[test]
     fn draw_splash_large_loading_renders_the_timeline_body() {
         use crate::chrome::LoadStep;
         let mut s = Surface::new(80, 24);
@@ -891,6 +964,80 @@ mod tests {
         assert!(all.contains("thegn"));
         assert!(all.contains(env!("CARGO_PKG_VERSION")));
         assert!(!all.contains('▀'), "no pixel wordmark in text fallback");
+    }
+
+    /// A loading Text splash whose parts are wider than the pane: the
+    /// centering loop must clip, not underflow `rect.x + rect.cols - x`
+    /// (a panic in debug builds) or paint past the pane's right edge.
+    #[test]
+    fn text_splash_with_overwide_parts_clips_to_the_rect() {
+        use crate::chrome::LoadStep;
+        let mut s = Surface::new(60, 3);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 20,
+            rows: 3,
+        };
+        assert_eq!(splash_variant(rect.cols, rect.rows), SplashVariant::Text);
+        let mut step = LoadStep::active("a-very-long-step-label-that-overflows-the-pane");
+        step.progress = Some((37, Some(100)));
+        let model = crate::chrome::FrameModel {
+            load_steps: vec![step],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        for line in lines(&mut s) {
+            let outside: String = line.chars().skip(rect.cols).collect();
+            assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
+        }
+    }
+
+    #[test]
+    fn text_splash_combining_label_stays_inside_inset_rect() {
+        use crate::chrome::LoadStep;
+
+        let mut s = Surface::new(52, 3);
+        let rect = Rect {
+            x: 10,
+            y: 0,
+            cols: 32,
+            rows: 3,
+        };
+        let model = crate::chrome::FrameModel {
+            load_steps: vec![LoadStep::active(format!("\u{301}{}", "a".repeat(20)))],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        let cells = s.screen_cells();
+        assert_eq!(cells[1][rect.x - 1].str(), " ", "left neighbor");
+        assert_eq!(cells[1][rect.x + rect.cols].str(), " ", "right neighbor");
+    }
+
+    /// An idle-splash chord longer than the block is clipped at the rect's
+    /// right edge, not at `rect.cols` columns from the block's inset start.
+    #[test]
+    fn idle_hint_chord_is_clipped_to_the_rect() {
+        let mut s = Surface::new(80, 14);
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            cols: 40,
+            rows: 14,
+        };
+        let model = crate::chrome::FrameModel {
+            splash_hints: vec![SplashHint {
+                chord: "K".repeat(70),
+                label: "command palette",
+                short: "palette",
+            }],
+            ..Default::default()
+        };
+        draw_splash(&mut s, rect, &model);
+        for line in lines(&mut s) {
+            let outside: String = line.chars().skip(rect.cols).collect();
+            assert_eq!(outside.trim(), "", "drew past the rect: {line:?}");
+        }
     }
 
     #[test]

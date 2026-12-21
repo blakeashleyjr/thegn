@@ -21,6 +21,7 @@
 //! [`TICK_INTERVAL`]) and does all network work on its own spawned thread. A
 //! pass is single-flight across processes per provider kind.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use thegn_core::config::Config;
@@ -112,6 +113,9 @@ fn inventory_gate<T>(kind: &str, inventory: vps::Inventory<T>) -> Result<Vec<T>,
         )),
         vps::Inventory::Unknown(reason) => Err(format!(
             "vps reaper: skipped {kind}: provider inventory unknown ({reason}); no provider or ledger actions attempted"
+        )),
+        vps::Inventory::UnknownError(error) => Err(format!(
+            "vps reaper: skipped {kind}: provider inventory unknown ({error:#}); no provider or ledger actions attempted"
         )),
     }
 }
@@ -345,7 +349,7 @@ fn fenced_cleanup(
 }
 
 pub(crate) fn record_account_matches(record: &registry::VpsRecord, ours: &str) -> bool {
-    record.account.is_empty() || record.account == ours
+    !record.account.is_empty() && !ours.is_empty() && record.account == ours
 }
 
 fn cleanup_candidates(
@@ -486,12 +490,31 @@ fn cleanup_ledger(
             name = %rec.name, state = %rec.state,
             "vps reap: dropping ledger record with no live instance"
         );
-        registry::remove(&rec.name);
-        if let Ok(db) = thegn_core::db::Db::open() {
-            // best-effort: phantom pool rows must not linger either.
-            let _ = db.delete_pool_spare(&rec.name);
+        match retire_record_at(&registry::dir(), rec) {
+            Ok(true) => {
+                if let Ok(db) = thegn_core::db::Db::open() {
+                    // best-effort: phantom pool rows must not linger either.
+                    let _ = db.delete_pool_spare(&rec.name);
+                }
+            }
+            Ok(false) => tracing::debug!(
+                target: "thegn::lifecycle",
+                name = %rec.name,
+                "vps reap: ledger record changed before locked retirement; retaining new record"
+            ),
+            Err(error) => kept.keep(
+                &rec.name,
+                format!(
+                    "vps reaper: could not retire ledger {}: {error:#}",
+                    rec.name
+                ),
+            ),
         }
     }
+}
+
+fn retire_record_at(directory: &Path, expected: &registry::VpsRecord) -> anyhow::Result<bool> {
+    registry::remove_locked_at(directory, &expected.name, |current| Ok(current == expected))
 }
 
 #[cfg(test)]
@@ -718,6 +741,7 @@ mod tests {
             instance_id: String::new(),
             ip: String::new(),
             created_at,
+            intent_id: None,
             owner: String::new(),
             account: String::new(),
             worktree: String::new(),
@@ -768,6 +792,23 @@ mod tests {
     }
 
     #[test]
+    fn locked_retirement_keeps_a_replacement_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale = rec("replace-during-cleanup", "ready", 1);
+        let mut replacement = stale.clone();
+        replacement.instance_id = "replacement-id".into();
+        registry::write_at(dir.path(), &replacement).unwrap();
+
+        assert!(!retire_record_at(dir.path(), &stale).unwrap());
+        assert_eq!(
+            registry::read_checked_at(dir.path(), &stale.name)
+                .unwrap()
+                .as_ref(),
+            Some(&replacement)
+        );
+    }
+
+    #[test]
     fn checked_ledger_unreadable_record_is_never_an_orphan() {
         let record = rec("recorded", "ready", 1);
         let view = registry::LedgerView {
@@ -810,7 +851,7 @@ mod tests {
         assert!(record_account_matches(&record, "acct1-ours"));
         assert!(!record_account_matches(&record, "acct1-other"));
         record.account.clear();
-        assert!(record_account_matches(&record, "acct1-other"));
+        assert!(!record_account_matches(&record, "acct1-other"));
     }
 
     #[test]
@@ -827,7 +868,8 @@ mod tests {
                 .iter()
                 .map(|record| record.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["legacy", "same"]
+            // THE-524: legacy records without an account stay out of cleanup.
+            vec!["same"]
         );
     }
 

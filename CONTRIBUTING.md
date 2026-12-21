@@ -6,8 +6,9 @@ invariants see [the development reference](DEVELOPMENT.md).
 
 ## Start here
 
-- Linux x86_64 is supported; macOS on Apple silicon is supported; Windows is deferred (see the
-  contributor notes below).
+- Linux x86_64 and macOS on Apple silicon are supported. Native Windows is
+  under development and not a supported install path (see the contributor
+  notes below).
 - Questions and bug reports go through [SUPPORT.md](SUPPORT.md) and the issue
   templates. Security reports go through [SECURITY.md](SECURITY.md), never a
   public issue.
@@ -75,15 +76,43 @@ Every `just` recipe, which ones are heavy, and `just update stable|dev` are cata
 Develop thegn in the dev instance (`just live` for a release build, `just devel` for a debug build), not in the stable instance you use for other projects. It has its own config, state and `THEGN_DIR`; seeding `~/.config/thegn-dev` is automatic on the first launch. See `thegn help two-instances` (`docs/help/two-instances.md`).
 
 **Enter the dev shell once, right after cloning** (`nix develop`, or `direnv
-allow` to auto-enter per-cd). The pre-commit / pre-push git hooks are generated
-and installed by the dev shell — a bare clone that never enters it silently has
-no local gates, so formatting and the heavy gates won't run until you push into
-CI. The dev shell does not install a `post-checkout` hook: checkout and
+allow` to auto-enter per-cd). The dev shell exposes the generated prek config
+as `THEGN_PRE_COMMIT_CONFIG` but never writes into `.git/hooks`. Keep a durable
+checkout copy and install the hooks explicitly:
+
+```sh
+cp "$THEGN_PRE_COMMIT_CONFIG" .pre-commit-config.yaml
+test ! -e .git/hooks/pre-push || { echo "review existing pre-push hook first" >&2; exit 1; }
+test ! -e .git/hooks/pre-push.legacy || { echo "review existing pre-push.legacy first" >&2; exit 1; }
+cat > .git/hooks/pre-push <<'EOF'
+#!/bin/sh
+# thegn THE-3201 pre-push guard
+exec python3 nix/pre-push-merge-base-guard.py
+EOF
+chmod +x .git/hooks/pre-push
+prek install -c "$PWD/.pre-commit-config.yaml" --hook-type pre-commit --hook-type pre-merge-commit --hook-type pre-push
+```
+
+The guard is installed first so `prek install` migrates it to
+`.git/hooks/pre-push.legacy`; it receives Git's complete ref-update stream
+before prek selects refs for configured gates. Before setup, inspect existing
+`.git/hooks/pre-push` and `.git/hooks/pre-push.legacy` entries. If the legacy
+entry is the known Thegn guard from a prior setup (its contents are exactly the
+three lines above), remove only that file with
+`rm -- .git/hooks/pre-push.legacy` before reinstalling. Preserve every other
+legacy hook; stop and review it before retrying setup. Do not overwrite an
+existing direct pre-push hook: review and compose it with the guard first.
+A bare clone without that step has no local gates, so checks run when you push
+into CI. The dev shell does not install a `post-checkout` hook: checkout and
 worktree creation never execute scripts from the selected branch. Linked
 worktrees may not have the generated, gitignored prek config; review the
 worktree first and seed/configure it explicitly if you want optional local
 prek hooks there. These developer hooks are convenience gates only; CI and
 explicit merge gates remain authoritative.
+
+The pre-push hook refuses branch refs with no merge base with `origin/main`.
+Set `THEGN_ALLOW_UNRELATED_PUSH=1` for a deliberate unrelated-history push;
+tags and branch deletions are exempt.
 
 If upgrading a checkout that already has the old Thegn `post-checkout` hook,
 retire it explicitly after reviewing the path and its digest. The shell reports
@@ -101,8 +130,9 @@ The heavy gates are full-workspace compiles — don't run them per-edit:
 - **Once, before opening a PR:** `just ci` — fmt-check + lint + build + test +
   coverage + smoke + nix-build. This is the merge gate; save it for the end.
 
-> There is one dev shell — the flake's — and `.envrc` is a plain `use flake`, so
-> `nix develop` and `direnv allow` land you in the same place CI runs every gate
+> The flake's default dev shell is used for development and CI, and `.envrc` is a
+> plain `use flake`, so `nix develop` and `direnv allow` land you in the same
+> place CI runs every gate
 > (`nix develop --command just <gate>`). If a gate behaves differently for you,
 > check you aren't nested inside another Nix shell that shadowed the toolchain.
 
@@ -163,7 +193,7 @@ Roadmap and specs: `tasks.md` is the roadmap index; behavior specs live in
 
 ### Early integration of dependent branches
 
-When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
+When parallel changes share a schema, generated surface, or caller/callee contract, the integrator checks the first combined checkout that contains both tips. Run `just integration-check <crate> '<nextest expression>' <first-tip> <second-tip>` for the affected behavior. It runs the shared `just release-gate`, which builds a candidate from that combined checkout before reporting success. Record the combined SHA and result in the existing issue handoff. Every remaining lane can use that evidence while the normal fold and PR gates run at their usual boundaries.
 
 ## Programme conventions (sandbox + remote, 2026-11)
 
@@ -259,9 +289,9 @@ fails the run.
   `[sandbox] enabled = false`, `backend = "none"`, or `isolation_floor = "off"`.
 - **Cross-checks are partial — mind the gap.** `just check-cross` type-checks
   every crate that builds without a darwin cross C toolchain
-  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`, `gtui-core`, `gtui-render`,
-  `gtui-app`) against `aarch64-apple-darwin`. It stops at `thegn-core`,
-  `thegn-svc`, `thegn-host` and `gtui-query`, whose build scripts (`ring`,
+  (`thegn-metrics`, `thegn-media`, `thegn-proc`, `tg-kit`) against
+  `aarch64-apple-darwin`. It stops at `thegn-core`, `thegn-svc` and
+  `thegn-host`, whose build scripts (`ring`,
   bundled sqlite) compile C for the target — those **cannot** be
   checked from Linux, so a darwin break in the host crate is invisible to the
   routine gate. Cover it with the on-device checklist below, or the full macOS
@@ -330,31 +360,26 @@ Mac when touching anything platform-sensitive; it covers what neither
 ## Windows (native) notes
 
 Native Windows is a build target **under development**, not a supported
-platform, and no Windows binaries ship in the current public alpha. Current
-repository state, from the first opt-in native run on 2026-11-23
-([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082)):
+platform, and no Windows binaries ship in public releases. Current repository
+state, across two opt-in native runs:
 
 - The MSVC workspace check (`cargo check --workspace --locked`) **passes** on
-  windows-latest. The Linux-side `x86_64-pc-windows-gnu` cross-check still
-  covers cfg/compile regressions ahead of that run.
-- Native named-pipe daemon IPC tests exist and are the first gate after the
-  check; that run never ran them, because the `thegn-svc` lib test target did
-  not compile for Windows: two process-group kill tests in
-  `crates/thegn-svc/src/calendar/command_tests.rs` and
-  `crates/thegn-svc/src/inbox/command_tests.rs` called `libc::kill`, and
-  `libc` is a unix-only dependency there. Both tests are now `cfg(unix)`; no
-  native run has confirmed the fix yet. `cargo check --workspace` does not
-  build test targets, which is why the step before it passed. The kernel tests
-  after it (Job Objects, the `thegn.exe`
-  build and the artifact smoke) have not run yet. They used to fail on
-  `pipe_bind_is_the_lock_and_round_trips`: Windows keeps a pipe _name_ reserved
-  for a few milliseconds after the last handle of an instance that carried a
-  connection closes, and `bind_exclusive` read that window as a rival daemon.
-  It now retries briefly (`crates/thegn-svc/src/ipc.rs`); the opt-in run has
-  not been green since.
-- No `thegn.exe` artifact exists yet, because the upload step follows the
-  tests, and nobody has run thegn interactively on Windows. Those are remaining
-  gaps before the platform can be called supported — see
+  windows-latest. The first run on 2026-11-23
+  ([run 45091904082](https://github.com/blakeashleyjr/thegn/actions/runs/45091904082))
+  failed to compile the `thegn-svc` test target before any IPC assertion ran.
+  The Unix-only test callers were gated in `7bfff6e660`.
+- A later attempt, recorded in `677e917975`, passed the named-pipe and
+  Job-Object tests, then timed out during release
+  linking with the former 40-minute producer budget. The Windows producer now
+  has a 90-minute budget. No complete producer-and-consumer run is recorded;
+  the current attempt must pass the release build, artifact upload, and
+  downloaded-artifact smoke. See
+  `openspec/changes/add-windows-ci-distribution/tasks.md` for the gate status.
+- The workflow retains a candidate `thegn-x86_64-pc-windows-msvc` artifact
+  only when its producer job reaches upload. That CI artifact is not a public
+  release asset or install channel. No successful downloaded-artifact smoke
+  or interactive Windows validation is recorded; these remain gaps before
+  the platform can be called supported — see
   `openspec/changes/add-windows-compositor-validation`.
 - The MSVC and artifact-smoke jobs are opt-in: manually dispatch `ci.yml` with
   `extras: true`.
@@ -417,7 +442,7 @@ How it is wired:
   Linux, is a bug to fix, not a skip.
 
 What it covers: pure logic, the `cfg(windows)` code paths in the leaf crates
-(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`, `gtui-*`), process
+(`thegn-proc`, `thegn-metrics`, `thegn-media`, `tg-kit`), process
 spawning through Win32 `CreateProcess`, and Windows path handling. What it does
 NOT cover, so a green run here proves nothing about these: ConPTY behaviour
 (Wine's is incomplete), Job Object kill-on-close and nested jobs, named-pipe
@@ -442,7 +467,10 @@ not establish Windows behavior. Scope a run with
 
 Linux is the only platform the local gates run on. `just check-cross` proves
 that macOS and Windows code compiles; only running it there proves it works.
-Two opt-in recipes do that without paying for CI runners.
+Use the platform ladder that matches the evidence needed: Wine for compatible
+Windows process behavior, CI for the hosted Windows gate, the local KVM VM for
+repeatable Windows checks, and a physical device for console and hardware
+behavior. The VM and device recipes are opt-in and do not run in `just ci`.
 
 ### Any ssh host: `just test-remote`
 
@@ -471,6 +499,8 @@ the output, and exits with the remote gate's status. Afterwards it deletes
   Absolute paths, drive-letter paths, and `.` or `..` path segments are
   refused. `THEGN_REMOTE_CMD` replaces the gate (a sh snippet on unix,
   PowerShell on Windows), and `THEGN_REMOTE_SSH_CONFIG` passes `ssh -F`.
+  `THEGN_REMOTE_FETCH` copies one relative remote path back after a successful
+  unix gate; `THEGN_REMOTE_FETCH_DIR` sets its local destination.
   Each is described at the top of the script.
 - `just test-remote-selftest` checks the runner itself against a local ssh
   shim. It needs no network and compiles nothing.
@@ -492,7 +522,7 @@ Build Tools (C++ workload) and rustup's `x86_64-pc-windows-msvc` toolchain.
 machine. The default gate is `cargo test --workspace --locked`, or
 `cargo test -p <crate> --locked [filter]` when you pass a crate.
 
-### Local Windows VM: `just test-windows-vm`
+### Local Windows VM: `just test-windows-vm` and `just test-windows-sandbox`
 
 A real Windows 11 guest under KVM, managed with
 [quickemu](https://github.com/quickemu-project/quickemu). quickemu and qemu
@@ -506,6 +536,8 @@ THEGN_WINVM_ACCEPT_LICENSES=1 just windows-vm-setup  # download ISO, prepare una
 just windows-vm-up        # first boot: unattended install + provisioning, ~30-60 min
 just test-windows-vm      # up + the CI `windows` job's msvc check and test groups
 just test-windows-vm thegn-svc ipc                   # or one crate/filter
+just test-windows-sandbox # run every test/windows-device/*.ps1 and collect evidence
+just test-windows-sandbox wsl-capture                # select a script by basename
 just windows-vm-down      # clean shutdown;  windows-vm-status / windows-vm-destroy
 ```
 
@@ -521,9 +553,33 @@ just windows-vm-down      # clean shutdown;  windows-vm-status / windows-vm-dest
   local admin `Quickemu`, and `setup` adds a first-logon step that runs
   `test/windows-vm/provision.ps1`. That script installs OpenSSH Server (key
   only, using the VM key, password login disabled), VS Build Tools, Git and
-  rustup (stable msvc), then
-  writes `C:\thegn-provision.done`, which `up` waits for. Its log is
-  `C:\thegn-provision.log` in the guest.
+  rustup (stable msvc), applies Windows updates, and requires build 26100.9278
+  or 26200.9278 or newer before writing `C:\thegn-provision.done`. Set
+  `THEGN_WINVM_WSL=1` or `THEGN_WINVM_ENGINES=docker|podman` before setup to
+  add those optional guest capabilities. Its log is
+  `C:\thegn-provision.log` in the guest. Optional WSL setup records its
+  outcome in `C:\thegn-provision-wsl.status`; a WSL boot failure does not
+  prevent baseline, Job Object, or MXC device checks. `up` and each evidence
+  run validate the live guest build and UBR, so Windows Update changes cannot
+  make a stale marker label the evidence. Old guests with timestamp markers
+  are rejected; rebuild them with `windows-vm-destroy` then
+  `THEGN_WINVM_ACCEPT_LICENSES=1 just windows-vm-setup`.
+- **Nested virtualization:** setup preserves Quickemu's Windows CPU features
+  and adds `+vmx` or `+svm` when the host KVM module reports nested
+  virtualization enabled. Run `scripts/spikes/ws06-p6-03.sh <outdir>` on the
+  Linux KVM host after enabling WSL in the guest; it records the host, QEMU,
+  Windows build, and WSL evidence, including the `wsl-check` exit status. The
+  owner must record the resulting decision here before dependent WSL or engine
+  checks rely on guest support. The spike has not been run on the owner host;
+  no VM-versus-device decision is asserted. This setup keeps one guest; when a
+  check needs both 26100.9278 and
+  26200.9278, run the second build on the owner's Windows device. A Windows 10
+  refusal check also remains on that device.
+- **Device evidence:** `test-windows-sandbox` writes one UTC-stamped directory
+  per run under `target/windows-evidence/`. `summary.txt` records the guest
+  build/UBR, hostname, source commit, and each script's exit status; each full
+  PowerShell output is saved as a transcript. An empty script directory is a
+  valid run and reports `0 scripts`.
 - **Media and licences.** `quickget windows 11` downloads Microsoft's
   consumer Windows 11 ISO from Microsoft's own download API, not evaluation
   media. It runs unactivated, which is fine for testing, and it doesn't expire
@@ -556,6 +612,13 @@ product bugs:
   from a literal `/home/...`.
 - A user namespace has no root-owned sticky `/tmp`, so tests that assert on
   sticky-bit or ownership behaviour of `/tmp` cannot pass inside one.
+- Verified gate state checks every directory ancestor. Ancestors must be owned
+  by the current user or root and must not be group- or world-writable, except
+  for a root-owned sticky directory such as a conventional `/tmp`. The private
+  gate directory must be owned by the current user and not group- or
+  world-writable. Keep build VM homes at mode `0755` or stricter, and ensure
+  `TMPDIR` points to a directory tree that meets these checks. A refusal names
+  the offending path, owner UID and mode so the host setup can be corrected.
 - If stdin is an interactive terminal, the PTY smoke test can hang until its
   timeout. `pty-smoke.sh` runs `script` under `timeout` in its own process
   group, and that group cannot use the terminal. `just smoke < /dev/null`

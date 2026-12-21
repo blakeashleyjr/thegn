@@ -170,6 +170,19 @@ fn state_of(ty: &str) -> Option<LinearState> {
 // ---- selection contracts ----------------------------------------------------
 
 #[test]
+fn credential_check_selection_matches_recorded_schema() {
+    let mut errors = Vec::new();
+    // The operation's root selection set, not the `query Name` header.
+    let selection = selection_after(VERIFY_QUERY, "VerifyCredentials");
+    check_selection(&selection, "Query", "Query", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "credential check query drifted:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
 fn issue_fields_selection_matches_recorded_schema() {
     let mut errors = Vec::new();
     check_selection(ISSUE_FIELDS, "Issue", "Issue", &mut errors);
@@ -195,6 +208,45 @@ fn inverse_relation_selection_matches_recorded_schema() {
         "inverse relation selection drifted:\n{}",
         errors.join("\n")
     );
+}
+
+#[test]
+fn attachment_selection_pages_and_matches_recorded_schema() {
+    for (name, fields) in [
+        ("ISSUE_FIELDS", ISSUE_FIELDS),
+        ("ISSUE_MUTATION_FIELDS", ISSUE_MUTATION_FIELDS),
+    ] {
+        let selection = selection_after(fields, "attachments");
+        let mut errors = Vec::new();
+        check_selection(
+            &selection,
+            "AttachmentConnection",
+            "Issue.attachments",
+            &mut errors,
+        );
+        assert!(
+            errors.is_empty(),
+            "{name} attachment selection drifted:\n{}",
+            errors.join("\n")
+        );
+        assert!(
+            selection.contains("pageInfo"),
+            "{name} must read attachment pageInfo"
+        );
+    }
+}
+
+#[test]
+fn team_states_selection_matches_recorded_schema() {
+    let selection = selection_after(TEAM_STATES_QUERY, "team");
+    let mut errors = Vec::new();
+    check_selection(&selection, "Team", "Issue.team", &mut errors);
+    assert!(
+        errors.is_empty(),
+        "team states selection drifted:\n{}",
+        errors.join("\n")
+    );
+    assert!(braces_balanced(TEAM_STATES_QUERY));
 }
 
 #[test]
@@ -456,9 +508,12 @@ fn team_scope_and_assignee_me_join_as_arguments() {
         limit: 5,
         ..Default::default()
     };
-    let q = build_list_query(&filter, Some("team-uuid"));
+    let q = build_list_query(&filter, Some("00000000-0000-0000-0000-000000000001"));
     assert!(q.contains(r#"assignee: { isMe: { eq: true } }"#), "{q}");
-    assert!(q.contains(r#"team: { id: { eq: "team-uuid" } }"#), "{q}");
+    assert!(
+        q.contains(r#"team: { id: { eq: "00000000-0000-0000-0000-000000000001" } }"#),
+        "{q}"
+    );
     assert!(!q.contains("(,") && !q.contains(", ,"), "{q}");
     assert!(braces_balanced(&q), "{q}");
 }

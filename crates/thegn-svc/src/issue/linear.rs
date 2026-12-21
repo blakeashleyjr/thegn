@@ -10,12 +10,53 @@ use thegn_core::issue::{
 };
 
 use super::http::{
-    TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation, ensure_dynamic_input,
+    MAX_DYNAMIC_INPUT_BYTES, TrackerHttpBudget, TrackerHttpClient, TrackerHttpOperation,
+    ensure_dynamic_input,
 };
-use super::{IssueBackend, IssueError};
+use super::{IssueBackend, IssueError, IssuePage};
 use futures_util::future::BoxFuture;
+use serde_json::Value;
 
 const LINEAR_API: &str = "https://api.linear.app";
+const MAX_GRAPHQL_ERROR_MESSAGES: usize = 3;
+const MAX_GRAPHQL_ERROR_MESSAGE_CHARS: usize = 256;
+
+fn safe_linear_update_reason(messages: impl IntoIterator<Item = String>) -> String {
+    let messages = messages
+        .into_iter()
+        .take(MAX_GRAPHQL_ERROR_MESSAGES)
+        .map(|message| {
+            message
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+    let normalized = messages.join(" ").to_ascii_lowercase();
+    let reason = if normalized.contains("permission")
+        || normalized.contains("forbidden")
+        || normalized.contains("not authorized")
+    {
+        "permission denied"
+    } else if normalized.contains("rate limit")
+        || normalized.contains("too many requests")
+        || normalized.contains("throttl")
+    {
+        "rate limited"
+    } else if normalized.contains("workflow state") || normalized.contains("state id") {
+        "requested workflow state is unavailable"
+    } else if normalized.contains("not found") {
+        "issue not found"
+    } else if normalized.contains("invalid") || normalized.contains("validation") {
+        "rejected requested values"
+    } else {
+        "rejected by Linear"
+    };
+    format!("Linear update failed: {reason}")
+}
+
+pub(crate) const VERIFY_QUERY: &str = "query VerifyCredentials { viewer { id } }";
 
 pub struct LinearBackend {
     http: Option<TrackerHttpClient>,
@@ -76,36 +117,94 @@ impl LinearBackend {
         query: &str,
         variables: Q,
     ) -> Result<R, IssueError> {
+        Self::gql_inner(op, query, variables, false).await
+    }
+
+    async fn gql_for_update<Q: Serialize, R: for<'de> Deserialize<'de>>(
+        op: &mut TrackerHttpOperation<'_>,
+        query: &str,
+        variables: Q,
+    ) -> Result<R, IssueError> {
+        Self::gql_inner(op, query, variables, true).await
+    }
+
+    async fn gql_inner<Q: Serialize, R: for<'de> Deserialize<'de>>(
+        op: &mut TrackerHttpOperation<'_>,
+        query: &str,
+        variables: Q,
+        update_diagnostic: bool,
+    ) -> Result<R, IssueError> {
         #[derive(Serialize)]
         struct Body<'a, V> {
             query: &'a str,
             variables: V,
         }
         #[derive(Deserialize)]
-        struct GqlResponse<D> {
-            data: Option<D>,
+        struct GqlEnvelope {
+            data: Option<Value>,
             errors: Option<Vec<GqlError>>,
         }
         #[derive(Deserialize)]
         struct GqlError {
-            #[allow(dead_code)]
             message: String,
         }
 
-        let gql: GqlResponse<R> = op
-            .json(
+        let response = op
+            .json_envelope(
                 reqwest::Method::POST,
                 "/graphql",
                 &Body { query, variables },
             )
             .await?;
-        if let Some(errs) = gql.errors
-            && !errs.is_empty()
+        if response.status == reqwest::StatusCode::UNAUTHORIZED
+            || response.status == reqwest::StatusCode::FORBIDDEN
         {
-            return Err(IssueError::Api("Linear GraphQL operation failed".into()));
+            if update_diagnostic {
+                return Err(IssueError::Api(format!(
+                    "Linear update failed: HTTP {}",
+                    response.status
+                )));
+            }
+            return Err(IssueError::Auth(format!("linear HTTP {}", response.status)));
         }
-        gql.data
-            .ok_or_else(|| IssueError::Parse("no data in response".into()))
+        let parsed = serde_json::from_slice::<GqlEnvelope>(&response.body);
+        let gql = match parsed {
+            Ok(gql) => gql,
+            Err(_) if !response.status.is_success() => {
+                let message = if update_diagnostic {
+                    format!("Linear update failed: HTTP {}", response.status)
+                } else {
+                    format!("linear HTTP {}", response.status)
+                };
+                return Err(IssueError::Api(message));
+            }
+            Err(_) => return Err(IssueError::Parse("tracker JSON decode failed".into())),
+        };
+        if let Some(errors) = gql.errors
+            && !errors.is_empty()
+        {
+            let message = if update_diagnostic {
+                safe_linear_update_reason(errors.into_iter().map(|error| error.message))
+            } else if !response.status.is_success() {
+                format!("linear HTTP {}", response.status)
+            } else {
+                "Linear GraphQL operation failed".into()
+            };
+            return Err(IssueError::Api(message));
+        }
+        if !response.status.is_success() {
+            let message = if update_diagnostic {
+                format!("Linear update failed: HTTP {}", response.status)
+            } else {
+                format!("linear HTTP {}", response.status)
+            };
+            return Err(IssueError::Api(message));
+        }
+        let data = gql
+            .data
+            .ok_or_else(|| IssueError::Parse("no data in response".into()))?;
+        serde_json::from_value(data)
+            .map_err(|_| IssueError::Parse("tracker JSON decode failed".into()))
     }
 }
 
@@ -114,6 +213,19 @@ impl LinearBackend {
 #[derive(Deserialize)]
 struct IssueNodes {
     issues: IssueConnection,
+}
+
+#[derive(Deserialize)]
+struct ViewerData {
+    // Decoded only to prove the credential resolves a viewer.
+    #[allow(dead_code)]
+    viewer: LinearViewer,
+}
+
+#[derive(Deserialize)]
+struct LinearViewer {
+    #[allow(dead_code)]
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +337,12 @@ struct IssueCreatePayload {
 }
 
 #[derive(Deserialize)]
+struct LinearLabelId {
+    id: String,
+    name: String,
+}
+
+#[derive(Deserialize)]
 struct IssueUpdateData {
     #[serde(rename = "issueUpdate")]
     issue_update: IssueUpdatePayload,
@@ -233,6 +351,22 @@ struct IssueUpdateData {
 #[derive(Deserialize)]
 struct IssueUpdatePayload {
     issue: Option<LinearIssue>,
+}
+
+#[derive(Serialize)]
+struct IssueCreateVars<'a> {
+    title: &'a str,
+    priority: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(rename = "teamId")]
+    team_id: &'a str,
+    #[serde(rename = "projectId", skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
+    #[serde(rename = "parentId", skip_serializing_if = "Option::is_none")]
+    parent_id: Option<&'a str>,
+    #[serde(rename = "labelIds")]
+    label_ids: Vec<&'a str>,
 }
 
 // ---- domain type conversion -------------------------------------------------
@@ -296,9 +430,24 @@ fn priority_to_int(p: IssuePriority) -> i64 {
     }
 }
 
+// ---- team key lookup -------------------------------------------------------
+
+/// Team keys are matched case-insensitively (the reply is re-checked with
+/// `eq_ignore_ascii_case`), so the server-side filter must be too: Linear's
+/// `eq` is case-sensitive and would drop `THE` for a typed `the-123`.
+const TEAM_KEY_QUERY: &str = concat!(
+    "query($key: String!) { teams(filter: { key: { eqIgnoreCase: $key } }) ",
+    "{ nodes { id key } } }"
+);
+
 // ---- team workflow-state resolution ----------------------------------------
 
-const TEAM_STATES_QUERY: &str = "query($id: String!) { issue(id: $id) { team { id states { nodes { id name type position } } } } }";
+/// Upper bound on the team workflow states read in one request. Linear's
+/// default connection page is 50; the catalog is asked for its page maximum
+/// and a longer catalog fails loudly rather than resolving against a prefix.
+const TEAM_STATES_PAGE_SIZE: usize = MAX_PAGE_SIZE;
+
+const TEAM_STATES_QUERY: &str = "query($id: String!) { issue(id: $id) { team { id states(first: 250) { nodes { id name type position } pageInfo { hasNextPage } } } } }";
 
 #[derive(Serialize)]
 struct TeamStatesVars<'a> {
@@ -323,6 +472,8 @@ struct TeamStates {
 #[derive(Deserialize)]
 struct TeamStateNodes {
     nodes: Vec<TeamStateNode>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
 }
 
 #[derive(Deserialize)]
@@ -337,15 +488,31 @@ struct TeamStateNode {
 }
 
 /// The state of `type_str` in the issue's own team, lowest position first. No
-/// match is an explicit error: never another team's state.
+/// match is an explicit error: never another team's state. An incomplete
+/// catalog is also an error: the lowest-position state could be on a page
+/// that was never read.
 fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, IssueError> {
     let team = data
         .issue
         .as_ref()
-        .ok_or_else(|| IssueError::Api("Linear issue not found".into()))?
+        .ok_or_else(|| IssueError::Api("Linear update failed: issue not found".into()))?
         .team
         .as_ref()
-        .ok_or_else(|| IssueError::Api("Linear issue has no team".into()))?;
+        .ok_or_else(|| IssueError::Api("Linear update failed: issue has no team".into()))?;
+    match &team.states.page_info {
+        None => {
+            return Err(IssueError::Parse(
+                "Linear workflow states incomplete: missing pagination metadata".into(),
+            ));
+        }
+        Some(info) if info.has_next_page => {
+            return Err(IssueError::Api(format!(
+                "the issue's team has more than {TEAM_STATES_PAGE_SIZE} workflow states; \
+                 Linear returned an incomplete list"
+            )));
+        }
+        Some(_) => {}
+    }
     let matches: Vec<&TeamStateNode> = team
         .states
         .nodes
@@ -364,9 +531,7 @@ fn pick_team_state(data: &TeamStatesData, type_str: &str) -> Result<String, Issu
         })
         .map(|n| n.id.clone())
         .ok_or_else(|| {
-            IssueError::Api(format!(
-                "the issue's team has no workflow state of type {type_str}"
-            ))
+            IssueError::Api("Linear update failed: requested workflow state is unavailable".into())
         })
 }
 
@@ -383,6 +548,10 @@ fn escape_graphql_str(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            // Other C0 controls are not GraphQL `SourceCharacter`s (spec
+            // 2018: `[\u0009\u000A\u000D -￿]`), so a raw one makes
+            // the whole document unparseable. Emit a `\uXXXX` escape instead.
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
             _ => out.push(c),
         }
     }
@@ -468,7 +637,10 @@ const ISSUE_FIELDS: &str = r#"
     priority
     assignee { name }
     labels { nodes { name } }
-    attachments { nodes { url } }
+    attachments(first: 50) {
+        nodes { url }
+        pageInfo { hasNextPage endCursor }
+    }
     inverseRelations(first: 10) {
         nodes { type issue { identifier } }
         pageInfo { hasNextPage endCursor }
@@ -477,21 +649,36 @@ const ISSUE_FIELDS: &str = r#"
 "#;
 
 // Mutations need to echo the fields used to verify writes, not the paged
-// blocker connection selected by list and detail reads.
+// blocker connection selected by list and detail reads: `update_issue` reads
+// blockers back separately once the write is verified.
 const ISSUE_MUTATION_FIELDS: &str = r#"
     id identifier title description
     state { type }
     priority
     assignee { name }
     labels { nodes { name } }
-    attachments { nodes { url } }
+    attachments(first: 50) {
+        nodes { url }
+        pageInfo { hasNextPage endCursor }
+    }
     branchName dueDate url updatedAt
 "#;
 
 #[derive(Deserialize, Default)]
 struct LinearAttachmentList {
-    #[serde(default)]
     nodes: Vec<LinearAttachment>,
+    #[serde(default, rename = "pageInfo")]
+    page_info: Option<LinearPageInfo>,
+}
+
+#[derive(Deserialize)]
+struct LinearIssueAttachments {
+    issue: LinearAttachmentDetail,
+}
+
+#[derive(Deserialize)]
+struct LinearAttachmentDetail {
+    attachments: Option<LinearAttachmentList>,
 }
 
 #[derive(Deserialize)]
@@ -569,7 +756,6 @@ const SEARCH_REASONS: PageReasons = PageReasons {
 
 /// `limit == 0` means "no cap" to our callers (`cmd/issue.rs` only truncates
 /// when `limit > 0`), so it maps to the page maximum, not to 1.
-#[cfg(test)]
 fn page_size(limit: usize) -> usize {
     if limit == 0 {
         MAX_ISSUE_PAGE_SIZE
@@ -639,9 +825,26 @@ fn build_list_page_query(
         ));
     }
 
-    if let Some(team_id) = team_id {
+    if !filter.labels.is_empty() {
+        let labels = filter
+            .labels
+            .iter()
+            .map(|label| format!("\"{}\"", escape_graphql_str(label)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conditions.push(format!(
+            "labels: {{ some: {{ name: {{ in: [{labels}] }} }} }}"
+        ));
+    }
+
+    if let Some(team_id) = filter.team.as_deref().or(team_id) {
         let team_id = escape_graphql_str(team_id);
-        conditions.push(format!(r#"team: {{ id: {{ eq: "{team_id}" }} }}"#));
+        let field = if is_uuid(team_id.as_str()) {
+            "id"
+        } else {
+            "key"
+        };
+        conditions.push(format!(r#"team: {{ {field}: {{ eq: "{team_id}" }} }}"#));
     }
 
     // Join the arguments rather than splicing a possibly-empty filter block:
@@ -664,6 +867,20 @@ fn build_list_page_query(
                 pageInfo {{ hasNextPage endCursor }}
             }} }}"#
     )
+}
+
+fn is_uuid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 36
+        && [8, 13, 18, 23].iter().all(|index| bytes[*index] == b'-')
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| [8, 13, 18, 23].contains(&index) || byte.is_ascii_hexdigit())
+}
+
+fn team_pin_requires_lookup(requested: Option<&str>, configured: Option<&str>) -> bool {
+    matches!((requested, configured), (Some(requested), Some(configured)) if requested != configured)
 }
 
 #[cfg(test)]
@@ -696,8 +913,8 @@ fn build_search_query(query: &str, limit: usize) -> String {
 /// itself is constant apart from the shared selection.
 fn build_create_mutation() -> String {
     format!(
-        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String) {{
-            issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId }}) {{
+        r#"mutation($title: String!, $priority: Int, $description: String, $teamId: String!, $projectId: String, $parentId: String, $labelIds: [String!]) {{
+            issueCreate(input: {{ title: $title, priority: $priority, description: $description, teamId: $teamId, projectId: $projectId, parentId: $parentId, labelIds: $labelIds }}) {{
                 issue {{ {ISSUE_MUTATION_FIELDS} }}
             }}
         }}"#
@@ -736,17 +953,86 @@ fn build_comments_page_query(identifier: &str, after: &str) -> String {
     )
 }
 
-fn build_relations_page_query(identifier: &str, after: &str) -> String {
+/// A page of an issue's inverse relations: the first page when `after` is
+/// `None`, otherwise the page after that cursor.
+fn build_relations_page_query(identifier: &str, after: Option<&str>) -> String {
     let identifier = escape_graphql_str(identifier);
-    let after = escape_graphql_str(after);
+    let after = after
+        .map(|cursor| format!(r#", after: "{}""#, escape_graphql_str(cursor)))
+        .unwrap_or_default();
     format!(
         r#"query {{ issue(id: "{identifier}") {{
-                inverseRelations(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                inverseRelations(first: {MAX_PAGE_SIZE}{after}) {{
                     nodes {{ type issue {{ identifier }} }}
                     pageInfo {{ hasNextPage endCursor }}
                 }}
             }} }}"#
     )
+}
+
+fn build_attachments_page_query(identifier: &str, after: &str) -> String {
+    let identifier = escape_graphql_str(identifier);
+    let after = escape_graphql_str(after);
+    format!(
+        r#"query {{ issue(id: "{identifier}") {{
+                attachments(first: {MAX_PAGE_SIZE}, after: "{after}") {{
+                    nodes {{ url }}
+                    pageInfo {{ hasNextPage endCursor }}
+                }}
+            }} }}"#
+    )
+}
+
+/// Follow a per-issue connection to its last page. Missing metadata, a missing
+/// or repeated cursor and the page cap are errors, so a truncated list is never
+/// treated as the whole connection. `what` names the connection in errors.
+async fn collect_connection_pages<N, D>(
+    op: &mut TrackerHttpOperation<'_>,
+    what: &str,
+    mut all: Vec<N>,
+    mut info: Option<LinearPageInfo>,
+    build_query: impl Fn(&str) -> String,
+    next_page: impl Fn(D) -> Option<(Vec<N>, Option<LinearPageInfo>)>,
+) -> Result<(Vec<N>, LinearPageInfo), IssueError>
+where
+    D: for<'de> Deserialize<'de>,
+{
+    #[derive(Serialize)]
+    struct Vars {}
+
+    let mut seen_cursors = std::collections::HashSet::new();
+    for page_number in 0..MAX_LIST_PAGES {
+        let page_info = info.take().ok_or_else(|| {
+            IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: missing metadata"
+            ))
+        })?;
+        if !page_info.has_next_page {
+            return Ok((all, page_info));
+        }
+        let cursor = page_info.end_cursor.ok_or_else(|| {
+            IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: missing end cursor"
+            ))
+        })?;
+        if !seen_cursors.insert(cursor.clone()) {
+            return Err(IssueError::Parse(format!(
+                "Linear {what} pagination incomplete: repeated cursor"
+            )));
+        }
+        if page_number + 1 == MAX_LIST_PAGES {
+            break;
+        }
+        let data: D = LinearBackend::gql(op, &build_query(&cursor), Vars {}).await?;
+        let (mut nodes, next_info) = next_page(data).ok_or_else(|| {
+            IssueError::Parse(format!("Linear {what} pagination incomplete: missing page"))
+        })?;
+        all.append(&mut nodes);
+        info = next_info;
+    }
+    Err(IssueError::Parse(format!(
+        "Linear {what} pagination incomplete: page cap reached"
+    )))
 }
 
 /// Read every page of an issue's inverse relations. Returning an error when
@@ -755,46 +1041,73 @@ fn build_relations_page_query(identifier: &str, after: &str) -> String {
 async fn collect_relation_pages(
     op: &mut TrackerHttpOperation<'_>,
     identifier: &str,
-    mut page: LinearIssueRelationList,
+    page: LinearIssueRelationList,
+) -> Result<LinearIssueRelationList, IssueError> {
+    let (nodes, info) = collect_connection_pages(
+        op,
+        "blocker",
+        page.nodes,
+        page.page_info,
+        |after| build_relations_page_query(identifier, Some(after)),
+        |data: LinearIssueRelations| {
+            data.issue
+                .inverse_relations
+                .map(|page| (page.nodes, page.page_info))
+        },
+    )
+    .await?;
+    Ok(LinearIssueRelationList {
+        nodes,
+        page_info: Some(info),
+    })
+}
+
+/// Read an issue's blocker relations from scratch: the first page, then every
+/// follow-up page.
+async fn read_relation_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    identifier: &str,
 ) -> Result<LinearIssueRelationList, IssueError> {
     #[derive(Serialize)]
     struct Vars {}
 
-    let mut all = std::mem::take(&mut page.nodes);
-    let mut seen_cursors = std::collections::HashSet::new();
-    for page_number in 0..MAX_LIST_PAGES {
-        let info = page.page_info.ok_or_else(|| {
-            IssueError::Parse("Linear blocker pagination incomplete: missing metadata".into())
-        })?;
-        if !info.has_next_page {
-            return Ok(LinearIssueRelationList {
-                nodes: all,
-                page_info: Some(info),
-            });
-        }
-        let cursor = info.end_cursor.ok_or_else(|| {
-            IssueError::Parse("Linear blocker pagination incomplete: missing end cursor".into())
-        })?;
-        if !seen_cursors.insert(cursor.clone()) {
-            return Err(IssueError::Parse(
-                "Linear blocker pagination incomplete: repeated cursor".into(),
-            ));
-        }
-        if page_number + 1 == MAX_LIST_PAGES {
-            return Err(IssueError::Parse(
-                "Linear blocker pagination incomplete: page cap reached".into(),
-            ));
-        }
-        let query = build_relations_page_query(identifier, &cursor);
-        let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
-        page = data.issue.inverse_relations.ok_or_else(|| {
-            IssueError::Parse("Linear blocker page missing inverseRelations".into())
-        })?;
-        all.append(&mut page.nodes);
-    }
-    Err(IssueError::Parse(
-        "Linear blocker pagination incomplete: page cap reached".into(),
-    ))
+    let query = build_relations_page_query(identifier, None);
+    let data: LinearIssueRelations = LinearBackend::gql(op, &query, Vars {}).await?;
+    let first = data.issue.inverse_relations.ok_or_else(|| {
+        IssueError::Parse("Linear blocker pagination incomplete: missing page".into())
+    })?;
+    collect_relation_pages(op, identifier, first).await
+}
+
+/// Follow the issue's attachment connection past its first page, so
+/// `integration_urls` is never silently missing links from a long list. An
+/// issue whose response carries no attachment connection is left as is.
+async fn complete_attachment_pages(
+    op: &mut TrackerHttpOperation<'_>,
+    issue: &mut LinearIssue,
+) -> Result<(), IssueError> {
+    let page = issue.attachments.take().ok_or_else(|| {
+        IssueError::Parse("Linear attachment pagination incomplete: missing page".into())
+    })?;
+    let identifier = issue.identifier.clone();
+    let (nodes, info) = collect_connection_pages(
+        op,
+        "attachment",
+        page.nodes,
+        page.page_info,
+        |after| build_attachments_page_query(&identifier, after),
+        |data: LinearIssueAttachments| {
+            data.issue
+                .attachments
+                .map(|page| (page.nodes, page.page_info))
+        },
+    )
+    .await?;
+    issue.attachments = Some(LinearAttachmentList {
+        nodes,
+        page_info: Some(info),
+    });
+    Ok(())
 }
 
 /// One follow-up page of an issue's labels, after `after` (escaped like the
@@ -905,44 +1218,63 @@ where
             return Ok(all);
         }
         let query = build_query(after.as_deref(), first);
-        let data: IssueNodes = match LinearBackend::gql(op, &query, Vars {}).await {
-            Ok(data) => data,
-            Err(IssueError::Timeout(_)) if !all.is_empty() => {
-                return Err(IssueError::PartialList {
-                    issues: all,
-                    reason: reasons.deadline,
-                });
-            }
-            Err(IssueError::BodyLimit(why))
+        // The operation's deadline and byte budget are shared by issue pages
+        // and the blocker pages they trigger; running out in either keeps the
+        // rows of earlier, fully read pages as a partial list. Rows from the
+        // page being read are dropped: their blockers are unknown.
+        let budget_partial = |error: IssueError, all: Vec<Issue>| match error {
+            IssueError::Timeout(_) if !all.is_empty() => IssueError::PartialList {
+                issues: all,
+                reason: reasons.deadline,
+            },
+            IssueError::BodyLimit(why)
                 if why == super::http::OPERATION_BYTES_REASON && !all.is_empty() =>
             {
-                return Err(IssueError::PartialList {
+                IssueError::PartialList {
                     issues: all,
                     reason: reasons.byte_cap,
-                });
+                }
             }
-            Err(error) => return Err(error),
+            error => error,
+        };
+        let data: IssueNodes = match LinearBackend::gql(op, &query, Vars {}).await {
+            Ok(data) => data,
+            Err(error) => return Err(budget_partial(error, all)),
         };
         let page_info = data.issues.page_info;
-        let mut linear_issues = data.issues.nodes;
-        for issue in &mut linear_issues {
+        for mut issue in data.issues.nodes {
             let first_relations = issue
                 .inverse_relations
                 .take()
                 .ok_or_else(|| IssueError::Parse("Linear issue omitted inverseRelations".into()))?;
-            issue.inverse_relations =
-                Some(collect_relation_pages(op, &issue.identifier, first_relations).await?);
+            match collect_relation_pages(op, &issue.identifier, first_relations).await {
+                Ok(relations) => issue.inverse_relations = Some(relations),
+                Err(error) => return Err(budget_partial(error, all)),
+            }
+            match complete_attachment_pages(op, &mut issue).await {
+                Err(IssueError::Timeout(_)) if !all.is_empty() => {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.deadline,
+                    });
+                }
+                Err(IssueError::BodyLimit(why))
+                    if why == super::http::OPERATION_BYTES_REASON && !all.is_empty() =>
+                {
+                    return Err(IssueError::PartialList {
+                        issues: all,
+                        reason: reasons.byte_cap,
+                    });
+                }
+                Err(error) => return Err(error),
+                Ok(()) => {}
+            }
+            let issue = linear_issue_to_domain(issue)?;
+            // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
+            if seen_ids.insert(issue.id.clone()) {
+                all.push(issue);
+            }
         }
-        let nodes = linear_issues
-            .into_iter()
-            .map(linear_issue_to_domain)
-            .collect::<Result<Vec<_>, _>>()?;
-        // First-seen wins: repeated rows neither appear twice nor consume the caller's limit.
-        all.extend(
-            nodes
-                .into_iter()
-                .filter(|issue| seen_ids.insert(issue.id.clone())),
-        );
         let Some(info) = page_info else {
             return Err(IssueError::PartialList {
                 issues: all,
@@ -1001,15 +1333,33 @@ impl IssueBackend for LinearBackend {
         }
     }
 
+    fn verify_credentials<'a>(&'a self) -> BoxFuture<'a, Result<(), IssueError>> {
+        Box::pin(async move {
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            let _: ViewerData = Self::gql(&mut op, VERIFY_QUERY, serde_json::json!({})).await?;
+            Ok(())
+        })
+    }
+
     fn list_issues<'a>(
         &'a self,
         filter: &'a IssueFilter,
     ) -> BoxFuture<'a, Result<Vec<Issue>, IssueError>> {
         Box::pin(async move {
+            if let Some(requested) = filter.team.as_deref()
+                && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
+                && !self.has_team_key(requested).await?
+            {
+                return Err(IssueError::unsupported(
+                    "requested Linear team conflicts with the configured team pin",
+                ));
+            }
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
-            if let Some(team_id) = self.team_id.as_deref() {
+            if let Some(team_id) = filter.team.as_deref().or(self.team_id.as_deref()) {
                 ensure_dynamic_input(team_id)?;
             }
             collect_linear_pages(
@@ -1017,9 +1367,121 @@ impl IssueBackend for LinearBackend {
                 filter.limit,
                 &LIST_REASONS,
                 Some(LIST_LIMIT_REASON),
-                |after, first| build_list_page_query(filter, self.team_id.as_deref(), after, first),
+                |after, first| {
+                    build_list_page_query(
+                        filter,
+                        filter.team.as_deref().or(self.team_id.as_deref()),
+                        after,
+                        first,
+                    )
+                },
             )
             .await
+        })
+    }
+
+    fn list_issues_page<'a>(
+        &'a self,
+        filter: &'a IssueFilter,
+        continuation: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<IssuePage, IssueError>> {
+        Box::pin(async move {
+            if filter.repo.is_some() {
+                return Err(IssueError::unsupported("Linear repository issue filter"));
+            }
+            if let Some(requested) = filter.team.as_deref()
+                && team_pin_requires_lookup(Some(requested), self.team_id.as_deref())
+                && !self.has_team_key(requested).await?
+            {
+                return Err(IssueError::unsupported(
+                    "requested Linear team conflicts with the configured team pin",
+                ));
+            }
+            let http = self.http()?;
+            let mut op = http.operation();
+            op.prepare().await?;
+            if let Some(team_id) = filter.team.as_deref().or(self.team_id.as_deref()) {
+                ensure_dynamic_input(team_id)?;
+            }
+            if let Some(cursor) = continuation {
+                ensure_dynamic_input(cursor)?;
+            }
+            let first = page_size(filter.limit);
+            let query = build_list_page_query(
+                filter,
+                filter.team.as_deref().or(self.team_id.as_deref()),
+                continuation,
+                first,
+            );
+            let data: IssueNodes = Self::gql(&mut op, &query, serde_json::json!({})).await?;
+            let page_info = data.issues.page_info;
+            let linear_issues = data.issues.nodes;
+            let mut issues = Vec::with_capacity(linear_issues.len());
+            for mut issue in linear_issues {
+                let Some(first_relations) = issue.inverse_relations.take() else {
+                    if !issues.is_empty() {
+                        return Err(IssueError::PartialList {
+                            issues,
+                            reason: "Linear issue omitted inverseRelations",
+                        });
+                    }
+                    return Err(IssueError::Parse(
+                        "Linear issue omitted inverseRelations".into(),
+                    ));
+                };
+                issue.inverse_relations =
+                    match collect_relation_pages(&mut op, &issue.identifier, first_relations).await
+                    {
+                        Ok(relations) => Some(relations),
+                        Err(error) if !issues.is_empty() => {
+                            let reason = match &error {
+                                IssueError::BodyLimit(_) => LIST_REASONS.byte_cap,
+                                IssueError::Parse(_) => "Linear blocker pagination incomplete",
+                                _ => return Err(error),
+                            };
+                            return Err(IssueError::PartialList { issues, reason });
+                        }
+                        Err(error) => return Err(error),
+                    };
+                match linear_issue_to_domain(issue) {
+                    Ok(issue) => issues.push(issue),
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(info) = page_info else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_page_info,
+                });
+            };
+            if !info.has_next_page {
+                return Ok(IssuePage {
+                    issues,
+                    next_cursor: None,
+                });
+            }
+            let Some(cursor) = info.end_cursor else {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.no_cursor,
+                });
+            };
+            if cursor.len() > MAX_DYNAMIC_INPUT_BYTES {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: "Linear continuation exceeds tracker input limit",
+                });
+            }
+            if continuation == Some(cursor.as_str()) {
+                return Err(IssueError::PartialList {
+                    issues,
+                    reason: LIST_REASONS.repeated_cursor,
+                });
+            }
+            Ok(IssuePage {
+                issues,
+                next_cursor: Some(cursor),
+            })
         })
     }
 
@@ -1042,6 +1504,7 @@ impl IssueBackend for LinearBackend {
                 })?;
             li.issue.inverse_relations =
                 Some(collect_relation_pages(&mut op, identifier, first_relation_page).await?);
+            complete_attachment_pages(&mut op, &mut li.issue).await?;
             let first_label_info = li
                 .issue
                 .labels
@@ -1141,38 +1604,228 @@ impl IssueBackend for LinearBackend {
             // string-splicing it into the mutation: interpolation breaks on
             // multi-line/quoted/backslash bodies (GraphQL string literals can't hold
             // raw line terminators) and would let a crafted body inject fields.
-            let team_id = match (&self.team_id, draft.project_id.as_deref()) {
-                (_, Some(pid)) => Some(pid),
-                (Some(tid), None) => Some(tid.as_str()),
-                (None, None) => None,
-            };
-            #[derive(Serialize)]
-            struct Vars<'a> {
-                title: &'a str,
-                priority: i64,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                description: Option<&'a str>,
-                #[serde(rename = "teamId", skip_serializing_if = "Option::is_none")]
-                team_id: Option<&'a str>,
+            ensure_dynamic_input(&draft.title)?;
+            if let Some(body) = draft.body.as_deref() {
+                ensure_dynamic_input(body)?;
             }
-            // The write-specific shared selection avoids duplicating the
-            // fields that used to let `assignees` survive (THE-72).
-            let vars = Vars {
-                title: &draft.title,
-                priority: priority_to_int(draft.priority),
-                description: draft.body.as_deref(),
-                team_id,
+            let project_id = draft.project_id.as_deref();
+            if let Some(project_id) = project_id {
+                ensure_dynamic_input(project_id)?;
+            }
+            let parent_id = if let Some(parent) = draft.parent_id.as_deref() {
+                ensure_dynamic_input(parent)?;
+                Some(parent.strip_prefix("linear:").unwrap_or(parent))
+            } else {
+                None
             };
             let http = self.http()?;
             let mut op = http.operation();
             op.prepare().await?;
+
+            #[derive(Serialize)]
+            struct TeamVars<'a> {
+                after: Option<&'a str>,
+            }
+            #[derive(Deserialize)]
+            struct TeamNodes {
+                nodes: Vec<LinearTeamId>,
+                #[serde(rename = "pageInfo")]
+                page_info: Option<LinearPageInfo>,
+            }
+            #[derive(Deserialize)]
+            struct LinearTeamId {
+                id: String,
+            }
+            #[derive(Deserialize)]
+            struct TeamData {
+                teams: TeamNodes,
+            }
+            let pinned_team_id = self.team_id.as_deref();
+            let mut team_ids = Vec::new();
+            let mut after: Option<String> = None;
+            let mut seen_cursors = std::collections::HashSet::new();
+            loop {
+                let data: TeamData = Self::gql(
+                    &mut op,
+                    "query($after: String) { teams(first: 250, after: $after) { nodes { id } pageInfo { hasNextPage endCursor } } }",
+                    TeamVars { after: after.as_deref() },
+                )
+                .await?;
+                team_ids.extend(
+                    data.teams
+                        .nodes
+                        .into_iter()
+                        .map(|team| team.id)
+                        .filter(|id| pinned_team_id.is_none_or(|pinned| id == pinned)),
+                );
+                let Some(info) = data.teams.page_info else {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup omitted pagination metadata".into(),
+                    ));
+                };
+                if !info.has_next_page {
+                    break;
+                }
+                if seen_cursors.len() + 1 >= MAX_LIST_PAGES {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup page cap reached".into(),
+                    ));
+                }
+                let cursor = info
+                    .end_cursor
+                    .ok_or_else(|| IssueError::Parse("Linear team lookup omitted cursor".into()))?;
+                if !seen_cursors.insert(cursor.clone()) {
+                    return Err(IssueError::Parse(
+                        "Linear team lookup repeated cursor".into(),
+                    ));
+                }
+                after = Some(cursor);
+            }
+            let team_id = match team_ids.as_slice() {
+                [team_id] => team_id.as_str(),
+                [] => {
+                    return Err(IssueError::NoCreateTarget {
+                        provider: "linear".into(),
+                        account: None,
+                    });
+                }
+                _ => {
+                    return Err(IssueError::Policy(
+                        "Linear create requires a configured team when the account has multiple teams",
+                    ));
+                }
+            };
+
+            // Resolve every requested label in one read before the mutation so
+            // an unknown name cannot create an unlabeled issue by accident.
+            let label_ids = if draft.labels.is_empty() {
+                Vec::new()
+            } else {
+                for label in &draft.labels {
+                    ensure_dynamic_input(label)?;
+                }
+                #[derive(Deserialize)]
+                struct LabelsData {
+                    #[serde(rename = "issueLabels")]
+                    issue_labels: LinearLabelNodes,
+                }
+                #[derive(Deserialize)]
+                struct LinearLabelNodes {
+                    nodes: Vec<LinearLabelId>,
+                    #[serde(rename = "pageInfo")]
+                    page_info: Option<LinearPageInfo>,
+                }
+                let mut after: Option<String> = None;
+                let mut seen_cursors = std::collections::HashSet::new();
+                let mut available = Vec::new();
+                let data = loop {
+                    let query = "query($names: [String!]!, $teamId: String!, $after: String) { issueLabels(first: 250, after: $after, filter: { name: { in: $names }, or: [{ team: { id: { eq: $teamId } } }, { team: { null: true } }], isGroup: { eq: false } }) { nodes { id name } pageInfo { hasNextPage endCursor } } }";
+                    #[derive(Serialize)]
+                    struct LabelPageVars<'a> {
+                        names: &'a [String],
+                        #[serde(rename = "teamId")]
+                        team_id: &'a str,
+                        after: Option<&'a str>,
+                    }
+                    let page: LabelsData = Self::gql(
+                        &mut op,
+                        query,
+                        LabelPageVars {
+                            names: &draft.labels,
+                            team_id,
+                            after: after.as_deref(),
+                        },
+                    )
+                    .await?;
+                    available.extend(page.issue_labels.nodes);
+                    let Some(info) = page.issue_labels.page_info else {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup omitted pagination metadata".into(),
+                        ));
+                    };
+                    if !info.has_next_page {
+                        break available;
+                    }
+                    if seen_cursors.len() + 1 >= MAX_LIST_PAGES {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup page cap reached".into(),
+                        ));
+                    }
+                    let cursor = info.end_cursor.ok_or_else(|| {
+                        IssueError::Parse("Linear label lookup omitted cursor".into())
+                    })?;
+                    if !seen_cursors.insert(cursor.clone()) {
+                        return Err(IssueError::Parse(
+                            "Linear label lookup repeated cursor".into(),
+                        ));
+                    }
+                    after = Some(cursor);
+                };
+                let mut ids = Vec::with_capacity(draft.labels.len());
+                for name in &draft.labels {
+                    let matches: Vec<&LinearLabelId> = data
+                        .iter()
+                        .filter(|label| label.name.eq_ignore_ascii_case(name))
+                        .collect();
+                    let [label] = matches.as_slice() else {
+                        if matches.is_empty() {
+                            return Err(IssueError::Parse(format!("unknown Linear label: {name}")));
+                        }
+                        return Err(IssueError::Parse(format!("ambiguous Linear label: {name}")));
+                    };
+                    ids.push(label.id.clone());
+                }
+                ids
+            };
+            let parent_id = if let Some(parent_id) = parent_id {
+                #[derive(Serialize)]
+                struct ParentVars<'a> {
+                    id: &'a str,
+                }
+                #[derive(Deserialize)]
+                struct ParentData {
+                    issue: Option<ParentIssue>,
+                }
+                #[derive(Deserialize)]
+                struct ParentIssue {
+                    id: String,
+                }
+                let parent: ParentData = Self::gql(
+                    &mut op,
+                    "query($id: String!) { issue(id: $id) { id } }",
+                    ParentVars { id: parent_id },
+                )
+                .await?;
+                Some(
+                    parent
+                        .issue
+                        .ok_or_else(|| {
+                            IssueError::Parse("Linear parent issue was not found".into())
+                        })?
+                        .id,
+                )
+            } else {
+                None
+            };
+            // The write-specific shared selection avoids duplicating the
+            // fields that used to let `assignees` survive (THE-72).
+            let vars = IssueCreateVars {
+                title: &draft.title,
+                priority: priority_to_int(draft.priority),
+                description: draft.body.as_deref(),
+                team_id,
+                project_id,
+                parent_id: parent_id.as_deref(),
+                label_ids: label_ids.iter().map(String::as_str).collect(),
+            };
             let query = build_create_mutation();
             let data: IssueCreateData = Self::gql(&mut op, &query, vars).await?;
-            data.issue_create
+            let mut created = data
+                .issue_create
                 .issue
-                .map(linear_issue_to_domain)
-                .transpose()?
-                .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))
+                .ok_or_else(|| IssueError::Api("issueCreate returned no issue".into()))?;
+            complete_attachment_pages(&mut op, &mut created).await?;
+            linear_issue_to_domain(created)
         })
     }
 
@@ -1206,7 +1859,7 @@ impl IssueBackend for LinearBackend {
             let mut wanted_state_type: Option<&'static str> = None;
             if let Some(s) = patch.status {
                 let type_str = status_to_write_state_type(s);
-                let states: TeamStatesData = Self::gql(
+                let states: TeamStatesData = Self::gql_for_update(
                     &mut op,
                     TEAM_STATES_QUERY,
                     TeamStatesVars {
@@ -1222,11 +1875,20 @@ impl IssueBackend for LinearBackend {
                 wanted_state_type = Some(type_str);
             }
 
+            let raw_identifier = id.strip_prefix("linear:").unwrap_or(id);
             if fields.is_empty() {
                 // Nothing to change — fetch and return the current state.
-                let query = build_get_query(id.strip_prefix("linear:").unwrap_or(id));
-                let data: LinearIssueWithComments = Self::gql(&mut op, &query, Vars {}).await?;
-                return linear_issue_to_domain(data.issue.issue);
+                let query = build_get_query(raw_identifier);
+                let data: LinearIssueWithComments =
+                    Self::gql_for_update(&mut op, &query, Vars {}).await?;
+                let mut current = data.issue.issue;
+                let first_relations = current.inverse_relations.take().ok_or_else(|| {
+                    IssueError::Parse("Linear issue omitted inverseRelations".into())
+                })?;
+                current.inverse_relations =
+                    Some(collect_relation_pages(&mut op, raw_identifier, first_relations).await?);
+                complete_attachment_pages(&mut op, &mut current).await?;
+                return linear_issue_to_domain(current);
             }
 
             let fields_str = fields.join(", ");
@@ -1237,11 +1899,10 @@ impl IssueBackend for LinearBackend {
                 }}
             }}"#
             );
-            let data: IssueUpdateData = Self::gql(&mut op, &query, Vars {}).await?;
-            let updated = data
-                .issue_update
-                .issue
-                .ok_or_else(|| IssueError::Api("issueUpdate returned no issue".into()))?;
+            let data: IssueUpdateData = Self::gql_for_update(&mut op, &query, Vars {}).await?;
+            let mut updated = data.issue_update.issue.ok_or_else(|| {
+                IssueError::Api("Linear update failed: update returned no issue".into())
+            })?;
             let mut applied = Vec::new();
             let mut unverified = Vec::new();
             if let Some(want) = wanted_state_type {
@@ -1275,6 +1936,24 @@ impl IssueBackend for LinearBackend {
                     source: Box::new(IssueError::Api(
                         "Linear did not apply the requested fields".into(),
                     )),
+                });
+            }
+            // The mutation echo carries no blocker relations, so read them back
+            // rather than return an issue that looks unblocked. The write has
+            // landed by now: a failed read-back reports every field applied.
+            let readback = match read_relation_pages(&mut op, raw_identifier).await {
+                Ok(relations) => {
+                    updated.inverse_relations = Some(relations);
+                    complete_attachment_pages(&mut op, &mut updated).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(source) = readback {
+                return Err(IssueError::PartialUpdate {
+                    applied,
+                    unapplied: Vec::new(),
+                    unverified: Vec::new(),
+                    source: Box::new(source),
                 });
             }
             linear_issue_to_domain(updated)
@@ -1322,11 +2001,7 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
             ensure_dynamic_input(key)?;
-            let query = concat!(
-                "query($key: String!) { teams(filter: { key: { eq: $key } }) ",
-                "{ nodes { id key } } }"
-            );
-            let data: Data = Self::gql(&mut op, query, Vars { key }).await?;
+            let data: Data = Self::gql(&mut op, TEAM_KEY_QUERY, Vars { key }).await?;
             Ok(data.teams.nodes.iter().any(|team| {
                 team.key.eq_ignore_ascii_case(key)
                     && self
@@ -1349,6 +2024,36 @@ mod tests {
     use axum::routing::any;
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn linear_update_diagnostics_use_safe_reasons_and_hide_provider_text() {
+        assert_eq!(
+            safe_linear_update_reason(["You do not have permission to update this issue".into()]),
+            "Linear update failed: permission denied"
+        );
+        assert_eq!(
+            safe_linear_update_reason(std::iter::repeat_n("x".to_string(), 5)),
+            "Linear update failed: rejected by Linear"
+        );
+        assert_eq!(
+            safe_linear_update_reason(
+                std::iter::repeat_n("x".to_string(), MAX_GRAPHQL_ERROR_MESSAGES)
+                    .chain(["permission denied".to_string()])
+            ),
+            "Linear update failed: rejected by Linear"
+        );
+        assert_eq!(
+            safe_linear_update_reason([format!(
+                "{} permission denied",
+                "x".repeat(MAX_GRAPHQL_ERROR_MESSAGE_CHARS)
+            )]),
+            "Linear update failed: rejected by Linear"
+        );
+        assert_eq!(
+            safe_linear_update_reason(["workflow state\nsecret-token".into()]),
+            "Linear update failed: requested workflow state is unavailable"
+        );
+    }
 
     fn state(ty: &str) -> Option<LinearState> {
         serde_json::from_value(json!({ "type": ty })).unwrap()
@@ -1426,11 +2131,27 @@ mod tests {
                 statuses: vec![IssueStatus::Backlog],
                 project_id: Some("Runtime Security & Host Architecture".into()),
                 query: Some("sandbox".into()),
+                team: Some("THE".into()),
+                labels: vec!["Dogfood".into()],
                 ..Default::default()
             },
-            Some("THE"),
+            None,
         );
-        assert!(query.contains(r#"team: { id: { eq: "THE" } }"#), "{query}");
+        assert!(query.contains(r#"team: { key: { eq: "THE" } }"#), "{query}");
+        assert!(
+            query.contains(r#"labels: { some: { name: { in: ["Dogfood"] } } }"#),
+            "{query}"
+        );
+        let uuid_query = build_list_page_query(
+            &IssueFilter::default(),
+            Some("00000000-0000-0000-0000-000000000001"),
+            Some("resume"),
+            100,
+        );
+        assert!(
+            uuid_query.contains(r#"team: { id: { eq: "00000000-0000-0000-0000-000000000001" } }"#)
+        );
+        assert!(uuid_query.contains(r#"after: "resume""#));
         assert!(
             query.contains(r#"project: { name: { eq: "Runtime Security & Host Architecture" } }"#),
             "{query}"
@@ -1442,6 +2163,90 @@ mod tests {
         assert!(
             query.contains(r#"state: { type: { in: ["backlog", "triage"] } }"#),
             "{query}"
+        );
+    }
+
+    #[test]
+    fn requested_team_must_remain_within_the_configured_team_pin() {
+        assert!(!team_pin_requires_lookup(Some("THE"), Some("THE")));
+        assert!(team_pin_requires_lookup(Some("AGE"), Some("THE")));
+        assert!(!team_pin_requires_lookup(Some("THE"), None));
+    }
+
+    #[tokio::test]
+    async fn request_for_a_different_team_is_rejected_by_the_configured_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |_request: Request| {
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let payload = json!({"data":{"teams":{"nodes":[{"id":"age-id","key":"AGE"}]}}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("the-id".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let result = backend
+            .list_issues(&IssueFilter {
+                team: Some("AGE".into()),
+                ..Default::default()
+            })
+            .await;
+
+        assert!(matches!(result, Err(IssueError::Unsupported(_))));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn create_mutation_supports_parent_project_and_labels() {
+        let query = build_create_mutation();
+        assert!(query.contains("$teamId: String!"));
+        assert!(query.contains("projectId: $projectId"));
+        assert!(query.contains("parentId: $parentId"));
+        assert!(query.contains("labelIds: $labelIds"));
+        assert!(query.contains("$labelIds: [String!]"));
+    }
+
+    #[test]
+    fn create_mutation_variables_snapshot_required_team_and_child_fields() {
+        let vars = IssueCreateVars {
+            title: "Follow-up",
+            priority: 2,
+            description: Some("repro steps"),
+            team_id: "team-uuid",
+            project_id: Some("project-uuid"),
+            parent_id: Some("parent-uuid"),
+            label_ids: vec!["label-bug", "label-agent"],
+        };
+        assert_eq!(
+            serde_json::to_value(vars).unwrap(),
+            json!({
+                "title": "Follow-up",
+                "priority": 2,
+                "description": "repro steps",
+                "teamId": "team-uuid",
+                "projectId": "project-uuid",
+                "parentId": "parent-uuid",
+                "labelIds": ["label-bug", "label-agent"]
+            })
         );
     }
 
@@ -1736,6 +2541,92 @@ mod tests {
         assert_eq!(queries.len(), 2);
     }
 
+    #[tokio::test]
+    async fn get_issue_follows_attachment_cursors() {
+        // HUNT-svc-28: only the default first attachment page was read, so
+        // `integration_urls` silently lost PR links on a long list.
+        let mut issue = list_item(1);
+        issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/1"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "a-1"}
+        });
+        issue["comments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, queries) = run_get(vec![
+            json!({"data": {"issue": issue}}),
+            json!({"data": {"issue": {"attachments": {
+                "nodes": [{"url": "https://github.com/acme/repo/pull/2"}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let detail = result.unwrap();
+        assert_eq!(
+            detail.issue.integration_urls,
+            [
+                "https://github.com/acme/repo/pull/1",
+                "https://github.com/acme/repo/pull/2"
+            ]
+        );
+        assert_eq!(queries.len(), 2);
+        assert!(queries[0].contains("attachments(first: 50)"));
+        assert!(queries[1].contains(r#"attachments(first: 250, after: "a-1")"#));
+    }
+
+    #[tokio::test]
+    async fn get_issue_rejects_attachment_page_without_metadata() {
+        let mut issue = list_item(1);
+        issue["attachments"] = json!({"nodes": [{"url": "https://github.com/acme/repo/pull/1"}]});
+        issue["comments"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        let (result, _) = run_get(vec![json!({"data": {"issue": issue}})]).await;
+        assert!(matches!(
+            result,
+            Err(IssueError::Parse(ref message))
+                if message == "Linear attachment pagination incomplete: missing metadata"
+        ));
+    }
+
+    #[tokio::test]
+    async fn get_issue_rejects_missing_or_null_attachment_connection() {
+        for omitted in [true, false] {
+            let mut issue = list_item(1);
+            if omitted {
+                assert!(
+                    issue
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("attachments")
+                        .is_some()
+                );
+            } else {
+                issue["attachments"] = serde_json::Value::Null;
+            }
+            issue["comments"] = json!({
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            });
+            let (result, _) = run_get(vec![json!({"data": {"issue": issue}})]).await;
+            assert!(matches!(
+                result,
+                Err(IssueError::Parse(ref message))
+                    if message == "Linear attachment pagination incomplete: missing page"
+            ));
+        }
+    }
+
+    #[test]
+    fn attachment_connection_requires_nodes() {
+        let page = json!({
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        });
+        assert!(serde_json::from_value::<LinearAttachmentList>(page).is_err());
+    }
+
     fn list_item(n: usize) -> serde_json::Value {
         json!({
             "id": format!("linear-id-{n}"),
@@ -1746,6 +2637,10 @@ mod tests {
             "priority": 2,
             "assignee": null,
             "labels": {"nodes": []},
+            "attachments": {
+                "nodes": [],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "inverseRelations": {
                 "nodes": [],
                 "pageInfo": {"hasNextPage": false, "endCursor": null}
@@ -1814,6 +2709,22 @@ mod tests {
         responses: Vec<serde_json::Value>,
         budget: Arc<TrackerHttpBudget>,
     ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
+        run_list_with_filter(
+            IssueFilter {
+                limit,
+                ..Default::default()
+            },
+            responses,
+            budget,
+        )
+        .await
+    }
+
+    async fn run_list_with_filter(
+        filter: IssueFilter,
+        responses: Vec<serde_json::Value>,
+        budget: Arc<TrackerHttpBudget>,
+    ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1854,16 +2765,360 @@ mod tests {
             budget,
             &format!("http://{address}"),
         );
-        let result = backend
-            .list_issues(&IssueFilter {
-                limit,
-                ..Default::default()
-            })
-            .await;
+        let result = backend.list_issues(&filter).await;
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
         let queries = queries.lock().unwrap().clone();
         (result, queries)
+    }
+
+    async fn run_list_page(
+        filter: IssueFilter,
+        continuation: Option<&str>,
+        responses: Vec<serde_json::Value>,
+        budget: Arc<TrackerHttpBudget>,
+    ) -> (Result<IssuePage, IssueError>, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let responses = Arc::new(responses);
+        let route_responses = Arc::clone(&responses);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let route_responses = Arc::clone(&route_responses);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let index = {
+                        let mut queries = route_queries.lock().unwrap();
+                        let index = queries.len();
+                        queries.push(request["query"].as_str().unwrap().to_string());
+                        index
+                    };
+                    let payload = route_responses
+                        .get(index)
+                        .or_else(|| route_responses.last())
+                        .expect("at least one Linear fixture response");
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            None,
+            budget,
+            &format!("http://{address}"),
+        );
+        let result = backend.list_issues_page(&filter, continuation).await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reaches_beyond_200_and_reapplies_filters() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let route_calls = Arc::clone(&calls);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let route_calls = Arc::clone(&route_calls);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let call = route_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let start = call * 100 + 1;
+                    let nodes = (start..start + 100).map(list_item).collect::<Vec<_>>();
+                    let payload = json!({"data":{"issues":{
+                        "nodes":nodes,
+                        "pageInfo":{"hasNextPage":call < 2,"endCursor":format!("cursor-{call}")}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            Some("THE".into()),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter {
+            statuses: vec![IssueStatus::Todo],
+            project_id: Some("runtime".into()),
+            labels: vec!["Dogfood".into(), "priority".into()],
+            query: Some("sandbox".into()),
+            ..Default::default()
+        };
+        let mut cursor = None;
+        let mut issues = Vec::new();
+        loop {
+            let page = backend
+                .list_issues_page(&filter, cursor.as_deref())
+                .await
+                .unwrap();
+            issues.extend(page.issues);
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(issues.len(), 300);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        {
+            let queries = queries.lock().unwrap();
+            for query in queries.iter() {
+                assert!(query.contains(r#"state: { type: { in: ["unstarted"] } }"#));
+                assert!(query.contains(r#"project: { name: { eq: "runtime" } }"#));
+                assert!(
+                    query
+                        .contains(r#"labels: { some: { name: { in: ["Dogfood", "priority"] } } }"#)
+                );
+                assert!(query.contains(r#"title: { containsIgnoreCase: "sandbox" }"#));
+                assert!(query.contains(r#"team: { key: { eq: "THE" } }"#));
+            }
+            assert!(queries[1].contains(r#"after: "cursor-0""#));
+            assert!(queries[2].contains(r#"after: "cursor-1""#));
+        }
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn paged_listing_reports_repeated_cursor_and_unsupported_repo_filter() {
+        use std::sync::Mutex;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    route_queries
+                        .lock()
+                        .unwrap()
+                        .push(request["query"].as_str().unwrap().to_string());
+                    let payload = json!({"data":{"issues":{
+                        "nodes":[list_item(1)],
+                        "pageInfo":{"hasNextPage":true,"endCursor":"repeat"}
+                    }}});
+                    let mut response =
+                        (StatusCode::OK, Body::from(payload.to_string())).into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+        let backend = LinearBackend::new_for_test(
+            "linear-secret".into(),
+            None,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+            &format!("http://{address}"),
+        );
+        let filter = IssueFilter::default();
+        let first = backend.list_issues_page(&filter, None).await.unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("repeat"));
+        let repeated = backend
+            .list_issues_page(&filter, first.next_cursor.as_deref())
+            .await;
+        assert!(matches!(
+            repeated,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == super::LIST_REASONS.repeated_cursor
+        ));
+        let unsupported = IssueFilter {
+            repo: Some("example/repo".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            backend.list_issues_page(&unsupported, None).await,
+            Err(IssueError::Unsupported("Linear repository issue filter"))
+        ));
+        assert_eq!(queries.lock().unwrap().len(), 2);
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn legacy_listing_keeps_linear_rows_when_repo_filter_is_present() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let (result, queries) = run_list_with_filter(
+            IssueFilter {
+                repo: Some("example/repo".into()),
+                ..Default::default()
+            },
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap().len(), 1);
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_returns_clamped_page_with_usable_cursor() {
+        let response = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"next-page"}}}});
+        let (result, queries) = run_list_page(
+            IssueFilter {
+                limit: 1000,
+                ..Default::default()
+            },
+            None,
+            vec![response],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        let page = result.unwrap();
+        assert_eq!(page.issues.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("next-page"));
+        assert!(queries[0].contains("first: 100"));
+    }
+
+    #[tokio::test]
+    async fn paged_listing_rejects_missing_and_oversized_provider_cursors_as_partial() {
+        let missing = json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":null}}}});
+        let (missing_result, _) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![missing],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            missing_result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == LIST_REASONS.no_cursor
+        ));
+
+        let oversized_cursor = "x".repeat(MAX_DYNAMIC_INPUT_BYTES + 1);
+        let oversized = json!({"data":{"issues":{"nodes":[list_item(2)],"pageInfo":{"hasNextPage":true,"endCursor":oversized_cursor}}}});
+        let (oversized_result, _) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![oversized],
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            oversized_result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && reason == "Linear continuation exceeds tracker input limit"
+        ));
+    }
+
+    #[tokio::test]
+    async fn paged_listing_response_cap_retains_only_completed_rows() {
+        let mut second = list_item(2);
+        second["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-next"});
+        let response = json!({"data":{"issues":{"nodes":[list_item(1),second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let byte_cap = response.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response, json!({"data":{"issue":{"inverseRelations":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})],
+            budget,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1 && issues[0].number == "ABC-1" && reason == LIST_REASONS.byte_cap
+        ));
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_blocker_page_cap_retains_completed_rows() {
+        let mut second = list_item(2);
+        second["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-0"});
+        let first_response = json!({"data":{"issues":{"nodes":[list_item(1),second],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let mut responses = vec![first_response];
+        for page in 1..MAX_LIST_PAGES {
+            responses.push(json!({"data":{"issue":{"inverseRelations":{
+                "nodes":[],
+                "pageInfo":{"hasNextPage":true,"endCursor":format!("blocker-{page}")}
+            }}}}));
+        }
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            responses,
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear blocker pagination incomplete"
+        ));
+        assert_eq!(queries.len(), MAX_LIST_PAGES);
+    }
+
+    #[tokio::test]
+    async fn paged_listing_cap_before_first_usable_row_remains_typed_body_limit() {
+        let mut first = list_item(1);
+        first["inverseRelations"]["pageInfo"] =
+            json!({"hasNextPage":true,"endCursor":"blocker-next"});
+        let response = json!({"data":{"issues":{"nodes":[first],"pageInfo":{"hasNextPage":false,"endCursor":null}}}});
+        let byte_cap = response.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list_page(
+            IssueFilter::default(),
+            None,
+            vec![response, json!({"data":{"issue":{"inverseRelations":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}})],
+            budget,
+        )
+        .await;
+        assert!(matches!(result, Err(IssueError::BodyLimit(_))));
+        assert_eq!(queries.len(), 2);
     }
 
     #[tokio::test]
@@ -1916,14 +3171,48 @@ mod tests {
         assert!(queries[1].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
     }
 
+    /// An empty, complete blocker page: the read-back after a verified update.
+    fn empty_relations_page() -> serde_json::Value {
+        json!({"data": {"issue": {"inverseRelations": {
+            "nodes": [],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        }}}})
+    }
+
     async fn update_with_echoed_issue(issue: serde_json::Value) -> Result<Issue, IssueError> {
+        let echo = json!({"data": {"issueUpdate": {"issue": issue}}});
+        update_with_responses(vec![echo, empty_relations_page()])
+            .await
+            .0
+    }
+
+    /// Runs a title + priority update against `responses`, served in order
+    /// (the last repeats), and returns the result with every query sent.
+    async fn update_with_responses(
+        responses: Vec<serde_json::Value>,
+    ) -> (Result<Issue, IssueError>, Vec<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let response = json!({"data": {"issueUpdate": {"issue": issue}}});
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let route_queries = Arc::clone(&queries);
+        let responses = Arc::new(responses);
         let server = tokio::spawn(async move {
-            let app = Router::new().fallback(any(move |_: Request| {
-                let response = response.clone();
+            let app = Router::new().fallback(any(move |request: Request| {
+                let route_queries = Arc::clone(&route_queries);
+                let responses = Arc::clone(&responses);
                 async move {
+                    let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                        .await
+                        .unwrap();
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let mut queries = route_queries.lock().unwrap();
+                    let index = queries.len();
+                    queries.push(request["query"].as_str().unwrap().to_string());
+                    drop(queries);
+                    let response = responses
+                        .get(index)
+                        .or_else(|| responses.last())
+                        .expect("at least one Linear fixture response");
                     let mut result =
                         (StatusCode::OK, Body::from(response.to_string())).into_response();
                     result.headers_mut().insert(
@@ -1953,7 +3242,61 @@ mod tests {
             .await;
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
-        result
+        let queries = queries.lock().unwrap().clone();
+        (result, queries)
+    }
+
+    fn applied_echo() -> serde_json::Value {
+        let mut issue = list_item(1);
+        issue["title"] = json!("Renamed");
+        issue["priority"] = json!(1);
+        json!({"data": {"issueUpdate": {"issue": issue}}})
+    }
+
+    #[tokio::test]
+    async fn update_result_reports_the_issues_blockers() {
+        // HUNT-svc-28: the issueUpdate echo selects no inverseRelations, so a
+        // blocked issue came back with `blocked_by: []`.
+        let (result, queries) = update_with_responses(vec![
+            applied_echo(),
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-9"}}],
+                "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+            }}}}),
+            json!({"data": {"issue": {"inverseRelations": {
+                "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-10"}}],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}}}),
+        ])
+        .await;
+        let issue = result.unwrap();
+        assert_eq!(issue.blocked_by, ["linear:ABC-9", "linear:ABC-10"]);
+        assert_eq!(queries.len(), 3);
+        assert!(queries[0].contains("issueUpdate"));
+        assert!(queries[1].contains("inverseRelations(first: 250)"));
+        assert!(queries[2].contains(r#"inverseRelations(first: 250, after: "r-1")"#));
+    }
+
+    #[tokio::test]
+    async fn update_blocker_readback_failure_reports_the_write_as_applied() {
+        let (result, _) = update_with_responses(vec![
+            applied_echo(),
+            json!({"data": {"issue": {"inverseRelations": {"nodes": []}}}}),
+        ])
+        .await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialUpdate {
+                applied,
+                unapplied,
+                unverified,
+                source,
+            }) if applied == ["title", "priority"]
+                && unapplied.is_empty()
+                && unverified.is_empty()
+                && matches!(*source, IssueError::Parse(ref message)
+                    if message == "Linear blocker pagination incomplete: missing metadata")
+        ));
     }
 
     #[tokio::test]
@@ -2482,6 +3825,156 @@ mod tests {
         assert!(server.await.unwrap_err().is_cancelled());
     }
 
+    #[tokio::test]
+    async fn listing_deadline_on_a_blocker_page_keeps_earlier_pages_as_partial() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        // Page 1 and page 2 are read; the blocker page for ABC-2 times out.
+        budget.expire_after_responses_for_test(2);
+        let (result, queries) = run_list(
+            0,
+            vec![
+                json!({"data": {"issues": {
+                    "nodes": [list_item(1)],
+                    "pageInfo": {"hasNextPage": true, "endCursor": "c-1"}
+                }}}),
+                json!({"data": {"issues": {
+                    "nodes": [second],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}),
+            ],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn listing_deadline_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(1);
+        let (result, queries) = run_list(
+            0,
+            vec![json!({"data": {"issues": {
+                "nodes": [list_item(1), second],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            }}})],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing deadline reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listing_byte_cap_on_later_issue_blockers_keeps_valid_rows_from_same_page() {
+        let mut second = list_item(2);
+        second["inverseRelations"] = json!({
+            "nodes": [],
+            "pageInfo": {"hasNextPage": true, "endCursor": "r-1"}
+        });
+        let first_page = json!({"data": {"issues": {
+            "nodes": [list_item(1), second],
+            "pageInfo": {"hasNextPage": false, "endCursor": null}
+        }}});
+        let byte_cap = first_page.to_string().len() + 1;
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.response_byte_cap_for_test(byte_cap);
+        let (result, queries) = run_list(
+            0,
+            vec![
+                first_page,
+                json!({"data": {"issue": {"inverseRelations": {
+                    "nodes": [{"type": "blocks", "issue": {"identifier": "ABC-3"}}],
+                    "pageInfo": {"hasNextPage": false, "endCursor": null}
+                }}}}),
+            ],
+            budget,
+        )
+        .await;
+        match result {
+            Err(IssueError::PartialList { issues, reason }) => {
+                assert_eq!(reason, "Linear listing response byte cap reached");
+                let ids: Vec<_> = issues.iter().map(|issue| issue.id.as_str()).collect();
+                assert_eq!(ids, ["linear:ABC-1"]);
+            }
+            other => panic!("expected a partial listing, got {other:?}"),
+        }
+        assert_eq!(queries.len(), 2);
+    }
+
+    #[test]
+    fn team_key_lookup_filters_case_insensitively() {
+        assert!(
+            TEAM_KEY_QUERY.contains("key: { eqIgnoreCase: $key }"),
+            "{TEAM_KEY_QUERY}"
+        );
+        assert!(!TEAM_KEY_QUERY.contains("eq: $key"), "{TEAM_KEY_QUERY}");
+    }
+
+    #[test]
+    fn escape_graphql_str_escapes_every_c0_control() {
+        let escaped = escape_graphql_str("a\u{0}b\u{8}c\u{1b}[0md\u{1f}e\u{7f}");
+        assert_eq!(escaped, "a\\u0000b\\u0008c\\u001B[0md\\u001Fe\u{7f}");
+        assert!(
+            escaped.chars().all(|c| c == '\t' || (c as u32) >= 0x20),
+            "{escaped:?}"
+        );
+        let query = build_search_query("bell\u{7}", 1);
+        assert!(
+            query.contains(r#"containsIgnoreCase: "bell\u0007""#),
+            "{query}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachment_deadline_on_later_issue_page_keeps_completed_rows() {
+        let budget = Arc::new(TrackerHttpBudget::with_permits(1));
+        budget.expire_after_responses_for_test(2);
+        let mut second_issue = list_item(2);
+        second_issue["attachments"] = json!({
+            "nodes": [{"url": "https://github.com/acme/repo/pull/2"}],
+            "pageInfo": {"hasNextPage": true, "endCursor": "attachment-1"}
+        });
+        let responses = vec![
+            json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
+            json!({"data":{"issues":{"nodes":[second_issue],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+        ];
+        let (result, queries) = run_list(0, responses, budget).await;
+        assert!(matches!(
+            result,
+            Err(IssueError::PartialList { issues, reason })
+                if issues.len() == 1
+                    && issues[0].number == "ABC-1"
+                    && reason == "Linear listing deadline reached"
+        ));
+        assert_eq!(queries.len(), 2);
+    }
+
     #[test]
     fn map_state_covers_all_types_and_fallback() {
         assert_eq!(map_state(state("triage").as_ref()), IssueStatus::Backlog);
@@ -2567,7 +4060,10 @@ mod tests {
             "priority": 2,
             "assignee": { "name": "Fox Mulder" },
             "labels": { "nodes": [{ "name": "feature" }] },
-            "attachments": { "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }] },
+            "attachments": {
+                "nodes": [{ "url": "https://github.com/acme/repo/pull/42" }],
+                "pageInfo": {"hasNextPage": false, "endCursor": null}
+            },
             "branchName": "abc-123-ship-it",
             "url": "https://linear.app/x/issue/ABC-123",
             "updatedAt": "1970-01-01T00:00:04Z"
@@ -2652,7 +4148,10 @@ mod tests {
             .enumerate()
             .map(|(i, (id, name, ty))| json!({"id": id, "name": name, "type": ty, "position": i}))
             .collect();
-        json!({"data": {"issue": {"team": {"id": "team-a", "states": {"nodes": nodes}}}}})
+        json!({"data": {"issue": {"team": {"id": "team-a", "states": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": false}
+        }}}}})
     }
 
     fn parse_states(v: serde_json::Value) -> TeamStatesData {
@@ -2674,7 +4173,10 @@ mod tests {
     fn pick_team_state_missing_type_is_a_clear_error_not_a_fallback() {
         let d = parse_states(team_states(&[("a-todo", "Todo", "unstarted")]));
         let err = pick_team_state(&d, "completed").unwrap_err().to_string();
-        assert!(err.contains("no workflow state of type completed"), "{err}");
+        assert_eq!(
+            err,
+            "api: Linear update failed: requested workflow state is unavailable"
+        );
     }
 
     fn positioned(states: &[(&str, &str, f64)]) -> TeamStatesData {
@@ -2682,7 +4184,10 @@ mod tests {
             .iter()
             .map(|(id, name, pos)| json!({"id": id, "name": name, "type": "started", "position": pos}))
             .collect();
-        parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {"nodes": nodes}}}}}))
+        parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": false}
+        }}}}}))
     }
 
     #[test]
@@ -2714,6 +4219,36 @@ mod tests {
     fn team_states_query_uses_variables_not_interpolation() {
         assert!(TEAM_STATES_QUERY.contains("$id"));
         assert!(!TEAM_STATES_QUERY.contains("workflowStates"));
+    }
+
+    #[test]
+    fn team_states_query_requests_the_page_maximum_with_page_info() {
+        // HUNT-svc-28: `states { nodes }` took Linear's default page of 50.
+        assert!(
+            TEAM_STATES_QUERY.contains(&format!("states(first: {TEAM_STATES_PAGE_SIZE})")),
+            "{TEAM_STATES_QUERY}"
+        );
+        assert!(TEAM_STATES_QUERY.contains("pageInfo { hasNextPage }"));
+    }
+
+    #[test]
+    fn pick_team_state_incomplete_catalog_is_a_clear_error() {
+        // The wanted type exists on the page read, but a lower-position state
+        // of that type could be on the unread page: never resolve a prefix.
+        let more = parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": [{"id": "a-done", "name": "Done", "type": "completed", "position": 9.0}],
+            "pageInfo": {"hasNextPage": true}
+        }}}}}));
+        let err = pick_team_state(&more, "completed").unwrap_err().to_string();
+        assert!(err.contains("more than 250 workflow states"), "{err}");
+
+        let missing = parse_states(json!({"data": {"issue": {"team": {"id": "t", "states": {
+            "nodes": [{"id": "a-done", "name": "Done", "type": "completed", "position": 0.0}]
+        }}}}}));
+        let err = pick_team_state(&missing, "completed")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing pagination metadata"), "{err}");
     }
 
     #[tokio::test]

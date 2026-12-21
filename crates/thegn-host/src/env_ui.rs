@@ -487,12 +487,19 @@ pub(crate) fn bind_env_blocking(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TestDecision {
     NotProvider(String),
+    /// The panel row outlived its `[env.<name>]` table (removed, or config
+    /// reloaded before hydration refreshed the snapshot): nothing to test.
+    Vanished(String),
     Provider,
 }
 
-pub(crate) fn test_decision(env: &EnvSnapshot) -> TestDecision {
+pub(crate) fn test_decision(env: &EnvSnapshot, cfg: &Config) -> TestDecision {
     if env.placement == "provider" {
-        TestDecision::Provider
+        if cfg.env.contains_key(&env.name) {
+            TestDecision::Provider
+        } else {
+            TestDecision::Vanished(format!("env '{}' is no longer configured", env.name))
+        }
     } else {
         TestDecision::NotProvider(format!(
             "env '{}' is a {} env — `t` tests provider tokens only",
@@ -524,18 +531,64 @@ pub(crate) fn effective_token_env(pc: &EnvProviderConfig) -> String {
 
 /// The CONFIRMED env removal (the `env-remove` menu tag): delete the
 /// `[env.<name>]` table from config.toml and forget its stored token
-/// (keyring + secrets file). Returns the status line.
+/// (keyring + secrets file). Returns the user-facing toast.
 pub(crate) fn remove_env_confirmed(
     name: &str,
     refresh_tx: &tokio::sync::mpsc::UnboundedSender<crate::hydrate::RefreshKind>,
 ) -> String {
     let path = Config::path();
-    if let Err(e) = thegn_core::config_write::remove_env(&path, name) {
-        return format!("remove failed: {e}");
-    }
-    crate::secret::forget(name);
+    let status = remove_env_confirmed_with(
+        name,
+        |name| thegn_core::config_write::remove_env(&path, name).map_err(|error| error.to_string()),
+        crate::secret::forget_with_report,
+    );
     let _ = refresh_tx.send(crate::hydrate::RefreshKind::Model); // best-effort: send: the consumer may be gone; a closed channel is the consumer going away
-    format!("removed env '{name}' (token forgotten)")
+    status
+}
+
+fn remove_env_confirmed_with(
+    name: &str,
+    remove_config: impl FnOnce(&str) -> Result<(), String>,
+    forget_secret: impl FnOnce(&str) -> crate::secret::ForgetReport,
+) -> String {
+    if let Err(error) = remove_config(name) {
+        return format!("remove failed: {error}");
+    }
+    removed_env_status(name, &forget_secret(name))
+}
+
+/// The status line for a removed env, given how its stored token's removal went.
+fn removed_env_status(name: &str, report: &crate::secret::ForgetReport) -> String {
+    use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome};
+    let mut has_problems = false;
+    match &report.keyring {
+        ForgetKeyringOutcome::Removed => {}
+        ForgetKeyringOutcome::Failed(error) => {
+            tracing::warn!(target: "thegn::secret", %error, "keyring secret removal failed");
+            has_problems = true;
+        }
+        ForgetKeyringOutcome::OutcomeUnknown => {
+            tracing::warn!(target: "thegn::secret", "keyring secret removal outcome is unknown");
+            has_problems = true;
+        }
+    }
+    if let ForgetFileOutcome::Failed(error) = &report.file {
+        tracing::warn!(target: "thegn::secret", %error, "refused file-backed secret removal");
+        has_problems = true;
+    }
+    if !has_problems {
+        format!("removed env '{name}' (token forgotten)")
+    } else {
+        format!(
+            "secret may remain; retry: thegn secret rm -- {}",
+            shell_quote(name)
+        )
+    }
+}
+
+/// Quote one env name as a POSIX shell argument for the suggested retry command.
+fn shell_quote(name: &str) -> String {
+    format!("'{}'", name.replace('\'', "'\\''"))
 }
 
 /// Handle an action key on the `Environments` panel row at `cursor`:
@@ -619,19 +672,16 @@ pub fn panel_key(
             true
         }
         KeyCode::Char('t') => {
-            if let TestDecision::NotProvider(message) = test_decision(&env) {
-                model.status = message;
+            let Some(pc) = env_test_provider(&env, cfg, &mut model.status) else {
                 return true;
-            }
+            };
             model.status = format!("testing env '{}'…", env.name);
-            let pc = cfg.env.get(&env.name).map(|e| e.provider.clone());
             let name = env.name.clone();
             let toast = refresh_tx.clone();
             let wk = waker.clone();
             // Off-loop: a provider `list()` can take seconds; never block the frame.
             thegn_core::thread_name::spawn_named("thegn-env-test", move || {
                 crate::platform::qos::set_self(crate::platform::qos::Qos::Utility); // Utility: user-requested provider reachability test.
-                let Some(pc) = pc else { return };
                 use thegn_core::notification::Priority;
                 // The outcome pops as a toast where the user is looking; the
                 // log line stays for history (System ▸ Logs).
@@ -669,6 +719,26 @@ pub fn panel_key(
     }
 }
 
+/// Resolve the provider for the panel's `t` handler. Non-provider and stale
+/// rows update status synchronously and must never leave a pending test label.
+fn env_test_provider(
+    env: &EnvSnapshot,
+    cfg: &Config,
+    status: &mut String,
+) -> Option<EnvProviderConfig> {
+    match (test_decision(env, cfg), cfg.env.get(&env.name)) {
+        (TestDecision::Provider, Some(envc)) => Some(envc.provider.clone()),
+        (TestDecision::NotProvider(message) | TestDecision::Vanished(message), _) => {
+            *status = message;
+            None
+        }
+        (TestDecision::Provider, None) => {
+            *status = format!("env '{}' is no longer configured", env.name);
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,6 +751,7 @@ mod tests {
         thegn_core::config::EnvConfig {
             placement: PlacementMode::Provider,
             provider: EnvProviderConfig {
+                api_version: None,
                 provider: provider.into(),
                 api_key_env: api_key_env.into(),
                 region: region.into(),
@@ -829,6 +900,7 @@ mod tests {
         assert_eq!(snaps[1].kind, "fly");
         assert_eq!(snaps[1].region, "iad");
         assert_eq!(snaps[1].token, Some(true), "token env var is set");
+        // SAFETY: single-threaded test, unique name.
         unsafe { std::env::remove_var("TG_ENVUI_TOK") };
     }
 
@@ -1002,6 +1074,53 @@ mod tests {
     }
 
     #[test]
+    fn removed_env_status_reports_a_token_that_was_not_forgotten() {
+        // Regression: the status always claimed "(token forgotten)", even when
+        // the keyring or secrets-file removal failed or timed out.
+        use crate::secret::{ForgetFileOutcome, ForgetKeyringOutcome, ForgetReport};
+        let ok = ForgetReport {
+            keyring: ForgetKeyringOutcome::Removed,
+            file: ForgetFileOutcome::Absent,
+        };
+        assert_eq!(
+            removed_env_status("fly", &ok),
+            "removed env 'fly' (token forgotten)"
+        );
+        for report in [
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::Failed("locked".into()),
+                file: ForgetFileOutcome::Removed,
+            },
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::OutcomeUnknown,
+                file: ForgetFileOutcome::Absent,
+            },
+            ForgetReport {
+                keyring: ForgetKeyringOutcome::Removed,
+                file: ForgetFileOutcome::Failed("denied".into()),
+            },
+        ] {
+            let status = remove_env_confirmed_with("fly", |_| Ok(()), |_| report);
+            assert!(status.starts_with("secret may remain; retry:"), "{status}");
+            assert!(!status.contains("token forgotten"), "{status}");
+            assert!(status.contains("thegn secret rm -- 'fly'"), "{status}");
+        }
+        let report = ForgetReport {
+            keyring: ForgetKeyringOutcome::OutcomeUnknown,
+            file: ForgetFileOutcome::Absent,
+        };
+        let visible = remove_env_confirmed_with("team dev", |_| Ok(()), |_| report);
+        assert_eq!(
+            visible,
+            "secret may remain; retry: thegn secret rm -- 'team dev'"
+        );
+        assert!(
+            visible.chars().count() <= 60,
+            "toast is fully visible: {visible}"
+        );
+    }
+
+    #[test]
     fn test_decision_only_offers_provider_tests() {
         let mut cfg = Config::default();
         cfg.env.insert(
@@ -1018,10 +1137,26 @@ mod tests {
         let provider = snaps.iter().find(|env| env.name == "provider").unwrap();
 
         assert!(matches!(
-            test_decision(local),
+            test_decision(local, &cfg),
             TestDecision::NotProvider(message) if message.contains("provider tokens only")
         ));
-        assert_eq!(test_decision(provider), TestDecision::Provider);
+        assert_eq!(test_decision(provider, &cfg), TestDecision::Provider);
+    }
+
+    #[test]
+    fn test_key_reports_an_env_that_left_the_config() {
+        // THE-3459: the panel snapshot can still list an env whose `[env.<name>]`
+        // table is gone; `t` used to set "testing env…" and spawn a thread that
+        // returned silently, leaving that status forever.
+        let mut cfg = Config::default();
+        cfg.env.insert("gone".into(), provider_env("fly", "", ""));
+        let snaps = env_snapshots(&cfg, None);
+        let gone = snaps.iter().find(|env| env.name == "gone").unwrap();
+        cfg.env.remove("gone");
+        let mut status = "testing env 'gone'…".to_string();
+        let consumed = env_test_provider(gone, &cfg, &mut status).is_none();
+        assert!(consumed, "the `t` action is consumed for a vanished row");
+        assert_eq!(status, "env 'gone' is no longer configured");
     }
 
     #[test]

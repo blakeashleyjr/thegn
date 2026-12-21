@@ -182,6 +182,31 @@ fn a_readable_zone_is_kept_when_another_zone_is_unreadable() {
 }
 
 #[test]
+fn counter_reset_with_a_known_range_is_discarded_not_reported_as_a_huge_wrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = zone(
+        dir.path(),
+        "intel-rapl:0",
+        "package-0",
+        "262143328850",
+        "150000000000",
+    );
+    let mut collector = PowercapCollector::at(dir.path());
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+    let mut frame = MonitorFrame::default();
+    sample(&mut collector, &mut frame, 1_000).unwrap();
+    // A reset after resume can resemble a plausible counter wrap over the
+    // monitor's 15-second sampling interval, but implies more than 1 kW.
+    fs::write(package.join("energy_uj"), "10\n").unwrap();
+    sample(&mut collector, &mut frame, 16_000).unwrap();
+    assert_eq!(frame.parts.powercap.zones[0].watts, None);
+    // The reset value is the new baseline: plausible 20 W over 15 seconds.
+    fs::write(package.join("energy_uj"), "300000010\n").unwrap();
+    sample(&mut collector, &mut frame, 31_000).unwrap();
+    assert!((frame.parts.powercap.zones[0].watts.unwrap() - 20.0).abs() < 0.001);
+}
+
+#[test]
 fn backwards_energy_without_a_parseable_range_is_absent_and_reprimes() {
     let dir = tempfile::tempdir().unwrap();
     let package = zone(dir.path(), "intel-rapl:0", "package-0", "unknown", "100");
@@ -195,6 +220,24 @@ fn backwards_energy_without_a_parseable_range_is_absent_and_reprimes() {
     fs::write(package.join("energy_uj"), "70\n").unwrap();
     sample(&mut collector, &mut frame, 3_000).unwrap();
     assert!((frame.parts.powercap.zones[0].watts.unwrap() - 0.00002).abs() < 0.000001);
+}
+
+#[test]
+fn out_of_range_previous_counter_is_rejected_and_next_sample_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = zone(dir.path(), "intel-rapl:0", "package-0", "100", "110");
+    let mut collector = PowercapCollector::at(dir.path());
+    assert_eq!(collector.discover(&Env::default()), Health::Ok);
+    let mut frame = MonitorFrame::default();
+    sample(&mut collector, &mut frame, 1_000).unwrap();
+
+    fs::write(package.join("energy_uj"), "5\n").unwrap();
+    sample(&mut collector, &mut frame, 2_000).unwrap();
+    assert_eq!(frame.parts.powercap.zones[0].watts, None);
+
+    fs::write(package.join("energy_uj"), "15\n").unwrap();
+    sample(&mut collector, &mut frame, 3_000).unwrap();
+    assert!((frame.parts.powercap.zones[0].watts.unwrap() - 0.00001).abs() < 0.000001);
 }
 
 #[test]

@@ -50,14 +50,49 @@ pub enum ShareParams {
     Iroh(IrohShareConfig),
 }
 
-/// Sanitize a worktree path/name into a DNS/filesystem-safe label.
+/// Leave room for `-65535` when the default FRP web subdomain is generated.
+const MAX_GENERATED_LABEL_BYTES: usize = 63 - 6;
+
+/// Space reserved for the stable identity suffix on repaired labels.
+const IDENTITY_SUFFIX_BYTES: usize = 8;
+
+/// Label used when a worktree name has no ASCII alphanumerics to keep.
+const FALLBACK_LABEL: &str = "worktree";
+
+/// Sanitize a worktree path/name into a DNS/filesystem-safe label: lowercase
+/// ASCII alphanumerics and inner `-`, at most 57 bytes (leaving room for the
+/// generated FRP port suffix), never empty. A trailing path separator is
+/// ignored. Repaired labels carry a stable suffix from the full worktree path
+/// so fallback and truncated names remain distinct.
 pub fn label_for(worktree: &str) -> String {
-    let base = crate::util::basename(worktree);
+    let base = crate::util::basename(worktree.trim_end_matches(['/', '\\']));
     let s: String = base
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
         .collect();
-    s.trim_matches('-').to_ascii_lowercase()
+    let s = s.trim_matches('-');
+    if s.is_empty() {
+        return format!(
+            "{FALLBACK_LABEL}-{}",
+            crate::util::short_hash(worktree, IDENTITY_SUFFIX_BYTES)
+        );
+    }
+    if s.len() <= MAX_GENERATED_LABEL_BYTES {
+        return s.to_string();
+    }
+    // Every sanitized char is ASCII, so byte slicing is on a char boundary.
+    let prefix_bytes = MAX_GENERATED_LABEL_BYTES - IDENTITY_SUFFIX_BYTES - 1;
+    let prefix = s[..prefix_bytes].trim_end_matches('-');
+    format!(
+        "{prefix}-{}",
+        crate::util::short_hash(worktree, IDENTITY_SUFFIX_BYTES)
+    )
 }
 
 /// Resolve a `[share]` config block into a [`ShareSpec`] for `local_port` on the
@@ -402,15 +437,24 @@ mod tests {
     }
 
     #[test]
-    fn upsert_share_allows_restarts_idempotent_writes_and_legacy_text() {
+    fn upsert_share_fences_generations_and_allows_idempotent_writes() {
         let db = crate::db::Db::open_memory().unwrap();
         db.upsert_share("/wt/a", 3000, 7, "bore", None, "up")
             .unwrap();
+        let stale_reservation =
+            db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting");
+        assert!(
+            stale_reservation.is_err(),
+            "another generation cannot claim a live key"
+        );
+        let rows = db.list_shares().unwrap();
+        assert_eq!(rows[0].state, "up");
+        assert_eq!(rows[0].generation, 7);
+
+        assert!(!db.delete_share_generation("/wt/a", 3000, 8).unwrap());
+        assert!(db.delete_share_generation("/wt/a", 3000, 7).unwrap());
         db.upsert_share("/wt/a", 3000, 8, "bore", None, "starting")
             .unwrap();
-        let rows = db.list_shares().unwrap();
-        assert_eq!(rows[0].state, "starting");
-        assert_eq!(rows[0].generation, 8);
 
         db.upsert_share(
             "/wt/idempotent",
@@ -649,6 +693,50 @@ mod tests {
     fn label_for_sanitizes_worktree_path() {
         assert_eq!(label_for("/home/u/code/app/Feat_1"), "feat-1");
         assert_eq!(label_for("plain"), "plain");
+    }
+
+    #[test]
+    fn label_for_is_always_a_valid_dns_label() {
+        fn is_dns_label(label: &str) -> bool {
+            let bytes = label.as_bytes();
+            !bytes.is_empty()
+                && bytes.len() <= MAX_GENERATED_LABEL_BYTES
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+                && bytes
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        }
+        let long = format!("/wt/{}", "feature-".repeat(12));
+        for worktree in [
+            "/wt/app/feat/",
+            "/wt/日本語",
+            "/wt/___",
+            "/",
+            "",
+            long.as_str(),
+            "/wt/ab_cd",
+        ] {
+            let label = label_for(worktree);
+            assert!(is_dns_label(&label), "{worktree:?} -> {label:?}");
+        }
+        assert_eq!(label_for("/wt/app/feat/"), "feat");
+        assert!(label_for("/wt/日本語").starts_with("worktree-"));
+        assert!(label_for(&long).starts_with("feature-feature"));
+    }
+
+    #[test]
+    fn repaired_worktree_labels_keep_distinct_identities() {
+        let japanese = label_for("/wt/日本語");
+        let chinese = label_for("/wt/中文");
+        assert_ne!(japanese, chinese);
+
+        let prefix = "feature-".repeat(12);
+        let first = label_for(&format!("/wt/{prefix}one"));
+        let second = label_for(&format!("/wt/{prefix}two"));
+        assert_ne!(first, second);
+        assert!(first.len() <= MAX_GENERATED_LABEL_BYTES);
+        assert!(second.len() <= MAX_GENERATED_LABEL_BYTES);
     }
 
     #[test]

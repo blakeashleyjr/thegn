@@ -48,6 +48,7 @@ struct Process {
     discovered: bool,
     newly_added: bool,
     start_checked: bool,
+    scanned_this_tick: bool,
 }
 
 pub struct DrmFdinfoScanner<F> {
@@ -58,6 +59,7 @@ pub struct DrmFdinfoScanner<F> {
     fdinfo: Vec<u8>,
     link: [u8; 256],
     clients: Vec<ClientFd>,
+    client_seen: Vec<bool>,
     sweep_cursor: usize,
     pub truncated: bool,
 }
@@ -72,6 +74,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
             fdinfo: Vec::with_capacity(FDINFO_CAPACITY),
             link: [0; 256],
             clients: Vec::with_capacity(128),
+            client_seen: Vec::with_capacity(128),
             sweep_cursor: 0,
             truncated: false,
         }
@@ -93,6 +96,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         self.fd_scratch.clear();
         self.fdinfo.clear();
         self.clients.clear();
+        self.client_seen.clear();
         self.sweep_cursor = 0;
         self.truncated = false;
     }
@@ -111,8 +115,9 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         let pids = &self.pids;
         self.processes
             .retain(|process| pids.binary_search(&process.pid).is_ok());
-        self.clients
-            .retain(|client| pids.binary_search(&client.pid).is_ok());
+        retain_clients(&mut self.clients, &mut self.client_seen, |client, _| {
+            pids.binary_search(&client.pid).is_ok()
+        });
 
         // Both lists are sorted. Merge-walk once to find new PIDs, then sort
         // the appended tail so later ticks keep the same bounded walk.
@@ -139,6 +144,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
                     discovered: false,
                     newly_added: true,
                     start_checked: true,
+                    scanned_this_tick: false,
                 });
             }
         }
@@ -161,12 +167,19 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         }
 
         let mut used = 0;
+        for process in &mut self.processes {
+            process.scanned_this_tick = false;
+        }
         for index in 0..self.processes.len() {
             if self.processes[index].discovered {
                 continue;
             }
             used += self.scan_process(index, READLINKS_PER_TICK - used);
+            self.processes[index].scanned_this_tick = true;
             if used == READLINKS_PER_TICK {
+                for process in &mut self.processes {
+                    process.newly_added = false;
+                }
                 return used;
             }
         }
@@ -177,11 +190,12 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         for _ in 0..per_tick {
             let index = self.sweep_cursor % self.processes.len();
             self.sweep_cursor = (self.sweep_cursor + 1) % self.processes.len();
-            if self.processes[index].newly_added {
+            if self.processes[index].newly_added || self.processes[index].scanned_this_tick {
                 continue;
             }
             self.refresh_start_time(index);
             used += self.scan_process(index, READLINKS_PER_TICK - used);
+            self.processes[index].scanned_this_tick = true;
             if used == READLINKS_PER_TICK {
                 break;
             }
@@ -205,7 +219,9 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
             self.processes[index].cursor = 0;
             self.processes[index].discovered = false;
             self.processes[index].fds.clear();
-            self.clients.retain(|client| client.pid != pid);
+            retain_clients(&mut self.clients, &mut self.client_seen, |client, _| {
+                client.pid != pid
+            });
         }
     }
 
@@ -230,9 +246,9 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
             self.processes[index]
                 .fds
                 .extend_from_slice(&self.fd_scratch);
-            for client in &mut self.clients {
+            for (client, seen) in self.clients.iter().zip(&mut self.client_seen) {
                 if client.pid == pid {
-                    client.fd = u32::MAX;
+                    *seen = false;
                 }
             }
         }
@@ -256,8 +272,9 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         if self.processes[index].cursor == self.processes[index].fds.len() {
             self.processes[index].cursor = 0;
             self.processes[index].discovered = true;
-            self.clients
-                .retain(|client| client.pid != pid || client.fd != u32::MAX);
+            retain_clients(&mut self.clients, &mut self.client_seen, |client, seen| {
+                client.pid != pid || seen
+            });
         }
         readlinks
     }
@@ -275,6 +292,7 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
         if let Some(index) = found {
             if self.clients[index].pid == pid {
                 self.clients[index].fd = fd;
+                self.client_seen[index] = true;
             }
         } else if self.clients.len() < self.clients.capacity() {
             self.clients.push(ClientFd {
@@ -285,8 +303,26 @@ impl<F: FdFs> DrmFdinfoScanner<F> {
                 pdev: info.pdev,
                 pdev_len: info.pdev_len,
             });
+            self.client_seen.push(true);
         }
     }
+}
+
+fn retain_clients(
+    clients: &mut Vec<ClientFd>,
+    seen: &mut Vec<bool>,
+    mut keep: impl FnMut(&ClientFd, bool) -> bool,
+) {
+    let mut retained = 0;
+    for index in 0..clients.len() {
+        if keep(&clients[index], seen[index]) {
+            clients[retained] = clients[index];
+            seen[retained] = seen[index];
+            retained += 1;
+        }
+    }
+    clients.truncate(retained);
+    seen.truncate(retained);
 }
 
 pub struct RealFdFs {

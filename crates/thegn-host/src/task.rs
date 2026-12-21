@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use thegn_core::config::{Config, LimitsConfig, Task, TaskKind};
 use thegn_core::remote::GitLoc;
@@ -108,22 +108,18 @@ struct CapRun {
 
 #[derive(Default)]
 struct ReaderState {
+    capture: Vec<u8>,
     stdout_capture: Vec<u8>,
-    stderr_capture: Vec<u8>,
     produced: usize,
     live_tail: Vec<u8>,
 }
 
 impl ReaderState {
-    fn push(&mut self, bytes: &[u8], with_live: bool, stdout: bool) {
+    fn push(&mut self, bytes: &[u8], with_live: bool) {
         self.produced = self.produced.saturating_add(bytes.len());
-        let capture = if stdout {
-            &mut self.stdout_capture
-        } else {
-            &mut self.stderr_capture
-        };
-        let remaining = MAX_CAPTURE_BYTES.saturating_sub(capture.len());
-        capture.extend_from_slice(&bytes[..bytes.len().min(remaining)]);
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(self.capture.len());
+        self.capture
+            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
         if with_live {
             self.live_tail.extend_from_slice(bytes);
             if self.live_tail.len() > LIVE_TAIL_BYTES {
@@ -139,6 +135,12 @@ impl ReaderState {
                 self.live_tail.drain(..start);
             }
         }
+    }
+
+    fn push_stdout(&mut self, bytes: &[u8]) {
+        let remaining = MAX_CAPTURE_BYTES.saturating_sub(self.stdout_capture.len());
+        self.stdout_capture
+            .extend_from_slice(&bytes[..bytes.len().min(remaining)]);
     }
 
     fn tail(&self) -> String {
@@ -317,12 +319,10 @@ fn scrubs_credentials(job_name: &str) -> bool {
     job_name.starts_with(crate::daemon::stage_executor::SLOT_PREFIX)
 }
 
-/// Remove the drain's scrubbed variables from a local executor validation.
+/// Give a local executor validation the sealed gate's allowlisted environment.
 fn scrub_credentials(cmd: &mut Command, job_name: &str, remote: bool) {
     if scrubs_credentials(job_name) && !remote {
-        for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-            cmd.env_remove(var);
-        }
+        crate::gate_sandbox::scrub_sealed_env(cmd, &[]);
     }
 }
 
@@ -358,6 +358,7 @@ struct CapOutput {
     /// True iff this exact slot generation was cancelled by the user.
     stopped: bool,
     text: String,
+    stdout: String,
 }
 
 /// Private `CARGO_TARGET_DIR` for thegn-spawned cargo, so discovery/tests
@@ -426,7 +427,13 @@ fn build_capped_command(argv: &[String], worktree: &Path, limits: &LimitsConfig)
 /// the control transport (`GitLoc::sh_command`, which `cd`s into the worktree) —
 /// the host cap wrapper and host cargo-target don't apply across the transport,
 /// and the env enforces its own limits; stdio + process group are applied here.
-fn task_command(loc: &GitLoc, inner: &[String], worktree: &Path, limits: &LimitsConfig) -> Command {
+fn task_command(
+    loc: &GitLoc,
+    inner: &[String],
+    worktree: &Path,
+    limits: &LimitsConfig,
+    scrubbed_validation: bool,
+) -> Command {
     if loc.is_remote() {
         let mut cmd = loc.sh_command(&thegn_core::util::sh_join(inner));
         cmd.stdin(Stdio::null())
@@ -434,11 +441,52 @@ fn task_command(loc: &GitLoc, inner: &[String], worktree: &Path, limits: &Limits
             .stderr(Stdio::piped());
         return cmd;
     }
-    build_capped_command(
-        &wrap_capped(inner, limits, detect_cap_backend()),
-        worktree,
-        limits,
-    )
+    let mut argv = wrap_capped(inner, limits, detect_cap_backend());
+    if scrubbed_validation {
+        argv = wrap_scope_bus_for_task(
+            argv,
+            std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
+            std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().as_deref(),
+        );
+    }
+    build_capped_command(&argv, worktree, limits)
+}
+
+/// Keep the session bus available to `systemd-run` while removing it from the
+/// service environment, which contains the worker-written validation payload.
+fn wrap_scope_bus_for_task(
+    argv: Vec<String>,
+    runtime_dir: Option<&str>,
+    bus_address: Option<&str>,
+) -> Vec<String> {
+    if argv.first().map(String::as_str) != Some("systemd-run") {
+        return argv;
+    }
+    let Some(separator) = argv.iter().position(|word| word == "--") else {
+        return argv;
+    };
+    if runtime_dir.is_none() && bus_address.is_none() {
+        return argv;
+    }
+
+    let mut wrapped = vec!["env".to_string()];
+    if let Some(runtime_dir) = runtime_dir {
+        wrapped.push(format!("XDG_RUNTIME_DIR={runtime_dir}"));
+    }
+    if let Some(bus_address) = bus_address {
+        wrapped.push(format!("DBUS_SESSION_BUS_ADDRESS={bus_address}"));
+    }
+    wrapped.extend(argv[..separator].iter().cloned());
+    wrapped.push("--expand-environment=no".into());
+    if runtime_dir.is_some() {
+        wrapped.push("--unsetenv=XDG_RUNTIME_DIR".into());
+    }
+    if bus_address.is_some() {
+        wrapped.push("--unsetenv=DBUS_SESSION_BUS_ADDRESS".into());
+    }
+    wrapped.push("--".into());
+    wrapped.extend(argv[separator + 1..].iter().cloned());
+    wrapped
 }
 
 /// Stand-in for "no timeout": `thegn_proc` needs a finite deadline, and a week
@@ -545,22 +593,26 @@ fn run_capped_argv(
     limits: &LimitsConfig,
     run: CapRun,
 ) -> CapOutput {
-    // Supersede any older job in this slot.
-    cancel_slot(&run.slot);
     let keep_end = run.keep_end;
     let live = run.live.is_some();
     let with_tail = live || keep_end;
 
-    let mut cmd = task_command(loc, inner, worktree, limits);
-    // Executor-driven validation runs worker-written code unattended: it
-    // gets the same credential scrub as the executor's drain (agent and
-    // keyring sockets, forge/tracker tokens, model keys). Local runs only: a
-    // remote run's environment is the remote side's, and its transport (ssh)
-    // needs the agent socket.
+    let scrubbed_validation = scrubs_credentials(&run.label.1) && !loc.is_remote();
+    let mut cmd = task_command(loc, inner, worktree, limits, scrubbed_validation);
+    // Executor-driven validation runs worker-written code unattended, so local
+    // runs get the sealed allowlist. Remote runs keep their transport env
+    // because ssh may need its agent socket.
     scrub_credentials(&mut cmd, &run.label.1, loc.is_remote());
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = registry().lock() {
-        map.insert(run.slot.clone(), (run.generation, Arc::clone(&cancel)));
+    if !register_slot(&run.slot, run.generation, Arc::clone(&cancel)) {
+        return CapOutput {
+            exit_code: None,
+            truncated: false,
+            timed_out: false,
+            stopped: true,
+            text: "superseded by a newer run".into(),
+            stdout: String::new(),
+        };
     }
 
     // Retained capture and live tail stay bounded even while every byte is
@@ -613,7 +665,10 @@ fn run_capped_argv(
         &cancel,
         &mut |which: thegn_proc::Which, bytes: &[u8]| {
             if let Ok(mut state) = state.lock() {
-                state.push(bytes, with_tail, which == thegn_proc::Which::Stdout);
+                state.push(bytes, with_tail);
+                if which == thegn_proc::Which::Stdout {
+                    state.push_stdout(bytes);
+                }
             }
             if live {
                 match signal_tx.try_send(()) {
@@ -646,27 +701,25 @@ fn run_capped_argv(
             timed_out: false,
             stopped,
             text,
+            stdout: String::new(),
         };
     }
 
-    let (mut buf, truncated) = match state.lock() {
+    let (mut buf, truncated, stdout) = match state.lock() {
         Ok(state) => {
-            let mut capture = state.stdout_capture.clone();
-            let remaining = MAX_CAPTURE_BYTES.saturating_sub(capture.len());
-            capture.extend_from_slice(
-                &state.stderr_capture[..state.stderr_capture.len().min(remaining)],
-            );
+            let capture = state.capture.clone();
             let truncated = state.produced > capture.len();
+            let stdout = String::from_utf8_lossy(&state.stdout_capture).into_owned();
             let text = if keep_end && truncated {
                 head_and_end(capture, &state.live_tail, state.produced)
             } else {
                 capture
             };
-            (text, truncated)
+            (text, truncated, stdout)
         }
         Err(error) => {
             tracing::debug!(target: "thegn::tasks", %error, "job output state lock poisoned");
-            (Vec::new(), false)
+            (Vec::new(), false, String::new())
         }
     };
     if let Some(note) = &outcome.note {
@@ -679,7 +732,43 @@ fn run_capped_argv(
         timed_out: outcome.timed_out,
         stopped,
         text: String::from_utf8_lossy(&buf).into_owned(),
+        stdout,
     }
+}
+
+/// Register a run atomically with superseding the previous generation.
+fn register_slot(slot: &str, generation: u64, cancel: Arc<AtomicBool>) -> bool {
+    let Ok(mut map) = registry().lock() else {
+        cancel.store(true, Ordering::Release);
+        return false;
+    };
+    let mut latest = latest_generations()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if latest
+        .get(slot)
+        .is_some_and(|current| *current > generation)
+    {
+        cancel.store(true, Ordering::Release);
+        return false;
+    }
+    if let Some((current, _)) = map.get(slot)
+        && *current > generation
+    {
+        cancel.store(true, Ordering::Release);
+        return false;
+    }
+    if let Some((_, previous)) = map.remove(slot) {
+        previous.store(true, Ordering::Release);
+    }
+    latest.insert(slot.to_string(), generation);
+    map.insert(slot.to_string(), (generation, cancel));
+    true
+}
+
+fn latest_generations() -> &'static Mutex<HashMap<String, u64>> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+    GENERATIONS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Consume this run's stop mark while holding the registry lock used to decide
@@ -731,6 +820,8 @@ pub struct TaskOutcome {
     pub duration_ms: u128,
     pub truncated: bool,
     pub stdout_stderr: String,
+    pub stdout: String,
+    pub report_nodes: Option<Vec<TestNode>>,
     pub end: RunEnd,
 }
 
@@ -748,6 +839,8 @@ pub fn failed_test_run_outcome(
         duration_ms: 0,
         truncated: false,
         stdout_stderr: format!("test run did not complete: {error}"),
+        stdout: String::new(),
+        report_nodes: None,
         end: RunEnd::Exited,
     }
 }
@@ -782,6 +875,33 @@ pub fn configured_test_tasks(cfg: &Config) -> Vec<TestTask> {
         .filter(|t| t.kind == TaskKind::Test)
         .map(test_task_from_config)
         .collect()
+}
+
+/// The line the Search Everywhere Tasks mode (`run-task:` key) writes into the
+/// focused pane's shell: `command` verbatim (it is a shell command line), each
+/// `args` entry as one shell-quoted argv word, prefixed by `cd <cwd> &&` with
+/// the cwd shell-quoted so spaces and metacharacters in config can't split or
+/// inject commands. Returns `None` if cwd or an argument contains terminal
+/// control characters, so the pane never receives them as keystrokes.
+pub(crate) fn palette_task_line(t: &Task) -> Option<String> {
+    if t.args.iter().any(|arg| arg.chars().any(char::is_control))
+        || t.cwd
+            .as_deref()
+            .is_some_and(|cwd| cwd.chars().any(char::is_control))
+    {
+        return None;
+    }
+    let mut cmd = t.command.clone();
+    for a in &t.args {
+        cmd.push(' ');
+        cmd.push_str(&thegn_core::util::sh_quote(a));
+    }
+    match &t.cwd {
+        Some(cwd) if !cwd.is_empty() => {
+            Some(format!("cd {} && {cmd}\n", thegn_core::util::sh_quote(cwd)))
+        }
+        _ => Some(format!("{cmd}\n")),
+    }
 }
 
 pub fn test_task_from_config(t: &Task) -> TestTask {
@@ -1093,7 +1213,23 @@ fn has_just_test(worktree: &Path) -> bool {
     for name in ["justfile", "Justfile", ".justfile"] {
         let path = worktree.join(name);
         if let Ok(s) = std::fs::read_to_string(path)
-            && s.lines().any(|l| l.trim_start().starts_with("test:"))
+            && s.lines().any(|line| {
+                if line.chars().next().is_some_and(|ch| ch.is_whitespace()) {
+                    return false;
+                }
+                let header = line.strip_prefix('@').unwrap_or(line);
+                let Some(rest) = header.strip_prefix("test") else {
+                    return false;
+                };
+                if rest.starts_with(':') {
+                    return !rest.starts_with(":=");
+                }
+                if rest.chars().next().is_some_and(char::is_whitespace) {
+                    let parameters = rest.trim_start();
+                    return !parameters.starts_with("::=") && !parameters.starts_with(":=");
+                }
+                false
+            })
         {
             return true;
         }
@@ -1272,6 +1408,7 @@ fn run_task_in(
     run: CapRun,
 ) -> TaskOutcome {
     let started = Instant::now();
+    let started_at = SystemTime::now();
     let out = run_capped(&task.command, loc, &worktree, limits, run);
     let end = if out.timed_out {
         RunEnd::TimedOut {
@@ -1282,20 +1419,44 @@ fn run_task_in(
     } else {
         RunEnd::Exited
     };
+    let exit_code = if out.timed_out {
+        Some(124)
+    } else {
+        out.exit_code
+    };
+    let report_nodes = report_nodes_for_outcome(&task, &worktree, exit_code, started_at);
     TaskOutcome {
         worktree: worktree.to_string_lossy().into_owned(),
         generation,
         task,
         // A timeout kill is a failure, not a clean exit.
-        exit_code: if out.timed_out {
-            Some(124)
-        } else {
-            out.exit_code
-        },
+        exit_code,
         duration_ms: started.elapsed().as_millis(),
         truncated: out.truncated,
         stdout_stderr: out.text,
+        stdout: out.stdout,
+        report_nodes,
         end,
+    }
+}
+
+/// Report-file results for a finished run, read on the blocking worker so the
+/// event loop never touches report files. `None` when the task does not ingest
+/// report files; empty when the run has no exit status (it never finished), and
+/// otherwise only reports written since the run started.
+fn report_nodes_for_outcome(
+    task: &TestTask,
+    worktree: &Path,
+    exit_code: Option<i32>,
+    started_at: SystemTime,
+) -> Option<Vec<TestNode>> {
+    match (&task.ingestion, &task.report_glob) {
+        (panel::Ingestion::Report, Some(glob)) => Some(if exit_code.is_none() {
+            Vec::new()
+        } else {
+            crate::testkit::report::parse_glob_since(worktree, glob, started_at)
+        }),
+        _ => None,
     }
 }
 
@@ -1510,8 +1671,23 @@ pub fn discover_tests(
                 error: None,
             };
         }
-        let argv = build_scan_argv(&rule);
-        let out = run_capped_argv(
+        let scanner_argv = build_scan_argv(&rule);
+        let argv = if loc.is_remote() {
+            let mut argv = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                format!(
+                    "printf '%s\\n' {}; exec \"$@\"",
+                    thegn_core::util::sh_quote(REMOTE_SCAN_STARTED.trim())
+                ),
+                "thegn-remote-scan".to_string(),
+            ];
+            argv.extend(scanner_argv);
+            argv
+        } else {
+            scanner_argv
+        };
+        let mut out = run_capped_argv(
             &argv,
             loc,
             &worktree,
@@ -1537,13 +1713,10 @@ pub fn discover_tests(
                 )),
             };
         }
-        return DiscoveryOutcome {
-            worktree: wt,
-            generation,
-            task,
-            nodes: parse_scan_output(&out.text),
-            error: None,
-        };
+        let started = !loc.is_remote() || out.text.contains(REMOTE_SCAN_STARTED);
+        out.text = out.text.replace(REMOTE_SCAN_STARTED, "");
+        let nodes = parse_scan_output(&out.text);
+        return scan_discovery_outcome(wt, generation, task, nodes, &out, started);
     }
 
     // Cargo: enumerate test *targets* from `cargo metadata`. This reads only the
@@ -1611,6 +1784,46 @@ pub fn discover_tests(
             error: Some(out.text.trim().chars().take(200).collect()),
         }
     }
+}
+
+/// The discovery error for a remote rg/grep source scan that found nothing.
+/// Exit 0 (matches) and 1 (no matches) are both clean for rg and grep; no exit
+/// code (the scan never spawned, was signalled, or remote setup failed) or 2+
+/// (a scanner error such as a missing tool) is shown instead of an empty tree.
+/// A scan that still produced nodes keeps them.
+const REMOTE_SCAN_STARTED: &str = "__THEGN_REMOTE_SCAN_STARTED__\n";
+
+fn scan_discovery_outcome(
+    worktree: String,
+    generation: u64,
+    task: TestTask,
+    nodes: Vec<TestNode>,
+    out: &CapOutput,
+    started: bool,
+) -> DiscoveryOutcome {
+    let error = scan_failure(out, nodes.is_empty(), started);
+    DiscoveryOutcome {
+        worktree,
+        generation,
+        task,
+        nodes,
+        error,
+    }
+}
+
+fn scan_failure(out: &CapOutput, no_nodes: bool, started: bool) -> Option<String> {
+    let clean = out.exit_code == Some(0) || (out.exit_code == Some(1) && started);
+    (!clean && no_nodes).then(|| {
+        let detail: String = out.text.trim().chars().take(200).collect();
+        if detail.is_empty() {
+            match out.exit_code {
+                Some(code) => format!("test source scan failed (exit {code})"),
+                None => "test source scan did not complete".to_string(),
+            }
+        } else {
+            detail
+        }
+    })
 }
 
 /// Parse `cargo metadata --no-deps` JSON into one placeholder node per testable
@@ -1758,10 +1971,10 @@ fn discovery_test_name(matcher: &str, line: &str) -> Option<String> {
 pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
     use crate::panel::Ingestion;
     // Structured ingestion is preferred where the runner provides it; text
-    // scraping is the fragile fallback. Report-file ingestion lands in a later
-    // phase (parsed from disk by the caller, not from captured stdout).
+    // scraping is the fragile fallback. Report files were already read on the
+    // blocking worker and are carried on the outcome as parsed nodes.
     if outcome.task.ingestion == Ingestion::Json {
-        let nodes = crate::testkit::json::parse(&outcome.task.matcher, &outcome.stdout_stderr);
+        let nodes = crate::testkit::json::parse(&outcome.task.matcher, &outcome.stdout);
         if !nodes.is_empty() {
             return nodes;
         }
@@ -1769,7 +1982,7 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // (e.g. the runner failed before emitting any events).
     }
     if outcome.task.ingestion == Ingestion::Tap {
-        let nodes = crate::testkit::tap::parse(&outcome.stdout_stderr);
+        let nodes = crate::testkit::tap::parse(&outcome.stdout);
         if !nodes.is_empty() {
             return nodes;
         }
@@ -1779,9 +1992,10 @@ pub fn parse_task_outcome(outcome: &TaskOutcome) -> Vec<TestNode> {
         // File-based report (Maven/Gradle/sbt/.NET/PHP) when a glob is set;
         // otherwise the runner wrote the report to stdout (e.g. deno --reporter
         // junit), so parse the captured output directly.
-        let nodes = match &outcome.task.report_glob {
-            Some(glob) => crate::testkit::report::parse_glob(Path::new(&outcome.worktree), glob),
-            None => crate::testkit::report::parse_report(&outcome.stdout_stderr),
+        let nodes = match (&outcome.task.report_glob, &outcome.report_nodes) {
+            (Some(_), Some(nodes)) => nodes.clone(),
+            (Some(_), None) => Vec::new(),
+            (None, _) => crate::testkit::report::parse_report(&outcome.stdout),
         };
         if !nodes.is_empty() {
             return nodes;
@@ -1833,7 +2047,7 @@ pub fn dap_launch_descriptor(task: &TestTask, target_id: &str) -> String {
 mod tests {
     use super::*;
 
-    fn private_temp_dir() -> tempfile::TempDir {
+    pub(super) fn private_temp_dir() -> tempfile::TempDir {
         tempfile::Builder::new()
             .prefix("thegn-task-runner-")
             .tempdir()
@@ -1848,28 +2062,75 @@ mod tests {
     }
 
     #[test]
-    fn executor_validation_jobs_scrub_the_drain_credentials() {
-        let removed = |cmd: &Command| -> Vec<String> {
-            cmd.get_envs()
-                .filter(|(_, value)| value.is_none())
-                .map(|(key, _)| key.to_string_lossy().into_owned())
-                .collect()
-        };
+    fn executor_validation_jobs_use_the_sealed_environment() {
         let mut validation = Command::new("true");
+        validation.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut validation, "validate:test", false);
-        let gone = removed(&validation);
-        for var in crate::daemon::lead_caps::merge_drain::SCRUBBED_ENV {
-            assert!(gone.iter().any(|g| g == var), "{var} kept: {gone:?}");
-        }
+        assert!(
+            validation
+                .get_envs()
+                .all(|(key, _)| { key != std::ffi::OsStr::new("FOO_API_TOKEN") })
+        );
         let mut user_job = Command::new("true");
+        user_job.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut user_job, "test", false);
-        assert!(removed(&user_job).is_empty());
+        assert!(user_job.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()
+        }));
         let mut remote = Command::new("true");
+        remote.env("FOO_API_TOKEN", "sentinel");
         scrub_credentials(&mut remote, "validate:test", true);
         assert!(
-            removed(&remote).is_empty(),
+            remote.get_envs().any(|(key, value)| {
+                key == std::ffi::OsStr::new("FOO_API_TOKEN") && value.is_some()
+            }),
             "remote transport keeps its env"
         );
+    }
+
+    #[test]
+    fn capped_validation_scope_keeps_bus_for_client_and_unsets_payload() {
+        let inner = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "printf payload".to_string(),
+        ];
+        let limits = LimitsConfig {
+            test_cpu_quota: "150%".into(),
+            test_mem_max: "4G".into(),
+            ..uncapped()
+        };
+        let argv = wrap_capped(&inner, &limits, CapBackend::Systemd);
+        let argv = wrap_scope_bus_for_task(
+            argv,
+            Some("/runtime/test"),
+            Some("unix:path=/runtime/test/bus"),
+        );
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        scrub_credentials(&mut command, "validate:test", false);
+
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(command.get_program(), "env");
+        assert_eq!(
+            &args[..3],
+            [
+                "XDG_RUNTIME_DIR=/runtime/test",
+                "DBUS_SESSION_BUS_ADDRESS=unix:path=/runtime/test/bus",
+                "systemd-run"
+            ]
+        );
+        let separator = args.iter().position(|arg| arg == "--").unwrap();
+        assert!(args[..separator].contains(&"--unsetenv=XDG_RUNTIME_DIR".into()));
+        assert!(args[..separator].contains(&"--unsetenv=DBUS_SESSION_BUS_ADDRESS".into()));
+        assert_eq!(&args[separator + 1..], &inner);
+        assert!(command.get_envs().all(|(key, _)| {
+            key != std::ffi::OsStr::new("XDG_RUNTIME_DIR")
+                && key != std::ffi::OsStr::new("DBUS_SESSION_BUS_ADDRESS")
+        }));
     }
 
     #[test]
@@ -1920,7 +2181,13 @@ mod tests {
             vec!["sprite".into(), "exec".into(), "--".into()],
             "/workspace",
         );
-        let cmd = task_command(&prov, &inner, std::path::Path::new("/ignored"), &uncapped());
+        let cmd = task_command(
+            &prov,
+            &inner,
+            std::path::Path::new("/ignored"),
+            &uncapped(),
+            false,
+        );
         assert_eq!(cmd.get_program().to_string_lossy(), "sprite");
         let joined: String = cmd
             .get_args()
@@ -1940,9 +2207,45 @@ mod tests {
         // the program is the inner argv[0], not a transport).
         let wt = temp_dir("task-cmd-local");
         let local = GitLoc::Local(wt.clone());
-        let cmd = task_command(&local, &inner, &wt, &uncapped());
+        let cmd = task_command(&local, &inner, &wt, &uncapped(), false);
         assert_eq!(cmd.get_program().to_string_lossy(), "sh");
         let _ = std::fs::remove_dir_all(&wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn palette_task_line_quotes_cwd_and_args() {
+        // Regression (THE-3535): the Tasks-mode palette wrote
+        // `cd my dir && cmd` unquoted into the pane's shell.
+        let mut task = Task {
+            name: "t".into(),
+            command: "cargo test".into(),
+            args: vec!["--features".into(), "a b".into(), "$(id)".into()],
+            cwd: Some("my dir; $(touch pwned)".into()),
+            env: Default::default(),
+            kind: TaskKind::Custom,
+            matcher: None,
+            scope: None,
+        };
+        assert_eq!(
+            palette_task_line(&task).as_deref(),
+            Some("cd 'my dir; $(touch pwned)' && cargo test --features 'a b' '$(id)'\n")
+        );
+        task.cwd = Some("bad\ncwd".into());
+        assert_eq!(palette_task_line(&task), None);
+        task.cwd = None;
+        task.args = vec!["bad\u{1b}arg".into()];
+        assert_eq!(palette_task_line(&task), None);
+        task.cwd = Some(String::new());
+        task.args = vec!["plain".into()];
+        assert_eq!(
+            palette_task_line(&task).as_deref(),
+            Some("cargo test plain\n")
+        );
+        task.cwd = None;
+        assert_eq!(
+            palette_task_line(&task).as_deref(),
+            Some("cargo test plain\n")
+        );
     }
 
     #[test]
@@ -2119,6 +2422,8 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             stdout_stderr: "error at src/lib.rs:7:1".into(),
+            stdout: String::new(),
+            report_nodes: None,
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
@@ -2333,7 +2638,12 @@ mod tests {
                </testsuite>"#,
         )
         .unwrap();
-        let task = TestTask::new("maven", "mvn -q test", "junit")
+        let command = if cfg!(windows) {
+            "cmd /C exit 0"
+        } else {
+            "true"
+        };
+        let task = TestTask::new("maven", command, "junit")
             .with_ingestion(crate::panel::Ingestion::Report)
             .with_report_glob("target/surefire-reports/*.xml");
         let outcome = TaskOutcome {
@@ -2344,6 +2654,12 @@ mod tests {
             duration_ms: 1,
             truncated: false,
             stdout_stderr: String::new(),
+            stdout: String::new(),
+            report_nodes: Some(crate::testkit::report::parse_glob_since(
+                &wt,
+                "target/surefire-reports/*.xml",
+                SystemTime::UNIX_EPOCH,
+            )),
             end: RunEnd::Exited,
         };
         let nodes = parse_task_outcome(&outcome);
@@ -2356,6 +2672,82 @@ mod tests {
         assert_eq!(f.state, TestState::Fail);
         assert_eq!(f.location.as_ref().unwrap().line, 9);
         let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn report_ingestion_ignores_reports_older_than_the_run() {
+        let wt = temp_dir("stale-report");
+        let reports = wt.join("target/surefire-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        let stale_report = reports.join("TEST-OldTests.xml");
+        std::fs::write(
+            &stale_report,
+            r#"<testsuite><testcase name="stale" classname="Old"/></testsuite>"#,
+        )
+        .unwrap();
+        std::fs::File::open(stale_report)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let started_at = SystemTime::now();
+        std::fs::write(
+            reports.join("TEST-During.xml"),
+            r#"<testsuite><testcase name="fresh" classname="During"/></testsuite>"#,
+        )
+        .unwrap();
+        let task = TestTask::new("maven", "mvn -q test", "junit")
+            .with_ingestion(crate::panel::Ingestion::Report)
+            .with_report_glob("target/surefire-reports/*.xml");
+        let report_nodes = crate::testkit::report::parse_glob_since(
+            &wt,
+            "target/surefire-reports/*.xml",
+            started_at,
+        );
+        let outcome = TaskOutcome {
+            worktree: wt.to_string_lossy().into_owned(),
+            generation: 1,
+            task,
+            exit_code: Some(1),
+            duration_ms: 1,
+            truncated: false,
+            stdout_stderr: "compilation failed".into(),
+            stdout: String::new(),
+            report_nodes: Some(report_nodes),
+            end: RunEnd::Exited,
+        };
+        let nodes = parse_task_outcome(&outcome);
+        assert!(!nodes.iter().any(|node| node.id.contains("OldTests")));
+        assert!(nodes.iter().any(|node| node.id == "During::fresh"));
+        let _ = std::fs::remove_dir_all(wt); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn report_ingestion_skips_outcomes_without_an_exit_status() {
+        let wt = temp_dir("report-no-exit");
+        let reports = wt.join("target/surefire-reports");
+        std::fs::create_dir_all(&reports).unwrap();
+        std::fs::write(
+            reports.join("TEST-MathTests.xml"),
+            r#"<testsuite><testcase name="works" classname="Math"/></testsuite>"#,
+        )
+        .unwrap();
+        let task = TestTask::new("maven", "mvn test", "junit")
+            .with_ingestion(crate::panel::Ingestion::Report)
+            .with_report_glob("target/surefire-reports/*.xml");
+
+        assert!(
+            report_nodes_for_outcome(&task, &wt, None, SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            report_nodes_for_outcome(&task, &wt, Some(1), SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .iter()
+                .any(|node| node.id == "Math::works")
+        );
+
+        let _ = std::fs::remove_dir_all(wt); // best-effort test cleanup
     }
 
     #[test]
@@ -2660,15 +3052,21 @@ mod tests {
         }
         for (with_live, stdout) in [(true, true), (true, false), (false, true)] {
             let mut whole = ReaderState::default();
-            whole.push(&bytes, with_live, stdout);
+            whole.push(&bytes, with_live);
+            if stdout {
+                whole.push_stdout(&bytes);
+            }
             let mut chunked = ReaderState::default();
             for chunk in bytes.chunks(777) {
-                chunked.push(chunk, with_live, stdout);
+                chunked.push(chunk, with_live);
+                if stdout {
+                    chunked.push_stdout(chunk);
+                }
             }
             assert_eq!(chunked.produced, whole.produced);
             assert_eq!(chunked.produced, bytes.len());
+            assert_eq!(chunked.capture, whole.capture);
             assert_eq!(chunked.stdout_capture, whole.stdout_capture);
-            assert_eq!(chunked.stderr_capture, whole.stderr_capture);
             assert_eq!(chunked.tail(), whole.tail());
             // Only a live reader keeps a tail; a capture-only push leaves it empty.
             if with_live {
@@ -2677,6 +3075,25 @@ mod tests {
                 assert!(chunked.tail().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn stderr_cannot_evict_or_corrupt_structured_stdout() {
+        let mut state = ReaderState::default();
+        state.push(&vec![b'x'; MAX_CAPTURE_BYTES], false);
+        let json = b"{\"type\":\"test\",\"name\":\"kept\",\"event\":\"ok\"}\n";
+        for chunk in json.chunks(3) {
+            state.push(chunk, false);
+            state.push_stdout(chunk);
+        }
+        assert_eq!(state.capture.len(), MAX_CAPTURE_BYTES);
+        assert_eq!(state.stdout_capture, json);
+        let parsed =
+            crate::testkit::json::parse("nextest", &String::from_utf8_lossy(&state.stdout_capture));
+        assert!(
+            parsed.iter().any(|node| node.id.contains("kept")),
+            "{parsed:?}"
+        );
     }
 
     #[test]
@@ -3060,6 +3477,18 @@ mod tests {
             output.starts_with("head\n[output truncated: 14 bytes not shown; the end follows]\n")
         );
         assert!(output.ends_with("xy"));
+    }
+
+    #[test]
+    fn interleaved_capture_suffix_follows_the_actual_stream_tail() {
+        let mut state = ReaderState::default();
+        state.push(&vec![b'o'; 200 * 1024], true);
+        state.push(&vec![b'e'; 60 * 1024], true);
+        state.push(&vec![b'z'; 4 * 1024], true);
+        let output = head_and_end(state.capture.clone(), &state.live_tail, state.produced);
+        let expected: Vec<u8> = [vec![b'e'; 4 * 1024], vec![b'z'; 4 * 1024]].concat();
+        assert!(output.ends_with(&expected));
+        assert_eq!(state.capture.len(), MAX_CAPTURE_BYTES);
     }
 
     #[test]
@@ -3682,10 +4111,21 @@ fn discover_justfile(worktree: &Path) -> Vec<Task> {
         };
         let mut tasks = Vec::new();
         for line in text.lines() {
-            let trimmed = line.trim();
+            // Recipe headers start in column 0; indented lines are recipe
+            // bodies (`    echo "a: b"` is not a recipe named `echo`).
+            if line.starts_with([' ', '\t']) {
+                continue;
+            }
+            // `@name:` is a quiet recipe, still a recipe.
+            let trimmed = line.trim().trim_start_matches('@');
             // Recipe header: starts with an identifier immediately followed by ':' or ' '
-            // (not indented, not a comment, not a setting).
-            if trimmed.starts_with('#') || trimmed.starts_with('@') || !trimmed.contains(':') {
+            // (not a comment, not an attribute, not an assignment, alias,
+            // export or setting, all of which use `:=`).
+            if trimmed.starts_with('#')
+                || trimmed.starts_with('[')
+                || has_unquoted_assignment_operator(trimmed)
+                || !trimmed.contains(':')
+            {
                 continue;
             }
             let recipe = trimmed.split([':', ' ', '(']).next().unwrap_or("");
@@ -3710,6 +4150,34 @@ fn discover_justfile(worktree: &Path) -> Vec<Task> {
         return tasks;
     }
     Vec::new()
+}
+
+fn has_unquoted_assignment_operator(line: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote.is_some() {
+            escaped = true;
+            continue;
+        }
+        if let Some(active) = quote {
+            if ch == active {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '#' => break,
+            ':' if line[index + ch.len_utf8()..].starts_with('=') => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn discover_makefile(worktree: &Path) -> Vec<Task> {
@@ -3756,58 +4224,37 @@ fn discover_makefile(worktree: &Path) -> Vec<Task> {
 }
 
 fn discover_package_json(worktree: &Path) -> Vec<Task> {
-    let Ok(text) = std::fs::read_to_string(worktree.join("package.json")) else {
+    let Ok(mut text) = std::fs::read_to_string(worktree.join("package.json")) else {
         return Vec::new();
     };
-    // Minimal JSON parser: find "scripts": { "name": "cmd", ... }
-    let Some(scripts_start) = text.find("\"scripts\"") else {
+    if let Some(stripped) = text.strip_prefix('\u{feff}') {
+        text = stripped.to_string();
+    }
+    // A real JSON parse: the top-level "scripts" object only (not a "scripts"
+    // string elsewhere), with escaped quotes and braces inside commands intact.
+    // serde_json's `preserve_order` keeps the manifest's script order.
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(&text) else {
         return Vec::new();
     };
-    let after_scripts = &text[scripts_start..];
-    let Some(brace_open) = after_scripts.find('{') else {
+    let Some(scripts) = root.get("scripts").and_then(|s| s.as_object()) else {
         return Vec::new();
     };
-    let inner = &after_scripts[brace_open + 1..];
-    let Some(brace_close) = inner.find('}') else {
-        return Vec::new();
-    };
-    let scripts_block = &inner[..brace_close];
-
     let mut tasks = Vec::new();
-    // Each entry looks like: "name": "command"
-    let mut rest = scripts_block;
-    while let Some(q1) = rest.find('"') {
-        rest = &rest[q1 + 1..];
-        let Some(q2) = rest.find('"') else { break };
-        let name = &rest[..q2];
-        rest = &rest[q2 + 1..];
-        let Some(colon) = rest.find(':') else { break };
-        rest = &rest[colon + 1..];
-        let rest_trim = rest.trim_start();
-        if !rest_trim.starts_with('"') {
+    for (name, command) in scripts {
+        if !command.is_string() || name.is_empty() || name.starts_with('_') {
             continue;
         }
-        rest = &rest_trim[1..];
-        let Some(q3) = rest.find('"') else { break };
-        let cmd_value = &rest[..q3];
-        rest = &rest[q3 + 1..];
-
-        if name.is_empty() || name.starts_with('_') {
-            continue;
-        }
-        let cmd = format!("npm run {name}");
+        let cmd = format!("npm run -- {}", thegn_core::util::sh_quote(name));
         let kind = infer_kind(name);
-        tasks.push(make_task(name.to_string(), cmd, kind));
-        // best-effort: drain: bounded read of auxiliary output; failure loses the buffer, not the outcome
-        let _ = cmd_value; // available if we need it later
+        tasks.push(make_task(name.clone(), cmd, kind));
     }
     tasks
 }
 
 fn discover_cargo_toml(worktree: &Path) -> Vec<Task> {
-    let Ok(text) = std::fs::read_to_string(worktree.join("Cargo.toml")) else {
+    if std::fs::read_to_string(worktree.join("Cargo.toml")).is_err() {
         return Vec::new();
-    };
+    }
     let mut tasks = vec![
         make_task("cargo build", "cargo build", TaskKind::Build),
         make_task("cargo test", "cargo test --workspace", TaskKind::Test),
@@ -3815,26 +4262,27 @@ fn discover_cargo_toml(worktree: &Path) -> Vec<Task> {
         make_task("cargo fmt", "cargo fmt --all", TaskKind::Lint),
         make_task("cargo check", "cargo check --workspace", TaskKind::Lint),
     ];
-    // Parse [alias] section
-    let mut in_alias = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[alias]" {
-            in_alias = true;
+    // Cargo aliases belong to .cargo/config.toml or the legacy .cargo/config.
+    let alias_text = [".cargo/config", ".cargo/config.toml"]
+        .into_iter()
+        .find_map(|name| std::fs::read_to_string(worktree.join(name)).ok())
+        .unwrap_or_default();
+    // `toml::Value: FromStr` parses a single value, not a document.
+    let aliases = toml::from_str::<toml::Table>(&alias_text)
+        .ok()
+        .and_then(|value| value.get("alias").and_then(toml::Value::as_table).cloned())
+        .unwrap_or_default();
+    for (name, value) in aliases {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
             continue;
         }
-        if trimmed.starts_with('[') {
-            in_alias = false;
-        }
-        if in_alias && let Some(eq) = trimmed.find('=') {
-            let name = trimmed[..eq].trim().trim_matches('"');
-            let val = trimmed[eq + 1..].trim().trim_matches(['"', '\'']);
-            if !name.is_empty() {
-                let cmd = format!("cargo {name}");
-                let kind = infer_kind(val);
-                tasks.push(make_task(format!("cargo {name}"), cmd, kind));
-            }
-        }
+        let cmd = format!("cargo {name}");
+        let kind = infer_kind(&value.to_string());
+        tasks.push(make_task(format!("cargo {name}"), cmd, kind));
     }
     tasks
 }
@@ -3852,16 +4300,15 @@ fn discover_go_mod(worktree: &Path) -> Vec<Task> {
 }
 
 fn discover_pyproject(worktree: &Path) -> Vec<Task> {
-    let text = std::fs::read_to_string(worktree.join("pyproject.toml"))
-        .or_else(|_| std::fs::read_to_string(worktree.join("tox.ini")))
-        .unwrap_or_default();
-    if text.is_empty() {
+    let pyproject = std::fs::read_to_string(worktree.join("pyproject.toml")).unwrap_or_default();
+    let tox_ini = std::fs::read_to_string(worktree.join("tox.ini")).unwrap_or_default();
+    if pyproject.is_empty() && tox_ini.is_empty() {
         return Vec::new();
     }
     let mut tasks = Vec::new();
     // taskipy tasks: [tool.taskipy.tasks] or just [tasks]
     let mut in_taskipy = false;
-    for line in text.lines() {
+    for line in pyproject.lines() {
         let trimmed = line.trim();
         if trimmed == "[tool.taskipy.tasks]" || trimmed == "[tasks]" {
             in_taskipy = true;
@@ -3879,20 +4326,41 @@ fn discover_pyproject(worktree: &Path) -> Vec<Task> {
             }
         }
     }
-    // tox envs: [testenv:name]
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("[testenv:") {
-            let env_name = rest.trim_end_matches(']');
-            if !env_name.is_empty() {
-                tasks.push(make_task(
-                    format!("tox:{env_name}"),
-                    format!("tox -e {env_name}"),
-                    infer_kind(env_name),
-                ));
-            }
+    // tox uses tox.ini when present; otherwise it reads pyproject.toml.
+    // Taskipy discovery above remains independent and pyproject-only.
+    let mut tox_envs = HashSet::new();
+    let tox_config = if worktree.join("tox.ini").is_file() {
+        tox_ini.clone()
+    } else {
+        legacy_tox_config(&pyproject).unwrap_or_default()
+    };
+    for line in tox_config.lines() {
+        let trimmed = line.trim();
+        if let Some(env_name) = trimmed
+            .strip_prefix("[testenv:")
+            .and_then(|rest| rest.strip_suffix(']'))
+            && !env_name.is_empty()
+            && !env_name.contains(']')
+            && tox_envs.insert(env_name.to_string())
+        {
+            tasks.push(make_task(
+                format!("tox:{env_name}"),
+                format!("tox -e {}", thegn_core::util::sh_quote(env_name)),
+                infer_kind(env_name),
+            ));
         }
     }
     tasks
+}
+
+fn legacy_tox_config(pyproject: &str) -> Option<String> {
+    toml::from_str::<toml::Value>(pyproject)
+        .ok()?
+        .get("tool")?
+        .get("tox")?
+        .get("legacy_tox_ini")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn discover_docker_compose(worktree: &Path) -> Vec<Task> {
@@ -4005,29 +4473,65 @@ fn diag_severity(word: &str) -> Option<DiagSeverity> {
     }
 }
 
-/// Extract structured diagnostics from task output. Pattern matches GCC/clang/
-/// rustc, Go, Python/pytest, and a generic fallback. Results are capped at 500
-/// and deduplicated by (file, line, message).
+/// Extract structured diagnostics from GCC/clang, rustc, Go, and Python/pytest
+/// task output. Results are capped at 500 and deduplicated by (file, line,
+/// message).
 pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
     let mut out: Vec<ExtractedDiag> = Vec::new();
     let mut seen: std::collections::HashSet<(String, u64, String)> =
         std::collections::HashSet::new();
 
+    let mut pending_rustc = None;
     for line in output.lines() {
         if out.len() >= 500 {
             break;
         }
-        // GCC/clang/rustc/cargo: file:line:col: severity: message
+        if let Some(header) = parse_rustc_header(line) {
+            pending_rustc = Some(header);
+            continue;
+        }
+        if line.trim_start().starts_with("--> ") {
+            if let Some((severity_word, message, code)) = pending_rustc.take()
+                && let Some(mut diagnostic) =
+                    parse_rustc_location(line, severity_word, &message, source)
+            {
+                diagnostic.code = code;
+                let key = (
+                    diagnostic.file.clone(),
+                    diagnostic.line,
+                    diagnostic.message.clone(),
+                );
+                if seen.insert(key) {
+                    out.push(diagnostic);
+                }
+            }
+            continue;
+        }
+        // GCC/clang: file:line:col: severity: message
         // Also handles: file:line: severity: message (no col)
         if let Some(d) = parse_gcc_line(line, source) {
+            pending_rustc = None;
             let key = (d.file.clone(), d.line, d.message.clone());
             if seen.insert(key) {
                 out.push(d);
             }
             continue;
         }
+        if let Some(diagnostic) = parse_go_line(line, source) {
+            pending_rustc = None;
+            let key = (
+                diagnostic.file.clone(),
+                diagnostic.line,
+                diagnostic.message.clone(),
+            );
+            if seen.insert(key) {
+                out.push(diagnostic);
+            }
+            continue;
+        }
         // Python/pytest: "FAILED path/test.py::TestClass::test_name"
         if let Some(d) = parse_pytest_line(line, source) {
+            pending_rustc = None;
             let key = (d.file.clone(), d.line, d.message.clone());
             if seen.insert(key) {
                 out.push(d);
@@ -4037,6 +4541,62 @@ pub fn extract_diagnostics(output: &str, source: &str) -> Vec<ExtractedDiag> {
 
     out.sort_by_key(|d| d.severity as u8);
     out
+}
+
+fn parse_rustc_header(line: &str) -> Option<(&'static str, String, Option<String>)> {
+    let header = line.trim();
+    let (severity, rest) = if let Some(rest) = header.strip_prefix("error") {
+        ("error", rest)
+    } else {
+        let rest = header.strip_prefix("warning")?;
+        ("warning", rest)
+    };
+    let rest = rest.strip_prefix('[').map_or(rest, |with_code| {
+        with_code.split_once(']').map_or(rest, |(_, suffix)| suffix)
+    });
+    let rest = rest.strip_prefix(": ")?;
+    let code = header
+        .strip_prefix("error[")
+        .or_else(|| header.strip_prefix("warning["))
+        .and_then(|value| value.split_once(']'))
+        .map(|(code, _)| code.to_string());
+    Some((severity, rest.to_string(), code))
+}
+
+fn parse_rustc_location(
+    line: &str,
+    severity_word: &str,
+    message: &str,
+    source: &str,
+) -> Option<ExtractedDiag> {
+    let location = line.trim().strip_prefix("--> ")?;
+    parse_gcc_line(&format!("{location}: {severity_word}: {message}"), source)
+}
+
+fn parse_go_line(line: &str, source: &str) -> Option<ExtractedDiag> {
+    let line = line.trim();
+    let (location, message) = line.split_once(": ")?;
+    let message = message.trim();
+    let (line_and_path, col) = location.rsplit_once(':')?;
+    let col = col.parse::<u64>().ok()?;
+    let (file, line_no) = line_and_path.rsplit_once(':')?;
+    let line_no = line_no.parse::<u64>().ok()?;
+    if file.is_empty()
+        || message.is_empty()
+        || file.contains("://")
+        || !(file.contains('/') || file.contains('\\') || file.rsplit_once('.').is_some())
+    {
+        return None;
+    }
+    Some(ExtractedDiag {
+        file: file.to_string(),
+        line: line_no,
+        col: Some(col),
+        severity: DiagSeverity::Error,
+        message: message.to_string(),
+        source: source.to_string(),
+        code: None,
+    })
 }
 
 fn parse_gcc_line(line: &str, source: &str) -> Option<ExtractedDiag> {
@@ -4110,14 +4670,27 @@ fn parse_pytest_line(line: &str, source: &str) -> Option<ExtractedDiag> {
         });
     }
     // "ERROR tests/test_foo.py::TestClass::test_name"
+    // "ERROR tests/test_foo.py - ModuleNotFoundError: ..." (collection error)
     if let Some(rest) = line.strip_prefix("ERROR ") {
-        let file = rest.split("::").next().unwrap_or(rest).trim();
+        let node_boundary = rest.find("::");
+        let (path_part, msg) = match rest.find(" - ") {
+            Some(reason_boundary)
+                if node_boundary.is_none_or(|node_boundary| reason_boundary > node_boundary) =>
+            {
+                (
+                    &rest[..reason_boundary],
+                    &rest[reason_boundary + " - ".len()..],
+                )
+            }
+            _ => (rest, "test error"),
+        };
+        let file = path_part.split("::").next().unwrap_or(path_part).trim();
         return Some(ExtractedDiag {
             file: file.to_string(),
             line: 1,
             col: None,
             severity: DiagSeverity::Error,
-            message: "test error".to_string(),
+            message: msg.to_string(),
             source: source.to_string(),
             code: None,
         });
@@ -4169,6 +4742,192 @@ mod discovery_tests {
     }
 
     #[test]
+    fn discover_justfile_ignores_bodies_and_assignments() {
+        let dir = temp_dir2("just-bodies");
+        std::fs::write(
+            dir.join("justfile"),
+            "set shell := [\"bash\", \"-c\"]\n\
+             alias t := test\n\
+             export FOO := \"x\"\n\
+             target_dir := \"target\"\n\
+             [group('dev')]\n\
+             build:\n    echo \"step: one\"\n    curl http://build-host-1:8080/x\n\n\
+             special tag='a:=b':\n    echo special\n\n\
+             @quiet arg=\"a\":\n    echo quiet\n\n\
+             test *args:\n\tcargo test {{args}}\n",
+        )
+        .unwrap();
+        let names: Vec<String> = discover_justfile(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["build", "special", "quiet", "test"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_package_json_escaped_quotes_and_braces() {
+        let dir = temp_dir2("npm-escaped");
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"files":["scripts"],"config":{"a":"b"},"scripts":{"lint":"eslint \"src/**\"","env":"echo ${HOME}","test":"jest","weird":1}}"#,
+        )
+        .unwrap();
+        let names: Vec<String> = discover_package_json(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["lint", "env", "test"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_package_json_preserves_escaped_script_name_as_one_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts":{"lint\u0020docs":"eslint ."}}"#,
+        )
+        .unwrap();
+        let tasks = discover_package_json(dir.path());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "lint docs");
+        assert_eq!(tasks[0].command, "npm run -- 'lint docs'");
+    }
+
+    #[test]
+    fn discover_package_json_accepts_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            "\u{feff}{\"scripts\":{\"test\":\"jest\"}}",
+        )
+        .unwrap();
+        let tasks = discover_package_json(dir.path());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name, "test");
+    }
+
+    #[test]
+    fn discover_pyproject_reads_tox_ini_alongside_pyproject() {
+        let dir = temp_dir2("py-tox");
+        std::fs::write(
+            dir.join("pyproject.toml"),
+            "[project]\nname = \"demo\"\n\n[tool.taskipy.tasks]\nfmt = \"black .\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tox.ini"),
+            "[tox]\nenvlist = py311\n\n[testenv:lint]\ncommands = ruff .\n",
+        )
+        .unwrap();
+        let names: Vec<String> = discover_pyproject(&dir)
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["fmt", "tox:lint"], "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_pyproject_uses_tox_ini_in_preference_to_legacy_pyproject() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.taskipy.tasks]\nfmt = \"black .\"\n\n[tool.tox]\n\
+             legacy_tox_ini = \"\"\"\n[testenv:types]\ncommands = mypy .\n\"\"\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tox.ini"),
+            "[testenv:lint]\ncommands = ruff .\n\n[testenv:broken] trailing text\n",
+        )
+        .unwrap();
+        let tasks = discover_pyproject(dir.path());
+        let names: Vec<String> = tasks.iter().map(|task| task.name.clone()).collect();
+        assert_eq!(names, ["fmt", "tox:lint"], "{names:?}");
+        assert_eq!(tasks[1].command, "tox -e lint");
+    }
+
+    #[test]
+    fn extract_diagnostics_pytest_collection_error_file() {
+        let output = "ERROR tests/test_baz.py - ModuleNotFoundError: No module named 'x'\n";
+        let diags = extract_diagnostics(output, "pytest");
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].file, "tests/test_baz.py");
+        assert_eq!(diags[0].message, "ModuleNotFoundError: No module named 'x'");
+
+        let node_id = extract_diagnostics(
+            "ERROR tests/unit - slow/test_api.py::test_setup\n",
+            "pytest",
+        );
+        assert_eq!(node_id.len(), 1, "{node_id:?}");
+        assert_eq!(node_id[0].file, "tests/unit - slow/test_api.py");
+        assert_eq!(node_id[0].message, "test error");
+    }
+
+    fn scan_out(exit_code: Option<i32>, text: &str) -> CapOutput {
+        CapOutput {
+            exit_code,
+            truncated: false,
+            timed_out: false,
+            stopped: false,
+            text: text.to_string(),
+            stdout: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn remote_scan_failure_is_reported() {
+        // Clean: matches, or rg/grep's "no matches" exit 1.
+        assert_eq!(scan_failure(&scan_out(Some(0), ""), true, true), None);
+        assert_eq!(scan_failure(&scan_out(Some(1), ""), true, true), None);
+        // A spawn failure or a missing remote tool is not an empty tree.
+        assert_eq!(
+            scan_failure(
+                &scan_out(None, "failed to spawn task: No such file"),
+                true,
+                false
+            )
+            .as_deref(),
+            Some("failed to spawn task: No such file")
+        );
+        assert_eq!(
+            scan_failure(&scan_out(Some(127), ""), true, false).as_deref(),
+            Some("test source scan failed (exit 127)")
+        );
+        // Partial errors that still found tests keep the tests.
+        assert_eq!(
+            scan_failure(&scan_out(Some(2), "a.go:1:func TestA"), false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_scan_discovery_outcome_distinguishes_setup_failure_from_no_matches() {
+        let task = TestTask::new("go test", "go test ./...", "go-test");
+        let setup_failure = scan_discovery_outcome(
+            "worktree".into(),
+            1,
+            task.clone(),
+            Vec::new(),
+            &scan_out(Some(1), "cd: worktree: No such file or directory"),
+            false,
+        );
+        assert!(setup_failure.error.is_some());
+
+        let no_matches = scan_discovery_outcome(
+            "worktree".into(),
+            1,
+            task,
+            Vec::new(),
+            &scan_out(Some(1), ""),
+            true,
+        );
+        assert_eq!(no_matches.error, None);
+    }
+
+    #[test]
     fn discover_package_json_scripts() {
         let dir = temp_dir2("npm");
         std::fs::write(
@@ -4197,6 +4956,106 @@ mod discovery_tests {
     }
 
     #[test]
+    fn discover_cargo_aliases_from_config_not_manifest() {
+        let dir = temp_dir2("cargo-alias");
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname=\"demo\"\n[alias]\nwrong = \"test\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[alias] # Cargo permits comments on table headers\nci = \"test --workspace\"\n\"bad;touch-PWNED\" = \"test\"\n",
+        )
+        .unwrap();
+        let tasks = discover_cargo_toml(&dir);
+        let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+        assert!(names.contains(&"cargo ci"), "{names:?}");
+        assert!(!names.contains(&"cargo wrong"), "{names:?}");
+        assert!(
+            !names.iter().any(|name| name.contains("PWNED")),
+            "{names:?}"
+        );
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|task| task.name == "cargo ci")
+                .unwrap()
+                .command,
+            "cargo ci"
+        );
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn discover_cargo_aliases_prefers_legacy_config_when_both_exist() {
+        let dir = temp_dir2("cargo-alias-precedence");
+        std::fs::write(dir.join("Cargo.toml"), "[package]\nname=\"demo\"\n").unwrap();
+        std::fs::create_dir_all(dir.join(".cargo")).unwrap();
+        std::fs::write(dir.join(".cargo/config"), "[alias]\nlegacy = \"test\"\n").unwrap();
+        std::fs::write(
+            dir.join(".cargo/config.toml"),
+            "[alias]\nmodern = \"check\"\n",
+        )
+        .unwrap();
+        let tasks = discover_cargo_toml(&dir);
+        let names: Vec<&str> = tasks.iter().map(|task| task.name.as_str()).collect();
+        assert!(names.contains(&"cargo legacy"), "{names:?}");
+        assert!(!names.contains(&"cargo modern"), "{names:?}");
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn has_just_test_accepts_parameterized_and_quiet_headers() {
+        let dir = temp_dir2("just-test-header");
+        std::fs::write(dir.join("justfile"), "@test filter='':\n    echo ok\n").unwrap();
+        assert!(has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test:=value\n").unwrap();
+        assert!(!has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test := \"value\"\n").unwrap();
+        assert!(!has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "test:build\n").unwrap();
+        assert!(has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "@test:\n    echo ok\n").unwrap();
+        assert!(has_just_test(&dir));
+        std::fs::write(dir.join("justfile"), "    test:\n").unwrap();
+        assert!(!has_just_test(&dir));
+        let _ = std::fs::remove_dir_all(dir); // best-effort: cleanup: the target may already be gone; a failed removal never fails the caller
+    }
+
+    #[test]
+    fn older_generation_cannot_replace_newer_registered_slot() {
+        let slot = "test-generation-race";
+        let newer_cancel = Arc::new(AtomicBool::new(false));
+        assert!(register_slot(slot, 2, Arc::clone(&newer_cancel)));
+        let older_cancel = Arc::new(AtomicBool::new(false));
+        assert!(!register_slot(slot, 1, Arc::clone(&older_cancel)));
+        assert!(older_cancel.load(Ordering::Acquire));
+        assert!(!newer_cancel.load(Ordering::Acquire));
+        assert_eq!(
+            registry().lock().unwrap().get(slot).map(|entry| entry.0),
+            Some(2)
+        );
+        cancel_slot(slot);
+    }
+
+    #[test]
+    fn older_pending_start_is_rejected_after_newer_run_finishes() {
+        let dir = super::tests::private_temp_dir();
+        let slot = test_slot(dir.path());
+        let newer_cancel = Arc::new(AtomicBool::new(false));
+        assert!(register_slot(&slot, 2, Arc::clone(&newer_cancel)));
+        assert!(!finish_slot(&slot, 2));
+        assert!(!registry().lock().unwrap().contains_key(&slot));
+        assert!(!slot_active(dir.path()));
+        let older_cancel = Arc::new(AtomicBool::new(false));
+        assert!(!register_slot(&slot, 1, Arc::clone(&older_cancel)));
+        assert!(older_cancel.load(Ordering::Acquire));
+        assert!(!slot_active(dir.path()));
+    }
+
+    #[test]
     fn extract_diagnostics_gcc_style() {
         let output = "src/main.rs:10:5: error: unused variable `x`\n\
                       src/lib.rs:20:3: warning: deprecated function\n\
@@ -4207,6 +5066,58 @@ mod discovery_tests {
         assert_eq!(diags[0].file, "src/main.rs");
         assert_eq!(diags[0].line, 10);
         assert_eq!(diags[1].severity, DiagSeverity::Warning);
+    }
+
+    #[test]
+    fn extract_diagnostics_rustc_and_go_styles() {
+        let output = "error[E0308]: mismatched types\n\
+                      --> src/main.rs:4:5\n\
+                      warning: unused variable\n\
+                       --> src/lib.rs:8:3\n\
+                      ./x.go:10:2: undefined: y\n";
+        let diagnostics = extract_diagnostics(output, "compiler");
+        assert_eq!(diagnostics.len(), 3, "{diagnostics:?}");
+        let rust = diagnostics
+            .iter()
+            .find(|diag| diag.file == "src/main.rs")
+            .unwrap();
+        assert_eq!(rust.code.as_deref(), Some("E0308"));
+        assert_eq!(rust.message, "mismatched types");
+        assert!(diagnostics.iter().any(|diag| diag.file == "./x.go"
+            && diag.line == 10
+            && diag.col == Some(2)
+            && diag.message == "undefined: y"));
+    }
+
+    #[test]
+    fn locationless_rustc_warning_does_not_borrow_the_next_error_location() {
+        let output = "warning: cargo metadata warning\n\
+                      error[E0308]: mismatched types\n\
+                       --> src/main.rs:4:5\n";
+        let diagnostics = extract_diagnostics(output, "cargo");
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert_eq!(diagnostics[0].file, "src/main.rs");
+        assert_eq!(diagnostics[0].severity, DiagSeverity::Error);
+        assert_eq!(diagnostics[0].message, "mismatched types");
+    }
+
+    #[test]
+    fn extract_diagnostics_preserves_go_message_colons_and_rejects_timestamps() {
+        let output = "./x.go:10:2: undefined: y\nC:\\src\\x.go:11:4: undefined: z: detail\n12:34:56: starting\n";
+        let diagnostics = extract_diagnostics(output, "compiler");
+        assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|diag| {
+            diag.file == "./x.go"
+                && diag.line == 10
+                && diag.col == Some(2)
+                && diag.message == "undefined: y"
+        }));
+        assert!(diagnostics.iter().any(|diag| {
+            diag.file == "C:\\src\\x.go"
+                && diag.line == 11
+                && diag.col == Some(4)
+                && diag.message == "undefined: z: detail"
+        }));
     }
 
     #[test]

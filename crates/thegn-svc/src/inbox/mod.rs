@@ -14,6 +14,7 @@
 pub mod command;
 pub mod imap;
 pub mod imap_proto;
+pub mod slack_socket;
 mod todoist;
 
 use futures_util::future::BoxFuture;

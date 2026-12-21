@@ -8,7 +8,15 @@ use crate::util;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const MAX_GIT_IDENTITY_OUTPUT: usize = 64 * 1024;
+const MAX_GIT_IDENTITY_OUTPUT: usize = crate::git_run::IDENTITY_STDOUT_CAP;
+/// Bound for `git worktree list --porcelain -z`. The listing grows with the
+/// number of registered worktrees (~160 bytes each), and real repositories
+/// carry thousands, so the single-path identity bound would refuse them all.
+/// Still a bounded read: 64 MiB covers hundreds of thousands of worktrees.
+const MAX_GIT_WORKTREE_LIST_OUTPUT: usize = crate::git_run::LIST_STDOUT_CAP;
+/// `.git` and `commondir` files have their own filesystem read limit, separate
+/// from the larger subprocess stdout allowance used for worktree listings.
+const MAX_GIT_METADATA_FILE_SIZE: usize = 64 * 1024;
 const WORKTREE_MUTATION_LOCK_WAIT: Duration = Duration::from_secs(120);
 
 #[cfg(test)]
@@ -60,12 +68,49 @@ fn worktree_git_deadline() -> Duration {
     WORKTREE_MUTATION_LOCK_WAIT
 }
 
+fn worktree_list_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = WORKTREE_GIT_DEADLINE_OVERRIDE.get() {
+        return deadline;
+    }
+    crate::git_run::READ_DEADLINE
+}
+
 fn destructive_policy() -> crate::git_run::GitPolicy {
-    crate::git_run::GitPolicy::read(worktree_git_deadline())
+    crate::git_run::GitPolicy {
+        deadline: worktree_git_deadline(),
+        stdout_cap: MAX_GIT_IDENTITY_OUTPUT,
+        stderr_tail: 16 * 1024,
+        empty_ok: true,
+    }
 }
 
 fn acquire_mutation_lock(root: &Path) -> std::io::Result<util::GitLock> {
     util::try_lock_git_mutations_within(root, worktree_mutation_lock_wait())
+}
+
+fn worktree_population_command(
+    path: &Path,
+    admin_dir: &Path,
+    target: &str,
+) -> std::process::Command {
+    let mut command = crate::git_run::fenced_git_cmd(path);
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .arg("--git-dir")
+        .arg(admin_dir)
+        .arg("--work-tree")
+        .arg(path)
+        .args([
+            "-c",
+            "submodule.recurse=false",
+            "read-tree",
+            "--reset",
+            "-u",
+        ])
+        .arg(target);
+    command
 }
 
 /// Exact Git metadata for one registered worktree. The paths retain their
@@ -115,21 +160,18 @@ pub fn inspect_registered(root: &Path, path: &Path) -> Result<GitWorktreeIdentit
     let requested = std::fs::canonicalize(path).map_err(|_| IdentityError::GitProbeFailed {
         operation: "canonicalize requested worktree",
     })?;
-    let porcelain = util::git_stdout_bounded(
-        root,
-        &["worktree", "list", "--porcelain", "-z"],
-        MAX_GIT_IDENTITY_OUTPUT,
-    )
-    .map_err(|error| {
-        tracing::debug!(
-            target: "thegn::worktree",
-            %error,
-            "git identity probe failed"
-        );
-        IdentityError::GitProbeFailed {
-            operation: "git worktree list --porcelain -z",
-        }
-    })?;
+    let porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|error| {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    %error,
+                    "git identity probe failed"
+                );
+                IdentityError::GitProbeFailed {
+                    operation: "git worktree list --porcelain -z",
+                }
+            })?;
     let entry = registered_entry(&parse_worktree_identity_records(&porcelain)?, &requested)?;
     let common_dir = repo::canonical_common_dir(entry.path.as_path())?;
     if common_dir != inspected_common {
@@ -153,14 +195,11 @@ pub fn inspect_registered(root: &Path, path: &Path) -> Result<GitWorktreeIdentit
             operation: "repository registration changed during worktree inspection",
         });
     }
-    let confirmed_porcelain = util::git_stdout_bounded(
-        root,
-        &["worktree", "list", "--porcelain", "-z"],
-        MAX_GIT_IDENTITY_OUTPUT,
-    )
-    .map_err(|_| IdentityError::GitProbeFailed {
-        operation: "git worktree list --porcelain -z",
-    })?;
+    let confirmed_porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|_| IdentityError::GitProbeFailed {
+                operation: "git worktree list --porcelain -z",
+            })?;
     let confirmed_entry = registered_entry(
         &parse_worktree_identity_records(&confirmed_porcelain)?,
         &requested,
@@ -233,6 +272,231 @@ fn registration_snapshot_consistent(
     Ok(())
 }
 
+/// [`inspect_registered`] for many paths of ONE repository, at a cost that
+/// does not grow with `paths`: the repository's common dir is resolved twice
+/// and `git worktree list` runs twice (before and after, for the same snapshot
+/// consistency check), whatever the number of paths. Each worktree's admin dir
+/// is resolved from its `.git` gitfile and the admin `commondir` file, exactly
+/// as Git does, instead of one `git rev-parse` per path.
+///
+/// Fail closed per path: an entry is `Ok` only under the same conditions
+/// [`inspect_registered`] accepts. `Err` for the whole call means the
+/// repository itself could not be inspected.
+#[cfg(unix)]
+pub fn inspect_registered_many(
+    root: &Path,
+    paths: &[&Path],
+) -> Result<Vec<Result<GitWorktreeIdentity, IdentityError>>, IdentityError> {
+    struct Pending {
+        requested: PathBuf,
+        entry: WorktreeIdentityRecord,
+        admin_dir: ExactPath,
+        stamp: Vec<u8>,
+    }
+
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let common = repo::canonical_common_dir(root)?;
+    let before = registered_index(root)?;
+    let pending: Vec<Result<Pending, IdentityError>> = paths
+        .iter()
+        .map(|path| {
+            let requested =
+                std::fs::canonicalize(path).map_err(|_| IdentityError::GitProbeFailed {
+                    operation: "canonicalize requested worktree",
+                })?;
+            let entry = indexed_entry(&before, &requested)?;
+            let admin_dir = gitfile_admin_dir(&entry.path, &common)?;
+            // Only the stamp bytes are kept: holding one handle per path would
+            // exhaust descriptors for thousands of worktrees. The stamp covers
+            // the creation time, so a recycled inode still changes it.
+            let stamp = util::git_admin_instance_stamp(admin_dir.as_path())
+                .ok_or(IdentityError::UnsupportedEncoding {
+                    kind: "Git admin instance",
+                })?
+                .as_bytes()
+                .to_vec();
+            Ok(Pending {
+                requested,
+                entry,
+                admin_dir,
+                stamp,
+            })
+        })
+        .collect();
+    if repo::canonical_common_dir(root)? != common {
+        return Err(IdentityError::GitProbeFailed {
+            operation: "repository registration changed during worktree inspection",
+        });
+    }
+    let after = registered_index(root)?;
+    Ok(pending
+        .into_iter()
+        .map(|pending| {
+            let pending = pending?;
+            let confirmed = indexed_entry(&after, &pending.requested)?;
+            registration_snapshot_consistent(&pending.entry, &confirmed)?;
+            if gitfile_admin_dir(&pending.entry.path, &common)? != pending.admin_dir {
+                return Err(IdentityError::GitProbeFailed {
+                    operation: "worktree admin identity changed during inspection",
+                });
+            }
+            let stamp_after = util::git_admin_instance_stamp(pending.admin_dir.as_path()).ok_or(
+                IdentityError::UnsupportedEncoding {
+                    kind: "Git admin instance",
+                },
+            )?;
+            if stamp_after.as_bytes() != pending.stamp.as_slice() {
+                return Err(IdentityError::GitProbeFailed {
+                    operation: "Git admin instance changed during inspection",
+                });
+            }
+            let generation = crate::identity::WorktreeGeneration::from_captured_instance_stamp(
+                stamp_after.as_bytes(),
+            )?;
+            Ok(GitWorktreeIdentity {
+                common_dir: common.clone(),
+                admin_dir: pending.admin_dir,
+                registered_path: pending.entry.path,
+                branch: pending.entry.branch,
+                generation,
+            })
+        })
+        .collect())
+}
+
+/// Non-Unix Git prints admin paths in a form `canonicalize` does not
+/// reproduce, so keep the per-path probe there.
+#[cfg(not(unix))]
+pub fn inspect_registered_many(
+    root: &Path,
+    paths: &[&Path],
+) -> Result<Vec<Result<GitWorktreeIdentity, IdentityError>>, IdentityError> {
+    Ok(paths
+        .iter()
+        .map(|path| inspect_registered(root, path))
+        .collect())
+}
+
+/// One parsed listing keyed by each registration's canonical path. `None`
+/// marks a path two registrations resolve to, which stays ambiguous.
+#[cfg(unix)]
+type RegisteredIndex = std::collections::HashMap<PathBuf, Option<WorktreeIdentityRecord>>;
+
+#[cfg(unix)]
+fn registered_index(root: &Path) -> Result<RegisteredIndex, IdentityError> {
+    let porcelain =
+        util::git_stdout_bounded(root, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+            .map_err(|error| {
+                tracing::debug!(target: "thegn::worktree", %error, "git identity probe failed");
+                IdentityError::GitProbeFailed {
+                    operation: "git worktree list --porcelain -z",
+                }
+            })?;
+    let mut index = RegisteredIndex::new();
+    for record in parse_worktree_identity_records(&porcelain)? {
+        let Ok(canonical) = std::fs::canonicalize(record.path.as_path()) else {
+            continue;
+        };
+        index
+            .entry(canonical)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(record));
+    }
+    Ok(index)
+}
+
+#[cfg(unix)]
+fn indexed_entry(
+    index: &RegisteredIndex,
+    requested: &Path,
+) -> Result<WorktreeIdentityRecord, IdentityError> {
+    match index.get(requested) {
+        None => Err(IdentityError::NotRegistered),
+        Some(None) => Err(IdentityError::Ambiguous {
+            kind: "Git worktree registration",
+        }),
+        Some(Some(entry)) => Ok(entry.clone()),
+    }
+}
+
+/// The admin dir `git rev-parse --path-format=absolute --git-dir` reports for
+/// `worktree`, resolved from the filesystem: a `.git` directory is its own
+/// admin dir, a `.git` file names it with `gitdir: <path>`. The admin dir must
+/// resolve to `common` through its `commondir` file (or be `common` itself),
+/// otherwise the checkout belongs to another repository.
+#[cfg(unix)]
+fn gitfile_admin_dir(worktree: &ExactPath, common: &ExactPath) -> Result<ExactPath, IdentityError> {
+    const OPERATION: &str = "resolve worktree admin directory";
+    let failed = || IdentityError::GitProbeFailed {
+        operation: OPERATION,
+    };
+    let dotgit = worktree.as_path().join(".git");
+    let metadata = std::fs::metadata(&dotgit).map_err(|_| failed())?;
+    let admin = if metadata.is_dir() {
+        dotgit
+    } else {
+        let contents = read_small_file(&dotgit).ok_or_else(failed)?;
+        let raw = contents
+            .strip_prefix(b"gitdir: ")
+            .map(trim_line_end)
+            .filter(|raw| !raw.is_empty())
+            .ok_or_else(failed)?;
+        // Relative gitfile paths resolve against the checkout, as in Git.
+        worktree.as_path().join(raw_path(raw))
+    };
+    let admin = std::fs::canonicalize(admin).map_err(|_| failed())?;
+    let admin_common = match read_small_file(&admin.join("commondir")) {
+        Some(contents) => {
+            let raw = trim_line_end(&contents);
+            if raw.is_empty() {
+                return Err(failed());
+            }
+            // `commondir` is relative to the admin dir (normally `../..`).
+            std::fs::canonicalize(admin.join(raw_path(raw))).map_err(|_| failed())?
+        }
+        None if !admin.join("commondir").exists() => admin.clone(),
+        None => return Err(failed()),
+    };
+    if admin_common.as_path() != common.as_path() {
+        return Err(IdentityError::GitProbeFailed {
+            operation: "repository changed during worktree inspection",
+        });
+    }
+    ExactPath::from_path(&admin)
+}
+
+/// Read a Git metadata file of at most 64 KiB; larger or unreadable is `None`.
+#[cfg(unix)]
+fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut contents = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_GIT_METADATA_FILE_SIZE as u64 + 1)
+        .read_to_end(&mut contents)
+        .ok()?;
+    (contents.len() <= MAX_GIT_METADATA_FILE_SIZE).then_some(contents)
+}
+
+/// A Git metadata path exactly as stored, relative or absolute.
+#[cfg(unix)]
+fn raw_path(raw: &[u8]) -> &Path {
+    use std::os::unix::ffi::OsStrExt as _;
+    Path::new(std::ffi::OsStr::from_bytes(raw))
+}
+
+/// Strip the trailing CR/LF Git itself ignores when reading a gitfile.
+#[cfg(unix)]
+fn trim_line_end(raw: &[u8]) -> &[u8] {
+    let mut end = raw.len();
+    while end > 0 && matches!(raw[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &raw[..end]
+}
+
 fn exact_git_path(
     dir: &ExactPath,
     args: &[&str],
@@ -281,7 +545,7 @@ fn parse_worktree_identity_records(
 
     // `-z` is an exact framing contract. Missing the final NUL is a truncated
     // capture, not permission to reinterpret path bytes as line records.
-    if !porcelain.last().is_some_and(|byte| *byte == 0) {
+    if porcelain.last().is_none_or(|byte| *byte != 0) {
         return Err(IdentityError::GitProbeFailed {
             operation: "truncated Git worktree framing",
         });
@@ -438,6 +702,11 @@ pub fn delete_branch(root: &Path, branch: &str) -> Result<(), String> {
     git_destructive(root, &["branch", "-D", branch]).map_err(|error| error.to_string())
 }
 
+/// Delete a local branch only when Git proves it is fully merged.
+pub fn delete_branch_if_merged(root: &Path, branch: &str) -> Result<(), String> {
+    git_destructive(root, &["branch", "-d", branch]).map_err(|error| error.to_string())
+}
+
 /// Every branch name a new branch must avoid: local heads plus branches
 /// checked out in any worktree. Loaded with two git subprocesses total so
 /// collision checks are pure lookups (the old per-candidate probing ran two
@@ -475,7 +744,7 @@ impl BranchSet {
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let refs = crate::git_run::git_run(
             root,
-            &["for-each-ref", "refs/heads", "--format=%(refname:short)"],
+            &["for-each-ref", "refs/heads", "--format=%(refname:lstrip=2)"],
             &crate::git_run::GitPolicy::read(worktree_git_deadline()),
             &cancel,
         );
@@ -486,7 +755,7 @@ impl BranchSet {
         let worktrees = crate::git_run::git_run(
             root,
             &util::WORKTREE_LIST_Z,
-            &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+            &crate::git_run::GitPolicy::read(worktree_list_deadline()),
             &cancel,
         );
         let worktrees = worktrees
@@ -525,6 +794,17 @@ impl BranchSet {
             .any(|t| t.starts_with(&b_slash) || branch.starts_with(&format!("{t}/")))
     }
 
+    /// The taken name that is a path ancestor of `branch` (`thegn` for
+    /// `thegn/x`), if any. Git cannot store both refs, and no `-N` suffix on
+    /// the last component clears the clash, so [`dedupe`] would never finish;
+    /// callers must refuse such a base instead of suffixing it.
+    pub fn ancestor_taken(&self, branch: &str) -> Option<&str> {
+        self.taken
+            .iter()
+            .find(|t| branch.starts_with(&format!("{t}/")))
+            .map(String::as_str)
+    }
+
     /// Drop a name from the set — used when renaming a worktree so its own
     /// current branch doesn't count as a collision against the new name.
     pub fn remove(&mut self, branch: &str) {
@@ -554,13 +834,108 @@ pub fn candidate_name(cfg: &Config) -> String {
 }
 
 /// The branch-name base for a human-provided name: `{prefix}{slug}`.
+///
+/// A name with no alphanumerics slugifies to nothing, so the result is just
+/// the prefix (possibly empty) and is not a usable branch name on its own;
+/// [`branch_name_checked`] refuses it.
 pub fn human_base(human: &str, cfg: &Config) -> String {
     format!("{}{}", cfg.branch_prefix, util::slugify(human))
 }
 
+/// Return a human branch base, refusing names whose slug contains no letters
+/// or digits.
+pub fn human_base_checked(human: &str, cfg: &Config) -> Result<String, String> {
+    if util::slugify(human).is_empty() {
+        return Err(format!(
+            "'{human}' has no letters or digits to build a branch name from"
+        ));
+    }
+    Ok(human_base(human, cfg))
+}
+
+/// The default `[issues.start] session_name_template`: the issue key then a
+/// slug of its title, e.g. `eng-42-fix-the-login-race`.
+pub const DEFAULT_ISSUE_BRANCH_TEMPLATE: &str = "{identifier}-{slug}";
+
+/// Longest branch tail [`issue_branch_name`] produces (before the configured
+/// prefix and any collision suffix).
+pub const ISSUE_BRANCH_MAX_CHARS: usize = 48;
+
+/// Expand a session-name template into a sanitized branch tail for an issue.
+///
+/// Tokens: `{identifier}` (the tracker key, e.g. `ENG-42` or `#42`),
+/// `{slug}` (the title) and `{provider}` (e.g. `linear`). A blank template
+/// uses [`DEFAULT_ISSUE_BRANCH_TEMPLATE`]. Missing fields are defaulted: an
+/// empty identifier becomes `issue`, an empty provider `tracker`, and an
+/// empty title simply drops out. The expansion is lowercased, every run of
+/// characters outside `[a-z0-9]` (including `/`, braces and non-ASCII)
+/// collapses to one `-`, leading and trailing dashes are trimmed, and the
+/// result is capped at [`ISSUE_BRANCH_MAX_CHARS`]; a name that sanitizes to
+/// nothing becomes `issue`. Pure: collision avoidance is the caller's
+/// [`dedupe`] against the live [`BranchSet`] (the worktree worker does this
+/// for every human-named creation via [`human_base`]).
+pub fn issue_branch_name(template: &str, provider: &str, identifier: &str, title: &str) -> String {
+    let template = if template.trim().is_empty() {
+        DEFAULT_ISSUE_BRANCH_TEMPLATE
+    } else {
+        template
+    };
+    let identifier = if identifier.trim().is_empty() {
+        "issue"
+    } else {
+        identifier
+    };
+    let provider = if provider.trim().is_empty() {
+        "tracker"
+    } else {
+        provider
+    };
+    let mut expanded = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        expanded.push_str(&rest[..open]);
+        let token_start = open + 1;
+        let Some(close_offset) = rest[token_start..].find('}') else {
+            expanded.push_str(&rest[open..]);
+            rest = "";
+            break;
+        };
+        let close = token_start + close_offset;
+        let value = match &rest[token_start..close] {
+            "identifier" => Some(identifier),
+            "slug" => Some(title),
+            "provider" => Some(provider),
+            _ => None,
+        };
+        if let Some(value) = value {
+            expanded.push_str(value);
+        } else {
+            expanded.push_str(&rest[open..=close]);
+        }
+        rest = &rest[close + 1..];
+    }
+    expanded.push_str(rest);
+    let slug: String = util::slugify(&expanded)
+        .chars()
+        .take(ISSUE_BRANCH_MAX_CHARS)
+        .collect();
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        "issue".to_string()
+    } else {
+        slug.to_string()
+    }
+}
+
 /// Suffix `base` with `-1`, `-2`, … until it avoids every taken name.
+///
+/// When a taken name is a path ancestor of `base` no suffix can help, so
+/// `base` is returned unchanged (see [`BranchSet::ancestor_taken`]).
 pub fn dedupe(base: &str, taken: &BranchSet) -> String {
     let mut candidate = base.to_string();
+    if taken.ancestor_taken(base).is_some() {
+        return candidate;
+    }
     let mut n = 0;
     while taken.taken(&candidate) {
         n += 1;
@@ -570,17 +945,25 @@ pub fn dedupe(base: &str, taken: &BranchSet) -> String {
 }
 
 /// Generate a collision-free branch name, refusing if Git cannot provide the
-/// branch inventory needed to prove that the name is free.
+/// branch inventory needed to prove that the name is free, if `human` has no
+/// characters a branch name can keep, or if an existing branch is a path
+/// ancestor of the name (no suffix can clear that clash).
 pub fn branch_name_checked(
     root: &Path,
     human: Option<&str>,
     cfg: &Config,
 ) -> Result<String, String> {
     let base = match human {
-        Some(name) => human_base(name, cfg),
+        Some(name) => human_base_checked(name, cfg)?,
         None => candidate_name(cfg),
     };
-    Ok(dedupe(&base, &BranchSet::load_checked(root)?))
+    let taken = BranchSet::load_checked(root)?;
+    if let Some(ancestor) = taken.ancestor_taken(&base) {
+        return Err(format!(
+            "branch '{base}' cannot be created because branch '{ancestor}' already exists"
+        ));
+    }
+    Ok(dedupe(&base, &taken))
 }
 
 /// Best effort; failures are logged at debug; use the `_checked` variant when
@@ -601,8 +984,51 @@ pub fn default_branch(root: &Path) -> String {
     }
 }
 
+/// Repositories whose default branch is remembered; past this the memo starts
+/// over (one entry per repository, not per worktree).
+const DEFAULT_BRANCH_MEMO_CAP: usize = 256;
+
 /// Read the default branch while preserving failures from Git probes.
+///
+/// A local repository's answer, including the "no origin/HEAD" fallback to
+/// `main`/`master`/`HEAD`, is memoised per root under
+/// [`crate::git_memo::base_refs_print`], the stat print of every ref the probe
+/// reads, so hydration does not fork two or three `git` processes per
+/// registry row on every pass. Failures are never stored; a repository the
+/// print cannot model (reftable) asks git every call.
 pub fn default_branch_checked(root: &Path) -> Result<String, String> {
+    type Memo = std::collections::HashMap<PathBuf, (crate::git_memo::BaseRefsPrint, String)>;
+    static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+    // Taken BEFORE the probe: a ref moving during it is stored under the old
+    // print and re-probed on the next call, never served stale.
+    let Some(print) = crate::git_memo::base_refs_print(root) else {
+        return default_branch_probe(root);
+    };
+    let hit = MEMO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|memo| memo.get(root))
+        .filter(|(stored, _)| *stored == print)
+        .map(|(_, branch)| branch.clone());
+    if let Some(branch) = hit {
+        return Ok(branch);
+    }
+    let result = default_branch_probe(root);
+    if let Ok(branch) = &result {
+        let mut guard = MEMO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let memo = guard.get_or_insert_with(std::collections::HashMap::new);
+        if memo.len() >= DEFAULT_BRANCH_MEMO_CAP && !memo.contains_key(root) {
+            memo.clear();
+        }
+        memo.insert(root.to_path_buf(), (print, branch.clone()));
+    }
+    result
+}
+
+fn default_branch_probe(root: &Path) -> Result<String, String> {
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let origin_head = crate::git_run::git_run(
         root,
@@ -611,7 +1037,7 @@ pub fn default_branch_checked(root: &Path) -> Result<String, String> {
             "--format=%(symref)",
             "refs/remotes/origin/HEAD",
         ],
-        &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+        &crate::git_run::GitPolicy::read(worktree_list_deadline()),
         &cancel,
     );
     let origin_head = match origin_head {
@@ -882,6 +1308,13 @@ impl std::fmt::Display for AddError {
 
 impl std::error::Error for AddError {}
 
+/// Keep `.worktrees/` out of git locally (the common dir's `info/exclude`)
+/// without touching a tracked `.gitignore`. Best-effort, through the same
+/// no-follow, newline-terminating writer the core add path uses.
+pub fn exclude_in_repo_worktrees(root: &Path) {
+    append_worktree_exclude(&util::git_common_dir(root));
+}
+
 /// [`add`] with the failure reason returned instead of warned, for callers
 /// that surface errors in their own UI (the new-worktree progress overlay).
 pub fn add_checked(
@@ -903,18 +1336,6 @@ pub fn add_checked_with_state(
     path: &Path,
     cfg: &Config,
 ) -> Result<(), AddError> {
-    if cfg.worktree_mode == WorktreeMode::InRepo {
-        // Keep .worktrees out of git locally without touching tracked .gitignore.
-        let excl = root.join(".git/info/exclude");
-        if let Ok(contents) = std::fs::read_to_string(&excl)
-            && !contents.lines().any(|l| l == ".worktrees/")
-        {
-            use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&excl) {
-                let _ = writeln!(f, ".worktrees/"); // best-effort: exclude-file append: advisory; worst case .worktrees/ shows in git status
-            }
-        }
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent); // best-effort: dir prep: a later write reports the real failure
     }
@@ -941,6 +1362,15 @@ pub fn add_checked_with_state(
             });
         }
     };
+    if cfg.worktree_mode == WorktreeMode::InRepo {
+        // Keep .worktrees out of git locally without touching tracked .gitignore.
+        // Resolve through Git's checked common-dir probe (including gitdir-file
+        // checkouts), and do the complete read/append while holding the same
+        // mutation lock as worktree creation.
+        if let Ok(common_dir) = repo::canonical_common_dir(root) {
+            append_worktree_exclude(common_dir.as_path());
+        }
+    }
     match reconcile_rename_intent_locked(root) {
         Ok(Some(recovery)) => tracing::info!(
             target: "thegn::worktree",
@@ -998,12 +1428,155 @@ pub fn add_checked_with_state(
         // a remote credential helper would otherwise prompt for input.
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
-        .args(["worktree", "add", "--quiet", "-b", branch])
+        // Register the worktree and create its branch under the repository
+        // lock, but defer materializing its files until after releasing it.
+        // Checkout time scales with the repository size and does not mutate
+        // shared refs, so it must not serialize otherwise independent creates.
+        // `--` ends option parsing: a base (config, symbolic HEAD) or path
+        // starting with `-` must stay an operand, never become a flag.
+        .args([
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-checkout",
+            "-b",
+            branch,
+            "--",
+        ])
         .arg(path)
         .arg(base)
         .output();
     match out {
-        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) if o.status.success() => {
+            let identity = match inspect_registered(root, path) {
+                Ok(identity) => identity,
+                Err(error) => {
+                    return Err(AddError {
+                        message: format!(
+                            "worktree registered but its identity could not be captured: {error}"
+                        ),
+                        branch_created: !branch_preexisted,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+            };
+            let admin_dir = identity.admin_dir().as_path().to_path_buf();
+            let generation = identity.generation();
+            let target = match util::git_cmd(path)
+                .args(["rev-parse", "--verify", "HEAD^{commit}"])
+                .output()
+            {
+                Ok(output) if output.status.success() => {
+                    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+                }
+                _ => String::new(),
+            };
+            if target.is_empty() {
+                return Err(AddError {
+                    message: format!("could not resolve registered worktree target for {branch}"),
+                    branch_created: !branch_preexisted,
+                    destination_preexisted: false,
+                    lock_unavailable: false,
+                    rename_journal_pending: false,
+                    branch_probe_failed: false,
+                });
+            }
+            drop(_lock);
+            match inspect_registered(root, path) {
+                Ok(current) if current.generation() == generation => {}
+                Ok(_) => {
+                    return Err(AddError {
+                        message: format!(
+                            "worktree registration at {} changed before checkout materialization",
+                            path.display()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+                Err(error) => {
+                    return Err(AddError {
+                        message: format!(
+                            "could not verify worktree registration before checkout materialization: {error}"
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    });
+                }
+            }
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let mut command = worktree_population_command(path, &admin_dir, &target);
+            let outcome = crate::git_run::run_command(&mut command, &destructive_policy(), &cancel);
+            match outcome {
+                outcome if outcome.is_success() => match inspect_registered(root, path) {
+                    Ok(current) if current.generation() == generation => Ok(()),
+                    Ok(_) => Err(AddError {
+                        message: format!(
+                            "worktree registration at {} changed during checkout materialization",
+                            path.display()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    }),
+                    Err(error) => Err(AddError {
+                        message: format!(
+                            "could not verify worktree registration after checkout materialization: {error}"
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    }),
+                },
+                outcome => {
+                    let cleanup = acquire_mutation_lock(root).and_then(|_cleanup_lock| {
+                        let current = inspect_registered(root, path).map_err(|error| {
+                            std::io::Error::other(format!("registration changed: {error}"))
+                        })?;
+                        if current.generation() != generation {
+                            return Err(std::io::Error::other(
+                                "worktree registration was replaced",
+                            ));
+                        }
+                        let path_text = path.to_string_lossy();
+                        git_destructive(root, &["worktree", "remove", "--force", &path_text])
+                            .map_err(|error| std::io::Error::other(error.to_string()))?;
+                        if !branch_preexisted {
+                            git_destructive(root, &["branch", "-D", branch])
+                                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                        }
+                        Ok(())
+                    });
+                    Err(AddError {
+                        message: format!(
+                            "git worktree checkout failed (branch={branch} base={base}): {outcome}{}",
+                            cleanup
+                                .err()
+                                .map(|error| format!("; rollback failed: {error}"))
+                                .unwrap_or_default()
+                        ),
+                        branch_created: false,
+                        destination_preexisted: false,
+                        lock_unavailable: false,
+                        rename_journal_pending: false,
+                        branch_probe_failed: false,
+                    })
+                }
+            }
+        }
         Ok(o) => {
             let stderr = String::from_utf8_lossy(&o.stderr);
             Err(AddError {
@@ -1028,6 +1601,101 @@ pub fn add_checked_with_state(
             branch_probe_failed: false,
         }),
     }
+}
+
+/// Best-effort installation of the in-repository worktree ignore rule.
+/// The leaf is opened without following symlinks and checked as a regular file.
+fn append_worktree_exclude(common_dir: &Path) {
+    use std::io::{Read, Write};
+
+    #[cfg(unix)]
+    let opened = (|| -> std::io::Result<std::fs::File> {
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, SFlag, fstat};
+        use std::os::fd::OwnedFd;
+
+        let dir: OwnedFd = open(
+            common_dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let info: OwnedFd = openat(
+            &dir,
+            "info",
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let fd = openat(
+            &info,
+            "exclude",
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_APPEND | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::from_bits_truncate(0o666),
+        )
+        .map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        let stat = fstat(&fd).map_err(|error| std::io::Error::from_raw_os_error(error as i32))?;
+        if SFlag::from_bits_truncate(stat.st_mode) & SFlag::S_IFMT != SFlag::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Git exclude is not a regular file",
+            ));
+        }
+        Ok(std::fs::File::from(fd))
+    })();
+
+    #[cfg(not(unix))]
+    let opened = (|| -> std::io::Result<std::fs::File> {
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = common_dir.join("info").join("exclude");
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(windows)]
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Git exclude is not a regular file",
+            ));
+        }
+        Ok(file)
+    })();
+
+    let Ok(mut file) = opened else { return };
+    let mut contents = Vec::new();
+    if file.read_to_end(&mut contents).is_err() || contains_git_exclude_rule(&contents) {
+        return;
+    }
+    let separator = if contents.is_empty() || contents.ends_with(b"\n") {
+        &b""[..]
+    } else {
+        &b"\n"[..]
+    };
+    let _ = file.write_all(separator);
+    let _ = file.write_all(b".worktrees/\n");
+}
+
+/// Git ignores unescaped trailing ASCII spaces in exclude patterns. Keep the
+/// source bytes untouched while comparing the effective pattern.
+fn contains_git_exclude_rule(contents: &[u8]) -> bool {
+    contents.split(|byte| *byte == b'\n').any(|line| {
+        let mut end = line.len();
+        while end > 0 && line[end - 1] == b' ' {
+            let slashes = line[..end - 1]
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'\\')
+                .count();
+            if slashes % 2 == 1 {
+                break;
+            }
+            end -= 1;
+        }
+        line.get(..end) == Some(b".worktrees/".as_slice())
+    })
 }
 
 /// Delete a removed remote/provider worktree's checkout on the box over ssh.
@@ -1055,7 +1723,7 @@ pub fn purge_worktree_files(loc: &crate::remote::GitLoc) -> Result<(), String> {
 /// lost; absence of a `.git` marker is not proof of ownership. An already
 /// absent path still counts as removed.
 pub fn remove(root: &Path, path: &Path, branch: &str, delete_branch: bool) -> bool {
-    remove_detailed(root, path, branch, delete_branch).is_ok()
+    remove_detailed(root, path, branch, delete_branch, false).is_ok()
 }
 
 /// Whether git's stderr says the command lost a lock race (transient) rather
@@ -1088,7 +1756,20 @@ impl std::fmt::Display for DestructiveError {
 
 /// Run a destructive git command, keeping stderr so a failure carries its
 /// reason, and retry within a bound only when it lost a lock race.
-fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
+///
+/// Arguments are `OsStr`-like so a non-UTF-8 worktree path reaches Git
+/// byte-for-byte. A refusal with no stderr still names the command and its
+/// exit status, so callers never report an empty reason.
+fn git_destructive<S: AsRef<std::ffi::OsStr>>(
+    root: &Path,
+    args: &[S],
+) -> Result<(), DestructiveError> {
+    let describe = || {
+        args.iter()
+            .map(|arg| arg.as_ref().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     #[cfg(test)]
     if WORKTREE_NEXT_DESTRUCTIVE_TIMEOUT.replace(false) {
         return Err(DestructiveError::Failed(
@@ -1102,18 +1783,25 @@ fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
         #[cfg(test)]
         WORKTREE_DESTRUCTIVE_ATTEMPTS.set(attempt);
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let outcome = crate::git_run::git_run_fenced(root, args, &destructive_policy(), &cancel);
+        let outcome = crate::git_run::git_run_fenced_os(root, args, &destructive_policy(), &cancel);
         match outcome {
             outcome if outcome.is_success() => return Ok(()),
-            crate::git_run::GitOutcome::Exit { stderr_tail, .. } => {
+            crate::git_run::GitOutcome::Exit { code, stderr_tail } => {
                 if attempt >= LOCK_RETRY_ATTEMPTS || !is_lock_contention(&stderr_tail) {
+                    if stderr_tail.trim().is_empty() {
+                        let code = code.map_or_else(|| "a signal".to_string(), |c| c.to_string());
+                        return Err(DestructiveError::Refused(format!(
+                            "git {} exited with {code}",
+                            describe()
+                        )));
+                    }
                     return Err(DestructiveError::Refused(stderr_tail));
                 }
             }
             outcome => {
                 return Err(DestructiveError::Failed(format!(
                     "git {}: {outcome}",
-                    args.join(" ")
+                    describe()
                 )));
             }
         }
@@ -1126,12 +1814,32 @@ fn git_destructive(root: &Path, args: &[&str]) -> Result<(), DestructiveError> {
 /// [`remove`], but a failure says why (git's own stderr or the ownership
 /// reason) so a multi-target delete can report each target that did not go.
 /// A failed branch delete after a successful removal is a warning, not an
-/// error: the worktree is gone.
+/// error: the worktree is gone. `discard_local_changes` is explicit
+/// authorization to pass `--force`; without it Git's refusal preserves edits.
 pub fn remove_detailed(
     root: &Path,
     path: &Path,
     branch: &str,
     delete_branch: bool,
+    discard_local_changes: bool,
+) -> Result<(), String> {
+    // A refused removal (local edits) is retried with --force only when the
+    // caller holds explicit discard authorization.
+    remove_detailed_inner(root, path, branch, delete_branch, discard_local_changes)
+}
+
+/// Remove a registered worktree without retrying a refused removal with force.
+/// Automatic cleanup uses this after revalidating identity and cleanliness.
+pub fn remove_detailed_no_force(root: &Path, path: &Path) -> Result<(), String> {
+    remove_detailed_inner(root, path, "", false, false)
+}
+
+fn remove_detailed_inner(
+    root: &Path,
+    path: &Path,
+    branch: &str,
+    delete_branch: bool,
+    force_retry: bool,
 ) -> Result<(), String> {
     let _lock = acquire_mutation_lock(root).map_err(|error| {
         format!(
@@ -1140,21 +1848,38 @@ pub fn remove_detailed(
             util::git_common_dir(root).join("thegn-git.lock").display()
         )
     })?;
-    let path_s = path.to_string_lossy();
+    let path_s = path.as_os_str();
     let mut failure = None;
     let mut removed = true;
-    if let Err(first) = git_destructive(root, &["worktree", "remove", &path_s]) {
+    if let Err(first) = git_destructive(
+        root,
+        &[std::ffi::OsStr::new("worktree"), "remove".as_ref(), path_s],
+    ) {
         match first {
             DestructiveError::Refused(first) => {
-                match git_destructive(root, &["worktree", "remove", "--force", &path_s]) {
-                    Ok(()) => {}
-                    Err(forced) => {
-                        removed = false;
-                        failure = Some(if forced.to_string().is_empty() {
-                            first
-                        } else {
-                            forced.to_string()
-                        });
+                if !force_retry {
+                    removed = false;
+                    failure = Some(first);
+                    // Keep the ordinary refusal and never retry this automatic removal.
+                } else {
+                    match git_destructive(
+                        root,
+                        &[
+                            std::ffi::OsStr::new("worktree"),
+                            "remove".as_ref(),
+                            "--force".as_ref(),
+                            path_s,
+                        ],
+                    ) {
+                        Ok(()) => {}
+                        Err(forced) => {
+                            removed = false;
+                            failure = Some(if forced.to_string().is_empty() {
+                                first
+                            } else {
+                                forced.to_string()
+                            });
+                        }
                     }
                 }
             }
@@ -1232,7 +1957,7 @@ fn git_worktree_registration(root: &Path, path: &Path) -> Option<bool> {
     let outcome = crate::git_run::git_run(
         root,
         &util::WORKTREE_LIST_Z,
-        &crate::git_run::GitPolicy::read(worktree_git_deadline()),
+        &crate::git_run::GitPolicy::read(worktree_list_deadline()),
         &cancel,
     );
     let porcelain = outcome.into_text().ok()?;
@@ -1307,12 +2032,39 @@ pub fn clean_target(path: &Path) -> std::io::Result<u64> {
     let cleaned = if has_cargo && util::have("cargo") {
         // `cargo clean` takes the build lock, so it can't corrupt a concurrent
         // build — it waits. Fall back to rm if cargo errors (e.g. no toolchain).
-        std::process::Command::new("cargo")
+        // Never inherit stdio: this runs inside the live host (monitor
+        // auto-clean, hydrate on merge) and cargo's "Removed N files" line or
+        // an error would land on the TUI's alternate screen. Keep stderr for
+        // the log instead.
+        match std::process::Command::new("cargo")
             .arg("clean")
             .current_dir(path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .output()
+        {
+            Ok(output) if output.status.success() => true,
+            Ok(output) => {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    status = %output.status,
+                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                    "cargo clean failed; removing target directly"
+                );
+                false
+            }
+            Err(error) => {
+                tracing::debug!(
+                    target: "thegn::worktree",
+                    path = %path.display(),
+                    %error,
+                    "could not run cargo clean; removing target directly"
+                );
+                false
+            }
+        }
     } else {
         false
     };
@@ -1339,8 +2091,63 @@ pub enum RenameRecovery {
     RolledBack,
 }
 
+const RENAME_INTENT_DIR: &str = "thegn-rename-state";
+const RENAME_INTENT_FILE: &str = "intent.json";
+const LEGACY_RENAME_INTENT_FILE: &str = "thegn-rename-intent.json";
+const RENAME_INTENT_LIMIT: u64 = 1024 * 1024;
+
+fn rename_intent_dir_path(root: &Path) -> PathBuf {
+    util::git_common_dir(root).join(rename_intent_dir_name())
+}
+
+fn rename_intent_dir_name() -> String {
+    #[cfg(unix)]
+    {
+        format!("{RENAME_INTENT_DIR}-{}", nix::unistd::geteuid().as_raw())
+    }
+    #[cfg(not(unix))]
+    {
+        RENAME_INTENT_DIR.to_owned()
+    }
+}
+
 fn rename_intent_path(root: &Path) -> PathBuf {
-    util::git_common_dir(root).join("thegn-rename-intent.json")
+    rename_intent_dir_path(root).join(RENAME_INTENT_FILE)
+}
+
+fn legacy_rename_intent_path(root: &Path) -> PathBuf {
+    util::git_common_dir(root).join(LEGACY_RENAME_INTENT_FILE)
+}
+
+fn open_rename_intent_dir(root: &Path) -> std::io::Result<crate::fsperm::PrivateDir> {
+    let name = rename_intent_dir_name();
+    crate::fsperm::ensure_private_dir_beneath(&util::git_common_dir(root), Path::new(&name))
+}
+
+fn read_legacy_rename_intent(root: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    let path = legacy_rename_intent_path(root);
+    let file = match crate::fsperm::open_regular_file_nofollow(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !crate::fsperm::owned_by_current_user(&file.metadata()?) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "legacy rename intent is owned by another user",
+        ));
+    }
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    file.take(RENAME_INTENT_LIMIT.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > RENAME_INTENT_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "legacy rename intent exceeds the read limit",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn write_rename_intent(root: &Path, intent: &RenameIntent) -> Result<(), String> {
@@ -1351,22 +2158,44 @@ fn write_rename_intent(root: &Path, intent: &RenameIntent) -> Result<(), String>
             path.display()
         )
     })?;
-    crate::fsperm::write_owner_only_atomic(&path, &bytes).map_err(|error| {
-        format!(
-            "could not write rename intent at {}: {error}",
-            path.display()
-        )
-    })
+    open_rename_intent_dir(root)
+        .map_err(|error| {
+            format!(
+                "could not access rename intent directory at {}: {error}",
+                path.display()
+            )
+        })?
+        .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
+        .map(|_| ())
+        .map_err(|error| {
+            format!(
+                "could not write rename intent at {}: {error}",
+                path.display()
+            )
+        })
 }
 
 fn clear_rename_intent(root: &Path) -> Result<(), String> {
     let path = rename_intent_path(root);
-    match std::fs::remove_file(&path) {
+    let directory = open_rename_intent_dir(root).map_err(|error| {
+        format!(
+            "could not access rename intent directory at {}: {error}",
+            path.display()
+        )
+    })?;
+    directory.remove_file(RENAME_INTENT_FILE).map_err(|error| {
+        format!(
+            "could not remove rename intent at {}: {error}",
+            path.display()
+        )
+    })?;
+    let legacy = legacy_rename_intent_path(root);
+    match std::fs::remove_file(&legacy) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!(
-            "could not remove rename intent at {}: {error}",
-            path.display()
+            "could not remove legacy rename intent at {}: {error}",
+            legacy.display()
         )),
     }
 }
@@ -1405,7 +2234,28 @@ pub fn reconcile_rename_intent(root: &Path) -> Result<Option<RenameRecovery>, St
 /// only. This does not run git or acquire the repository mutation lock.
 pub fn rename_intent_pending(root: &Path) -> Result<bool, String> {
     let path = rename_intent_path(root);
-    match std::fs::symlink_metadata(&path) {
+    let directory = match open_rename_intent_dir(root) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "could not inspect rename intent at {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if directory
+        .entry_exists_nofollow(RENAME_INTENT_FILE)
+        .map_err(|error| {
+            format!(
+                "could not inspect rename intent at {}: {error}",
+                path.display()
+            )
+        })?
+    {
+        return Ok(true);
+    }
+    match std::fs::symlink_metadata(legacy_rename_intent_path(root)) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!(
@@ -1419,9 +2269,38 @@ pub(crate) fn reconcile_rename_intent_locked(
     root: &Path,
 ) -> Result<Option<RenameRecovery>, String> {
     let path = rename_intent_path(root);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let directory = match open_rename_intent_dir(root) {
+        Ok(directory) => directory,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!(
+                "could not read rename intent at {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    let bytes = match directory.read_regular(RENAME_INTENT_FILE, RENAME_INTENT_LIMIT) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => match read_legacy_rename_intent(root) {
+            Ok(Some(bytes)) => {
+                directory
+                    .write_owner_only_atomic(RENAME_INTENT_FILE, &bytes)
+                    .map_err(|error| {
+                        format!(
+                            "could not migrate rename intent at {}: {error}",
+                            path.display()
+                        )
+                    })?;
+                bytes
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Err(format!(
+                    "could not read legacy rename intent at {}: {error}",
+                    legacy_rename_intent_path(root).display()
+                ));
+            }
+        },
         Err(error) => {
             return Err(format!(
                 "could not read rename intent at {}: {error}",
@@ -1657,6 +2536,48 @@ mod hook_fence_tests;
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn git_metadata_file_limit_is_independent_of_stdout_cap_and_trims_trailing_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let gitfile = dir.path().join(".git");
+        let mut contents = b"gitdir: /tmp/admin".to_vec();
+        contents.resize(contents.len() + 20 * 1024, b'\n');
+        std::fs::write(&gitfile, &contents).unwrap();
+        let read = read_small_file(&gitfile).unwrap();
+        assert_eq!(trim_line_end(&read), b"gitdir: /tmp/admin");
+        assert!(contents.len() < MAX_GIT_METADATA_FILE_SIZE);
+        const { assert!(MAX_GIT_METADATA_FILE_SIZE < MAX_GIT_WORKTREE_LIST_OUTPUT) };
+    }
+
+    #[test]
+    fn population_command_is_noninteractive_nonrecursive_and_fenced() {
+        let path = Path::new("/tmp/example-worktree");
+        let admin = Path::new("/tmp/example-common/worktrees/example");
+        let command = worktree_population_command(path, admin, "deadbeef");
+        let args = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "core.hooksPath=/dev/null")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "core.fsmonitor=false")
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "-c" && pair[1] == "submodule.recurse=false")
+        );
+        assert!(args.iter().any(|argument| argument == "read-tree"));
+        assert!(args.iter().any(|argument| argument == "deadbeef"));
+        assert!(command.get_envs().any(|(key, value)| key.to_string_lossy()
+            == "GIT_TERMINAL_PROMPT"
+            && value.is_some_and(|value| value.to_string_lossy() == "0")));
+    }
+
     fn temp_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("tg-wt-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir); // best-effort: test setup: fresh scratch dir
@@ -1740,7 +2661,7 @@ mod tests {
         let lock_path = util::git_common_dir(&repo).join("thegn-git.lock");
         std::fs::create_dir(&lock_path).unwrap();
 
-        let error = remove_detailed(&repo, &path, "locked", true).unwrap_err();
+        let error = remove_detailed(&repo, &path, "locked", true, true).unwrap_err();
         assert!(error.contains("mutation lock"), "{error}");
         assert!(
             error.contains(&lock_path.to_string_lossy().to_string()),
@@ -1748,6 +2669,27 @@ mod tests {
         );
         assert!(path.exists(), "the worktree must remain untouched");
         assert!(branch_exists(&repo, "locked"), "the branch must remain");
+    }
+
+    #[test]
+    fn remove_detailed_preserves_edits_without_discard_authorization() {
+        let repo = temp_repo("dirty-no-discard");
+        let path = repo.join(".wt-dirty-no-discard");
+        assert!(util::git_ok(
+            &repo,
+            &["worktree", "add", "-q", "-b", "dirty-no-discard", &path.to_string_lossy()]
+        ));
+        let edit = path.join("local-edit.txt");
+        std::fs::write(&edit, "keep me").unwrap();
+
+        let error = remove_detailed(&repo, &path, "dirty-no-discard", false, false)
+            .expect_err("Git must refuse dirty removal without discard authorization");
+
+        assert!(error.contains("uncommitted changes"), "{error}");
+        assert_eq!(std::fs::read_to_string(&edit).unwrap(), "keep me");
+        assert!(path.exists());
+        assert!(branch_exists(&repo, "dirty-no-discard"));
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -1773,7 +2715,7 @@ mod tests {
         // remove would succeed, so this deterministically checks that a
         // supervision failure is not retried with --force.
         WORKTREE_NEXT_DESTRUCTIVE_TIMEOUT.set(true);
-        let result = remove_detailed(&repo, &path, "deadline", true);
+        let result = remove_detailed(&repo, &path, "deadline", true, true);
 
         let Err(error) = result else {
             panic!("timed-out remove unexpectedly succeeded");
@@ -1933,6 +2875,46 @@ mod tests {
         assert!(default_branch_checked(&not_repo).is_err());
     }
 
+    /// The no-origin/HEAD answer is remembered per repository (no git on a
+    /// repeat call) and re-probed as soon as a ref it depends on moves.
+    #[test]
+    fn default_branch_is_memoised_per_repository_until_its_refs_change() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        let before = util::core_git_spawn_count();
+        for _ in 0..5 {
+            assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+        }
+        assert_eq!(
+            util::core_git_spawn_count(),
+            before,
+            "memo hits spawn no git"
+        );
+
+        assert!(
+            util::git_cmd(&repo)
+                .args(["update-ref", "refs/remotes/origin/trunk", "HEAD"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "symbolic-ref",
+                    "refs/remotes/origin/HEAD",
+                    "refs/remotes/origin/trunk",
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(default_branch_checked(&repo).unwrap(), "trunk");
+    }
+
     #[test]
     fn default_branch_best_effort_uses_origin_main_master_and_head_fallbacks() {
         let scratch = tempfile::tempdir().unwrap();
@@ -2063,7 +3045,7 @@ mod tests {
                 wait.set(Some(Duration::from_millis(100)));
             });
             sender
-                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true))
+                .send(remove_detailed(&worker_repo, &worker_path, "timeout", true, true))
                 .unwrap();
         });
 
@@ -2117,6 +3099,217 @@ mod tests {
         assert!(error.message.contains("timed out"), "{}", error.message);
         assert!(!path.exists());
         assert!(!branch_exists(&repo, "timeout-add"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_releases_the_repository_lock_before_checkout_materialization() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+
+        let marker = scratch.path().join("smudge-started");
+        let release = scratch.path().join("smudge-release");
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.slow.smudge"])
+                .arg(format!(
+                    "touch {}; while [ ! -e {} ]; do sleep 0.01; done; cat",
+                    shell_quote(&marker.to_string_lossy()),
+                    shell_quote(&release.to_string_lossy())
+                ))
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.slow.clean", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join(".gitattributes"), "slow.txt filter=slow\n").unwrap();
+        std::fs::write(repo.join("slow.txt"), "checkout payload\n").unwrap();
+        assert!(
+            util::git_cmd(&repo)
+                .args(["add", ".gitattributes", "slow.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["commit", "-q", "-m", "add filtered file"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let cfg = scratch_cfg(&repo);
+        let path = repo.join(".wt-materialize-outside-lock");
+        let worker_repo = repo.clone();
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || {
+            add_checked_with_state(
+                &worker_repo,
+                "materialize-outside-lock",
+                "main",
+                &worker_path,
+                &cfg,
+            )
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(marker.exists(), "the delayed checkout filter did not start");
+        let lock = util::try_lock_git_mutations_within(&repo, Duration::from_millis(500))
+            .expect("another repository mutation must proceed during checkout materialization");
+        drop(lock);
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "advance base during checkout"
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let advanced = util::git_cmd(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(advanced.status.success());
+        let advanced = String::from_utf8_lossy(&advanced.stdout).trim().to_owned();
+        assert!(
+            util::git_cmd(&repo)
+                .args([
+                    "update-ref",
+                    "refs/heads/materialize-outside-lock",
+                    &advanced
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(release, "continue\n").unwrap();
+        worker
+            .join()
+            .unwrap()
+            .expect("worktree creation must finish after its checkout filter");
+        assert_eq!(
+            std::fs::read_to_string(path.join("slow.txt")).unwrap(),
+            "checkout payload\n"
+        );
+        let branch_tip = util::git_cmd(&repo)
+            .args(["rev-parse", "refs/heads/materialize-outside-lock"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&branch_tip.stdout).trim(), advanced);
+    }
+
+    #[test]
+    fn concurrent_creates_all_finish_after_queueing_for_the_repository_lock() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = scratch_cfg(&repo);
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let workers = ["queued-one", "queued-two", "queued-three"]
+            .into_iter()
+            .map(|branch| {
+                let worker_repo = repo.clone();
+                let worker_path = repo.join(format!(".wt-{branch}"));
+                let worker_cfg = cfg.clone();
+                let worker_gate = std::sync::Arc::clone(&gate);
+                std::thread::spawn(move || {
+                    worker_gate.wait();
+                    let result =
+                        add_checked(&worker_repo, branch, "main", &worker_path, &worker_cfg);
+                    (branch, worker_path, result)
+                })
+            })
+            .collect::<Vec<_>>();
+        gate.wait();
+        for worker in workers {
+            let (branch, path, result) = worker.join().unwrap();
+            result.unwrap_or_else(|error| panic!("queued create {branch} failed: {error}"));
+            assert!(path.join(".git").exists());
+            assert!(branch_exists(&repo, branch));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_checkout_rolls_back_registration_and_owned_branch_for_retry() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.smudge", "exit 1"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.clean", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        // Git ignores a failing smudge filter unless the driver is required.
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.required", "true"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        std::fs::write(repo.join(".gitattributes"), "fail.txt filter=fail\n").unwrap();
+        std::fs::write(repo.join("fail.txt"), "materialization fails\n").unwrap();
+        assert!(
+            util::git_cmd(&repo)
+                .args(["add", ".gitattributes", "fail.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            util::git_cmd(&repo)
+                .args(["commit", "-q", "-m", "add failing filter"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let path = repo.join(".wt-retry-after-checkout-failure");
+        let cfg = scratch_cfg(&repo);
+        let error =
+            add_checked(&repo, "retry-after-checkout-failure", "main", &path, &cfg).unwrap_err();
+        assert!(error.contains("checkout failed"), "{error}");
+        assert!(!path.exists());
+        assert!(!branch_exists(&repo, "retry-after-checkout-failure"));
+
+        assert!(
+            util::git_cmd(&repo)
+                .args(["config", "filter.fail.smudge", "cat"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        add_checked(&repo, "retry-after-checkout-failure", "main", &path, &cfg).unwrap();
+        assert!(path.join("fail.txt").exists());
     }
 
     #[test]
@@ -2210,6 +3403,43 @@ mod tests {
     }
 
     #[test]
+    fn branch_name_checked_refuses_a_name_without_alphanumerics() {
+        let repo = temp_repo("empty-slug");
+        let cfg = Config::default();
+        assert_eq!(human_base("!!!", &cfg), cfg.branch_prefix);
+        let err = branch_name_checked(&repo, Some("!!!"), &cfg).unwrap_err();
+        assert!(err.contains("no letters or digits"), "{err}");
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[test]
+    fn branch_name_checked_refuses_when_an_ancestor_branch_exists() {
+        let repo = temp_repo("ancestor-branch");
+        assert!(util::git_ok(&repo, &["branch", "thegn"]));
+        let cfg = Config {
+            branch_prefix: "thegn/".into(),
+            ..Config::default()
+        };
+        // On a worker thread: the regression is an endless dedupe loop, which
+        // must fail this test rather than hang the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_repo = repo.clone();
+        std::thread::spawn(move || {
+            tx.send(branch_name_checked(&worker_repo, Some("lane"), &cfg))
+                .expect("test receiver outlives the worker");
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("branch_name_checked spun on an ancestor collision")
+            .unwrap_err();
+        assert!(err.contains("branch 'thegn' already exists"), "{err}");
+        let taken = BranchSet::from_names(["thegn".to_string()]);
+        assert_eq!(taken.ancestor_taken("thegn/lane"), Some("thegn"));
+        assert_eq!(taken.ancestor_taken("thegn-lane"), None);
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[test]
     fn human_base_slugifies() {
         let cfg = Config::default();
         assert_eq!(
@@ -2219,10 +3449,284 @@ mod tests {
     }
 
     #[test]
+    fn issue_branch_name_expands_every_token() {
+        assert_eq!(
+            issue_branch_name(
+                DEFAULT_ISSUE_BRANCH_TEMPLATE,
+                "linear",
+                "ENG-42",
+                "Fix the login race"
+            ),
+            "eng-42-fix-the-login-race"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}/{identifier}", "github", "#7", "ignored"),
+            "github-7"
+        );
+        // A blank template falls back to the default.
+        assert_eq!(issue_branch_name("  ", "linear", "ENG-1", "Hi"), "eng-1-hi");
+        // Literal text and unknown tokens are kept, sanitized.
+        assert_eq!(
+            issue_branch_name("wip {identifier} {owner}", "jira", "OPS-3", "x"),
+            "wip-ops-3-owner"
+        );
+    }
+
+    #[test]
+    fn issue_title_tokens_are_not_reinterpreted_as_template_directives() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "linear", "ENG-42", "fix {provider}"),
+            "eng-42-fix-provider"
+        );
+    }
+
+    #[test]
+    fn issue_branch_name_defaults_missing_fields() {
+        assert_eq!(
+            issue_branch_name("{identifier}-{slug}", "", "", ""),
+            "issue"
+        );
+        assert_eq!(
+            issue_branch_name("{provider}-{identifier}", "", "", "t"),
+            "tracker-issue"
+        );
+        // An empty title drops out instead of leaving a dangling dash.
+        assert_eq!(
+            issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-9", ""),
+            "eng-9"
+        );
+        // A template that sanitizes to nothing still yields a usable name.
+        assert_eq!(issue_branch_name("!!!", "linear", "ENG-9", "t"), "issue");
+    }
+
+    #[test]
+    fn issue_branch_name_sanitizes_hostile_and_long_titles() {
+        let name = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            "../../etc/passwd; rm -rf ~ `x` café: ~^:?*[\\",
+        );
+        assert_eq!(name, "eng-5-etc-passwd-rm-rf-x-caf");
+        assert!(crate::git_operand::branch_name(&name).is_ok());
+
+        let long = issue_branch_name(
+            DEFAULT_ISSUE_BRANCH_TEMPLATE,
+            "linear",
+            "ENG-5",
+            &"word ".repeat(40),
+        );
+        assert!(long.chars().count() <= ISSUE_BRANCH_MAX_CHARS);
+        assert!(!long.ends_with('-'), "{long}");
+    }
+
+    #[test]
+    fn issue_branch_name_collisions_are_suffixed_by_dedupe() {
+        let cfg = Config::default();
+        let tail = issue_branch_name(DEFAULT_ISSUE_BRANCH_TEMPLATE, "linear", "ENG-42", "Fix");
+        let base = human_base(&tail, &cfg);
+        let taken = BranchSet::from_names([base.clone(), format!("{base}-1")]);
+        assert_eq!(dedupe(&base, &taken), format!("{base}-2"));
+        // A free name is used as-is.
+        assert_eq!(dedupe(&base, &BranchSet::from_names([])), base);
+    }
+
+    #[test]
     fn dedupe_suffixes_until_free() {
         let taken = BranchSet::from_names(["a".into(), "a-1".into()]);
         assert_eq!(dedupe("a", &taken), "a-2");
         assert_eq!(dedupe("b", &taken), "b");
+    }
+
+    #[test]
+    fn dedupe_terminates_when_an_ancestor_branch_is_taken() {
+        // `feat` exists, so Git can never create `feat/x` or any `feat/x-N`;
+        // the suffix loop used to spin forever on this input.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let taken = BranchSet::from_names(["feat".into()]);
+            let _ = tx.send(dedupe("feat/x", &taken)); // best-effort: receiver may have timed out
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dedupe must terminate when an ancestor branch is taken");
+        assert_eq!(result, "feat/x");
+        let taken = BranchSet::from_names(["feat/x/y".into()]);
+        assert_eq!(dedupe("feat/x", &taken), "feat/x-1");
+    }
+
+    #[test]
+    fn branch_name_checked_refuses_a_taken_ancestor() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = Config {
+            branch_prefix: "lanes/".into(),
+            ..Default::default()
+        };
+        assert!(util::git_ok(&repo, &["branch", "lanes"]));
+        assert!(util::git_ok(&repo, &["tag", "lanes"]));
+        let error = branch_name_checked(&repo, Some("lane"), &cfg).unwrap_err();
+        assert!(
+            error.contains("cannot be created because branch 'lanes' already exists"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn add_keeps_a_dash_base_as_an_operand() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let path = scratch.path().join("lane");
+        // Unfenced, Git parsed this base as the `--no-checkout` flag and
+        // created a worktree off HEAD; it must be refused as a bad ref.
+        let error =
+            add_checked_with_state(&repo, "lane", "--no-checkout", &path, &Config::default())
+                .unwrap_err();
+        assert!(!error.branch_created, "{error:?}");
+        assert!(!path.exists(), "{error:?}");
+        assert_eq!(branch_exists_checked(&repo, "lane"), Ok(false));
+    }
+
+    #[test]
+    fn in_repo_add_keeps_an_unterminated_exclude_pattern_intact() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let exclude = repo.join(".git/info/exclude");
+        std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        std::fs::write(&exclude, "*.log").unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines, ["*.log", ".worktrees/"], "{contents:?}");
+    }
+
+    #[test]
+    fn in_repo_add_writes_the_exclude_of_a_gitdir_file_checkout() {
+        // A checkout whose `.git` is a gitdir file (submodule-style) keeps
+        // `info/exclude` in its common dir, not under `<root>/.git/`.
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let separate = scratch.path().join("separate.git");
+        assert!(util::git_ok(
+            &repo,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &separate.to_string_lossy()
+            ]
+        ));
+        for args in [
+            &["config", "user.email", "t@t.t"][..],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(util::git_ok(&repo, args));
+        }
+        assert!(repo.join(".git").is_file());
+        let exclude = separate.join("info/exclude");
+        // Git's init template may ship an exclude file; start without one.
+        let _ = std::fs::remove_file(&exclude);
+        assert!(
+            !exclude.exists(),
+            "Git's absent exclude file must be created"
+        );
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        let contents = std::fs::read_to_string(&exclude).unwrap();
+        assert!(
+            contents.lines().any(|line| line == ".worktrees/"),
+            "{contents:?}"
+        );
+        assert!(util::git_ok(
+            &repo,
+            &["check-ignore", "-q", ".worktrees/lane"]
+        ));
+    }
+
+    #[test]
+    fn in_repo_add_does_not_edit_exclude_when_mutation_lock_times_out() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let exclude = util::git_common_dir(&repo).join("info/exclude");
+        let before = std::fs::read(&exclude).unwrap_or_default();
+        let held = util::try_lock_git_mutations(&repo).unwrap();
+        WORKTREE_MUTATION_LOCK_WAIT_OVERRIDE.set(Some(Duration::from_millis(1)));
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        let result =
+            add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg);
+        WORKTREE_MUTATION_LOCK_WAIT_OVERRIDE.set(None);
+        drop(held);
+        assert!(result.unwrap_err().lock_unavailable);
+        assert_eq!(std::fs::read(&exclude).unwrap_or_default(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_repo_add_does_not_follow_a_symlinked_gitdir_exclude() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let separate = scratch.path().join("separate.git");
+        assert!(util::git_ok(
+            &repo,
+            &[
+                "init",
+                "-q",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                &separate.to_string_lossy()
+            ]
+        ));
+        for args in [
+            &["config", "user.email", "t@t.t"][..],
+            &["config", "user.name", "t"],
+            &["config", "commit.gpgsign", "false"],
+            &["commit", "--allow-empty", "-q", "-m", "init"],
+        ] {
+            assert!(util::git_ok(&repo, args));
+        }
+        let outside = scratch.path().join("outside-exclude");
+        std::fs::write(&outside, b"*.important\n").unwrap();
+        let exclude = separate.join("info/exclude");
+        std::fs::remove_file(&exclude).unwrap();
+        std::os::unix::fs::symlink(&outside, &exclude).unwrap();
+        let cfg = Config {
+            worktree_mode: WorktreeMode::InRepo,
+            ..Default::default()
+        };
+        add_checked_with_state(&repo, "lane", "main", &repo.join(".worktrees/lane"), &cfg).unwrap();
+        assert_eq!(std::fs::read(&outside).unwrap(), b"*.important\n");
+    }
+
+    #[test]
+    fn git_exclude_rule_matching_uses_trailing_space_semantics() {
+        assert!(contains_git_exclude_rule(b".worktrees/  \n"));
+        assert!(!contains_git_exclude_rule(".worktrees/\u{a0}\n".as_bytes()));
+        assert!(!contains_git_exclude_rule(b".worktrees/\\ \n"));
     }
 
     #[test]
@@ -2314,13 +3818,59 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(120));
             let _ = std::fs::remove_file(release); // best-effort: test helper
         });
-        assert!(remove_detailed(&repo, &path, "locked", true).is_ok());
+        assert!(remove_detailed(&repo, &path, "locked", true, true).is_ok());
         t.join().unwrap();
         assert!(
             !branch_exists(&repo, "locked"),
             "retry must land the delete"
         );
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn destructive_refusal_with_empty_stderr_names_the_command() {
+        let repo = temp_repo("empty-stderr");
+        // `git config --get` of a missing key exits 1 with empty stderr, the
+        // shape a silent destructive failure has.
+        let err = git_destructive(&repo, &["config", "--get", "thegn.missing"]).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "git config --get thegn.missing exited with 1",
+        );
+        let _ = std::fs::remove_dir_all(&repo); // best-effort: test cleanup
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_detailed_handles_a_non_utf8_worktree_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = scratch.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        temp_repo_in(&repo);
+        let name = std::ffi::OsStr::from_bytes(b"lane-\xff");
+        let checkout = scratch.path().join(name);
+        match std::fs::create_dir(&checkout) {
+            Ok(()) => std::fs::remove_dir(&checkout).unwrap(),
+            Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                tracing::warn!(%error, "skipping: filesystem rejects non-UTF-8 names");
+                let _ = std::fs::remove_dir_all(&repo);
+                return;
+            }
+            Err(error) => panic!("unexpected scratch collision: {error}"),
+        }
+        assert!(
+            util::git_cmd(&repo)
+                .args(["worktree", "add", "-q", "-b", "odd"])
+                .arg(&checkout)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(checkout.is_dir());
+        remove_detailed(&repo, &checkout, "odd", true, false).unwrap();
+        assert!(!checkout.exists(), "the exact path must be removed");
+        assert!(!branch_exists(&repo, "odd"));
     }
 
     #[test]
@@ -2365,7 +3915,7 @@ mod tests {
             .cloned()
             .map(|(path, branch)| {
                 let repo = repo.clone();
-                std::thread::spawn(move || remove_detailed(&repo, &path, &branch, true))
+                std::thread::spawn(move || remove_detailed(&repo, &path, &branch, true, true))
             })
             .collect();
         for h in handles {
@@ -2383,7 +3933,7 @@ mod tests {
         let repo = temp_repo("why");
         let path = repo.join(".wt-orphan2");
         std::fs::create_dir_all(&path).unwrap();
-        let err = remove_detailed(&repo, &path, "", false).unwrap_err();
+        let err = remove_detailed(&repo, &path, "", false, false).unwrap_err();
         assert!(err.contains("Git-unregistered"), "{err}");
         let _ = std::fs::remove_dir_all(&repo);
     }
@@ -2459,6 +4009,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_target_does_not_let_cargo_write_to_the_terminal() {
+        const CHILD_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_CHILD";
+        const PROJECT_ENV: &str = "THEGN_CLEAN_TARGET_STDIO_PROJECT";
+        const STDERR_MARKER: &str = "CARGO_CLEAN_STDERR_SENTINEL";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let project = PathBuf::from(std::env::var_os(PROJECT_ENV).unwrap());
+            clean_target(&project).unwrap();
+            return;
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let bin = scratch.path().join("bin");
+        let project = scratch.path().join("project");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(project.join("target/debug")).unwrap();
+        std::fs::write(project.join("Cargo.toml"), b"[package]\n").unwrap();
+        std::fs::write(project.join("target/debug/bin"), vec![0u8; 16]).unwrap();
+        let mark = scratch.path().join("stdio");
+        let cargo = bin.join("cargo");
+        std::fs::write(
+            &cargo,
+            format!(
+                "#!/bin/sh\n\
+                 if [ /dev/stdout -ef /dev/null ]; then out=null; else out=inherited; fi\n\
+                 if [ /dev/stdin -ef /dev/null ]; then in=null; else in=inherited; fi\n\
+                 printf '%s %s\\n' \"$out\" \"$in\" > '{}'\n\
+                 echo '     Removed 3 files'\n\
+                 echo '{}' >&2\n",
+                mark.display(),
+                STDERR_MARKER
+            ),
+        )
+        .unwrap();
+        crate::fsperm::make_executable_for_test(&cargo).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "worktree::tests::clean_target_does_not_let_cargo_write_to_the_terminal",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .env(PROJECT_ENV, project.as_os_str())
+            .env("PATH", bin.as_os_str())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child test failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !output
+                .stderr
+                .windows(STDERR_MARKER.len())
+                .any(|window| window == STDERR_MARKER.as_bytes()),
+            "cargo stderr reached the child's parent stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap().trim(),
+            "null null",
+            "cargo clean must not inherit the host's stdout/stdin"
+        );
     }
 
     #[test]
@@ -2586,6 +4207,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn inspect_registered_aliases_share_identity_for_case_punctuation_and_unicode_branch() {
+        use std::os::unix::fs::symlink;
+
+        let repo = temp_repo("identity-aliases");
+        let cfg = scratch_cfg(&repo);
+        let branch = "MiXeD/punct+λ";
+        let path = allocate_worktree_path(&repo, branch, &cfg).unwrap();
+        add_checked(&repo, branch, "main", &path, &cfg).unwrap();
+        let canonical = inspect_registered(&repo, &path).unwrap();
+        assert_eq!(canonical.branch().unwrap().raw(), branch.as_bytes());
+
+        let alias = repo.join("linked-alias");
+        symlink(&path, &alias).unwrap();
+        assert_eq!(inspect_registered(&repo, &alias).unwrap(), canonical);
+
+        let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let target = std::fs::canonicalize(&path).unwrap();
+        let cwd_components: Vec<_> = cwd.components().collect();
+        let target_components: Vec<_> = target.components().collect();
+        let shared = cwd_components
+            .iter()
+            .zip(&target_components)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in &cwd_components[shared..] {
+            relative.push("..");
+        }
+        for component in &target_components[shared..] {
+            relative.push(component.as_os_str());
+        }
+        assert!(!relative.is_absolute());
+        assert_eq!(inspect_registered(&repo, &relative).unwrap(), canonical);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inspection_preserves_newline_and_non_utf8_paths_and_detached_state() {
         use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
@@ -2632,6 +4291,227 @@ mod tests {
         let _ = std::fs::remove_dir_all(&repo);
     }
 
+    /// A repository with thousands of worktrees prints a listing far larger
+    /// than the single-path identity bound; it must still parse.
+    #[test]
+    fn porcelain_listing_of_thousands_of_worktrees_parses_within_the_bound() {
+        let mut porcelain = Vec::new();
+        for i in 0..2_000 {
+            porcelain.extend_from_slice(
+                format!(
+                    "worktree /home/user/.worktrees/repo/feature-{i:05}\0HEAD {i:040x}\0branch refs/heads/feature/{i:05}\0\0"
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(porcelain.len() > MAX_GIT_IDENTITY_OUTPUT);
+        assert!(porcelain.len() < MAX_GIT_WORKTREE_LIST_OUTPUT);
+        let records = parse_worktree_identity_records(&porcelain).unwrap();
+        assert_eq!(records.len(), 2_000);
+        assert_eq!(
+            records[1_999].branch.as_ref().unwrap().raw(),
+            b"feature/01999"
+        );
+    }
+
+    /// Register `count` linked worktrees by writing Git's own admin layout
+    /// (`worktrees/<id>/{gitdir,HEAD,commondir}`, the checkout's `.git` file
+    /// and a loose branch ref), which `git worktree list` reads back exactly
+    /// as it reads `git worktree add` output, without `count` checkouts.
+    #[cfg(unix)]
+    fn register_many_worktrees(repo: &Path, count: usize) -> Vec<PathBuf> {
+        let common = repo.join(".git");
+        let head = util::git_out(repo, &["rev-parse", "HEAD"]).unwrap();
+        let head = head.trim();
+        (0..count)
+            .map(|i| {
+                let id = format!("many-{i:05}");
+                let worktree = repo.join(".many").join(&id);
+                let admin = common.join("worktrees").join(&id);
+                std::fs::create_dir_all(&worktree).unwrap();
+                std::fs::create_dir_all(&admin).unwrap();
+                std::fs::create_dir_all(common.join("refs/heads/many")).unwrap();
+                std::fs::write(
+                    admin.join("gitdir"),
+                    format!("{}/.git\n", worktree.display()),
+                )
+                .unwrap();
+                std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/many/{id}\n")).unwrap();
+                std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+                std::fs::write(
+                    worktree.join(".git"),
+                    format!("gitdir: {}\n", admin.display()),
+                )
+                .unwrap();
+                std::fs::write(
+                    common.join("refs/heads/many").join(&id),
+                    format!("{head}\n"),
+                )
+                .unwrap();
+                worktree
+            })
+            .collect()
+    }
+
+    /// Spawn budget for the per-row lookups a hydrate pass makes over a
+    /// registry of thousands of worktrees: every row's main worktree, the
+    /// repo's default branch asked once per row, and discovery's suppression
+    /// keys for every worktree. None of it may grow with the row count.
+    #[cfg(unix)]
+    #[test]
+    fn per_row_lookups_over_thousands_of_worktrees_spawn_a_constant_number_of_gits() {
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(scratch.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let many = register_many_worktrees(&repo, 2_000);
+        let rows: Vec<&Path> = std::iter::once(repo.as_path())
+            .chain(many.iter().map(PathBuf::as_path))
+            .collect();
+
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::git_spawn_stats::reset_for_test();
+        let spawns = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("rowbudget".into())
+                .spawn_scoped(scope, || {
+                    let count = || -> u64 {
+                        crate::git_spawn_stats::take_window()
+                            .into_iter()
+                            .filter(|(_, thread, _, _)| thread == "rowbudget")
+                            .map(|(_, _, _, count)| count)
+                            .sum()
+                    };
+                    for _pass in 0..2 {
+                        for row in &rows {
+                            assert_eq!(repo::main_worktree(row).as_deref(), Some(repo.as_path()));
+                        }
+                    }
+                    let main_worktree = count();
+                    for _row in &rows {
+                        assert_eq!(default_branch_checked(&repo).unwrap(), "main");
+                    }
+                    let default_branch = count();
+                    let keys = crate::worktree_suppress::keys_for_many(&rows);
+                    assert!(
+                        keys.iter()
+                            .all(|k| k.as_ref().is_ok_and(|k| k.admin.is_some()))
+                    );
+                    let suppression = count();
+                    (main_worktree, default_branch, suppression)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let (main_worktree, default_branch, suppression) = spawns;
+        assert_eq!(main_worktree, 0, "main_worktree reads the admin files");
+        assert!(
+            default_branch <= 3,
+            "{default_branch} spawns for one repository's default branch"
+        );
+        assert!(
+            suppression <= 4,
+            "{suppression} spawns for one repository's suppression keys"
+        );
+    }
+
+    /// Thousands of registered worktrees: the single-path probe no longer
+    /// trips the listing bound, and the batch resolves every identity with a
+    /// fixed number of git spawns, matching the single-path probe exactly.
+    #[cfg(unix)]
+    #[test]
+    fn inspect_registered_many_resolves_thousands_with_constant_git_spawns() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = tempfile::tempdir().unwrap();
+        let repo = std::fs::canonicalize(scratch.path()).unwrap().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        temp_repo_in(&repo);
+        let cfg = scratch_cfg(&repo);
+        let added = allocate_worktree_path(&repo, "feat/real", &cfg).unwrap();
+        add_checked(&repo, "feat/real", "main", &added, &cfg).unwrap();
+        let many = register_many_worktrees(&repo, 2_000);
+        let listing =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
+        assert!(
+            listing.len() > MAX_GIT_IDENTITY_OUTPUT,
+            "fixture must exceed the old bound"
+        );
+
+        let alias = repo.join("real-alias");
+        symlink(&added, &alias).unwrap();
+        let mut paths: Vec<&Path> = vec![repo.as_path(), added.as_path(), alias.as_path()];
+        paths.extend(many.iter().map(PathBuf::as_path));
+        let missing = repo.join("not-a-worktree");
+        std::fs::create_dir(&missing).unwrap();
+        paths.push(missing.as_path());
+
+        let _guard = crate::git_spawn_stats::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::git_spawn_stats::reset_for_test();
+        let (batch, spawns) = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("manywtprobe".into())
+                .spawn_scoped(scope, || {
+                    let batch = inspect_registered_many(&repo, &paths).unwrap();
+                    let spawns: Vec<_> = crate::git_spawn_stats::take_window()
+                        .into_iter()
+                        .filter(|(_, thread, _, _)| thread == "manywtprobe")
+                        .map(|(_, _, sub, count)| (sub, count))
+                        .collect();
+                    (batch, spawns)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        });
+        let spawned = |sub: &str| -> u64 {
+            spawns
+                .iter()
+                .filter(|(label, _)| label == sub)
+                .map(|(_, count)| count)
+                .sum()
+        };
+        assert_eq!(spawned("worktree"), 2, "spawns: {spawns:?}");
+        assert_eq!(spawned("rev-parse"), 2, "spawns: {spawns:?}");
+        assert_eq!(spawns.iter().map(|(_, count)| count).sum::<u64>(), 4);
+
+        assert_eq!(batch.len(), paths.len());
+        assert!(matches!(
+            batch.last(),
+            Some(Err(IdentityError::NotRegistered))
+        ));
+        let refused: Vec<_> = batch[..batch.len() - 1]
+            .iter()
+            .enumerate()
+            .filter_map(|(index, identity)| identity.as_ref().err().map(|error| (index, error)))
+            .take(5)
+            .collect();
+        assert!(refused.is_empty(), "refused: {refused:?}");
+        for (index, path) in paths.iter().enumerate().take(5) {
+            assert_eq!(
+                batch[index].as_ref().unwrap(),
+                &inspect_registered(&repo, path).unwrap(),
+                "batch and single-path identity differ for {}",
+                path.display()
+            );
+        }
+        assert_eq!(
+            batch[1].as_ref().unwrap(),
+            batch[2].as_ref().unwrap(),
+            "a symlink alias resolves to the registered identity"
+        );
+        assert_eq!(
+            batch[1999].as_ref().unwrap().branch().unwrap().raw(),
+            b"many/many-01996"
+        );
+    }
+
     #[test]
     fn replacement_during_inspection_is_rejected_by_snapshot_consistency() {
         let repo = temp_repo("identity-replacement");
@@ -2651,12 +4531,9 @@ mod tests {
                 .success()
         );
         let requested = std::fs::canonicalize(&path).unwrap();
-        let before = util::git_stdout_bounded(
-            &repo,
-            &["worktree", "list", "--porcelain", "-z"],
-            MAX_GIT_IDENTITY_OUTPUT,
-        )
-        .unwrap();
+        let before =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
         let before = registered_entry(
             &parse_worktree_identity_records(&before).unwrap(),
             &requested,
@@ -2669,12 +4546,9 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        let after = util::git_stdout_bounded(
-            &repo,
-            &["worktree", "list", "--porcelain", "-z"],
-            MAX_GIT_IDENTITY_OUTPUT,
-        )
-        .unwrap();
+        let after =
+            util::git_stdout_bounded(&repo, &util::WORKTREE_LIST_Z, MAX_GIT_WORKTREE_LIST_OUTPUT)
+                .unwrap();
         let after = registered_entry(
             &parse_worktree_identity_records(&after).unwrap(),
             &requested,
@@ -2888,6 +4762,10 @@ mod tests {
             "the readable per-repo parent is kept"
         );
         assert_ne!(pa, pb, "distinct repositories get distinct checkouts");
+        let identity_a = inspect_registered(&a, &a).unwrap();
+        let identity_b = inspect_registered(&b, &b).unwrap();
+        assert_ne!(identity_a.common_dir(), identity_b.common_dir());
+        assert_ne!(identity_a, identity_b);
         // A provisional placeholder never names the real checkout.
         assert_ne!(provisional_worktree_path(&a, "feat/a", &cfg), pa);
         let _ = std::fs::remove_dir_all(a.parent().unwrap());
@@ -3228,6 +5106,65 @@ mod tests {
         );
         assert!(!rename_intent_path(&repo).exists());
         assert!(branch_exists(&repo, "old"));
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[test]
+    fn rename_intent_reconciles_journal_from_the_legacy_common_dir_path() {
+        let repo = temp_repo("rename-intent-legacy-path");
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
+        let legacy = legacy_rename_intent_path(&repo);
+        std::fs::write(&legacy, serde_json::to_vec(&intent).unwrap()).unwrap();
+
+        assert!(rename_intent_pending(&repo).unwrap());
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert!(!legacy.exists());
+        assert!(!rename_intent_path(&repo).exists());
+        std::fs::remove_dir_all(&repo).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_intent_in_shared_git_dir_keeps_mode_and_private_journal_intact() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("rename-intent-shared-git-dir");
+        let common_dir = util::git_common_dir(&repo);
+        std::fs::set_permissions(&common_dir, std::fs::Permissions::from_mode(0o2775)).unwrap();
+        let before = std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777;
+        let cfg = scratch_cfg(&repo);
+        let old_path = allocate_worktree_path(&repo, "old", &cfg).unwrap();
+        add_checked(&repo, "old", "main", &old_path, &cfg).unwrap();
+        let intent = rename_intent_for(&repo, &old_path, &cfg);
+
+        write_rename_intent(&repo, &intent).unwrap();
+
+        let after = std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(after, before, "shared git directory mode changed");
+        let state_dir = rename_intent_dir_path(&repo);
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let journal = std::fs::read(rename_intent_path(&repo)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<RenameIntent>(&journal).unwrap(),
+            intent
+        );
+        assert_eq!(
+            reconcile_rename_intent(&repo).unwrap(),
+            Some(RenameRecovery::NotStarted)
+        );
+        assert_eq!(
+            std::fs::metadata(&common_dir).unwrap().permissions().mode() & 0o7777,
+            before
+        );
         std::fs::remove_dir_all(&repo).unwrap();
     }
 

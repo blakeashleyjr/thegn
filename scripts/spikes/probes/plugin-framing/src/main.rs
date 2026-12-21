@@ -100,12 +100,15 @@ fn pipelined(peer: &mut Peer, framed: bool, size: usize, count: usize) -> f64 {
     let start = Instant::now();
     let Peer { w, r, .. } = peer;
     std::thread::scope(|s| {
-        s.spawn(|| {
-            for i in 0..count {
-                w.write_all(&frame(framed, i as u64, &payload)).expect("w");
-            }
-            w.flush().expect("flush");
-        });
+        std::thread::Builder::new()
+            .name("plugin-framing-probe-pipeline-writer".into())
+            .spawn_scoped(s, || {
+                for i in 0..count {
+                    w.write_all(&frame(framed, i as u64, &payload)).expect("w");
+                }
+                w.flush().expect("flush");
+            })
+            .expect("spawn scoped probe pipeline writer");
         let mut line = String::new();
         for _ in 0..count {
             read_one(framed, r, &mut line);
@@ -142,23 +145,26 @@ fn bench(label: &str, mode: &str, cmd: &[String]) {
         let mut lat = Vec::with_capacity(iters);
         for i in 0..(iters + warm) {
             let t = Instant::now();
-            if frames_per_burst == 1 {
+            if size < CHUNK {
                 p.w.write_all(&frame(framed, i as u64, &payload))
                     .expect("w");
                 p.w.flush().expect("flush");
                 read_one(framed, &mut p.r, &mut line);
             } else {
-                // A burst larger than the pipe must be read while it is written,
-                // or writer and child deadlock on full pipes.
+                // The raw 32 KiB burst can exceed small pipes too, so drain it
+                // while writing rather than letting cat block on the reverse pipe.
                 let Peer { w, r, .. } = &mut p;
                 std::thread::scope(|s| {
-                    s.spawn(|| {
-                        for k in 0..frames_per_burst {
-                            let seq = (i * frames_per_burst + k) as u64;
-                            w.write_all(&frame(framed, seq, &payload)).expect("w");
-                        }
-                        w.flush().expect("flush");
-                    });
+                    std::thread::Builder::new()
+                        .name("plugin-framing-probe-writer".into())
+                        .spawn_scoped(s, || {
+                            for k in 0..frames_per_burst {
+                                let seq = (i * frames_per_burst + k) as u64;
+                                w.write_all(&frame(framed, seq, &payload)).expect("w");
+                            }
+                            w.flush().expect("flush");
+                        })
+                        .expect("spawn scoped probe writer");
                     for _ in 0..frames_per_burst {
                         read_one(framed, r, &mut line);
                     }

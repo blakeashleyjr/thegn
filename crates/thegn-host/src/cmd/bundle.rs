@@ -17,11 +17,15 @@
 use anyhow::{Context, Result};
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thegn_core::config::Config;
 
 /// Default lines of each log sink to include.
 const TAIL_LINES: usize = 500;
+
+/// Most bytes read from the end of one log sink; a tail never loads the whole
+/// (possibly unrotated) file.
+const MAX_TAIL_READ_BYTES: u64 = 1024 * 1024;
 
 /// Largest retained crash report the bundle will read; a bigger one is omitted
 /// (never truncated, so redaction patterns are not cut).
@@ -106,7 +110,9 @@ pub fn run(
 
     // gzip the tar and write it out.
     let gz = gzip(&tar.finish()).context("gzip bundle")?;
-    std::fs::write(&out, gz).with_context(|| format!("write {}", out.display()))?;
+    // Owner-only (0600): the archive holds diagnostics the user has not yet
+    // reviewed, so other local users must not be able to read it.
+    write_private_archive(&out, &gz).with_context(|| format!("write {}", out.display()))?;
 
     // Print the manifest so the user sees exactly what they are about to share.
     print!("{manifest}");
@@ -115,8 +121,11 @@ pub fn run(
 }
 
 /// The effective config serialized to TOML with secret scalar values replaced by
-/// the redaction placeholder (keys matched by the log/diagnostics sensitive-key
-/// predicate — the sibling of the MCP config redactor).
+/// the redaction placeholder. Masks values under keys matched by the
+/// log/diagnostics sensitive-key predicate, values at the canonical
+/// credential-bearing paths (`thegn_core::redact::is_sensitive_path`: calendar
+/// account URLs, usernames, env values and argv), every value of an `env` map,
+/// and the userinfo and query/fragment of any URL in any remaining string.
 fn redacted_config_toml(cfg: &Config) -> String {
     match toml::Value::try_from(cfg) {
         Ok(mut v) => {
@@ -128,45 +137,156 @@ fn redacted_config_toml(cfg: &Config) -> String {
     }
 }
 
-/// Recursively replace secret scalar values in a `toml::Value` tree.
+/// Recursively replace secret scalar values in a `toml::Value` tree, tracking
+/// the key path from the config root so path-based rules apply.
 fn redact_toml(v: &mut toml::Value) {
+    redact_toml_at(&mut Vec::new(), v, false);
+}
+
+/// `masked` is set below a sensitive key: a scalar there is replaced, and so is
+/// every scalar element of an array there. The model-proxy key lanes are a
+/// real example: `api_keys` is a `Vec<String>` of SecretRefs, and leaving array
+/// elements intact would disclose those refs in the support archive even
+/// though the singular `api_key` is masked. A table below a sensitive key is
+/// recursed by its own keys rather than masked wholesale.
+fn redact_toml_at(path: &mut Vec<String>, v: &mut toml::Value, masked: bool) {
     match v {
         toml::Value::Table(t) => {
             for (k, val) in t.iter_mut() {
-                if thegn_core::log_redact::is_sensitive_key(k) {
-                    redact_sensitive_toml(val);
-                } else {
-                    redact_toml(val);
-                }
+                path.push(k.clone());
+                let sensitive = thegn_core::log_redact::is_sensitive_key(k);
+                redact_toml_at(path, val, sensitive);
+                path.pop();
             }
         }
-        toml::Value::Array(a) => a.iter_mut().for_each(redact_toml),
+        toml::Value::Array(items) => {
+            for (i, item) in items.iter_mut().enumerate() {
+                path.push(i.to_string());
+                redact_toml_at(path, item, masked);
+                path.pop();
+            }
+        }
+        toml::Value::String(s) => {
+            if masked || thegn_core::redact::is_sensitive_path(path) || is_env_value(path) {
+                *v = toml::Value::String(thegn_core::log_redact::REDACTED.to_string());
+            } else {
+                *s = redact_url_secrets(s);
+            }
+        }
+        _ if masked => *v = toml::Value::String(thegn_core::log_redact::REDACTED.to_string()),
         _ => {}
     }
 }
 
-/// Redact a sensitive scalar or every scalar element below a sensitive array.
-/// The model-proxy key lanes are a real example: `api_keys` is a `Vec<String>`
-/// of SecretRefs, and leaving array elements intact would disclose those refs
-/// in the support archive even though the singular `api_key` is masked.
-fn redact_sensitive_toml(v: &mut toml::Value) {
-    match v {
-        toml::Value::Table(_) => redact_toml(v),
-        toml::Value::Array(items) => items.iter_mut().for_each(redact_sensitive_toml),
-        _ => *v = toml::Value::String(thegn_core::log_redact::REDACTED.to_string()),
+/// A value directly inside an `env` map (`...env.NAME`): environment values are
+/// routinely credentials whose names match no predicate (`DATABASE_URL`), so a
+/// support archive keeps only the variable names.
+fn is_env_value(path: &[String]) -> bool {
+    // A bundle can itself be named `env` (`bundle.env.home`), so the key name
+    // alone does not identify an environment map. Real env fields are nested
+    // below their owning config entry (`bundle.<name>.env.<var>`, etc.).
+    path.len() >= 4 && path[path.len() - 2] == "env"
+}
+
+/// Mask the userinfo (`user:pass@`) and the query/fragment of every URL in a
+/// string: private ICS/CalDAV subscription URLs and DSNs carry credentials
+/// there. Scheme, host and path are kept so the archive stays diagnosable.
+fn redact_url_secrets(s: &str) -> String {
+    const REDACTED: &str = thegn_core::log_redact::REDACTED;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(scheme_end) = rest.find("://") {
+        let authority_start = scheme_end + 3;
+        let url_end = rest[authority_start..]
+            .find(|c: char| c.is_whitespace() || "\"<>".contains(c))
+            .map_or(rest.len(), |end| authority_start + end);
+        let url = &rest[authority_start..url_end];
+        out.push_str(&rest[..authority_start]);
+        let (authority, tail) = url.split_at(url.find(['/', '?', '#']).unwrap_or(url.len()));
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str(REDACTED);
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        match tail.find(['?', '#']) {
+            Some(q) if q + 1 < tail.len() => {
+                out.push_str(&tail[..=q]);
+                out.push_str(REDACTED);
+            }
+            _ => out.push_str(tail),
+        }
+        rest = &rest[url_end..];
     }
+    out.push_str(rest);
+    out
 }
 
 /// Read the last `n` lines of a log file, running each through the text redactor
 /// as a belt-and-braces pass (lines are already redacted at emit time). Missing
-/// file ⇒ empty.
+/// file ⇒ empty. Only the final `MAX_TAIL_READ_BYTES` are read, and invalid
+/// UTF-8 (raw stderr capture can hold any bytes) is replaced rather than
+/// dropping the whole tail.
 fn redacted_tail(path: &std::path::Path, n: usize) -> String {
-    let Ok(content) = std::fs::read_to_string(path) else {
+    use std::io::{Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let lines: Vec<&str> = content.lines().collect();
+    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(MAX_TAIL_READ_BYTES);
+    let starts_at_line_boundary = if start == 0 {
+        true
+    } else {
+        let mut previous = [0u8; 1];
+        if file.seek(SeekFrom::Start(start - 1)).is_err()
+            || file.read_exact(&mut previous).is_err()
+            || file.seek(SeekFrom::Start(start)).is_err()
+        {
+            return String::new();
+        }
+        previous[0] == b'\n'
+    };
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_TAIL_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    let content = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = content.lines().collect();
+    if start > 0 && !starts_at_line_boundary && !lines.is_empty() {
+        // The first line was cut mid-way by the byte window.
+        lines.remove(0);
+    }
     let start = lines.len().saturating_sub(n);
-    thegn_core::log_redact::redact_text(&lines[start..].join("\n"))
+    let tail = lines[start..].join("\n");
+    // The window may begin inside a PEM body: a closing marker before any
+    // opening one means it did. Then redact through that first closing marker.
+    let starts_inside_private_key = len > MAX_TAIL_READ_BYTES
+        && tail
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .find(|line| {
+                (line.starts_with("-----BEGIN ") || line.starts_with("-----END "))
+                    && line.ends_with(" PRIVATE KEY-----")
+            })
+            .is_some_and(|marker| marker.starts_with("-----END "));
+    if starts_inside_private_key {
+        let guarded = format!("-----BEGIN PRIVATE KEY-----\n{tail}");
+        let redacted = thegn_core::log_redact::redact_text(&guarded);
+        redacted
+            .split_once('\n')
+            .map(|(_, remainder)| remainder.to_string())
+            .unwrap_or_default()
+    } else {
+        thegn_core::log_redact::redact_text(&tail)
+    }
 }
 
 /// Render the WARN ring captured by this bundle process. A bundle command is a
@@ -248,6 +368,24 @@ fn append_retained_report(
         Err(e) => writeln!(manifest, "  crash/{name:<28} omitted: {e}")
             .expect("writing to String cannot fail"),
     }
+}
+
+/// Write the archive owner-only. Its sources (logs, crash reports) are
+/// owner-only, so a umask-mode archive would widen who can read them. The
+/// rooted publication never exposes a wider-mode file holding content.
+fn write_private_archive(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let name = out.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bundle output path has no file name",
+        )
+    })?;
+    thegn_core::fsperm::open_rooted_dir_for_publication(parent)?
+        .publish_owner_only_file(name, bytes)
 }
 
 /// gzip `data` with flate2 (pure-Rust miniz_oxide backend).
@@ -348,6 +486,95 @@ mod tests {
         }
         let sum: u32 = hdr.iter().map(|&b| b as u32).sum();
         assert_eq!(stored, sum);
+    }
+
+    #[test]
+    fn log_tail_survives_invalid_utf8_and_reads_only_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("thegn-stderr.log");
+        let mut body = b"early line\n\xff\xfe raw stderr byte\n".to_vec();
+        body.extend_from_slice(b"--token tail-secret last line\n");
+        std::fs::write(&path, &body).unwrap();
+        let tail = redacted_tail(&path, 2);
+        assert!(tail.contains("raw stderr byte"), "{tail:?}");
+        assert!(tail.contains("last line"));
+        assert!(!tail.contains("early line"));
+        assert!(!tail.contains("tail-secret"));
+
+        // A file larger than the read window still yields its newest lines
+        // and drops the partial first line of the window.
+        let big = dir.path().join("thegn.log");
+        let mut body = vec![b'x'; MAX_TAIL_READ_BYTES as usize + 10];
+        body.extend_from_slice(b"\nnewest\n");
+        std::fs::write(&big, &body).unwrap();
+        assert_eq!(redacted_tail(&big, 500), "newest");
+    }
+
+    #[test]
+    fn log_tail_keeps_a_complete_line_at_the_byte_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("boundary.log");
+        let mut body = vec![b'x'; MAX_TAIL_READ_BYTES as usize - 1];
+        body.push(b'\n');
+        body.extend_from_slice(b"boundary-line\n");
+        body.resize((MAX_TAIL_READ_BYTES * 2) as usize, b'x');
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        assert!(tail.contains("boundary-line"), "{tail:?}");
+    }
+
+    #[test]
+    fn log_tail_redacts_pem_when_the_byte_window_starts_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pem.log");
+        let mut body = b"-----BEGIN PRIVATE KEY-----\n".to_vec();
+        body.resize(MAX_TAIL_READ_BYTES as usize + 20, b'K');
+        body.extend_from_slice(
+            b"\nkey-body-sentinel-7f31\n-----END PRIVATE KEY-----\nafter-block-safe\n",
+        );
+        std::fs::write(&path, body).unwrap();
+        let tail = redacted_tail(&path, 500);
+        let key_body = "K".repeat(64);
+        assert!(!tail.contains(key_body.as_str()));
+        assert!(!tail.contains("key-body-sentinel-7f31"));
+        assert!(tail.contains("after-block-safe"), "{tail:?}");
+    }
+
+    #[test]
+    fn archive_is_written_owner_only_and_replaces_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("bundle.tar.gz");
+        std::fs::write(&out, b"old").unwrap();
+        #[cfg(unix)]
+        thegn_core::fsperm::set_mode_for_test(&out, 0o644).unwrap();
+        write_private_archive(&out, b"new").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"new");
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&out).unwrap() {
+            assert_eq!(mode & 0o777, 0o600, "bundle must be owner-only");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn archive_supports_long_destination_basenames() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join(format!("{}.tar.gz", "b".repeat(243)));
+        if std::fs::write(&out, b"old").is_err() {
+            return; // This filesystem cannot represent the destination name.
+        }
+        write_private_archive(&out, b"new").unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), b"new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_archive_denies_readers_during_permission_hardening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stage.tmp");
+        let staged = thegn_core::fsperm::create_owner_only_exclusive_unreadable(&path).unwrap();
+        assert!(std::fs::File::open(&path).is_err());
+        drop(staged);
+        assert!(std::fs::File::open(&path).is_ok());
     }
 
     #[test]
@@ -568,6 +795,144 @@ mod tests {
             Some("***redacted***")
         );
         assert_eq!(v["share"]["frp"]["token"].as_str(), Some("***redacted***"));
+    }
+
+    #[test]
+    fn redact_toml_masks_env_values_and_url_secrets_under_any_key() {
+        let mut v: toml::Value = toml::from_str(concat!(
+            "endpoint = \"https://alice:url-pass-sentinel@example.test/p?sig=url-query-sentinel#x\"\n",
+            "plain = \"https://example.test/feed.ics\"\n",
+            "note = \"see https://example.test/a and more\"\n",
+            "[agents.claude.env]\n",
+            "DATABASE_URL = \"postgres://u:env-pass-sentinel@db.example.test/app\"\n",
+            "RUST_LOG = \"env-plain-sentinel\"\n",
+        ))
+        .unwrap();
+        redact_toml(&mut v);
+        let s = toml::to_string(&v).unwrap();
+        for sentinel in [
+            "url-pass-sentinel",
+            "url-query-sentinel",
+            "env-pass-sentinel",
+            "env-plain-sentinel",
+        ] {
+            assert!(!s.contains(sentinel), "leaked {sentinel}: {s}");
+        }
+        assert_eq!(
+            v["endpoint"].as_str(),
+            Some("https://***redacted***@example.test/p?***redacted***")
+        );
+        // Values without credentials survive, and env keeps its names.
+        assert_eq!(v["plain"].as_str(), Some("https://example.test/feed.ics"));
+        assert_eq!(
+            v["note"].as_str(),
+            Some("see https://example.test/a and more")
+        );
+        assert_eq!(
+            v["agents"]["claude"]["env"]["RUST_LOG"].as_str(),
+            Some("***redacted***")
+        );
+    }
+
+    #[test]
+    fn model_proxy_url_with_apostrophe_masks_userinfo_and_query() {
+        let cfg: Config = toml::from_str(concat!(
+            "[[model_proxy.providers]]\n",
+            "name = 'proxy'\n",
+            "base_url = \"https://alice:pass'userinfo-sentinel@example.test/api?sig=query-sentinel\"\n",
+        ))
+        .unwrap();
+
+        let redacted = redacted_config_toml(&cfg);
+        assert!(!redacted.contains("userinfo-sentinel"));
+        assert!(!redacted.contains("query-sentinel"));
+        let value: toml::Value = toml::from_str(&redacted).unwrap();
+        assert_eq!(
+            value["model_proxy"]["providers"][0]["base_url"].as_str(),
+            Some("https://***redacted***@example.test/api?***redacted***")
+        );
+    }
+
+    #[test]
+    fn named_bundle_env_does_not_mask_home_but_masks_environment_values() {
+        let cfg: Config = toml::from_str(concat!(
+            "[bundle.env]\n",
+            "home = 'managed'\n",
+            "[bundle.env.env]\n",
+            "DATABASE_URL = 'postgres://u:bundle-env-sentinel@db.example.test/app'\n",
+        ))
+        .unwrap();
+
+        let redacted = redacted_config_toml(&cfg);
+        assert!(!redacted.contains("bundle-env-sentinel"));
+        let value: toml::Value = toml::from_str(&redacted).unwrap();
+        assert_eq!(value["bundle"]["env"]["home"].as_str(), Some("managed"));
+        assert_eq!(
+            value["bundle"]["env"]["env"]["DATABASE_URL"].as_str(),
+            Some("***redacted***")
+        );
+    }
+
+    /// THE-3652: the support archive published a private calendar feed URL
+    /// (and the account's username, env and argv) because the TOML redactor
+    /// ignored `redact::is_sensitive_path`; the archive was also world-readable.
+    #[test]
+    fn calendar_account_sentinels_never_enter_debug_bundle() {
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let dir = tempfile::tempdir().unwrap();
+        let account: thegn_core::config_calendar::CalendarAccount = toml::from_str(concat!(
+            "name = \"work\"\n",
+            "url = \"https://cal.example.test/private/feed.ics?sig=cal-url-sentinel-7a1\"\n",
+            "username = \"cal-user-sentinel-3c2\"\n",
+            "command = [\"khal-thegn\", \"--auth\", \"cal-argv-sentinel-9d4\"]\n",
+            "[env]\n",
+            "KHAL_HOME = \"cal-env-sentinel-5e8\"\n",
+        ))
+        .unwrap();
+        let mut cfg = Config::default();
+        cfg.calendar.accounts.push(account);
+
+        let config = redacted_config_toml(&cfg);
+        let v: toml::Value = toml::from_str(&config).unwrap();
+        let acct = &v["calendar"]["accounts"][0];
+        assert_eq!(acct["name"].as_str(), Some("work"));
+        assert_eq!(acct["url"].as_str(), Some("***redacted***"));
+        assert_eq!(acct["command"][0].as_str(), Some("khal-thegn"));
+
+        let archive = dir.path().join("bundle.tar.gz");
+        std::fs::write(&archive, b"previous archive").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        run(
+            &cfg,
+            BundleArgs {
+                out: Some(archive.clone()),
+            },
+            dir.path().join("config.toml"),
+            None,
+        )
+        .unwrap();
+
+        if let Some(mode) = thegn_core::fsperm::mode_bits(&archive).unwrap() {
+            assert_eq!(mode, 0o600, "bundle archive must be owner-only");
+        }
+        let compressed = std::fs::read(archive).unwrap();
+        let mut decoder = flate2::read::GzDecoder::new(compressed.as_slice());
+        let mut contents = Vec::new();
+        decoder.read_to_end(&mut contents).unwrap();
+        let bundle = String::from_utf8_lossy(&contents);
+        assert!(bundle.contains("config.redacted.toml"));
+        for sentinel in [
+            "cal-url-sentinel-7a1",
+            "cal-user-sentinel-3c2",
+            "cal-argv-sentinel-9d4",
+            "cal-env-sentinel-5e8",
+        ] {
+            assert!(!bundle.contains(sentinel), "bundle leaked {sentinel}");
+        }
     }
 
     #[test]

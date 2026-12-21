@@ -64,12 +64,13 @@ class NextestSetupTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr.decode())
         lines = (tmpdir / "env").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(lines), 2)
+        self.assertEqual(len(lines), 3)
         self.assertTrue(lines[0].startswith("XDG_STATE_HOME="))
         state_dir = Path(lines[0].removeprefix("XDG_STATE_HOME="))
         self.assertEqual(state_dir.parent, tmpdir)
         self.assertTrue(state_dir.name.startswith("thegn-nextest-state."))
         self.assertEqual(lines[1], "THEGN_SANDBOX_BACKEND=none")
+        self.assertEqual(lines[2], "RUST_MIN_STACK=8388608")
         self.assertTrue(state_dir.is_dir())
 
     def test_stale_dirs_are_still_swept(self):
@@ -89,7 +90,7 @@ class NextestSetupTests(unittest.TestCase):
         created_dirs = list(tmpdir.glob("thegn-nextest-state.*"))
         self.assertEqual(len(created_dirs), 2)
         env_lines = (tmpdir / "env").read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(env_lines), 2)
+        self.assertEqual(len(env_lines), 3)
         self.assertEqual(env_lines[1], "THEGN_SANDBOX_BACKEND=none")
 
     def test_mktemp_failure_still_fails(self):

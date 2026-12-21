@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gateway request.redact result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "replacements"
+  ],
+  "properties": {
+    "replacements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "value"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "oneOf": [
+              {
+                "const": "request.system"
+              },
+              {
+                "pattern": "^request\\.messages\\[[0-9]+\\]\\.content$"
+              }
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

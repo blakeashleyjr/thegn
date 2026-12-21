@@ -4,7 +4,7 @@
 //! rows. Query mode prints matches (JSON with `--json`); `--replace <tpl>`
 //! prints a plan (dry run, scooter's `--no-tui` analogue); adding `--apply`
 //! performs the replacement through the SAME guarded write path
-//! ([`crate::search_apply::apply`]) the overlay uses. `--structural` routes
+//! (`crate::search_apply::apply`) the overlay uses. `--structural` routes
 //! through the ast-grep seam (rewrites still land via the guarded path).
 
 use anyhow::{Context, bail};
@@ -53,7 +53,7 @@ pub struct Args {
     pub replace: Option<String>,
     /// Actually write the replacement (through the guarded path). Requires
     /// `--replace`.
-    #[arg(long)]
+    #[arg(long, requires = "replace")]
     pub apply: bool,
     /// Machine-readable JSON output (query mode).
     #[arg(long)]
@@ -102,12 +102,13 @@ fn run_textual(
         case_sensitive: args.case,
         whole_word: args.word,
     };
-    let (matches, truncated) = crate::search_worker::search_collect(root, &spec, filter, max)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let (matches, truncated, skipped_errors) =
+        crate::search_worker::search_collect(root, &spec, filter, max)
+            .map_err(|e| anyhow::anyhow!(e))?;
 
     let Some(tpl) = &args.replace else {
         // Query mode.
-        print_query(&matches, truncated, args.json)?;
+        print_query(&matches, truncated, skipped_errors, args.json)?;
         return Ok(());
     };
 
@@ -124,8 +125,13 @@ fn run_textual(
     if !args.apply {
         // Dry run: print the plan with before/after previews.
         print_plan_textual(&matches, tpl, mode, truncated);
+        if truncated {
+            outln!("{}", truncation_hint(max));
+        }
+        print_skipped_errors(skipped_errors);
         return Ok(());
     }
+    refuse_truncated_apply(truncated, max)?;
 
     let files: Vec<(String, FileEdits)> = by_file
         .into_iter()
@@ -133,6 +139,7 @@ fn run_textual(
         .collect();
     let report = search_apply::apply(root, files);
     outln!("{}", report.summary_line());
+    print_skipped_errors(skipped_errors);
     for f in &report.files {
         if let Some(err) = &f.error {
             outln!("  ! {}: {err}", f.path);
@@ -170,23 +177,62 @@ fn run_structural(
             .search(root, &spec)
             .map_err(|e| anyhow::anyhow!(e.to_string()))?
     };
+    run_structural_results(root, args, max, matches)
+}
+
+fn run_structural_results(
+    root: &std::path::Path,
+    args: &Args,
+    max: usize,
+    matches: Vec<thegn_core::search_replace::StructuralMatch>,
+) -> anyhow::Result<()> {
+    let provider_truncated = matches.len() > crate::structural::MAX_STRUCTURAL_MATCHES;
     let matches: Vec<_> = matches
         .into_iter()
-        .take(if max == 0 { usize::MAX } else { max })
+        .take(crate::structural::MAX_STRUCTURAL_MATCHES)
         .collect();
+    let (matches, cli_truncated) = cap_matches(matches, max);
+    let truncated = provider_truncated || cli_truncated;
 
     let Some(_tpl) = &args.replace else {
         // Query mode.
         if args.json {
             super::emit_json(&matches)?;
+            if truncated {
+                thegn_core::msg::write_stderr_line(&structural_truncation_hint(
+                    provider_truncated,
+                    max,
+                ));
+            }
         } else {
             for m in &matches {
                 outln!("{}:{}: {}", m.path, m.line, m.text.replace('\n', "⏎"));
             }
-            outln!("{} match(es)", matches.len());
+            outln!(
+                "{} match(es){}",
+                matches.len(),
+                if truncated { " (truncated)" } else { "" }
+            );
+            if truncated {
+                outln!("{}", structural_truncation_hint(provider_truncated, max));
+            }
         }
         return Ok(());
     };
+
+    if args.apply {
+        if provider_truncated {
+            return Err(crate::public_refusal(format!(
+                concat!(
+                    "refusing to --apply: structural results exceeded the {}-match result cap; ",
+                    "the provider stops after {} matches, so narrow the query and apply in smaller batches"
+                ),
+                structural_limit(max),
+                crate::structural::MAX_STRUCTURAL_MATCHES
+            )));
+        }
+        refuse_truncated_apply(truncated, max)?;
+    }
 
     // Replace: fold ast-grep's computed replacements into SpanEdits via the file
     // content (snapshot for drift), grouped by file.
@@ -214,9 +260,13 @@ fn run_structural(
             }
         }
         outln!(
-            "{} rewrite(s) planned (dry run — pass --apply to write)",
-            matches.iter().filter(|m| m.replacement.is_some()).count()
+            "{} rewrite(s) planned{} (dry run — pass --apply to write)",
+            matches.iter().filter(|m| m.replacement.is_some()).count(),
+            if truncated { " (truncated)" } else { "" }
         );
+        if truncated {
+            outln!("{}", structural_truncation_hint(provider_truncated, max));
+        }
         return Ok(());
     }
 
@@ -234,11 +284,65 @@ fn run_structural(
     Ok(())
 }
 
+// ── Truncation ──────────────────────────────────────────────────────────────
+
+/// Keep the first `max` matches (`0` = unlimited) and say whether any were cut.
+fn cap_matches<T>(mut matches: Vec<T>, max: usize) -> (Vec<T>, bool) {
+    let truncated = max != 0 && matches.len() > max;
+    if truncated {
+        matches.truncate(max);
+    }
+    (matches, truncated)
+}
+
+fn structural_limit(max: usize) -> usize {
+    if max == 0 {
+        crate::structural::MAX_STRUCTURAL_MATCHES
+    } else {
+        max.min(crate::structural::MAX_STRUCTURAL_MATCHES)
+    }
+}
+
+fn structural_truncation_hint(provider_truncated: bool, max: usize) -> String {
+    if provider_truncated {
+        format!(
+            concat!(
+                "note: structural results capped at {} matches; provider bound is {}, ",
+                "so narrow the query to inspect all matches"
+            ),
+            structural_limit(max),
+            crate::structural::MAX_STRUCTURAL_MATCHES
+        )
+    } else {
+        truncation_hint(max)
+    }
+}
+
+fn truncation_hint(max: usize) -> String {
+    format!(
+        "note: results capped at {max} (`--max` / `[search] max_results`); pass `--max 0` to see every match"
+    )
+}
+
+/// `--apply` on a capped result would rewrite only the first `max` matches and
+/// silently leave the rest, so it is refused rather than half-applied.
+fn refuse_truncated_apply(truncated: bool, max: usize) -> anyhow::Result<()> {
+    if truncated {
+        return Err(crate::public_refusal(format!(
+            "refusing to --apply: more than {max} match(es) and the result was capped at {max} \
+             (`--max` / `[search] max_results`), so only part of them would be replaced; \
+             re-run with `--max 0` (or a larger `--max`) to replace every match"
+        )));
+    }
+    Ok(())
+}
+
 // ── Printing ────────────────────────────────────────────────────────────────
 
 fn print_query(
     matches: &[thegn_core::search_replace::Match],
     truncated: bool,
+    skipped_errors: usize,
     json: bool,
 ) -> anyhow::Result<()> {
     if json {
@@ -261,6 +365,7 @@ fn print_query(
         super::emit_json(&serde_json::json!({
             "matches": rows,
             "truncated": truncated,
+            "skipped_errors": skipped_errors,
         }))?;
         return Ok(());
     }
@@ -268,11 +373,28 @@ fn print_query(
         outln!("{}:{}: {}", m.path, m.line, m.line_text.trim_end());
     }
     outln!(
-        "{} match(es){}",
+        "{} match(es){}{}",
         matches.len(),
-        if truncated { " (truncated)" } else { "" }
+        if truncated { " (truncated)" } else { "" },
+        if skipped_errors > 0 {
+            format!(
+                " ({} unreadable/error entries skipped; results may be incomplete)",
+                skipped_errors
+            )
+        } else {
+            String::new()
+        }
     );
     Ok(())
+}
+
+fn print_skipped_errors(skipped_errors: usize) {
+    if skipped_errors > 0 {
+        outln!(
+            "warning: {} unreadable/error entries skipped; results may be incomplete",
+            skipped_errors
+        );
+    }
 }
 
 fn print_plan_textual(
@@ -298,4 +420,120 @@ fn print_plan_textual(
         files.len(),
         if truncated { " (truncated)" } else { "" }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(pattern: &str, replace: &str, apply: bool, max: usize) -> Args {
+        Args {
+            pattern: pattern.into(),
+            regex: false,
+            case: true,
+            word: false,
+            glob: Vec::new(),
+            exclude: Vec::new(),
+            hidden: false,
+            no_ignore: true,
+            structural: false,
+            lang: String::new(),
+            replace: Some(replace.into()),
+            apply,
+            json: false,
+            max: Some(max),
+            path: None,
+        }
+    }
+
+    fn filter() -> WalkFilter {
+        WalkFilter {
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            respect_gitignore: false,
+            include_hidden: false,
+        }
+    }
+
+    #[test]
+    fn cap_matches_reports_truncation_only_when_something_was_cut() {
+        assert_eq!(cap_matches(vec![1, 2, 3], 2), (vec![1, 2], true));
+        assert_eq!(cap_matches(vec![1, 2], 2), (vec![1, 2], false));
+        assert_eq!(cap_matches(vec![1, 2, 3], 0), (vec![1, 2, 3], false));
+    }
+
+    #[test]
+    fn textual_apply_refuses_a_truncated_result_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\nfoo\nfoo\n").unwrap();
+        let err = run_textual(dir.path(), &args("foo", "bar", true, 1), &filter(), 1).unwrap_err();
+        assert!(err.to_string().contains("--max 0"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "foo\nfoo\nfoo\n");
+    }
+
+    #[test]
+    fn textual_apply_with_no_cap_replaces_every_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\nfoo\nfoo\n").unwrap();
+        run_textual(dir.path(), &args("foo", "bar", true, 0), &filter(), 0).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\nbar\nbar\n");
+    }
+
+    #[test]
+    fn textual_apply_allows_exactly_the_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "foo\n").unwrap();
+        run_textual(dir.path(), &args("foo", "bar", true, 1), &filter(), 1).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "bar\n");
+    }
+
+    #[test]
+    fn structural_apply_refuses_provider_truncation_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.rs");
+        std::fs::write(&file, "foo\n").unwrap();
+        let mut command = args("foo", "bar", true, 0);
+        command.structural = true;
+        let matches = (0..=crate::structural::MAX_STRUCTURAL_MATCHES)
+            .map(|line| thegn_core::search_replace::StructuralMatch {
+                path: "a.rs".into(),
+                line,
+                byte_start: 0,
+                byte_end: 3,
+                text: "foo".into(),
+                replacement: Some("bar".into()),
+            })
+            .collect();
+
+        let error = run_structural_results(dir.path(), &command, 0, matches).unwrap_err();
+        assert!(
+            error.to_string().contains("5000-match result cap"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "foo\n");
+    }
+
+    #[test]
+    fn apply_without_replace_is_rejected_not_run_as_a_query() {
+        // `--apply` alone used to fall through to query mode and exit 0, so a
+        // script that forgot `--replace` believed it had written something.
+        use clap::Parser as _;
+
+        let error = match crate::Cli::try_parse_from(["thegn", "search", "foo", "--apply"]) {
+            Ok(_) => panic!("--apply without --replace must not parse"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        assert!(
+            crate::Cli::try_parse_from(["thegn", "search", "foo", "--replace", "bar", "--apply"])
+                .is_ok()
+        );
+        assert!(crate::Cli::try_parse_from(["thegn", "search", "foo"]).is_ok());
+    }
 }

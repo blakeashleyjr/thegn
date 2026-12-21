@@ -249,7 +249,12 @@ impl<F: ProcFs> ProcTable<F> {
                     self.mark_ghost(index);
                     return Ok(());
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    // Transient open failure (EIO, EAGAIN, ...): this pass has no
+                    // reading, so do not keep reporting the previous interval's CPU.
+                    self.entries[index].cpu_delta = None;
+                    return Ok(());
+                }
             }
         };
         self.kept_count -= 1;
@@ -359,7 +364,12 @@ impl<F: ProcFs> ProcTable<F> {
                 self.mark_ghost(index);
                 return Ok(());
             }
-            Err(_) => return Ok(()),
+            Err(_) => {
+                // Transient read failure: no sample this pass, so the row shows `—`
+                // rather than the previous interval's CPU%.
+                self.entries[index].cpu_delta = None;
+                return Ok(());
+            }
         };
         let Some(stat) = crate::procs_parse::parse_stat(&buffer[..count]) else {
             self.mark_ghost(index);
@@ -377,7 +387,10 @@ impl<F: ProcFs> ProcTable<F> {
                     self.mark_ghost(index);
                     return Ok(());
                 }
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    self.entries[index].cpu_delta = None;
+                    return Ok(());
+                }
             };
             let cmdline = match read_small_capped(&mut self.fs, stat.pid, "cmdline") {
                 Ok(cmdline) => cmdline,
@@ -386,7 +399,10 @@ impl<F: ProcFs> ProcTable<F> {
                     return Ok(());
                 }
                 Err(error) if is_permission_denied(&error) => Vec::new(),
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    self.entries[index].cpu_delta = None;
+                    return Ok(());
+                }
             };
             let cgroup = match read_cgroup(&mut self.fs, stat.pid) {
                 Ok(cgroup) => cgroup,
@@ -395,7 +411,10 @@ impl<F: ProcFs> ProcTable<F> {
                     return Ok(());
                 }
                 Err(error) if is_permission_denied(&error) => None,
-                Err(_) => return Ok(()),
+                Err(_) => {
+                    self.entries[index].cpu_delta = None;
+                    return Ok(());
+                }
             };
             Some((uid, cmdline, cgroup))
         } else {
@@ -518,8 +537,17 @@ fn initial_metadata<F: ProcFs>(
     Ok((uid, cmdline, cgroup))
 }
 
+/// Read the unified cgroup path. A missing `cgroup` file (kernel built without
+/// `CONFIG_CGROUPS`, or a procfs-compatible tree without it) reads as `None`
+/// rather than an error: the stat and cmdline reads that precede it have
+/// already established that the process exists, and a process that did exit
+/// in between is pruned by the next pass's stat read.
 fn read_cgroup<F: ProcFs>(fs: &mut F, pid: u32) -> io::Result<Option<Vec<u8>>> {
-    let bytes = read_small_capped(fs, pid, "cgroup")?;
+    let bytes = match read_small_capped(fs, pid, "cgroup") {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(crate::procs_parse::unified_cgroup_path(&bytes).map(<[u8]>::to_vec))
 }
 

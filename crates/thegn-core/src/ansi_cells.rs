@@ -73,6 +73,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
         }
     };
 
+    let mut params = String::new();
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
@@ -82,7 +83,7 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                 match chars.peek() {
                     Some('[') => {
                         chars.next();
-                        let (params, final_byte) = read_csi(&mut chars);
+                        let final_byte = read_csi(&mut chars, &mut params);
                         if final_byte == Some('m') {
                             flush(&mut run, &mut cur, &style);
                             apply_sgr(&params, &mut style);
@@ -93,19 +94,34 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
                         chars.next();
                         consume_osc(&mut chars);
                     }
+                    // A control char after a lone ESC (newline, another ESC, …)
+                    // is not part of the escape: leave it for the main loop so a
+                    // newline still splits lines and an ESC still starts a
+                    // sequence.
+                    Some(&c) if (c as u32) < 0x20 => {}
                     Some(_) => {
                         chars.next(); // drop the single following byte (e.g. ESC c)
                     }
                     None => {}
                 }
             }
+            '\u{9b}' => {
+                let final_byte = read_csi(&mut chars, &mut params);
+                if final_byte == Some('m') {
+                    flush(&mut run, &mut cur, &style);
+                    apply_sgr(&params, &mut style);
+                }
+            }
+            '\u{9d}' => consume_osc(&mut chars),
             '\n' => {
                 flush(&mut run, &mut cur, &style);
                 lines.push(std::mem::take(&mut cur));
             }
             '\r' => {} // strip
             '\t' => run.push('\t'),
-            c if (c as u32) < 0x20 => {} // other C0 controls: strip
+            // Other C0 controls, DEL and the C1 range (U+0080–U+009F, which
+            // includes the single-char CSI/OSC introducers) are stripped.
+            c if (c as u32) < 0x20 || ('\u{7f}'..='\u{9f}').contains(&c) => {}
             c => run.push(c),
         }
     }
@@ -116,26 +132,36 @@ pub fn parse_ansi(input: &str) -> Vec<StyledLine> {
     lines
 }
 
-/// Read a CSI parameter/intermediate sequence after the `ESC [`, returning the
-/// numeric-ish parameter string and the final byte (0x40..=0x7e). Stops at the
-/// final byte (consumed) or at input end.
-fn read_csi(chars: &mut std::iter::Peekable<std::str::Chars>) -> (String, Option<char>) {
-    let mut params = String::new();
-    for c in chars.by_ref() {
+/// Read a CSI parameter/intermediate sequence after the `ESC [` into reused
+/// `params`, returning the final byte (0x40..=0x7e). Stops at the final byte
+/// (consumed) or at input end.
+fn read_csi(
+    chars: &mut std::iter::Peekable<std::str::Chars>,
+    params: &mut String,
+) -> Option<char> {
+    params.clear();
+    while let Some(&c) = chars.peek() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
-            return (params, Some(c));
+            chars.next();
+            return Some(c);
         }
-        // Parameter (0x30–0x3f) and intermediate (0x20–0x2f) bytes.
+        // A control byte is not a parameter or intermediate: stop and leave it
+        // for the main loop so a newline still splits lines and an ESC still
+        // starts the next sequence.
+        if c.is_control() {
+            break;
+        }
+        chars.next();
         params.push(c);
     }
-    (params, None)
+    None
 }
 
 /// Consume an OSC string (`ESC ] … BEL` or `… ESC \`), dropping it entirely.
 fn consume_osc(chars: &mut std::iter::Peekable<std::str::Chars>) {
     while let Some(c) = chars.next() {
-        if c == '\u{07}' {
-            return; // BEL terminator
+        if c == '\u{07}' || c == '\u{9c}' {
+            return; // BEL or C1 ST terminator
         }
         if c == '\u{1b}' {
             // ST is `ESC \`; swallow the backslash if present.
@@ -150,71 +176,132 @@ fn consume_osc(chars: &mut std::iter::Peekable<std::str::Chars>) {
 /// Apply one SGR parameter string (the part before `m`) to `style`.
 fn apply_sgr(params: &str, style: &mut CellStyle) {
     // Empty params (`ESC [ m`) means reset, same as `0`.
-    let nums: Vec<i64> = if params.is_empty() {
-        vec![0]
-    } else {
-        params
-            .split(';')
-            .map(|p| p.trim().parse::<i64>().unwrap_or(0))
-            .collect()
-    };
-    let mut i = 0;
-    while i < nums.len() {
-        match nums[i] {
-            0 => *style = CellStyle::default(),
-            1 => style.bold = true,
-            2 => style.dim = true,
-            3 => style.italic = true,
-            4 => style.underline = true,
-            22 => {
+    if params.is_empty() {
+        *style = CellStyle::default();
+        return;
+    }
+    // Each `;` group is a plain number or a colon sub-parameter group
+    // (`38:2::r:g:b`, `4:3`): one self-contained attribute that must never
+    // collapse to `0` (reset). A plain group that is empty means `0`; one that
+    // does not parse is `None` and ignored, never a reset.
+    let mut groups = params.split(';');
+    while let Some(group) = groups.next() {
+        if group.contains(':') {
+            apply_subparams(group, style);
+            continue;
+        }
+        match plain_param(group) {
+            Some(0) => *style = CellStyle::default(),
+            Some(1) => style.bold = true,
+            Some(2) => style.dim = true,
+            Some(3) => style.italic = true,
+            Some(4) => style.underline = true,
+            Some(22) => {
                 style.bold = false;
                 style.dim = false;
             }
-            23 => style.italic = false,
-            24 => style.underline = false,
-            30..=37 => style.fg = Some(ansi16((nums[i] - 30) as u8)),
-            39 => style.fg = None,
-            40..=47 => style.bg = Some(ansi16((nums[i] - 40) as u8)),
-            49 => style.bg = None,
-            90..=97 => style.fg = Some(ansi16((nums[i] - 90 + 8) as u8)),
-            100..=107 => style.bg = Some(ansi16((nums[i] - 100 + 8) as u8)),
-            38 => {
-                if let Some((rgb, used)) = read_extended(&nums[i + 1..]) {
+            Some(23) => style.italic = false,
+            Some(24) => style.underline = false,
+            Some(n @ 30..=37) => style.fg = Some(ansi16((n - 30) as u8)),
+            Some(39) => style.fg = None,
+            Some(n @ 40..=47) => style.bg = Some(ansi16((n - 40) as u8)),
+            Some(49) => style.bg = None,
+            Some(n @ 90..=97) => style.fg = Some(ansi16((n - 90 + 8) as u8)),
+            Some(n @ 100..=107) => style.bg = Some(ansi16((n - 100 + 8) as u8)),
+            Some(n @ (38 | 48)) => {
+                // The `;`-separated tail: only the plain groups that directly
+                // follow belong to it. Peek on a clone so a malformed colour
+                // still stops parsing the run.
+                let mut tail = groups.clone();
+                let (rgb, used) = match next_plain_group(&mut tail) {
+                    Some(5) => {
+                        let Some(index) =
+                            next_plain_group(&mut tail).and_then(|n| u8::try_from(n).ok())
+                        else {
+                            break;
+                        };
+                        (xterm256(index), 2)
+                    }
+                    Some(2) => {
+                        let (Some(r), Some(g), Some(b)) = (
+                            next_plain_group(&mut tail).map(clamp8),
+                            next_plain_group(&mut tail).map(clamp8),
+                            next_plain_group(&mut tail).map(clamp8),
+                        ) else {
+                            break;
+                        };
+                        (Rgb::new(r, g, b), 4)
+                    }
+                    _ => break,
+                };
+                if n == 38 {
                     style.fg = Some(rgb);
-                    i += used;
                 } else {
-                    break; // malformed extended colour → stop parsing this run
-                }
-            }
-            48 => {
-                if let Some((rgb, used)) = read_extended(&nums[i + 1..]) {
                     style.bg = Some(rgb);
-                    i += used;
-                } else {
-                    break;
+                }
+                for _ in 0..used {
+                    groups.next();
                 }
             }
-            _ => {} // unknown attribute: ignore
+            _ => {} // unknown or malformed attribute: ignore
         }
-        i += 1;
     }
 }
 
-/// Parse the tail of a `38`/`48` colour: `5;n` (256-colour) or `2;r;g;b`
-/// (truecolor). Returns the colour and how many params it consumed.
-fn read_extended(rest: &[i64]) -> Option<(Rgb, usize)> {
-    match rest.first()? {
-        5 => {
-            let n = *rest.get(1)? as u8;
-            Some((xterm256(n), 2))
+fn plain_param(group: &str) -> Option<i64> {
+    let group = group.trim();
+    if group.is_empty() {
+        Some(0)
+    } else {
+        group.parse::<i64>().ok()
+    }
+}
+
+/// The next plain `;` group in an extended-colour tail, or `None` at the end,
+/// at a colon sub-parameter group, or when the group does not parse.
+fn next_plain_group(groups: &mut std::str::Split<'_, char>) -> Option<i64> {
+    let group = groups.next()?;
+    if group.contains(':') {
+        return None;
+    }
+    plain_param(group)
+}
+
+/// Apply one colon-separated sub-parameter group (ITU T.416 style): `38:…` /
+/// `48:…` colours (`2:[cs]:r:g:b` truecolor with an optional colour-space id,
+/// `5:n` 256-colour) and `4:n` underline styles. Any other group (e.g. `58:…`
+/// underline colour) is ignored — never treated as a reset.
+fn apply_subparams(group: &str, style: &mut CellStyle) {
+    let parts: Vec<i64> = group
+        .split(':')
+        .map(|p| p.trim().parse::<i64>().unwrap_or(0))
+        .collect();
+    match parts[0] {
+        4 => style.underline = parts.get(1).copied().unwrap_or(1) != 0,
+        38 | 48 => {
+            let rgb = match parts.get(1) {
+                Some(5) => parts.get(2).and_then(|&n| u8::try_from(n).ok()).map(xterm256),
+                // `2:cs:r:g:b` (6 parts) or the common `2:r:g:b` (5 parts).
+                Some(2) => {
+                    let rgb = if parts.len() >= 6 {
+                        &parts[3..6]
+                    } else {
+                        parts.get(2..5).unwrap_or(&[])
+                    };
+                    (rgb.len() == 3)
+                        .then(|| Rgb::new(clamp8(rgb[0]), clamp8(rgb[1]), clamp8(rgb[2])))
+                }
+                _ => None,
+            };
+            if let Some(rgb) = rgb {
+                if parts[0] == 38 {
+                    style.fg = Some(rgb);
+                } else {
+                    style.bg = Some(rgb);
+                }
+            }
         }
-        2 => {
-            let r = clamp8(*rest.get(1)?);
-            let g = clamp8(*rest.get(2)?);
-            let b = clamp8(*rest.get(3)?);
-            Some((Rgb::new(r, g, b), 4))
-        }
-        _ => None,
+        _ => {}
     }
 }
 
@@ -361,6 +448,28 @@ mod tests {
     }
 
     #[test]
+    fn c1_controls_and_del_are_stripped() {
+        let line = one_line("a\u{1b}[2Jb\u{9b}2Jc\u{9d}0;x\u{9c}d\u{7f}");
+        assert_eq!(line[0].text, "abcd");
+
+        // C1 ST terminates both seven-bit and C1 OSC introducers without
+        // consuming the visible text that follows.
+        let line = one_line("a\u{1b}]0;x\u{9c}b");
+        assert_eq!(line[0].text, "ab");
+    }
+
+    #[test]
+    fn out_of_range_256_index_is_not_truncated() {
+        // 300 as u8 would wrap to 44; it must be treated as malformed instead.
+        let line = one_line("\u{1b}[38;5;300mx");
+        assert_eq!(line[0].style.fg, None);
+
+        let line = one_line("\u{1b}[31mred\u{1b}[38;5;9223372036854775808mstill red");
+        assert_eq!(line[1].style.fg, Some(Rgb::new(128, 0, 0)));
+        assert_eq!(line[1].text, "still red");
+    }
+
+    #[test]
     fn malformed_sgr_does_not_panic() {
         // Truncated extended colour, stray semicolons, non-numeric params.
         let _ = parse_ansi("\u{1b}[38;2;10mx"); // best-effort: test smoke: this path must not panic
@@ -370,6 +479,64 @@ mod tests {
         // Empty SGR resets.
         let line = one_line("\u{1b}[31mred\u{1b}[mplain");
         assert_eq!(line[1].style, CellStyle::default());
+
+        // An omitted SGR attribute still means reset, even alongside a valid
+        // following attribute.
+        let line = one_line("\u{1b}[1;31mbold red\u{1b}[;32mplain green");
+        assert!(!line[1].style.bold);
+        assert_eq!(line[1].style.fg, Some(Rgb::new(0, 128, 0)));
+    }
+
+    #[test]
+    fn colon_subparam_truecolor_sets_colour_instead_of_resetting() {
+        // ITU T.416 form with an (empty) colour-space id, and without one.
+        let line = one_line("\u{1b}[1m\u{1b}[38:2::10:20:30mX");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(10, 20, 30)));
+        assert!(line[0].style.bold, "a colon param must not reset the style");
+        let line = one_line("\u{1b}[48:2:1:2:3mX");
+        assert_eq!(line[0].style.bg, Some(Rgb::new(1, 2, 3)));
+        let line = one_line("\u{1b}[38:5:196mX");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(255, 0, 0)));
+    }
+
+    #[test]
+    fn colon_underline_style_does_not_reset() {
+        // `4:3` (curly underline) underlines and keeps the existing colour.
+        let line = one_line("\u{1b}[31;4:3mX");
+        assert!(line[0].style.underline);
+        assert_eq!(line[0].style.fg, Some(Rgb::new(128, 0, 0)));
+        // `4:0` turns underline off.
+        let line = one_line("\u{1b}[4m\u{1b}[4:0mX");
+        assert!(!line[0].style.underline);
+        // An unknown colon group (underline colour) is ignored, not a reset.
+        let line = one_line("\u{1b}[1;58:2::1:2:3mX");
+        assert!(line[0].style.bold);
+    }
+
+    #[test]
+    fn control_inside_malformed_csi_does_not_swallow_the_next_line() {
+        let lines = parse_ansi("a\u{1b}[31\nb");
+        assert_eq!(lines.len(), 2, "newline must split: {lines:?}");
+        assert_eq!(lines[0][0].text, "a");
+        assert_eq!(lines[1][0].text, "b");
+        // An ESC inside a broken CSI starts a fresh sequence instead of being eaten.
+        let line = one_line("a\u{1b}[31\u{1b}[32mB");
+        assert_eq!(line.len(), 2);
+        assert_eq!(line[0].text, "a");
+        assert_eq!(line[1].text, "B");
+        assert_eq!(line[1].style.fg, Some(Rgb::new(0, 128, 0)));
+    }
+
+    #[test]
+    fn esc_before_newline_keeps_the_newline() {
+        let lines = parse_ansi("a\u{1b}\nb");
+        assert_eq!(lines.len(), 2, "lines must not merge: {lines:?}");
+        assert_eq!(lines[0][0].text, "a");
+        assert_eq!(lines[1][0].text, "b");
+        // ESC ESC [ 31 m: the second ESC still starts an SGR.
+        let line = one_line("\u{1b}\u{1b}[31mR");
+        assert_eq!(line[0].style.fg, Some(Rgb::new(128, 0, 0)));
+        assert_eq!(line[0].text, "R");
     }
 
     #[test]

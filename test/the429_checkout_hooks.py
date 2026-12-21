@@ -251,6 +251,7 @@ def main() -> int:
     assert "test/git-hooks/post-checkout.sh" not in flake
     assert "nix/detect-legacy-post-checkout.py" in flake
     assert "PREK_ALLOW_NO_CONFIG" in flake
+    pre_push_notice_test(flake)
     legacy = LEGACY_FIXTURE.read_bytes()
     assert hashlib.sha256(legacy).hexdigest() == LEGACY_SHA256
     assert not (LEGACY_FIXTURE.stat().st_mode & 0o111)
@@ -595,6 +596,19 @@ def main() -> int:
         git("worktree", "prune", cwd=repo, env=env)
     print("THE-429 focused checkout-hook and detector fixtures: ok")
     return 0
+
+
+def pre_push_notice_test(flake: str) -> None:
+    """The generated local gate announces its work before clippy starts."""
+    marker = '          "00-pre-push-notice" = {'
+    start = flake.index(marker)
+    block = flake[start:].split("\n          };", 1)[0]
+    notice = "thegn pre-push: running local workspace clippy, full tests, and smoke checks"
+
+    assert notice in block
+    assert 'stages = ["pre-push"];' in block
+    assert "pass_filenames = false;" in block
+    assert start < flake.index("          clippy = {")
 
 
 if __name__ == "__main__":

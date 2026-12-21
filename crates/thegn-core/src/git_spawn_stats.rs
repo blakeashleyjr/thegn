@@ -70,12 +70,26 @@ impl Table {
 static TABLE: Mutex<Table> = Mutex::new(Table::new());
 
 /// Reduce git argv to a safe subcommand label. Leading options are skipped
-/// (`-c`/`-C` consume the next arg); only a `[a-z0-9-]{1,24}` word survives.
+/// (`-c`/`-C` and the separated forms of `--git-dir`, `--work-tree`,
+/// `--namespace`, `--super-prefix`, `--config-env`, `--attr-source` and
+/// `--shallow-file` consume the next arg); only a `[a-z0-9-]{1,24}` word
+/// survives.
 pub fn subcommand_label(args: &[&str]) -> String {
+    const TAKES_VALUE: &[&str] = &[
+        "-c",
+        "-C",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--attr-source",
+        "--shallow-file",
+    ];
     let mut it = args.iter();
     let mut first = None;
     while let Some(arg) = it.next() {
-        if *arg == "-c" || *arg == "-C" {
+        if TAKES_VALUE.contains(arg) {
             it.next();
             continue;
         }
@@ -191,6 +205,32 @@ mod tests {
         assert_eq!(subcommand_label(&["Status"]), "other");
         assert_eq!(subcommand_label(&[&"a".repeat(30)]), "other");
         assert_eq!(subcommand_label(&[""]), "other");
+    }
+
+    #[test]
+    fn separated_global_option_values_are_not_labels() {
+        // git accepts these with the value as the NEXT argv entry; the value
+        // (a path or namespace) must neither become nor hide the label.
+        for opt in [
+            "--git-dir",
+            "--work-tree",
+            "--namespace",
+            "--super-prefix",
+            "--config-env",
+            "--attr-source",
+            "--shallow-file",
+        ] {
+            assert_eq!(
+                subcommand_label(&[opt, "cache", "rerere"]),
+                "rerere",
+                "{opt}"
+            );
+        }
+        assert_eq!(
+            subcommand_label(&["--shallow-file", "cache", "rev-parse", "HEAD"]),
+            "rev-parse"
+        );
+        assert_eq!(subcommand_label(&["--git-dir=cache", "log"]), "log");
     }
 
     #[test]

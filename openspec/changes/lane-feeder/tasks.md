@@ -1,0 +1,12 @@
+- [x] Add pure candidate filtering, blocker resolution input, and configurable ordering.
+- [x] Add bounded terminal-safe issue body handling.
+- [ ] Add Linear relation pagination and fetch the repo-bound paged issue listing.
+- [ ] Add durable `lane_attempts` and `lane_holds`, including atomic enqueue coordination.
+- [ ] Add brief template rendering, label guards, and `fleet lanes feed --dry-run`.
+- [ ] Add real queue feeding, branch discovery, persistent `hold|release|holds` commands.
+- [ ] Add dependency bases and rejected-lane requeue with typed findings.
+- [ ] Add follow-up passes, termination rules, and `max_passes` enforcement.
+- [ ] Add runner refill with a ten-minute minimum interval and per-feed limit.
+- [ ] Add Lead control API and MCP tools for feed and holds.
+- [ ] Add help page and `docs/cli.md` documentation for feeder commands.
+- [ ] Add provider, dry-run, persistence, branch, dependency, follow-up, and refill regressions.

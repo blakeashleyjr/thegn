@@ -18,6 +18,8 @@ use thegn_core::store::AutomationStore;
 
 /// Largest rule file `add --file` reads.
 const MAX_RULE_BYTES: u64 = 64 * 1024;
+/// `automations test --fixture` cap; one event is far smaller than this.
+const MAX_FIXTURE_BYTES: u64 = 64 * 1024;
 
 #[derive(Subcommand, Clone)]
 pub enum Action {
@@ -99,6 +101,7 @@ struct RunView {
     error: Option<String>,
     started_at: i64,
     autonomy: Option<String>,
+    headless_capability_code: Option<thegn_core::agent_task::HeadlessCapabilityCode>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,19 +150,29 @@ fn decode_rule(raw: &str, json: bool) -> Result<serde_json::Value> {
 
 /// Read at most [`MAX_RULE_BYTES`]; a larger file is refused, not truncated.
 fn read_rule_file(path: &Path) -> Result<String> {
+    read_capped(path, "rule file", MAX_RULE_BYTES)
+}
+
+/// Read at most [`MAX_FIXTURE_BYTES`] of an event fixture; a larger file (or
+/// an endless one such as `/dev/zero`) is refused, not truncated.
+fn read_fixture_file(path: &Path) -> Result<String> {
+    read_capped(path, "automation fixture", MAX_FIXTURE_BYTES)
+}
+
+fn read_capped(path: &Path, what: &str, cap: u64) -> Result<String> {
     let file =
-        std::fs::File::open(path).with_context(|| format!("read rule file {}", path.display()))?;
+        std::fs::File::open(path).with_context(|| format!("read {what} {}", path.display()))?;
     let mut buf = Vec::new();
-    file.take(MAX_RULE_BYTES + 1)
+    file.take(cap + 1)
         .read_to_end(&mut buf)
-        .with_context(|| format!("read rule file {}", path.display()))?;
+        .with_context(|| format!("read {what} {}", path.display()))?;
     anyhow::ensure!(
-        buf.len() as u64 <= MAX_RULE_BYTES,
-        "rule file {} exceeds {} bytes",
+        buf.len() as u64 <= cap,
+        "{what} {} exceeds {} bytes",
         path.display(),
-        MAX_RULE_BYTES
+        cap
     );
-    String::from_utf8(buf).context("rule file is not UTF-8")
+    String::from_utf8(buf).with_context(|| format!("{what} is not UTF-8"))
 }
 
 fn call_daemon(path: &'static str, body: serde_json::Value) -> Result<serde_json::Value> {
@@ -241,8 +254,8 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
         return vec!["No automation runs recorded.".into()];
     }
     let mut out = vec![format!(
-        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
-        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "ERROR"
+        "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
+        "TIME", "RULE", "TRIGGER", "CAP", "OUTCOME", "AUTONOMY", "CAPABILITY", "ERROR"
     )];
     for row in rows {
         let time = chrono::DateTime::from_timestamp(row.started_at, 0)
@@ -258,15 +271,23 @@ fn format_runs(rows: &[RunView]) -> Vec<String> {
             .or(row.skip_reason.as_deref())
             .unwrap_or("-")
             .replace(['\n', '\r'], " ");
+        let capability = row
+            .headless_capability_code
+            .map(thegn_core::agent_task::HeadlessCapabilityCode::as_str)
+            .unwrap_or("-");
+        // Action errors carry provider/tool output; make every cell inert
+        // before it reaches the terminal.
+        let cell = |s: &str| thegn_core::terminal_text::display_text(s).into_owned();
         out.push(format!(
-            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {}",
+            "{:<19}  {:<24} {:<18} {:<16} {:<10} {:<8} {:<34} {}",
             time,
-            row.rule_id,
-            row.trigger_kind,
-            row.action_cap,
-            row.outcome,
-            row.autonomy.as_deref().unwrap_or("-"),
-            error
+            cell(&row.rule_id),
+            cell(&row.trigger_kind),
+            cell(&row.action_cap),
+            cell(&row.outcome),
+            cell(row.autonomy.as_deref().unwrap_or("-")),
+            cell(capability),
+            cell(&error)
         ));
     }
     out
@@ -486,8 +507,7 @@ fn test(
 ) -> Result<()> {
     let raw = match (inline, fixture) {
         (Some(raw), None) => raw,
-        (None, Some(path)) => std::fs::read_to_string(&path)
-            .with_context(|| format!("read automation fixture {}", path.display()))?,
+        (None, Some(path)) => read_fixture_file(&path)?,
         _ => unreachable!("clap enforces exactly one fixture source"),
     };
     let event: AutomationEvent =
@@ -572,6 +592,16 @@ mod tests {
     }
 
     #[test]
+    fn fixture_file_over_64k_is_refused_before_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.json");
+        std::fs::write(&big, vec![b' '; 64 * 1024 + 1]).unwrap();
+        let err = test(&Config::default(), "any", None, Some(big), None, true)
+            .expect_err("oversized fixture must be refused");
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+    }
+
+    #[test]
     fn awaiting_rows_list_unarmed_escalations_only() {
         use thegn_core::automation_authoring::awaiting_arming_reason;
         let stored = vec![
@@ -643,13 +673,34 @@ mod tests {
             outcome: "failed".into(),
             error: Some("a\nb".into()),
             autonomy: Some("review".into()),
+            headless_capability_code: Some(
+                thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform,
+            ),
             ..Default::default()
         };
         let lines = format_runs(&[row]);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("AUTONOMY"));
+        assert!(lines[0].contains("CAPABILITY"));
         assert!(lines[1].contains("r1") && lines[1].contains("review"));
+        assert!(lines[1].contains("unsupported_headless_platform"));
         assert!(lines[1].ends_with("a b"));
+    }
+
+    #[test]
+    fn runs_table_makes_terminal_controls_inert() {
+        let row = RunView {
+            rule_id: "r\u{1b}[2J".into(),
+            outcome: "failed".into(),
+            error: Some("tool said \u{1b}]52;c;SGVsbG8=\u{7} \u{9d}x\u{202e}".into()),
+            ..Default::default()
+        };
+        let lines = format_runs(&[row]);
+        assert!(!lines[1].contains('\u{1b}'), "{:?}", lines[1]);
+        assert!(!lines[1].contains('\u{7}'));
+        assert!(!lines[1].contains('\u{9d}'));
+        assert!(!lines[1].contains('\u{202e}'));
+        assert!(lines[1].contains("tool said"));
     }
 
     #[test]
@@ -717,5 +768,13 @@ mod tests {
             true,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn help_qualifies_database_open_side_effects_for_list() {
+        let help = include_str!("../../../../docs/help/automations.md");
+        assert!(help.contains("Opening the database may create or migrate"));
+        assert!(help.contains("startup pruning may update state"));
+        assert!(help.contains("only the list queries themselves are\nread-only"));
     }
 }

@@ -146,3 +146,41 @@ fn canary_reuse_narrowing_network_change_forces_recreate() {
         "the same container remains reusable for its original policy"
     );
 }
+
+#[test]
+fn canary_apple_reuse_refuses_changed_policy_even_when_mounts_match() {
+    let expected = expected_policy(&spec(Backend::Apple));
+    let changed = SandboxSpec {
+        limits: SandboxLimits {
+            memory: Some("2g".into()),
+            ..SandboxLimits::default()
+        },
+        ..spec(Backend::Apple)
+    };
+    let observed = expected_policy(&changed);
+    assert_ne!(expected, observed);
+    assert!(mounts_match(
+        &["/wt/feat", "/repo/.git"].into_iter().collect(),
+        &["/wt/feat", "/repo/.git"].into_iter().collect(),
+        false,
+        false,
+    ));
+    assert!(!apple_policy_reusable(&expected, &observed, true));
+}
+
+#[test]
+fn strict_admission_refuses_two_distinct_hostname_policies_before_preparation() {
+    for (allow, block) in [
+        (vec!["api.example.test".to_string()], Vec::new()),
+        (Vec::new(), vec!["private.example.test".to_string()]),
+    ] {
+        let mut candidate = spec(Backend::Bwrap);
+        candidate.seal_home = Some("/home/build".into());
+        candidate.network_allow = allow;
+        candidate.network_block = block;
+        let refusal = crate::sandbox_floor::strict_gate(&candidate)
+            .expect("strict launch admission refuses hostname policy before preparation");
+        assert!(refusal.contains("hostname rules"), "{refusal}");
+        assert!(refusal.contains("DNS-only"), "{refusal}");
+    }
+}

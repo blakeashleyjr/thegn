@@ -99,11 +99,15 @@ impl DetectedToolchainFiles {
             }
         }
 
-        if let Some(env) = mise_env.filter(|env| safe_env_name(env)) {
-            let relative = format!("mise.{env}.toml");
-            if readable_regular_file(worktree, &relative).is_some() {
-                config_files.push(relative);
+        // mise treats commas as the only separators and preserves whitespace
+        // inside each selector, so invalid tokens must not be normalized.
+        for env in parse_mise_env_selection(mise_env).unwrap_or_default() {
+            for relative in mise_env_config_names(&env) {
+                if readable_regular_file(worktree, &relative).is_some() {
+                    config_files.push(relative);
+                }
             }
+            config_files.extend(mise_env_conf_d_files(worktree, &env));
         }
 
         for path in PIN_FILES {
@@ -161,11 +165,147 @@ impl DetectedToolchainFiles {
     }
 }
 
+fn mise_env_conf_d_files(worktree: &Path, env: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for root in ["mise/conf.d", ".mise/conf.d", ".config/mise/conf.d"] {
+        let absolute = worktree.join(root);
+        if !safe_directory_without_symlinks(worktree, root) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&absolute) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let relative = format!("{root}/{name}");
+            if readable_regular_file(worktree, &relative).is_some()
+                && is_mise_conf_d_file(&relative, env)
+            {
+                files.push(relative);
+                continue;
+            }
+            let fragment = entry.path();
+            if is_symlink(&fragment) || !fragment.is_dir() {
+                continue;
+            }
+            for file in [format!("mise.{env}.toml"), format!("mise.{env}.local.toml")] {
+                let nested = format!("{relative}/{file}");
+                if readable_regular_file(worktree, &nested).is_some() {
+                    files.push(nested);
+                }
+            }
+        }
+    }
+    files
+}
+
+fn is_mise_conf_d_file(path: &str, env: &str) -> bool {
+    let Some(name) = ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+        .iter()
+        .find_map(|root| path.strip_prefix(root))
+    else {
+        return false;
+    };
+    match name.split_once('/') {
+        Some((fragment, file)) if !file.contains('/') && safe_conf_d_fragment(fragment) => {
+            file.strip_prefix("mise.")
+                .and_then(profile_suffix)
+                .is_some_and(|profile| profile == env)
+        }
+        Some(_) => false,
+        None => single_conf_d_profile(name).is_some_and(|profile| profile == env),
+    }
+}
+
+fn safe_conf_d_fragment(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+fn safe_directory_without_symlinks(worktree: &Path, relative: &str) -> bool {
+    let mut path = worktree.to_path_buf();
+    for component in Path::new(relative).components() {
+        let Component::Normal(part) = component else {
+            return false;
+        };
+        path.push(part);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn profile_suffix(name: &str) -> Option<&str> {
+    let profile = name
+        .strip_suffix(".local.toml")
+        .or_else(|| name.strip_suffix(".toml"))?;
+    safe_env_name(profile).then_some(profile)
+}
+
+fn single_conf_d_profile(name: &str) -> Option<&str> {
+    let base = name
+        .strip_suffix(".local.toml")
+        .or_else(|| name.strip_suffix(".toml"))?;
+    let (fragment, profile) = base.rsplit_once('.')?;
+    (safe_conf_d_fragment(fragment) && safe_env_name(profile)).then_some(profile)
+}
+
+fn mise_env_config_names(env: &str) -> Vec<String> {
+    [
+        format!("mise.{env}.toml"),
+        format!("mise.{env}.local.toml"),
+        format!(".mise.{env}.toml"),
+        format!(".mise.{env}.local.toml"),
+        format!("mise/config.{env}.toml"),
+        format!("mise/config.{env}.local.toml"),
+        format!(".mise/config.{env}.toml"),
+        format!(".mise/config.{env}.local.toml"),
+        format!(".config/mise.{env}.toml"),
+        format!(".config/mise.{env}.local.toml"),
+        format!(".config/mise/config.{env}.toml"),
+        format!(".config/mise/config.{env}.local.toml"),
+    ]
+    .into_iter()
+    .collect()
+}
+
 fn safe_env_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// A MISE_ENV selector did not match the supported profile-name grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidMiseEnvSelection;
+
+/// Parse the comma-separated MISE_ENV selectors without normalizing tokens.
+/// Empty tokens are ignored, while a nonempty token outside mise's supported
+/// profile-name grammar invalidates the whole selection.
+pub fn parse_mise_env_selection(
+    value: Option<&str>,
+) -> Result<Vec<String>, InvalidMiseEnvSelection> {
+    let Some(value) = value.filter(|value| !value.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let mut selection = Vec::new();
+    for token in value.split(',').filter(|token| !token.is_empty()) {
+        if !safe_env_name(token) {
+            return Err(InvalidMiseEnvSelection);
+        }
+        selection.push(token.to_string());
+    }
+    Ok(selection)
 }
 
 fn is_config_name(path: &str) -> bool {
@@ -175,9 +315,50 @@ fn is_config_name(path: &str) -> bool {
     if let Some(name) = path.strip_prefix("conf.d/") {
         return safe_leaf_toml(name);
     }
+    if ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+        .iter()
+        .any(|root| path.strip_prefix(root).is_some())
+    {
+        return ["mise/conf.d/", ".mise/conf.d/", ".config/mise/conf.d/"]
+            .iter()
+            .filter_map(|root| path.strip_prefix(root))
+            .any(|name| {
+                match name.split_once('/') {
+                    Some((fragment, file)) if !file.contains('/') => {
+                        safe_conf_d_fragment(fragment)
+                            && file.strip_prefix("mise.").and_then(profile_suffix).is_some()
+                    }
+                    Some(_) => false,
+                    None => single_conf_d_profile(name).is_some(),
+                }
+            });
+    }
     path.strip_prefix("mise.")
         .and_then(|name| name.strip_suffix(".toml"))
         .is_some_and(safe_env_name)
+        || path
+            .strip_prefix("mise.")
+            .and_then(|name| name.strip_suffix(".local.toml"))
+            .is_some_and(safe_env_name)
+        || path
+            .strip_prefix(".mise.")
+            .and_then(|name| name.strip_suffix(".toml"))
+            .is_some_and(safe_env_name)
+        || path
+            .strip_prefix(".mise.")
+            .and_then(|name| name.strip_suffix(".local.toml"))
+            .is_some_and(safe_env_name)
+        || ["mise/config.", ".mise/config.", ".config/mise.", ".config/mise/config."]
+            .iter()
+            .any(|prefix| {
+                path.strip_prefix(prefix)
+                    .and_then(|name| name.strip_suffix(".toml"))
+                    .is_some_and(safe_env_name)
+                    || path
+                        .strip_prefix(prefix)
+                        .and_then(|name| name.strip_suffix(".local.toml"))
+                        .is_some_and(safe_env_name)
+            })
 }
 
 fn safe_leaf_toml(name: &str) -> bool {
@@ -238,6 +419,17 @@ pub fn config_set_identity(
     worktree: &Path,
     detected: &DetectedToolchainFiles,
 ) -> Option<ConfigSetIdentity> {
+    config_set_identity_with_mise_env(worktree_identity, worktree, detected, &[])
+}
+
+/// Build an identity that also distinguishes the validated, ordered mise
+/// profile selection used to resolve the environment.
+pub fn config_set_identity_with_mise_env(
+    worktree_identity: &str,
+    worktree: &Path,
+    detected: &DetectedToolchainFiles,
+    mise_env: &[String],
+) -> Option<ConfigSetIdentity> {
     let mut contents = detected
         .all_files()
         .into_iter()
@@ -253,7 +445,7 @@ pub fn config_set_identity(
         ));
     }
 
-    config_set_identity_from_bytes(worktree_identity, &contents)
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, &contents, mise_env)
 }
 
 /// Build the same identity as [`config_set_identity`] from declaration bytes
@@ -263,6 +455,16 @@ pub fn config_set_identity(
 pub fn config_set_identity_from_bytes(
     worktree_identity: &str,
     contents: &[(String, Vec<u8>)],
+) -> Option<ConfigSetIdentity> {
+    config_set_identity_from_bytes_with_mise_env(worktree_identity, contents, &[])
+}
+
+/// Build a target-side identity from declaration bytes and the validated,
+/// ordered mise profile selection used to resolve the environment.
+pub fn config_set_identity_from_bytes_with_mise_env(
+    worktree_identity: &str,
+    contents: &[(String, Vec<u8>)],
+    mise_env: &[String],
 ) -> Option<ConfigSetIdentity> {
     if contents.is_empty() {
         return None;
@@ -280,6 +482,13 @@ pub fn config_set_identity_from_bytes(
     let mut hasher = Sha256::new();
     hash_part(&mut hasher, b"thegn-toolchain-config-v1");
     hash_part(&mut hasher, worktree_identity.as_bytes());
+    hash_part(&mut hasher, b"mise-env-selection-v1");
+    for env in mise_env {
+        if !safe_env_name(env) {
+            return None;
+        }
+        hash_part(&mut hasher, env.as_bytes());
+    }
     for (relative, bytes) in &contents {
         hash_part(&mut hasher, relative.as_bytes());
         hash_part(&mut hasher, bytes);
@@ -673,6 +882,116 @@ mod tests {
             DetectedToolchainFiles::detect(dir.path(), Some("ci")).config_files(),
             &["mise.ci.toml"]
         );
+    }
+
+    #[test]
+    fn comma_separated_mise_env_detects_every_profile_file() {
+        let dir = temp("env-list");
+        write(dir.path(), "mise.ci.toml", "ci");
+        write(dir.path(), "mise.staging.toml", "staging");
+        write(dir.path(), "mise.other.toml", "other");
+        let got = DetectedToolchainFiles::detect(dir.path(), Some("ci,staging"));
+        assert_eq!(got.config_files(), &["mise.ci.toml", "mise.staging.toml"]);
+
+        let identity = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
+        write(dir.path(), "mise.staging.toml", "edited");
+        let edited = config_set_identity("repo/worktree", dir.path(), &got).unwrap();
+        assert_ne!(identity.hash, edited.hash);
+    }
+
+    #[test]
+    fn env_scoped_mise_variants_change_the_detected_trust_identity() {
+        let dir = temp("env-variants");
+        let names = [
+            "mise.ci.toml",
+            "mise.ci.local.toml",
+            ".mise.ci.toml",
+            ".mise.ci.local.toml",
+            "mise/config.ci.toml",
+            "mise/config.ci.local.toml",
+            ".mise/config.ci.toml",
+            ".mise/config.ci.local.toml",
+            ".config/mise.ci.toml",
+            ".config/mise.ci.local.toml",
+            ".config/mise/config.ci.toml",
+            ".config/mise/config.ci.local.toml",
+            "mise/conf.d/web.ci.toml",
+            "mise/conf.d/web.ci.local.toml",
+            "mise/conf.d/web/mise.ci.toml",
+            "mise/conf.d/web/mise.ci.local.toml",
+            ".mise/conf.d/web/mise.ci.local.toml",
+            ".config/mise/conf.d/web/mise.ci.local.toml",
+        ];
+        for name in names {
+            write(dir.path(), name, "initial");
+        }
+        let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci"));
+        let expected = names
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            detected.config_files().iter().cloned().collect::<BTreeSet<_>>(),
+            expected
+        );
+        let before = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();
+        write(dir.path(), "mise/config.ci.local.toml", "changed");
+        let after = config_set_identity("repo/worktree", dir.path(), &detected).unwrap();
+        assert_ne!(before.hash, after.hash);
+    }
+
+    #[test]
+    fn mise_env_selection_validation_preserves_exact_comma_tokens() {
+        assert_eq!(
+            parse_mise_env_selection(Some("ci,staging")),
+            Ok(vec!["ci".to_string(), "staging".to_string()])
+        );
+        for invalid in ["ci, staging", "ci\t,staging", "ci,../staging", "ci staging"] {
+            assert!(
+                parse_mise_env_selection(Some(invalid)).is_err(),
+                "{invalid:?}"
+            );
+        }
+        assert_eq!(
+            parse_mise_env_selection(Some("ci,,staging,")),
+            Ok(vec!["ci".into(), "staging".into()])
+        );
+        assert!(
+            config_set_identity_from_bytes_with_mise_env(
+                "repo/worktree",
+                &[("mise.ci.toml".into(), b"[env]\n".to_vec())],
+                &["ci".into(), " staging".into()],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn reversed_mise_env_order_changes_identity() {
+        let dir = temp("env-order");
+        write(dir.path(), "mise.ci.toml", "[env]\nORDER = 'ci'\n");
+        write(
+            dir.path(),
+            "mise.staging.toml",
+            "[env]\nORDER = 'staging'\n",
+        );
+        let detected = DetectedToolchainFiles::detect(dir.path(), Some("ci,staging"));
+        let forward = config_set_identity_with_mise_env(
+            "repo/worktree",
+            dir.path(),
+            &detected,
+            &["ci".into(), "staging".into()],
+        )
+        .unwrap();
+        let reverse = config_set_identity_with_mise_env(
+            "repo/worktree",
+            dir.path(),
+            &detected,
+            &["staging".into(), "ci".into()],
+        )
+        .unwrap();
+        assert_ne!(forward.hash, reverse.hash);
     }
 
     #[test]

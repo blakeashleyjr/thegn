@@ -29,6 +29,14 @@ checks alone SHALL NOT produce a pass.
 - **WHEN** the probe can edit its disposable worktree but `git add` or `git commit` cannot update the linked-worktree/common Git metadata
 - **THEN** doctor reports git-metadata-not-writable separately from worktree writeability and names the relevant mount remediation
 
+#### Scenario: Symlinked checkout has a read-only canonical Git bind
+
+- **WHEN** a local stage uses a checkout through a symlink, its worktree mount
+  is writable, and a more-specific bind of the canonical `.git` directory is
+  read-only
+- **THEN** stage admission resolves the Git metadata path against the composed mounts and holds the launch as unable to write Git metadata
+- **THEN** a more-specific writable Git objects bind through the checkout alias satisfies the Git write check
+
 #### Scenario: Callback or provider home is unavailable
 
 - **WHEN** `THEGN_BIN` is missing/stale inside containment or a required relocated provider home is absent or mounted with the wrong access

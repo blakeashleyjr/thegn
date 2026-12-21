@@ -324,33 +324,55 @@ fn sink_scrubs_secrets_from_junk_lines() {
 }
 
 #[test]
-fn capped_stderr_redacts_a_secret_prefix_at_the_limit() {
+fn capped_stderr_redacts_a_secret_suffix_at_the_cut() {
+    // `proc` keeps the stderr tail, so the cut can fall inside a secret at
+    // the start of the captured text.
     let secret = "sentinel-secret-value";
-    let prefix_len = secret.len() / 2;
-    let prefix = &secret[..prefix_len];
+    let suffix = &secret[secret.len() / 2..];
     let scrub = SecretScrub::for_account(
         &[],
         &BTreeMap::from([("K".to_string(), secret.to_string())]),
     );
-    let stderr = format!("{}{}", "x".repeat(proc::MAX_STDERR - prefix.len()), prefix);
+    let stderr = format!("{}{}", suffix, "x".repeat(proc::MAX_STDERR - suffix.len()));
     assert_eq!(stderr.len(), proc::MAX_STDERR);
 
     let scrubbed = scrub.scrub_capped_stderr(&stderr);
-    assert!(scrubbed.ends_with("<redacted>"), "{scrubbed:?}");
-    assert!(!scrubbed.ends_with(prefix), "{scrubbed:?}");
+    assert!(scrubbed.starts_with("<redacted>x"), "{scrubbed:?}");
+    assert!(!scrubbed.contains(suffix), "{scrubbed:?}");
 
-    let lossy_tail = format!(
-        "{}{}\u{fffd}",
-        "x".repeat(proc::MAX_STDERR - prefix.len() - '\u{fffd}'.len_utf8()),
-        prefix
+    let lossy_head = format!(
+        "\u{fffd}{}{}",
+        suffix,
+        "x".repeat(proc::MAX_STDERR - suffix.len() - '\u{fffd}'.len_utf8()),
     );
-    assert_eq!(lossy_tail.len(), proc::MAX_STDERR);
+    assert_eq!(lossy_head.len(), proc::MAX_STDERR);
     assert!(
         scrub
-            .scrub_capped_stderr(&lossy_tail)
-            .ends_with("<redacted>"),
-        "{lossy_tail:?}"
+            .scrub_capped_stderr(&lossy_head)
+            .starts_with("<redacted>"),
+        "{lossy_head:?}"
     );
+
+    // An uncapped stderr is left alone apart from whole secrets.
+    assert_eq!(scrub.scrub_capped_stderr(suffix), suffix);
+}
+
+#[test]
+fn capped_stderr_redacts_overlapping_secret_suffixes_from_original_text() {
+    let scrub = SecretScrub::for_account(
+        &[],
+        &BTreeMap::from([
+            ("LONG".to_string(), "prefix-visibleXYZ".to_string()),
+            ("SHORT".to_string(), "XYZ".to_string()),
+        ]),
+    );
+    let stderr = format!("visibleXYZ{}", "x".repeat(proc::MAX_STDERR - "visibleXYZ".len()));
+    assert_eq!(stderr.len(), proc::MAX_STDERR);
+
+    let scrubbed = scrub.scrub_capped_stderr(&stderr);
+    assert!(scrubbed.starts_with("<redacted>"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visibleXYZ"), "{scrubbed:?}");
+    assert!(!scrubbed.contains("visible"), "{scrubbed:?}");
 }
 
 #[test]

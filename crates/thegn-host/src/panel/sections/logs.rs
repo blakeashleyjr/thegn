@@ -106,8 +106,8 @@ pub(crate) fn visible_with_seq<'a>(
     panel: &'a crate::panel::PanelData,
     ui: &PanelUi,
 ) -> impl Iterator<Item = (u64, &'a ParsedLog)> + 'a {
-    let all = crate::panel::scope::system_all();
-    let active = crate::panel::scope::active_wt_tag();
+    let all = panel.scope.system_all;
+    let active = &panel.scope.active_wt_tag;
     let min = ui.logs_level.map(min_rank);
     let filter = ui.logs_filter.to_lowercase();
     panel
@@ -115,7 +115,7 @@ pub(crate) fn visible_with_seq<'a>(
         .iter()
         .enumerate()
         .filter_map(move |(i, l)| {
-            let visible = row_in_scope(l.worktree.as_deref(), all, &active)
+            let visible = row_in_scope(l.worktree.as_deref(), all, active)
                 && min.is_none_or(|m| rank(&l.level) >= m)
                 && (filter.is_empty()
                     || l.message.to_lowercase().contains(&filter)
@@ -155,7 +155,14 @@ fn short_time(timestamp: &str) -> String {
 }
 
 fn display_message(log: &ParsedLog) -> String {
-    match log.target.as_deref() {
+    // JSON already stores the target separately from `msg`; the Brand text
+    // parser leaves its target in `message` as part of the source line.
+    let brand_target = if log.original.trim_start().starts_with('{') {
+        None
+    } else {
+        log.target.as_deref()
+    };
+    match brand_target {
         Some(target) => log
             .message
             .strip_prefix(target)
@@ -185,7 +192,7 @@ pub fn content(ctx: &SectionCtx) -> Vec<PanelRow> {
         ];
     }
 
-    let all = crate::panel::scope::system_all();
+    let all = ctx.model.panel.scope.system_all;
     let items: Vec<&ParsedLog> = visible_lines(&ctx.model.panel, ctx.ui).collect();
 
     if ctx.full() {
@@ -561,6 +568,7 @@ mod tests {
                 ..Default::default()
             };
             let ctx = SectionCtx {
+                pipeline_lane: None,
                 model: &model,
                 ui: &ui,
                 cols: 80,
@@ -574,6 +582,42 @@ mod tests {
         assert!(normal.contains("connected"));
         assert!(!normal.contains("thegn::db"));
         assert!(half.contains("thegn::db [global]"));
+    }
+
+    #[test]
+    fn normal_and_half_rows_preserve_json_message_text_and_strip_brand_target() {
+        use thegn_core::log::parser::parse_log;
+
+        let logs = vec![
+            parse_log(
+                r#"{"timestamp":"2026-06-05T12:00:00Z","level":"INFO","target":"thegn::db","msg":"thegn::db connection lost"}"#,
+            ),
+            parse_log("2026-06-05T12:00:00  INFO  thegn::db  thegn::db connection lost"),
+        ];
+        let model = model_with_logs(logs, 0);
+        let render_width = |width| {
+            let ui = PanelUi {
+                open: Section::Logs,
+                width,
+                ..Default::default()
+            };
+            let ctx = SectionCtx {
+                pipeline_lane: None,
+                model: &model,
+                ui: &ui,
+                cols: 80,
+                rows: 20,
+            };
+            rows_text(&content(&ctx))
+        };
+
+        for width in [
+            crate::layout::PanelWidth::Normal,
+            crate::layout::PanelWidth::Half,
+        ] {
+            let rendered = render_width(width);
+            assert_eq!(rendered.matches("thegn::db connection lost").count(), 2);
+        }
     }
 
     #[test]

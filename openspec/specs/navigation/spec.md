@@ -52,6 +52,13 @@ within 200 ms of any mouse report SHALL be discarded as possible split SGR
 mouse residue; this SHALL include motion and button reports as well as wheel
 reports. Alt+digit tab selection SHALL remain unguarded.
 
+Once `<` identifies an incomplete split SGR mouse body, it SHALL remain held
+until it completes or a byte disproves the SGR mouse grammar. A recognized mouse
+body MAY be discarded after a five-second safety cap; its held bytes MUST NOT
+be dispatched as ordinary input. An ambiguous `Alt+[` introducer SHALL retain
+its short disambiguation deadline. Coordinate fields SHALL accept zero-padded
+decimal values of any length that the terminal parser accepts.
+
 #### Scenario: Cycle tabs in the active worktree
 
 - **WHEN** the user presses Alt+Right
@@ -73,6 +80,31 @@ reports. Alt+digit tab selection SHALL remain unguarded.
 - **WHEN** an Alt bracket or brace chord arrives within 200 ms of a mouse
   motion, button, or wheel report
 - **THEN** the chord is discarded without switching tabs or rotating a split
+
+#### Scenario: A split mouse body survives a long read gap
+
+- **WHEN** an SGR mouse body is split across a gap longer than 40 ms after its
+  `<` marker
+- **THEN** exactly one Mouse event is produced
+- **AND** no Key or Paste event from the report reaches the pane
+
+#### Scenario: A lone escape can begin a split mouse report
+
+- **WHEN** a short terminal read ends with ESC and the following read completes
+  an SGR mouse report
+- **THEN** the report produces exactly one Mouse event without leaked Key or
+  Paste events
+
+#### Scenario: A standalone escape expires after short disambiguation
+
+- **WHEN** no byte follows an ESC before the short disambiguation deadline
+- **THEN** the standalone Escape is delivered
+
+#### Scenario: The mouse body safety cap drops an incomplete report
+
+- **WHEN** an SGR mouse body remains incomplete for five seconds
+- **THEN** its held bytes are discarded and subsequent keys are dispatched as
+  ordinary input
 
 ### Requirement: Workspaces and worktrees are openable via a frecency-ranked palette mode
 
@@ -107,6 +139,12 @@ offer to add it rather than failing silently.
   worktree and the user invokes connect-to-root
 - **THEN** thegn switches focus to that worktree's tab
 
+#### Scenario: Symlinked workspace paths still jump to the open worktree
+
+- **WHEN** the focused pane's cwd reaches a registered worktree through a
+  symlinked path prefix and the user invokes connect-to-root
+- **THEN** thegn switches to the matching open worktree tab
+
 #### Scenario: Cwd outside any workspace offers to add it
 
 - **WHEN** the focused pane's cwd is not under any registered workspace and the
@@ -130,13 +168,28 @@ raising a clear error on clone failure without blocking the loop.
 thegn SHALL parse a tmuxinator or sesh project file into a neutral layout
 description (name, root, and windows with cwd and command) offered as a
 worktree/layout source, and a malformed project file MUST produce an error rather
-than a panic. The import is read-only and MUST NOT modify the source file.
+than a panic. Automatic discovery MUST skip non-regular files and files larger
+than 1 MiB. The import is read-only and MUST NOT modify the source file.
 
 #### Scenario: A tmuxinator project imports as a layout
 
 - **WHEN** the user imports a valid tmuxinator project file
 - **THEN** its windows (name, cwd, command) are available as a layout source for a
   worktree
+
+#### Scenario: An imported window keeps its working directory
+
+- **WHEN** an imported window declares a cwd other than the project root, for
+  example `root: ~/code/widget/api` in a project rooted at `~/code/widget`
+- **THEN** the template pane enters that directory before running the window's
+  command: a cwd under the project root is rebased by path components, and a
+  relative cwd is resolved from the pane's worktree directory. Both use an
+  explicit `./` path so `CDPATH` cannot redirect them. The complete startup
+  command list runs only when the directory change succeeds. Literal path
+  whitespace is preserved; cwd values with terminal control characters are
+  refused because template commands are sent through the PTY. A sesh path is
+  the imported project root, so a sesh template uses the selected worktree as
+  its cwd. Cwds outside the project root are used as written.
 
 #### Scenario: A malformed project file is rejected
 

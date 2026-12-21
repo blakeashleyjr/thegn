@@ -1,5 +1,6 @@
 # Existing release-channel config shape. The nine programme gates add no
-# config keys, so this remains valid; the stable channel now clamps Observe off.
+# config keys, so this remains valid. `[observe]` is a retired section (the
+# Observe tab was removed); it must still parse and is ignored.
 [observe]
 enabled = true
 

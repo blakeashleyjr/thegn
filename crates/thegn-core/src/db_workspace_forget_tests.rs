@@ -4,8 +4,8 @@ use crate::db::Db;
 use crate::issue::{AgentDispatchStatus, NewDispatch};
 use crate::models::{GroupTabRow, TabGroupRow};
 use crate::store::{
-    AutopilotStore, ClaimOutcome, HibernationRow, HibernationStore, NotificationStore, PoolStore,
-    RepoTrustStore, WorkspaceStore, WorktreeAuxStore,
+    AutopilotStore, ClaimOutcome, HibernationRow, HibernationStore, NotificationStore,
+    PaneHibernationRow, PoolStore, RepoTrustStore, WorkspaceStore, WorktreeAuxStore,
 };
 use rusqlite::params;
 
@@ -19,6 +19,15 @@ fn group(name: &str, worktree: &str) -> TabGroupRow {
         ordinal: 0,
         active_tab: 0,
     }
+}
+
+#[test]
+fn workspace_forget_refuses_ambiguous_autopilot_repository_keys() {
+    let db = Db::open_memory().unwrap();
+    let error = db
+        .forget_autopilot_open("/repo/with-\u{fffd}")
+        .expect_err("replacement character may alias a legacy lossy repository key");
+    assert!(error.to_string().contains("ambiguous repository path"));
 }
 
 fn tab(name: &str) -> GroupTabRow {
@@ -135,22 +144,53 @@ fn expected_counts() -> WorkspaceForgetCounts {
     }
 }
 
+fn pane_hibernation(path: &str, repo: &str) -> PaneHibernationRow {
+    PaneHibernationRow {
+        worktree_path: path.into(),
+        repo_path: repo.into(),
+        session_id: format!("session-{repo}"),
+        daemon_id: "daemon-4".into(),
+        generation: 23,
+        state: "suspending".into(),
+        created_at: 1,
+        updated_at: 1,
+    }
+}
+
 #[test]
 fn forget_prunes_every_owned_row_and_keeps_the_sibling_intact() {
     let db = Db::open_memory().unwrap();
     let (app_wt, app_dispatch) = seed(&db, "/r/app", "app");
     let (keep_wt, keep_dispatch) = seed(&db, "/r/keep", "keep");
+    let app_pane = pane_hibernation("/r/app-detached-pane", "/r/app");
+    let keep_pane = pane_hibernation("/r/keep-detached-pane", "/r/keep");
+    assert!(db.begin_pane_hibernation(&app_pane).unwrap());
+    assert!(db.begin_pane_hibernation(&keep_pane).unwrap());
     db.set_active_workspace("/r/app").unwrap();
+
+    let mut counts_with_pane = expected_counts();
+    counts_with_pane.hibernations = 2;
 
     assert_eq!(
         db.workspace_forget_counts(&target("/r/app", "app"))
             .unwrap(),
-        expected_counts()
+        counts_with_pane
     );
     let applied = db
         .forget_workspace_offline(&target("/r/app", "app"))
         .unwrap();
-    assert_eq!(applied, expected_counts());
+    assert_eq!(applied, counts_with_pane);
+    assert_eq!(
+        db.pane_hibernation_for(&app_pane.worktree_path).unwrap(),
+        None
+    );
+    assert_eq!(
+        db.pane_hibernation_for(&keep_pane.worktree_path)
+            .unwrap()
+            .unwrap()
+            .generation,
+        keep_pane.generation
+    );
 
     // Registry and slug-keyed state are gone, the tombstone is written and
     // the active pointer cleared.
@@ -241,7 +281,7 @@ fn forget_prunes_every_owned_row_and_keeps_the_sibling_intact() {
     assert_eq!(
         db.workspace_forget_counts(&target("/r/keep", "keep"))
             .unwrap(),
-        expected_counts()
+        counts_with_pane
     );
     assert_eq!(
         db.get_dispatch(keep_dispatch).unwrap().unwrap().status,
@@ -383,4 +423,55 @@ fn nested_transaction_joins_the_outer_one() {
     });
     assert!(result.is_err());
     assert!(db.workspaces().unwrap().is_empty());
+}
+
+#[test]
+fn an_expired_claim_on_a_landed_merge_row_does_not_block_the_forget() {
+    // The removal path reaps a landed row's expired claim before deleting it,
+    // so a stopped instance's stale landed claim must not refuse the forget.
+    let db = Db::open_memory().unwrap();
+    let (wt, _) = seed(&db, "/r/app", "app");
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', claim_owner='dead-drain',
+               claim_lease_until_ms=?2 WHERE worktree=?1",
+            params![wt, crate::util::now_ms() - 60_000],
+        )
+        .unwrap();
+    let counts = db
+        .forget_workspace_offline(&target("/r/app", "app"))
+        .expect("an expired landed claim is reaped, not refused");
+    assert_eq!(counts.merge_queue, 1);
+    assert_eq!(
+        count(
+            &db,
+            "SELECT COUNT(*) FROM merge_queue WHERE worktree=?1",
+            &wt
+        ),
+        0
+    );
+    assert!(db.workspace_tombstoned("/r/app").unwrap());
+}
+
+#[test]
+fn a_live_claim_on_a_landed_merge_row_still_refuses_the_forget() {
+    let db = Db::open_memory().unwrap();
+    let (wt, _) = seed(&db, "/r/app", "app");
+    db.conn()
+        .execute(
+            "UPDATE merge_queue SET status='landed', claim_owner='drain',
+               claim_lease_until_ms=?2 WHERE worktree=?1",
+            params![wt, crate::util::now_ms() + 600_000],
+        )
+        .unwrap();
+    let error = db
+        .forget_workspace_offline(&target("/r/app", "app"))
+        .unwrap_err();
+    assert!(
+        error
+            .downcast_ref::<crate::store::MergeClaimActive>()
+            .is_some(),
+        "{error:#}"
+    );
+    assert!(!db.workspace_tombstoned("/r/app").unwrap());
 }

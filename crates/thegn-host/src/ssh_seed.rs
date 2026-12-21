@@ -3,9 +3,9 @@
 //! A provider env gets its repository from the `bundle_seed` provisioning step;
 //! an `[env.<name>] placement = "ssh"` env with `data = "in_env"` had nothing
 //! equivalent, so the pane `cd`-ed to the LOCAL worktree path on the remote
-//! host. [`seed_if_needed`] bundles the local branch, seeds it into
-//! `$HOME/thegn-worktrees/<repo>/<worktree>` on the host through the shared
-//! [`seed_from_bundle_with`], and
+//! host. `seed_if_needed` bundles the local branch, seeds it into
+//! `$HOME/thegn-worktrees/<repo>/<worktree>-<hash>` on the host through the shared
+//! `seed_from_bundle_with`, and
 //! only then records the worktree's location as that remote checkout.
 
 use std::cell::RefCell;
@@ -21,18 +21,29 @@ use thegn_core::store::WorkspaceStore;
 use thegn_core::util::sh_quote;
 use thegn_core::{msg, repo};
 
-use crate::provider_git::{SeedTransport, seed_from_bundle_with};
+use crate::provider_git::{SeedTransport, seed_with_options};
+
+/// What `SshSeed::remove_worktree` did with a recorded remote path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WorktreeRemoval {
+    /// The seeded directory existed and was removed.
+    Removed,
+    /// The seeded directory was already gone.
+    Absent,
+    /// The path is not in the seeder's layout, so it was left untouched.
+    NotSeeded,
+}
 
 /// Bytes of each output stream kept from a remote seed command (enough for the
 /// `TG-SEED-*` markers and an error gist).
 const OUTPUT_TAIL: usize = 64 * 1024;
 
-/// [`SeedTransport`] over a plain ssh host. Every command runs under
+/// `SeedTransport` over a plain ssh host. Every command runs under
 /// `/bin/sh -c` so the remote login shell's dialect never matters.
 pub(crate) struct SshSeed {
     /// `GitLoc::Remote { ssh, path: "/" }`: commands run from `/`.
     pub(crate) loc: GitLoc,
-    /// The output of the last [`SeedTransport::sh`] run, so the caller can
+    /// The output of the last `SeedTransport::sh` run, so the caller can
     /// require the seed script's `TG-SEED-OK` marker before recording the row.
     last_output: RefCell<String>,
 }
@@ -97,23 +108,24 @@ impl SshSeed {
     }
 
     /// Remove a recorded remote worktree directory after its commits were
-    /// pulled back. Returns `false` when the directory was already absent.
-    pub(crate) fn remove_worktree(&self, path: &str) -> anyhow::Result<bool> {
-        let remote_path = Path::new(path);
-        anyhow::ensure!(
-            remote_path.is_absolute()
-                && remote_path.components().all(|component| {
-                    matches!(
-                        component,
-                        std::path::Component::RootDir | std::path::Component::Normal(_)
-                    )
-                })
-                && remote_path.components().count() > 1,
-            "refusing to remove unsafe SSH worktree path {path:?}"
-        );
+    /// pulled back. Only a directory in the seeder's own layout,
+    /// `$HOME/thegn-worktrees/<repo>/<worktree>` on the host, is ever removed:
+    /// any other recorded path (a sync-mode or hand-registered checkout) is
+    /// left alone and reported as `WorktreeRemoval::NotSeeded`, so the caller
+    /// only clears the location row.
+    pub(crate) fn remove_worktree(&self, path: &str) -> anyhow::Result<WorktreeRemoval> {
+        let Some((repo, leaf)) = seeded_layout(path) else {
+            return Ok(WorktreeRemoval::NotSeeded);
+        };
         let quoted = sh_quote(path);
+        // The local check pins the shape; the remote one pins it under the
+        // host's own `$HOME`, which only the host knows. Remove relative to a
+        // physically verified parent so intermediate symlinks cannot redirect
+        // `rm -rf` outside the seed tree.
         let script = format!(
-            "if [ -e {quoted} ] || [ -L {quoted} ]; then rm -rf -- {quoted} || exit $?; printf '%s\\n' TG-SSH-WORKTREE-REMOVED; else printf '%s\\n' TG-SSH-WORKTREE-ABSENT; fi"
+            "h=$HOME; while [ \"$h\" != / ] && [ \"${{h%/}}\" != \"$h\" ]; do h=${{h%/}}; done; case $h in /) seed=/thegn-worktrees ;; '') seed= ;; *) seed=$h/thegn-worktrees ;; esac; expected={quoted}; repo={}; leaf={}; if [ -z \"$seed\" ] || [ \"$expected\" != \"$seed/$repo/$leaf\" ] || [ -L \"$seed\" ] || [ ! -d \"$seed\" ]; then printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; else home_real=$(cd -P -- \"$h\" 2>/dev/null && pwd -P) || exit $?; seed_real=$(cd -P -- \"$seed\" 2>/dev/null && pwd -P) || exit $?; case $home_real in /) expected_seed=/thegn-worktrees ;; *) expected_seed=$home_real/thegn-worktrees ;; esac; if [ \"$seed_real\" != \"$expected_seed\" ] || [ -L \"$seed/$repo\" ] || [ ! -d \"$seed/$repo\" ]; then printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; else parent=$(cd -P -- \"$seed/$repo\" 2>/dev/null && pwd -P) || exit $?; if [ \"$parent\" != \"$seed_real/$repo\" ]; then printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; elif [ -e \"$parent/$leaf\" ] || [ -L \"$parent/$leaf\" ]; then (cd -P -- \"$parent\" && rm -rf -- ./\"$leaf\") || exit $?; printf '%s\\n' TG-SSH-WORKTREE-REMOVED; else printf '%s\\n' TG-SSH-WORKTREE-ABSENT; fi; fi; fi",
+            sh_quote(repo),
+            sh_quote(leaf)
         );
         let (code, output) = self.sh(&script)?;
         anyhow::ensure!(
@@ -122,19 +134,54 @@ impl SshSeed {
             self.host(),
             crate::provision_recover::stderr_gist(&output)
         );
+        let marker = |m: &str| output.lines().any(|line| line.trim() == m);
+        if marker("TG-SSH-WORKTREE-REMOVED") {
+            Ok(WorktreeRemoval::Removed)
+        } else if marker("TG-SSH-WORKTREE-ABSENT") {
+            Ok(WorktreeRemoval::Absent)
+        } else if marker("TG-SSH-WORKTREE-FOREIGN") {
+            Ok(WorktreeRemoval::NotSeeded)
+        } else {
+            anyhow::bail!(
+                "removing SSH worktree {path} on {} returned no status marker",
+                self.host()
+            )
+        }
+    }
+
+    /// Check the remote seed-tree boundary without changing the checkout.
+    /// `env down` uses this before reaping sessions, since a foreign path must
+    /// not let the reaper touch processes or sockets there.
+    pub(crate) fn removal_eligible(&self, path: &str) -> anyhow::Result<bool> {
+        let Some((repo, leaf)) = seeded_layout(path) else {
+            return Ok(false);
+        };
+        let script = format!(
+            "h=$HOME; while [ \"$h\" != / ] && [ \"${{h%/}}\" != \"$h\" ]; do h=${{h%/}}; done; case $h in /) seed=/thegn-worktrees ;; '') seed= ;; *) seed=$h/thegn-worktrees ;; esac; repo={}; leaf={}; expected={}; if [ -z \"$seed\" ] || [ \"$expected\" != \"$seed/$repo/$leaf\" ] || [ -L \"$seed\" ] || [ ! -d \"$seed\" ]; then printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; else hr=$(cd -P \"$h\" 2>/dev/null && pwd -P) || exit $?; sr=$(cd -P \"$seed\" 2>/dev/null && pwd -P) || exit $?; case $hr in /) es=/thegn-worktrees ;; *) es=$hr/thegn-worktrees ;; esac; if [ \"$sr\" != \"$es\" ] || [ -L \"$seed/$repo\" ] || [ ! -d \"$seed/$repo\" ]; then printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; else p=$(cd -P \"$seed/$repo\" 2>/dev/null && pwd -P) || exit $?; if [ \"$p\" = \"$sr/$repo\" ]; then printf '%s\\n' TG-SSH-WORKTREE-ELIGIBLE; else printf '%s\\n' TG-SSH-WORKTREE-FOREIGN; fi; fi; fi",
+            sh_quote(repo),
+            sh_quote(leaf),
+            sh_quote(path)
+        );
+        let (code, output) = self.sh(&script)?;
+        anyhow::ensure!(
+            code == 0,
+            "checking SSH worktree {path} on {} failed (exit {code}): {}",
+            self.host(),
+            crate::provision_recover::stderr_gist(&output)
+        );
         if output
             .lines()
-            .any(|line| line.trim() == "TG-SSH-WORKTREE-REMOVED")
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-ELIGIBLE")
         {
             Ok(true)
         } else if output
             .lines()
-            .any(|line| line.trim() == "TG-SSH-WORKTREE-ABSENT")
+            .any(|line| line.trim() == "TG-SSH-WORKTREE-FOREIGN")
         {
             Ok(false)
         } else {
             anyhow::bail!(
-                "removing SSH worktree {path} on {} returned no status marker",
+                "checking SSH worktree {path} on {} returned no status marker",
                 self.host()
             )
         }
@@ -224,6 +271,38 @@ fn seed_ok(out: &str) -> bool {
         .any(|line| line.starts_with("TG-SEED-OK"))
 }
 
+#[derive(Debug)]
+pub(crate) struct SshHomeDiagnostic(String);
+
+impl std::fmt::Display for SshHomeDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SshHomeDiagnostic {}
+
+fn home_read_error(host: &str, detail: &str) -> anyhow::Error {
+    let sanitize = |text: &str, limit: usize| -> String {
+        text.chars()
+            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+            .take(limit)
+            .collect()
+    };
+    anyhow::Error::new(SshHomeDiagnostic(format!(
+        "cannot read $HOME on {}: {}",
+        sanitize(host, 256),
+        sanitize(detail, 4096)
+    )))
+}
+
+pub(crate) fn remote_home_for_seed(
+    target: &thegn_core::remote::SshTarget,
+) -> anyhow::Result<String> {
+    thegn_core::remote::remote_home_diagnostic(target)
+        .map_err(|detail| home_read_error(&target.host, &detail))
+}
+
 /// Whether a worktree needs seeding onto its ssh host: an ssh placement whose
 /// data lives in the env, and a worktree row that is still local (absent,
 /// empty or `local`). A row that already records a remote (or provider)
@@ -266,9 +345,11 @@ fn basename(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The remote checkout for `worktree`:
-/// `{home}/thegn-worktrees/{repo basename}/{worktree basename}`, with both
-/// basenames sanitized to `[A-Za-z0-9._-]`. Refuses a `home` that is not an
-/// absolute, whitespace-free path.
+/// `{home}/thegn-worktrees/{repo basename}/{worktree basename}-{hash}`, with
+/// both basenames sanitized to `[A-Za-z0-9._-]` and `{hash}` a stable 64-bit
+/// digest of the local worktree path, so same-named repos or worktrees (or names
+/// that sanitize alike) are collision-resistant. Refuses a `home` that is not
+/// an absolute, whitespace-free path.
 pub(crate) fn remote_workdir(
     home: &str,
     repo_root: &Path,
@@ -279,11 +360,44 @@ pub(crate) fn remote_workdir(
         "remote $HOME {home:?} is not an absolute path without whitespace"
     );
     let home = home.trim_end_matches('/');
+    let readable: String = basename(worktree)?.chars().take(238).collect();
     Ok(format!(
-        "{home}/thegn-worktrees/{}/{}",
+        "{home}/thegn-worktrees/{}/{}-{}",
         basename(repo_root)?,
-        basename(worktree)?
+        readable,
+        path_tag(worktree)
     ))
+}
+
+/// Sixteen hex digits of the FNV-1a hash of `path`, with redundant separators
+/// (trailing or doubled slashes) normalized away first.
+fn path_tag(path: &Path) -> String {
+    let normalized: PathBuf = path.components().collect();
+    let hash = thegn_core::search_replace::fnv1a_64(normalized.as_os_str().as_encoded_bytes());
+    format!("{hash:016x}")
+}
+
+/// The `(repo, worktree)` names when `path` has the seeder's layout: an
+/// absolute path of plain components ending in
+/// `thegn-worktrees/<repo>/<worktree>`, where both names are already
+/// sanitized. `None` for anything else.
+pub(crate) fn seeded_layout(path: &str) -> Option<(&str, &str)> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let components: Vec<_> = path[1..].split('/').collect();
+    if components
+        .iter()
+        .any(|component| component.is_empty() || matches!(*component, "." | ".."))
+    {
+        return None;
+    }
+    let root_index = components.len().checked_sub(3)?;
+    let root = components[root_index];
+    let repo = components[root_index + 1];
+    let leaf = components[root_index + 2];
+    let is_clean = |name: &str| sanitize_component(name).as_deref() == Some(name);
+    (root == "thegn-worktrees" && is_clean(repo) && is_clean(leaf)).then_some((repo, leaf))
 }
 
 pub(crate) fn ssh_target(ssh: &thegn_core::placement::SshPlacement) -> SshTarget {
@@ -349,8 +463,7 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
         return Ok(false);
     };
     let target = ssh_target(ssh);
-    let home = thegn_core::remote::remote_home(&target)
-        .with_context(|| format!("cannot read $HOME on {}", target.host))?;
+    let home = remote_home_for_seed(&target)?;
     let workdir = remote_workdir(&home, &repo_root, Path::new(worktree))?;
     let branch = thegn_core::util::git_out_result(
         Path::new(worktree),
@@ -363,7 +476,10 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
         target.host
     );
     let transport = SshSeed::new(target.clone());
-    seed_from_bundle_with(&transport, worktree, &workdir, &branch)
+    // A new remote checkout fetches from the git remote and takes only the
+    // local commits over ssh (THE-3099: assume a slow link); an existing one
+    // keeps the fast-forward-only bundle path.
+    seed_with_options(&transport, worktree, &workdir, &branch, true)
         .with_context(|| format!("seed {worktree} onto {}:{workdir}", target.host))?;
     anyhow::ensure!(
         seed_ok(&transport.last_output.borrow()),
@@ -399,7 +515,10 @@ pub(crate) fn seed_if_needed(cfg: &Config, worktree: &str) -> anyhow::Result<boo
 
 #[cfg(test)]
 mod tests {
-    use super::{remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok};
+    use super::{
+        path_tag, remote_workdir, sanitize_component, seed_if_needed, seed_needed, seed_ok,
+        seeded_layout,
+    };
     use crate::provider_git::{SeedTransport, seed_from_bundle_with};
     use std::cell::RefCell;
     use std::path::Path;
@@ -455,7 +574,10 @@ mod tests {
                 Path::new("/wt/tg-b144-x")
             )
             .unwrap(),
-            "/home/u/thegn-worktrees/thegn/tg-b144-x"
+            format!(
+                "/home/u/thegn-worktrees/thegn/tg-b144-x-{}",
+                path_tag(Path::new("/wt/tg-b144-x"))
+            )
         );
         assert_eq!(
             remote_workdir(
@@ -464,7 +586,10 @@ mod tests {
                 Path::new("/wt/a;b'c")
             )
             .unwrap(),
-            "/home/u/thegn-worktrees/my-repo--x-/a-b-c"
+            format!(
+                "/home/u/thegn-worktrees/my-repo--x-/a-b-c-{}",
+                path_tag(Path::new("/wt/a;b'c"))
+            )
         );
         assert!(remote_workdir("home/u", Path::new("/r"), Path::new("/w")).is_err());
         assert!(remote_workdir("", Path::new("/r"), Path::new("/w")).is_err());
@@ -481,6 +606,90 @@ mod tests {
         assert_eq!(sanitize_component("."), None);
         assert_eq!(sanitize_component(""), None);
         assert_eq!(sanitize_component("a b").as_deref(), Some("a-b"));
+    }
+
+    /// THE-3477: the checkout path once held only the two sanitized
+    /// basenames, so `/a/app` + `feat` and `/b/app` + `feat` (or worktrees
+    /// named `a b` and `a-b`) seeded into, and later `rm -rf`ed, one shared
+    /// directory.
+    #[test]
+    fn remote_workdir_is_distinct_per_local_worktree() {
+        let same_names = [
+            remote_workdir("/home/u", Path::new("/a/app"), Path::new("/a/wt/feat")).unwrap(),
+            remote_workdir("/home/u", Path::new("/b/app"), Path::new("/b/wt/feat")).unwrap(),
+        ];
+        assert_ne!(same_names[0], same_names[1]);
+        let sanitized_alike = [
+            remote_workdir("/home/u", Path::new("/r/app"), Path::new("/wt/a b")).unwrap(),
+            remote_workdir("/home/u", Path::new("/r/app"), Path::new("/wt/a-b")).unwrap(),
+        ];
+        assert_ne!(sanitized_alike[0], sanitized_alike[1]);
+        // Stable for one worktree, whatever its trailing separators.
+        assert_eq!(
+            remote_workdir("/home/u", Path::new("/r/app"), Path::new("/wt/feat")).unwrap(),
+            remote_workdir("/home/u", Path::new("/r/app"), Path::new("/wt/feat/")).unwrap()
+        );
+        let tag = path_tag(Path::new("/wt/feat"));
+        assert_eq!(tag.len(), 16);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()), "{tag}");
+        // Every generated path is one `env down` will agree to remove.
+        for path in same_names.iter().chain(&sanitized_alike) {
+            assert!(seeded_layout(path).is_some(), "{path}");
+        }
+    }
+
+    #[test]
+    fn remote_workdir_truncates_the_readable_leaf_to_fit_posix_limits() {
+        let long = format!("/{}", "a".repeat(247));
+        let path = remote_workdir("/home/u", Path::new("/repo"), Path::new(&long)).unwrap();
+        let leaf = path.rsplit('/').next().unwrap();
+        assert_eq!(leaf.len(), 255);
+        assert!(leaf.starts_with(&"a".repeat(238)));
+        assert!(seeded_layout(&path).is_some());
+    }
+
+    #[test]
+    fn remote_workdir_normalizes_a_root_home() {
+        let path = remote_workdir("/", Path::new("/repo"), Path::new("/feature")).unwrap();
+        assert!(path.starts_with("/thegn-worktrees/repo/feature-"), "{path}");
+        assert!(seeded_layout(&path).is_some());
+    }
+
+    /// THE-3477: `env down` used to `rm -rf` any absolute path deeper than
+    /// `/`. Only the seeder's `thegn-worktrees/<repo>/<worktree>` shape is
+    /// eligible now.
+    #[test]
+    fn seeded_layout_accepts_only_the_seeder_shape() {
+        assert_eq!(
+            seeded_layout("/home/u/thegn-worktrees/app/feat-0123abcd"),
+            Some(("app", "feat-0123abcd"))
+        );
+        // A checkout seeded before the hash suffix keeps the same shape.
+        assert_eq!(
+            seeded_layout("/home/u/thegn-worktrees/app/feat"),
+            Some(("app", "feat"))
+        );
+        // Parse remote POSIX paths independently of the client's native path
+        // rules, including when this crate is compiled on Windows.
+        assert_eq!(
+            seeded_layout("/home/u/thegn-worktrees/app/feat"),
+            Some(("app", "feat"))
+        );
+        for path in [
+            "/",
+            "/home",
+            "/srv/repo",
+            "/home/u/thegn-worktrees",
+            "/home/u/thegn-worktrees/sync-slug",
+            "/home/u/thegn-worktrees/app/../../x",
+            "/home/u/thegn-worktrees/app/.",
+            "/home/u/thegn-worktrees/my repo/feat",
+            "/home/u/thegn-worktrees/app/..",
+            "home/u/thegn-worktrees/app/feat",
+            "/home/u/other/app/feat",
+        ] {
+            assert_eq!(seeded_layout(path), None, "{path}");
+        }
     }
 
     #[test]

@@ -16,6 +16,8 @@ reference. Every guide assumes the [[getting-started]] mental model.
 - [[pr-queue]] — shepherd pull requests on the forge, on a team
 - [[sandboxing]] — run each worktree's process in a container
 - [[agent-integrations]] — what each coding agent gets, and the one command that wires it
+- [[workflows-engine]] — the configured agent-stage chart and its current limits
+- [[lead]] — configure and operate the supervising Lead
 
 ## The shape of a day
 
@@ -59,8 +61,13 @@ PR. The host validates the clean, on-branch, commit-ahead result before the
 host pushes a new branch and opens the PR.
 
 `thegn autopilot status [--repo PATH] [--json]` is a read-only, bounded audit
-view. Once opened, the existing PR queue owns review, CI, conflict, approval,
-and merge policy. Only an observed queue transition to `merged` closes the
+view. Human output makes terminal controls in tracker-sourced text inert;
+`--json` preserves the machine-readable values and includes a typed capability
+hold when the configured headless runner is unavailable, even before any run
+exists. A held pickup leaves claims, attempts, and automation admission state
+unchanged. Once opened, the existing PR
+queue owns review, CI, conflict, approval, and merge policy. Only an observed
+queue transition to `merged` closes the
 autopilot run; optional Done synchronization uses the configured tracker seam.
 Failures remain parked for a human with a bounded reason and do not trigger a
 second attempt automatically.

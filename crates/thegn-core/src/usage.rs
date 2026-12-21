@@ -11,10 +11,9 @@
 //! `thegn-core` coverage gate) and keeps clock/IO at the edges.
 //!
 //! Data sources differ per provider:
-//!   * **Codex** — the svc seam asks the local `codex app-server` for its
-//!     documented `account/rateLimits/read` snapshot. The rollout parser stays
-//!     here for its fixture and legacy format coverage, but is no longer the
-//!     tracker's quota source.
+//!   * **Codex** — the svc seam parses the latest admitted local rollout event
+//!     without consent, and may use the local `codex app-server` for its
+//!     documented `account/rateLimits/read` snapshot when consent is enabled.
 //!   * **Claude** — the svc seam parses Claude Code's documented status-line
 //!     JSON (`rate_limits` windows), with an explicitly consented unsupported
 //!     OAuth fallback when no usable status-line window exists.
@@ -24,7 +23,7 @@
 
 use crate::resource_alert;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Whether an account's usage is known, still being gathered, or couldn't be read.
 /// Mirrors orca's `loading` / `unavailable` bar states.
@@ -154,6 +153,55 @@ pub struct AccountUsage {
     pub home: Option<PathBuf>,
     /// Harness-reported cumulative token counters, when it publishes them.
     pub tokens: Option<TokenTotals>,
+}
+
+/// Whether `[usage] hidden` excludes `account`, matching an entry against the
+/// account label or its credential home.
+///
+/// Paths are compared after tilde expansion, canonicalization when possible,
+/// and lexical normalization as a fallback. Existing symlinked parents resolve
+/// to their target; unresolved paths still get stable lexical matching.
+pub fn account_hidden(hidden: &[String], account: &AccountUsage) -> bool {
+    account_hidden_in(hidden, account, &crate::util::home())
+}
+
+/// Pure form of [`account_hidden`] with `~` expanded against `home`.
+pub fn account_hidden_in(hidden: &[String], account: &AccountUsage, home: &Path) -> bool {
+    let account_home = account.home.as_deref().map(resolve_hidden_path);
+    hidden.iter().any(|entry| {
+        entry == &account.account_label
+            || sanitize_usage_label(entry) == account.account_label
+            || account_home.as_ref().is_some_and(|account_home| {
+                *account_home
+                    == resolve_hidden_path(Path::new(&crate::util::expand_tilde_in(entry, home)))
+            })
+    })
+}
+
+fn resolve_hidden_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| normalize_hidden_path(path))
+}
+
+/// Lexically normalize a path for `[usage] hidden` matching: drops repeated
+/// and trailing separators and `.` components, and folds `..` into its parent
+/// (a leading `..` on a relative path is kept; `..` at the root stays at root).
+pub fn normalize_hidden_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(".."),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Result of matching one configured backend against discovered account usage.
@@ -550,7 +598,11 @@ pub fn forecast_exhaustion(
     resets_at: Option<i64>,
 ) -> Option<i64> {
     let run = current_run(samples);
-    let (first, last) = (run.first()?, run.last()?);
+    // The history writer retains the first and latest endpoint of a steady
+    // plateau. Anchor the burn rate at that latest prior sample so idle time
+    // before the climb does not dilute its slope.
+    let last = run.last()?;
+    let first = run.get(run.len().checked_sub(2)?)?;
     let span = last.0.checked_sub(first.0)?;
     if span < MIN_FORECAST_SPAN_SECS {
         return None;
@@ -761,7 +813,24 @@ impl UsageHome {
     /// is meaningful as "regclaude2" and useless as "claude", and every
     /// discovered home would otherwise carry the identical label.
     pub fn fallback_label(&self, generic_leaf: &str) -> String {
-        if let Some(l) = self.label.as_deref().filter(|l| !l.trim().is_empty()) {
+        // Labels come from config or directory names and reach the chrome as
+        // text, so they get the same control-char/length filter as provider
+        // strings. A label that filters to nothing falls back to the path.
+        let label = safe_text(&self.raw_fallback_label(generic_leaf));
+        if label.is_empty() {
+            let path = safe_text(&self.dir.display().to_string());
+            if path.is_empty() {
+                "unknown account".to_string()
+            } else {
+                path
+            }
+        } else {
+            label
+        }
+    }
+
+    fn raw_fallback_label(&self, generic_leaf: &str) -> String {
+        if let Some(l) = self.label.as_deref().filter(|l| !safe_text(l).is_empty()) {
             return l.to_string();
         }
         let leaf = self
@@ -785,6 +854,12 @@ impl UsageHome {
             leaf
         }
     }
+}
+
+/// Sanitize a configured usage label with the same bounds used for gathered
+/// account labels.
+pub fn sanitize_usage_label(label: &str) -> String {
+    safe_text(label)
 }
 
 /// Does `provider` have an **explicitly configured** credential home — a
@@ -967,9 +1042,13 @@ impl From<CodexTokenUsage> for TokenTotals {
             reasoning_output: u.reasoning_output_tokens.unwrap_or(0),
             // Codex sends its own total; only derive one when it didn't, so we
             // never contradict the harness about its own arithmetic.
-            total: u
-                .total_tokens
-                .unwrap_or_else(|| u.input_tokens.unwrap_or(0) + u.output_tokens.unwrap_or(0)),
+            total: u.total_tokens.unwrap_or_else(|| {
+                // Saturating: the counters are file input, and `+` panics
+                // in debug (wraps in release) on a hostile pair.
+                u.input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(u.output_tokens.unwrap_or(0))
+            }),
         }
     }
 }
@@ -1035,7 +1114,9 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
     let rl = latest?;
     let mut windows = Vec::new();
     for (label, w) in [("session", &rl.primary), ("weekly", &rl.secondary)] {
-        if let Some(w) = w {
+        if let Some(w) = w
+            && let Some(used_percent) = w.used_percent
+        {
             // A lone primary window spanning a week is the weekly limit.
             let label = if w.window_minutes.is_some_and(|m| m >= 7 * 24 * 60) {
                 "weekly"
@@ -1044,7 +1125,7 @@ pub fn parse_codex_rollup(bytes: &[u8], now: i64) -> Option<AccountUsage> {
             };
             windows.push(UsageWindow::with_len(
                 label,
-                w.used_percent.unwrap_or(0.0) as f32,
+                used_percent as f32,
                 w.reset_at(now),
                 w.window_minutes,
             ));
@@ -1482,6 +1563,84 @@ pub fn parse_antigravity_quota(bytes: &[u8], now: i64) -> Option<AccountUsage> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hidden_home_entries_match_after_lexical_normalization() {
+        let home = Path::new("/home/u");
+        let account =
+            AccountUsage::unavailable("claude", "work", "offline").with_home("/home/u/.claude");
+        for entry in [
+            "~/.claude",
+            "~/.claude/",
+            "~/.claude//",
+            "~/./.claude",
+            "~/profiles/../.claude",
+            "/home/u/.claude/",
+            "work",
+        ] {
+            assert!(
+                account_hidden_in(&[entry.to_string()], &account, home),
+                "{entry} must hide the account"
+            );
+        }
+        for entry in ["~/.claude-other", "~/profiles/.claude", "/home/u", "Work"] {
+            assert!(
+                !account_hidden_in(&[entry.to_string()], &account, home),
+                "{entry} must not hide the account"
+            );
+        }
+        // The account side is normalized too.
+        let trailing =
+            AccountUsage::unavailable("claude", "w", "offline").with_home("/home/u/.claude/");
+        assert!(account_hidden_in(&["~/.claude".into()], &trailing, home));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_home_entries_resolve_symlinked_parent_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("accounts");
+        std::fs::create_dir(&target).unwrap();
+        let linked = root.path().join("linked");
+        symlink(&target, &linked).unwrap();
+        let account_home = linked.join("work/.claude");
+        std::fs::create_dir_all(&account_home).unwrap();
+        let resolved_home = target.join("work/.claude");
+        let account =
+            AccountUsage::unavailable("claude", "work", "offline").with_home(account_home);
+
+        assert!(account_hidden_in(
+            &[resolved_home.to_string_lossy().into_owned()],
+            &account,
+            root.path(),
+        ));
+        assert!(account_hidden_in(
+            &[linked
+                .join("work/./.claude/")
+                .to_string_lossy()
+                .into_owned()],
+            &account,
+            root.path(),
+        ));
+    }
+
+    #[test]
+    fn normalize_hidden_path_keeps_root_and_leading_parent() {
+        assert_eq!(
+            normalize_hidden_path(Path::new("/../a/./b/")),
+            PathBuf::from("/a/b")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("../a/..")),
+            PathBuf::from("..")
+        );
+        assert_eq!(
+            normalize_hidden_path(Path::new("a/b/../../..")),
+            PathBuf::from("..")
+        );
+    }
+
     fn last_good(label: &str, home: &str, pct: f32) -> AccountUsage {
         let mut account = AccountUsage::ok(
             "claude",
@@ -1588,6 +1747,18 @@ mod tests {
             forecast_exhaustion(&[(i64::MIN, 10.0), (i64::MAX, 20.0)], i64::MAX, None),
             None
         );
+    }
+
+    #[test]
+    fn codex_derived_token_total_saturates_instead_of_overflowing() {
+        // Regression: the derived total used `+`, so a rollout line with huge
+        // counters panicked the gather in debug builds and wrapped in release.
+        let line = format!(
+            r#"{{"payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{max},"output_tokens":{max}}}}},"rate_limits":{{"primary":{{"used_percent":10.0}}}}}}}}"#,
+            max = u64::MAX
+        );
+        let usage = parse_codex_rollup(line.as_bytes(), 1000).expect("usage");
+        assert_eq!(usage.tokens.expect("tokens").total, u64::MAX);
     }
 
     #[test]
@@ -1873,6 +2044,41 @@ mod tests {
     }
 
     #[test]
+    fn fallback_label_strips_control_chars_and_bounds_length() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("/h/.claude-profiles/work\rZAP/.claude"),
+            origin: HomeOrigin::Discovered,
+            label: None,
+        };
+        assert_eq!(home.fallback_label(".claude"), "workZAP");
+        let long = UsageHome {
+            label: Some(format!("\u{1b}[2J{}", "x".repeat(MAX_TEXT_CHARS * 2))),
+            ..home.clone()
+        };
+        let l = long.fallback_label(".claude");
+        assert!(!l.chars().any(char::is_control));
+        assert!(l.chars().count() <= MAX_TEXT_CHARS);
+        // A label that is nothing but control characters is not a label.
+        let junk = UsageHome {
+            label: Some("\r\n\t".into()),
+            ..home
+        };
+        assert_eq!(junk.fallback_label(".claude"), "workZAP");
+    }
+
+    #[test]
+    fn fallback_label_uses_a_nonempty_placeholder_when_path_is_only_control_chars() {
+        let home = UsageHome {
+            provider: "claude".into(),
+            dir: PathBuf::from("\u{1b}"),
+            origin: HomeOrigin::Configured,
+            label: None,
+        };
+        assert_eq!(home.fallback_label(".claude"), "unknown account");
+    }
+
+    #[test]
     fn dedupe_by_identity_keeps_the_most_informative_row() {
         let win = |n| vec![UsageWindow::new("5h", n, None)];
         let mut a = AccountUsage::ok("claude", "A", None, win(10.0));
@@ -2046,6 +2252,18 @@ mod tests {
         let usage = parse_codex_rollup(blob, 1_800_000_000).expect("parsed windows");
         assert_eq!(usage.windows.len(), 1);
         assert_eq!(usage.observed_at, None);
+    }
+
+    #[test]
+    fn codex_rollup_omits_partial_windows_without_a_usage_percentage() {
+        let blob = br#"{"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700000000},"secondary":{"used_percent":23.0}}}}"#;
+        let usage = parse_codex_rollup(blob, 1_800_000_000).expect("secondary window is usable");
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].label, "weekly");
+        assert_eq!(usage.windows[0].used_percent, 23.0);
+
+        let partial = br#"{"payload":{"type":"token_count","rate_limits":{"primary":{"resets_at":1700000000}}}}"#;
+        assert!(parse_codex_rollup(partial, 1_800_000_000).is_none());
     }
 
     #[test]
@@ -2345,6 +2563,11 @@ mod tests {
     fn backend_selection_preserves_order_and_requires_known_headroom() {
         let backend =
             |name: &str, harness: &str, account: Option<&str>| crate::config::AgentBackend {
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: name.into(),
                 harness: harness.into(),
                 model: None,
@@ -2402,6 +2625,11 @@ mod tests {
     #[test]
     fn backend_is_exhausted_when_any_quota_window_is_full() {
         let backend = crate::config::AgentBackend {
+            params: Default::default(),
+            headroom: Default::default(),
+            timeout_secs: None,
+            cost_class: Default::default(),
+            allow_metered: false,
             name: "claude-a".into(),
             harness: "claude".into(),
             model: None,

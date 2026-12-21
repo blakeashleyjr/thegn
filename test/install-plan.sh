@@ -19,6 +19,122 @@ cp -R "$repo/packaging/macos/." "$install_repo/packaging/macos/"
 printf '#!/usr/bin/env sh\nexit 0\n' >"$install_repo/target/release/thegn"
 chmod 0755 "$install_repo/target/release/thegn"
 
+# Execute documented tarball examples against a valid archive and controlled
+# downloads. A corrupt or mispaired checksum must never reach extraction.
+for readme in "$repo/README.md"; do
+  awk -v directory="$tmp" '
+    /^```sh$/ { in_shell=1; body=""; next }
+    in_shell && /^```$/ {
+      if (body ~ /TAG=vREPLACE_WITH_RELEASE_TAG/) {
+        count++
+        path=sprintf("%s/readme-block-%02d.sh", directory, count)
+        print body > path
+        close(path)
+      }
+      in_shell=0
+      next
+    }
+    in_shell { body=body $0 "\n" }
+    END { print count+0 }
+  ' "$readme" >"$tmp/block-count"
+  [[ $(<"$tmp/block-count") -ge 2 ]] || {
+    echo "README is missing the Linux and macOS tarball install examples" >&2
+    exit 1
+  }
+  for block in "$tmp"/readme-block-*.sh; do
+    [[ -s $block ]] || continue
+    grep -q 'sha256sum -c -' "$block"
+    grep -q 'shasum -a 256 -c -' "$block"
+    grep -q 'tar -xzf .* -C extract' "$block"
+    grep -q 'curl -fL -o' "$block"
+  done
+done
+
+fixture="$tmp/tarball-fixture"
+fixture_bin="$tmp/tarball-bin"
+fixture_home="$tmp/tarball-home"
+mkdir -p "$fixture" "$fixture_bin" "$fixture_home/.local/bin" "$tmp/tarball-payload"
+printf 'valid new executable\n' >"$tmp/tarball-payload/thegn"
+printf 'valid bridge executable\n' >"$tmp/tarball-payload/thegn-musl"
+tar -czf "$fixture/tarball.tar.gz" -C "$tmp/tarball-payload" thegn thegn-musl
+printf 'old installed binary\n' >"$fixture_home/.local/bin/thegn"
+printf 'old installed bridge\n' >"$fixture_home/.local/bin/thegn-musl"
+cp "$fixture_home/.local/bin/thegn" "$tmp/old-installed-thegn"
+cp "$fixture_home/.local/bin/thegn-musl" "$tmp/old-installed-bridge"
+cat >"$fixture_bin/curl" <<'EOF'
+#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = -o ]; then output="$2"; shift 2; else shift; fi
+done
+name="${output##*/}"
+case "$name" in
+  *.tar.gz) cp "${TG_FIXTURE:?}/tarball.tar.gz" "$output" ;;
+  *.sha256)
+    archive="${name%.sha256}.tar.gz"
+    if [ "${TG_MISPAIRED:-0}" = 1 ]; then
+      printf '%064d  another-archive.tar.gz\n' 0 >"$output"
+    elif [ "${TG_VALID_SIDECAR:-0}" = 1 ]; then
+      digest="$(shasum -a 256 "$(dirname "$output")/$archive" | awk '{print $1}')"
+      printf '%s  %s\n' "$digest" "$archive" >"$output"
+    else
+      printf '%064d  %s\n' 0 "$archive" >"$output"
+    fi
+    ;;
+esac
+EOF
+cat >"$fixture_bin/tar" <<'EOF'
+#!/bin/sh
+printf 'extraction attempted\n' >>"${TG_TAR_LOG:?}"
+exit 1
+EOF
+cat >"$fixture_bin/gh" <<'EOF'
+#!/bin/sh
+exit 23
+EOF
+chmod +x "$fixture_bin/curl" "$fixture_bin/tar" "$fixture_bin/gh"
+for tool in awk cp dirname install mkdir mktemp rm shasum; do
+  ln -s "$(command -v "$tool")" "$fixture_bin/$tool"
+done
+for block in "$tmp"/readme-block-*.sh; do
+  [[ -s $block ]] || continue
+  for mismatched_sidecar in 0 1; do
+    rm -f "$tmp/tar-extraction.log"
+    if env PATH="$fixture_bin" HOME="$fixture_home" TG_FIXTURE="$fixture" \
+      TG_TAR_LOG="$tmp/tar-extraction.log" TG_MISPAIRED="$mismatched_sidecar" \
+      /bin/bash "$block" >"$tmp/readme-install.log" 2>&1; then
+      echo "README install block accepted an invalid checksum sidecar: $block" >&2
+      exit 1
+    fi
+    cmp -s "$tmp/old-installed-thegn" "$fixture_home/.local/bin/thegn" || {
+      echo "README install block replaced thegn after checksum failure" >&2
+      exit 1
+    }
+    cmp -s "$tmp/old-installed-bridge" "$fixture_home/.local/bin/thegn-musl" || {
+      echo "README install block replaced thegn-musl after checksum failure" >&2
+      exit 1
+    }
+    [[ ! -e $tmp/tar-extraction.log ]] || {
+      echo "README install block extracted after checksum failure" >&2
+      exit 1
+    }
+  done
+  rm -f "$tmp/tar-extraction.log"
+  if env PATH="$fixture_bin" HOME="$fixture_home" TG_FIXTURE="$fixture" \
+    TG_TAR_LOG="$tmp/tar-extraction.log" TG_VALID_SIDECAR=1 VERIFY_ATTESTATION=1 \
+    /bin/bash "$block" >"$tmp/readme-install.log" 2>&1; then
+    echo "README install block ignored failed attestation: $block" >&2
+    exit 1
+  fi
+  cmp -s "$tmp/old-installed-thegn" "$fixture_home/.local/bin/thegn" || {
+    echo "README install block replaced thegn after attestation failure" >&2
+    exit 1
+  }
+  [[ ! -e $tmp/tar-extraction.log ]] || {
+    echo "README install block extracted after attestation failure" >&2
+    exit 1
+  }
+done
+
 # Launcher integration is per-platform, because the registry is: a freedesktop
 # `.desktop` entry on Linux/BSD, a generated `thegn.app` bundle on macOS, and
 # nothing on Windows. Mirror install.sh's predicates EXACTLY (keep these in
@@ -692,10 +808,89 @@ if [[ $(uname -s) == Linux ]]; then
       cat "$tmp/batteries-install.out" >&2
       exit 1
     }
+  cmp -s "$install_repo/config/alacritty.toml" "$tmp/config/thegn/alacritty.toml" || {
+    echo "batteries install did not copy the generated Alacritty config on a fresh profile" >&2
+    exit 1
+  }
   TG_ALACRITTY_LOG="$tmp/batteries-alacritty.log" PATH="$fakebin:$PATH" "$tmp/bin/tg" --standalone
   [[ $(<"$tmp/batteries-alacritty.log") == *"$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries standalone wrapper did not pass the user-local config" >&2
     cat "$tmp/batteries-alacritty.log" >&2
+    exit 1
+  }
+
+  # batteries: a verified archive binary is installed byte-for-byte without a
+  # Thegn workspace build.
+  printf '#!/usr/bin/env sh\nprintf "archive release bytes\\n"\n' >"$tmp/verified-thegn"
+  chmod 0755 "$tmp/verified-thegn"
+  python3 - "$tmp/verified-thegn" "$tmp/release-metadata.json" <<'PY'
+import hashlib
+import json
+import pathlib
+import sys
+
+binary = pathlib.Path(sys.argv[1])
+pathlib.Path(sys.argv[2]).write_text(json.dumps({
+    "schema_version": 1,
+    "tag": "v1.2.3",
+    "target": "x86_64-unknown-linux-gnu",
+    "binary": "thegn",
+    "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+    "archive_sha256": "a" * 64,
+    "source_digest": "b" * 40,
+    "repository": "blakeashleyjr/thegn",
+    "run_id": "12345",
+}), encoding="utf-8")
+PY
+  absent_attestation_status=0
+  PATH="$fakebin:$PATH" HOME="$tmp/no-attestation-home" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    "$tmp/no-attestation/bin" >"$tmp/no-attestation.out" 2>&1 || absent_attestation_status=$?
+  [[ $absent_attestation_status == 2 && $(<"$tmp/no-attestation.out") == *"requires --release-metadata"* &&
+    ! -e $tmp/no-attestation/bin && ! -e $tmp/no-attestation-home/.local/share ]] || {
+    echo "verified-binary install accepted a missing attestation metadata handoff" >&2
+    cat "$tmp/no-attestation.out" >&2
+    exit 1
+  }
+  cp "$tmp/release-metadata.json" "$tmp/tampered-release-metadata.json"
+  sed -i 's/[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
+    "$tmp/tampered-release-metadata.json"
+  tampered_metadata_status=0
+  PATH="$fakebin:$PATH" HOME="$tmp/tampered-home" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    --release-metadata "$tmp/tampered-release-metadata.json" "$tmp/tampered/bin" \
+    >"$tmp/tampered-metadata.out" 2>&1 || tampered_metadata_status=$?
+  [[ $tampered_metadata_status == 1 && $(<"$tmp/tampered-metadata.out") == *"mismatched metadata" &&
+    ! -e $tmp/tampered/bin && ! -e $tmp/tampered-home/.local/share ]] || {
+    echo "verified-binary install did not refuse mismatched metadata before file replacement" >&2
+    cat "$tmp/tampered-metadata.out" >&2
+    exit 1
+  }
+  mkdir -p "$tmp/verified-bin"
+  cat >"$tmp/verified-bin/cargo" <<'EOF'
+#!/usr/bin/env sh
+printf '%s\n' "$*" >>"${TG_VERIFIED_CARGO_LOG:?}"
+exit 91
+EOF
+  chmod 0755 "$tmp/verified-bin/cargo"
+  TG_VERIFIED_CARGO_LOG="$tmp/verified-cargo.log" THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" \
+    PATH="$tmp/verified-bin:$fakebin:$PATH" HOME="$tmp/verified-home" \
+    XDG_CONFIG_HOME="$tmp/verified-config" XDG_DATA_HOME="$tmp/verified-data" \
+    "$install_repo/install.sh" --batteries --verified-binary "$tmp/verified-thegn" \
+    --release-metadata "$tmp/release-metadata.json" \
+    "$tmp/verified-install/bin" >"$tmp/verified-install.out"
+  cmp -s "$tmp/verified-thegn" "$tmp/verified-install/bin/thegn" || {
+    echo "verified-binary install changed the release archive bytes" >&2
+    exit 1
+  }
+  [[ ! -s $tmp/verified-cargo.log && $(<"$tmp/verified-install.out") == *"using verified release binary"* ]] || {
+    echo "verified-binary install invoked Cargo or omitted its selected input" >&2
+    cat "$tmp/verified-install.out" "$tmp/verified-cargo.log" >&2
+    exit 1
+  }
+  [[ -f $tmp/verified-data/thegn/release-metadata.json &&
+    $(<"$tmp/verified-data/thegn/release-metadata.json") == *'"binary_sha256"'* ]] || {
+    echo "verified-binary install did not persist release metadata for doctor" >&2
     exit 1
   }
 
@@ -795,11 +990,15 @@ EOF
 
   # batteries: existing alacritty.toml is kept
   printf 'user-owned alacritty config\n' >"$tmp/config/thegn/alacritty.toml"
+  cp "$tmp/config/thegn/alacritty.toml" "$tmp/batteries-alacritty-config.before"
   THEGN_INSTALL_BATTERIES_FONT_SRC="$tmp/FiraCode.tar.xz" PATH="$fakebin:$PATH" HOME="$tmp/home" \
     XDG_CONFIG_HOME="$tmp/config" XDG_DATA_HOME="$tmp/data" "$install_repo/install.sh" --batteries "$tmp/bin" \
     >"$tmp/batteries-kept.out"
-  [[ $(<"$tmp/config/thegn/alacritty.toml") == "user-owned alacritty config" ]] || {
+  cmp -s "$tmp/batteries-alacritty-config.before" "$tmp/config/thegn/alacritty.toml" && [[
+    $(<"$tmp/bin/tg") == *"--config-file $tmp/config/thegn/alacritty.toml"* &&
+    $(<"$tmp/data/thegn/batteries/marker") == *"alacritty_config=$tmp/config/thegn/alacritty.toml"* ]] || {
     echo "batteries install replaced an existing user Alacritty config" >&2
+    cat "$tmp/batteries-kept.out" >&2
     exit 1
   }
 

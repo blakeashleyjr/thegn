@@ -58,6 +58,7 @@ pub(crate) fn current_actor_identity() -> Option<String> {
 mod termwiz_regression {
     use std::os::fd::AsRawFd;
     use termwiz::caps::{Capabilities, ProbeHints};
+    use termwiz::input::InputEvent;
     use termwiz::terminal::{Terminal, UnixTerminal};
 
     mod drop_tests {
@@ -560,10 +561,43 @@ pub(super) fn redirect_stderr_to(file: std::fs::File) -> Option<StderrGuard> {
 }
 
 /// Is a process with this pid alive (signal-0 probe)?
+///
+/// `EPERM` means the process exists but belongs to another user, so it counts
+/// as alive: callers reclaim locks and rows on "dead", and must never reclaim
+/// state a live foreign-uid process still holds.
 pub fn pid_alive(pid: i64) -> bool {
     pid > 0
         && pid <= i64::from(i32::MAX)
-        && nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
+        && signal_probe_means_alive(nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(pid as i32),
+            None,
+        ))
+}
+
+/// Map a signal-0 probe result to liveness: only `ESRCH` (and other errors
+/// that say nothing about existence) read as dead; `EPERM` is a live process.
+fn signal_probe_means_alive(result: nix::Result<()>) -> bool {
+    matches!(result, Ok(()) | Err(nix::errno::Errno::EPERM))
+}
+
+#[cfg(test)]
+mod pid_alive_tests {
+    use super::{pid_alive, signal_probe_means_alive};
+    use nix::errno::Errno;
+
+    #[test]
+    fn eperm_probe_is_a_live_process_of_another_user() {
+        assert!(signal_probe_means_alive(Ok(())));
+        assert!(signal_probe_means_alive(Err(Errno::EPERM)));
+        assert!(!signal_probe_means_alive(Err(Errno::ESRCH)));
+    }
+
+    #[test]
+    fn init_is_alive_whether_or_not_we_may_signal_it() {
+        // Unprivileged, `kill(1, 0)` is `EPERM`; as root it succeeds. Either
+        // way pid 1 exists for the lifetime of the test.
+        assert!(pid_alive(1));
+    }
 }
 
 /// Read Linux's process-start identity (`/proc/<pid>/stat`, field 22).
@@ -916,18 +950,19 @@ pub fn signal_pid(pid: u32, sig: super::ProcSignal) -> Result<(), String> {
     })
 }
 
-/// Create a fresh file readable/writable only by the owner (mode `0600`),
-/// truncating any prior contents. Session recordings are terminal output and
-/// can contain secrets echoed by tools, so their `.cast` files must never be
-/// group/world readable.
+/// Create a new file readable/writable only by the owner (mode `0600`).
+/// Session recordings are terminal output and can contain secrets echoed by
+/// tools, so their `.cast` files must never be group/world readable. Existing
+/// paths are rejected so open readers of an old recording cannot observe new
+/// terminal output through the same inode.
 pub fn create_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)
+        .open(path)?;
+    Ok(file)
 }
 
 /// Create a new owner-only file without replacing an existing path.
@@ -987,23 +1022,149 @@ pub(crate) fn publish_private_executable(
     contents: &[u8],
 ) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
 
+    // Only a staging file this call created may be removed. A pre-existing
+    // `temporary` is a stale leftover or a concurrent publisher's live staging
+    // file; neither can be proven abandoned here, so leave it alone and stage
+    // under a sibling name unique to this process instead.
+    let (mut file, staged) = create_private_staging(temporary)?;
     let result = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o700)
-            .open(temporary)?;
         file.write_all(contents)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         drop(file);
-        std::fs::rename(temporary, path)
+        std::fs::rename(&staged, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(temporary);
+        let _ = std::fs::remove_file(&staged);
     }
     result
+}
+
+/// Sibling staging names tried after `temporary` itself already exists.
+const PUBLISH_STAGING_ATTEMPTS: u32 = 16;
+
+/// Exclusively create a mode-`0700` staging file at `temporary`, or at a
+/// `<temporary>.<pid>.<random>` sibling when that name is taken. The returned
+/// path is always one this call created.
+fn create_private_staging(
+    temporary: &std::path::Path,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let open = |candidate: &std::path::Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(candidate)
+    };
+    let mut last = match open(temporary) {
+        Ok(file) => return Ok((file, temporary.to_path_buf())),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => error,
+        Err(error) => return Err(error),
+    };
+    for _ in 0..PUBLISH_STAGING_ATTEMPTS {
+        let mut nonce = [0_u8; 16];
+        getrandom::fill(&mut nonce).map_err(|error| {
+            std::io::Error::other(format!("generate private staging name: {error}"))
+        })?;
+        let mut name = temporary.as_os_str().to_os_string();
+        name.push(format!(".{}.", std::process::id()));
+        for byte in nonce {
+            name.push(format!("{byte:02x}"));
+        }
+        let candidate = std::path::PathBuf::from(name);
+        match open(&candidate) {
+            Ok(file) => return Ok((file, candidate)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+#[cfg(test)]
+mod publish_private_executable_tests {
+    use super::{PUBLISH_STAGING_ATTEMPTS, publish_private_executable};
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn existing_staging_file_is_kept_and_publish_still_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        let path = dir.path().join("tool");
+        std::fs::write(&temporary, b"another writer").unwrap();
+
+        publish_private_executable(&temporary, &path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer");
+        assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\nexit 0\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            2,
+            "only the foreign file and the target: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn occupied_staging_names_are_kept_and_publish_uses_a_fresh_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        let path = dir.path().join("tool");
+        let occupied = std::iter::once(temporary.clone())
+            .chain((1..=PUBLISH_STAGING_ATTEMPTS).map(|attempt| {
+                std::path::PathBuf::from(format!(
+                    "{}.{}.{}",
+                    temporary.display(),
+                    std::process::id(),
+                    attempt
+                ))
+            }))
+            .collect::<Vec<_>>();
+        for (index, candidate) in occupied.iter().enumerate() {
+            std::fs::write(candidate, format!("foreign staging {index}")).unwrap();
+        }
+
+        publish_private_executable(&temporary, &path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        for (index, candidate) in occupied.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(candidate).unwrap(),
+                format!("foreign staging {index}").as_bytes()
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"#!/bin/sh\nexit 0\n");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(leftovers.len(), occupied.len() + 1);
+    }
+
+    #[test]
+    fn failed_publish_removes_only_the_staging_file_it_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("tool.staged");
+        // A non-empty directory at the target makes the final rename fail.
+        let path = dir.path().join("tool");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("occupant"), b"x").unwrap();
+
+        assert!(publish_private_executable(&temporary, &path, b"script").is_err());
+        assert!(!temporary.exists(), "own staging file is cleaned up");
+
+        std::fs::write(&temporary, b"another writer").unwrap();
+        assert!(publish_private_executable(&temporary, &path, b"script").is_err());
+        assert_eq!(std::fs::read(&temporary).unwrap(), b"another writer");
+        let entries = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(entries, 2, "no sibling staging file is left behind");
+    }
 }
 
 /// Report the native identity and filesystem hardening behind a Unix-domain
@@ -1142,6 +1303,75 @@ pub struct GroupHandle {
     pgid: i32,
 }
 
+/// Observe a PTY child's exit without reaping it, keeping its pid pinned until
+/// process-group teardown has sent its final signal.
+pub(crate) fn pty_process_exited(pid: u32) -> io::Result<bool> {
+    if pid == 0 {
+        return Ok(false);
+    }
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: waitid initializes siginfo on success. WNOWAIT deliberately
+    // leaves the child waitable, preventing pid reuse while its group is owned.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful waitid initialized the siginfo structure.
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
+pub(crate) fn pty_child_exited(child: &mut dyn portable_pty::Child) -> io::Result<bool> {
+    child.process_id().map_or(Ok(false), pty_process_exited)
+}
+
+#[cfg(test)]
+mod pty_exit_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only: waits on a short-lived test child, never on the event loop"
+    )]
+    fn exited_pty_leader_stays_waitable_through_final_group_signal() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & exit 23"]);
+        let (mut leader, group) = spawn_grouped(&mut command).expect("spawn grouped fixture");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !pty_process_exited(leader.id()).expect("probe leader exit") {
+            assert!(Instant::now() < deadline, "leader did not exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(
+            !group.is_empty(),
+            "background group member should survive leader exit"
+        );
+        group.terminate();
+        group.kill();
+        assert!(pty_process_exited(leader.id()).expect("leader remains waitable"));
+        let status = leader.wait().expect("reap leader after group teardown");
+        assert_eq!(status.code(), Some(23));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !group.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "surviving group member was not stopped"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl GroupHandle {
     /// A handle over an already-known pid/pgid — for tests and callers that
     /// track pids themselves (the PTY pane's `Drop` reap, which only ever has
@@ -1179,10 +1409,246 @@ impl GroupHandle {
     /// Whether the owned process group has no live members. This is an
     /// observation only; the handle never signals by a potentially reused ID.
     pub fn is_empty(&self) -> bool {
-        matches!(
-            nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None),
-            Err(nix::errno::Errno::ESRCH)
-        )
+        let probe = nix::sys::signal::killpg(nix::unistd::Pid::from_raw(self.pgid), None);
+        matches!(probe, Err(nix::errno::Errno::ESRCH))
+    }
+
+    /// Gate cleanup may treat a conclusively observed zombie-only Linux group
+    /// as drained because those members can no longer use the workspace.
+    pub(crate) fn gate_group_is_drained(&self) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(has_live_members) = linux_group_has_live_members(self.pgid) {
+            return !has_live_members;
+        }
+        false
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let _ = (group, stopped);
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PTY process-tree suspension requires Linux procfs ownership checks",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn set_pty_group_stopped(group: &GroupHandle, stopped: bool) -> io::Result<()> {
+    let signal = if stopped {
+        nix::sys::signal::Signal::SIGSTOP
+    } else {
+        nix::sys::signal::Signal::SIGCONT
+    };
+    nix::sys::signal::killpg(nix::unistd::Pid::from_raw(group.pgid), signal).map_err(|error| {
+        if error == nix::errno::Errno::ESRCH {
+            io::Error::new(io::ErrorKind::NotFound, error)
+        } else {
+            io::Error::from(error)
+        }
+    })?;
+    if stopped && !linux_process_tree_stays_in_group(group.pgid) {
+        // The shell is now stopped, so it cannot fork while we verify that
+        // every live descendant is covered by the same signal boundary.
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(group.pgid),
+            nix::sys::signal::Signal::SIGCONT,
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY shell has descendants outside its owned process group",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_tree_stays_in_group(pgid: i32) -> bool {
+    if linux_proc_mount_hides_processes().unwrap_or(true) {
+        return false;
+    }
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut rows = Vec::new();
+    for process in processes {
+        let Ok(process) = process else {
+            return false;
+        };
+        let Some(pid) = process
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(process.path().join("stat")) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        };
+        let Some((parent, process_group, state)) = linux_process_parent_group(&stat) else {
+            return false;
+        };
+        if state != 'Z' && state != 'X' {
+            rows.push((pid, parent, process_group));
+        }
+    }
+    let Some((leader, _, _)) = rows
+        .iter()
+        .find(|(pid, _, process_group)| *pid == pgid && *process_group == pgid)
+    else {
+        return false;
+    };
+    let mut descendants = vec![*leader];
+    let mut index = 0;
+    while index < descendants.len() {
+        let parent = descendants[index];
+        for (pid, ppid, process_group) in &rows {
+            if *ppid == parent {
+                if *process_group != pgid {
+                    return false;
+                }
+                if !descendants.contains(pid) {
+                    descendants.push(*pid);
+                }
+            }
+        }
+        index += 1;
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_parent_group(stat: &[u8]) -> Option<(i32, i32, char)> {
+    let close = stat.iter().rposition(|byte| *byte == b')')?;
+    let fields = stat
+        .get(close + 1..)?
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect::<Vec<_>>();
+    Some((
+        std::str::from_utf8(fields.get(1)?).ok()?.parse().ok()?,
+        std::str::from_utf8(fields.get(2)?).ok()?.parse().ok()?,
+        *fields.first()?.first()? as char,
+    ))
+}
+
+/// `killpg(..., 0)` includes zombies, which may remain after their parent was
+/// reaped when PID 1 does not promptly reap orphans. Linux procfs lets us
+/// distinguish those dead members from processes that can still use the group.
+#[cfg(target_os = "linux")]
+fn linux_group_has_live_members(pgid: i32) -> Option<bool> {
+    // `/proc` must report process groups in the same PID namespace as killpg.
+    let self_stat = std::fs::read("/proc/self/stat").ok()?;
+    let (self_group, _) = linux_process_group_state(&self_stat)?;
+    // SAFETY: getpgrp has no preconditions and does not access memory.
+    if self_group != unsafe { libc::getpgrp() } {
+        return None;
+    }
+    if linux_proc_mount_hides_processes()? {
+        return None;
+    }
+    let processes = std::fs::read_dir("/proc").ok()?;
+    for process in processes {
+        let process = process.ok()?;
+        if process.file_name().to_str()?.parse::<u32>().is_err() {
+            continue;
+        }
+        let tasks = match std::fs::read_dir(process.path().join("task")) {
+            Ok(tasks) => tasks,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for task in tasks {
+            let task = task.ok()?;
+            if task.file_name().to_str()?.parse::<u32>().is_err() {
+                continue;
+            }
+            let stat = match std::fs::read(task.path().join("stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            let (process_group, state) = linux_process_group_state(&stat)?;
+            if linux_state_is_live_member(pgid, process_group, state) {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_mount_hides_processes() -> Option<bool> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        let _mount_id = fields.next()?;
+        let _parent_id = fields.next()?;
+        let _device = fields.next()?;
+        let _root = fields.next()?;
+        let mountpoint = fields.next()?;
+        let _mount_options = fields.next()?;
+        fields.find(|field| *field == "-")?;
+        let filesystem = fields.next()?;
+        let _source = fields.next()?;
+        let super_options = fields.next()?;
+        if mountpoint == "/proc" && filesystem == "proc" {
+            return Some(super_options.split(',').any(|option| {
+                option == "hidepid=1" || option == "hidepid=2" || option == "hidepid=4"
+            }));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_group_state(stat: &[u8]) -> Option<(i32, char)> {
+    let rest = &stat[stat.iter().rposition(|byte| *byte == b')')? + 1..];
+    let mut fields = rest
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty());
+    let state = *fields.next()?.first()? as char;
+    fields.next()?;
+    let process_group = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    Some((process_group, state))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_state_is_live_member(pgid: i32, process_group: i32, state: char) -> bool {
+    process_group == pgid && state != 'Z' && state != 'X'
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod linux_group_state_tests {
+    #[test]
+    fn process_group_state_parses_after_the_last_comm_parenthesis() {
+        assert_eq!(
+            super::linux_process_group_state(b"42 (worker ) name) Z 1 42 42 0"),
+            Some((42, 'Z'))
+        );
+        assert_eq!(
+            super::linux_process_group_state(b"43 (worker) S 1 42 42 0"),
+            Some((42, 'S'))
+        );
+        assert_eq!(
+            super::linux_process_group_state(b"44 (worker\xff) Z 1 42 42 0"),
+            Some((42, 'Z'))
+        );
+        let leader = super::linux_process_group_state(b"42 (worker) Z 1 42 42 0");
+        let worker = super::linux_process_group_state(b"45 (worker) S 1 42 42 0");
+        assert_eq!(leader, Some((42, 'Z')));
+        assert_eq!(worker, Some((42, 'S')));
+        assert!(!super::linux_state_is_live_member(
+            42,
+            42,
+            leader.unwrap().1
+        ));
+        assert!(super::linux_state_is_live_member(42, 42, worker.unwrap().1));
     }
 }
 
@@ -1275,6 +1741,8 @@ pub struct DesktopChild {
     child: Child,
     pgid: i32,
     state: DesktopChildState,
+    #[cfg(test)]
+    inject_group_cleanup_error_for_test: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1297,6 +1765,8 @@ impl DesktopChild {
             child,
             pgid,
             state: DesktopChildState::Live,
+            #[cfg(test)]
+            inject_group_cleanup_error_for_test: false,
         })
     }
 
@@ -1357,12 +1827,28 @@ impl DesktopChild {
                 ));
             }
         };
-        let group_error = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(self.pgid),
-            nix::sys::signal::Signal::SIGKILL,
-        )
-        .err()
-        .map(io::Error::from);
+        let group_error = {
+            #[cfg(test)]
+            if std::mem::replace(&mut self.inject_group_cleanup_error_for_test, false) {
+                Some(io::Error::other("injected process-group cleanup error"))
+            } else {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+            #[cfg(not(test))]
+            {
+                nix::sys::signal::killpg(
+                    nix::unistd::Pid::from_raw(self.pgid),
+                    nix::sys::signal::Signal::SIGKILL,
+                )
+                .err()
+                .map(io::Error::from)
+            }
+        };
         let child_error = if exited {
             None
         } else {
@@ -1393,6 +1879,13 @@ impl DesktopChild {
         Ok(())
     }
 
+    /// Whether the direct child's wait status has been consumed. After a
+    /// [`Self::terminate_and_wait`] error this separates a cleanup-signal
+    /// failure on an already-reaped child from uncertain wait ownership.
+    pub fn is_reaped(&self) -> bool {
+        self.state == DesktopChildState::Reaped
+    }
+
     /// Reap only through the still-owned direct child. Used by quarantine;
     /// this method never signals a process group after ownership is uncertain.
     #[expect(
@@ -1415,6 +1908,12 @@ impl DesktopChild {
         }
     }
 
+    /// Inject a group-cleanup failure before the real direct-child wait.
+    #[cfg(test)]
+    pub(crate) fn inject_group_cleanup_error_for_test(&mut self) {
+        self.inject_group_cleanup_error_for_test = true;
+    }
+
     #[cfg(test)]
     fn mark_wait_uncertain_for_test(&mut self) {
         self.state = DesktopChildState::Uncertain;
@@ -1425,6 +1924,20 @@ impl DesktopChild {
 mod desktop_child_tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn group_signal_failure_after_reap_is_reported_as_reaped() {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut child = DesktopChild::spawn(&mut command).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !child.poll_exit().unwrap() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.inject_group_cleanup_error_for_test();
+        assert!(child.terminate_and_wait().is_err());
+        assert!(child.is_reaped());
+    }
 
     #[test]
     fn observed_exit_keeps_group_owned_until_cleanup_and_reap() {
@@ -1484,6 +1997,7 @@ mod desktop_child_tests {
         let mut child = DesktopChild::spawn(&mut command).unwrap();
         child.mark_wait_uncertain_for_test();
         assert!(child.terminate_and_wait().is_err());
+        assert!(!child.is_reaped());
         child.child.kill().unwrap();
         child.child.wait().unwrap();
     }
@@ -1585,8 +2099,92 @@ pub fn open_read_nofollow(path: &std::path::Path) -> std::io::Result<std::fs::Fi
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Opening a FIFO for reading blocks until a writer appears, before the
+        // caller's metadata check can reject it. `O_NONBLOCK` is inert for the
+        // regular files callers accept (see `open_nofollow`).
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
+}
+
+#[cfg(test)]
+mod private_open_tests {
+    use std::os::unix::fs::FileTypeExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "test fixture command")]
+    fn open_read_nofollow_returns_promptly_for_a_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("report.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let mut child = std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "platform::unix::private_open_tests::fifo_probe_child_opens_nonblocking",
+                "--nocapture",
+            ])
+            .env("THEGN_FIFO_PROBE_PATH", &fifo)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "FIFO probe child failed: {status}");
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                let status = child.wait().unwrap();
+                panic!("FIFO probe child timed out and was reaped: {status}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn fifo_probe_child_opens_nonblocking() {
+        let Ok(path) = std::env::var("THEGN_FIFO_PROBE_PATH") else {
+            return;
+        };
+        let file = super::open_read_nofollow(std::path::Path::new(&path)).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert!(metadata.file_type().is_fifo());
+        assert!(!metadata.is_file());
+    }
+
+    #[test]
+    fn create_private_file_rejects_existing_inode_with_open_readers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.cast");
+        std::fs::write(&path, b"old secret output").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut old_reader = std::fs::File::open(&path).unwrap();
+        let error = super::create_private_file(&path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        let mut observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut observed).unwrap();
+        assert_eq!(observed, b"old secret output");
+
+        let new_path = dir.path().join("session-next.cast");
+        let mut new_recording = super::create_private_file(&new_path).unwrap();
+        std::io::Write::write_all(&mut new_recording, b"new terminal output").unwrap();
+        let mut old_observed = Vec::new();
+        std::io::Read::read_to_end(&mut old_reader, &mut old_observed).unwrap();
+        assert!(
+            old_observed.is_empty(),
+            "the old descriptor cannot read the new inode"
+        );
+        drop(new_recording);
+
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o644);
+        assert_eq!(metadata.len(), b"old secret output".len() as u64);
+        let new_metadata = std::fs::metadata(new_path).unwrap();
+        assert_eq!(new_metadata.permissions().mode() & 0o777, 0o600);
+    }
 }
 
 pub(crate) fn os_path_from_git_bytes(bytes: &[u8]) -> anyhow::Result<std::path::PathBuf> {
@@ -1750,5 +2348,184 @@ mod interrupt_guard_tests {
         assert!(guard.fired());
         guard.flag().store(false, Ordering::SeqCst);
         assert!(!guard.fired());
+    }
+}
+
+#[cfg(test)]
+mod autopilot_status_path_tests {
+    use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "test fixture git")]
+    fn status_rejects_non_utf8_path_from_a_real_git_checkout() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let checkout = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"checkout-\xff".to_vec()));
+        std::fs::create_dir(&checkout).expect("create checkout");
+        let output = thegn_core::util::git_cmd(&checkout)
+            .args(["init", "--quiet"])
+            .output()
+            .expect("run git init");
+        assert!(output.status.success(), "git init failed: {output:?}");
+
+        let error = crate::cmd::autopilot::status_from(
+            &thegn_core::config::Config::default(),
+            &checkout,
+            true,
+        )
+        .expect_err("status must reject a native path it cannot key losslessly");
+        assert!(
+            error
+                .to_string()
+                .contains("unambiguous UTF-8 repository path")
+        );
+    }
+
+    #[test]
+    fn autopilot_repository_key_rejects_replacement_character_collisions() {
+        let invalid = std::path::PathBuf::from(std::ffi::OsString::from_vec(
+            b"/tmp/thegn-repo-\xff".to_vec(),
+        ));
+        let replacement = std::path::Path::new("/tmp/thegn-repo-\u{fffd}");
+        let invalid_key = crate::autopilot_driver::autopilot_repo_key(&invalid);
+        let replacement_key = crate::autopilot_driver::autopilot_repo_key(replacement);
+
+        assert!(invalid_key.is_none());
+        assert!(replacement_key.is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_provision_umask_tests {
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "THEGN_HOST_PROVISION_UMASK_CHILD";
+    const TEST_NAME: &str = "platform::unix::host_provision_umask_tests::staging_modes_are_private_under_permissive_host_umask";
+
+    #[test]
+    fn staging_modes_are_private_under_permissive_host_umask() {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            crate::host_provision::assert_private_staging_modes_under_test_umask();
+            return;
+        }
+
+        let executable = std::env::current_exe().expect("test executable path");
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1");
+        // SAFETY: the pre-exec closure only invokes umask, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                // SAFETY: this changes only the child process's file-creation mask.
+                libc::umask(0);
+                Ok(())
+            });
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test re-runs itself as a bounded child"
+        )]
+        let output = command.output().expect("run permissive-umask child");
+        assert!(
+            output.status.success(),
+            "status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(test)]
+mod paste_image_process_tests {
+    use crate::handlers::paste_image::drive_child;
+    use std::time::{Duration, Instant};
+
+    /// A descendant that inherits the output pipes must not hold the paste
+    /// worker past the deadline. The old driver killed only the direct child,
+    /// then joined its pipe readers, which waited for the grandchild's EOF.
+    #[test]
+    fn drive_child_deadline_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "sleep 20 & exec sleep 20"]);
+        let started = Instant::now();
+
+        let outcome = drive_child(cmd, &[], Duration::from_millis(300), 4096)
+            .expect("timed-out child is reaped");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.timed_out);
+        assert!(!outcome.success);
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "a grandchild holding the pipes must not extend the deadline, elapsed: {elapsed:?}"
+        );
+    }
+
+    /// The same holder after a successful exit: the path is reported promptly
+    /// instead of after the grandchild finishes.
+    #[test]
+    fn drive_child_success_is_not_held_by_a_pipe_holding_grandchild() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat >/dev/null; sleep 20 & echo /remote/img.png"]);
+        let started = Instant::now();
+
+        let outcome =
+            drive_child(cmd, b"png", Duration::from_secs(15), 4096).expect("child completes");
+        let elapsed = started.elapsed();
+
+        assert!(outcome.success, "stderr: {}", outcome.stderr);
+        assert_eq!(outcome.stdout.trim(), "/remote/img.png");
+        assert!(elapsed < Duration::from_secs(10), "elapsed: {elapsed:?}");
+    }
+
+    /// A remote that exits 0 without reading the image has not delivered it.
+    #[test]
+    fn drive_child_short_read_with_a_zero_exit_is_not_success() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "exec 0<&-; echo /remote/img.png"]);
+
+        let payload = vec![7_u8; 300_000];
+        let outcome = drive_child(cmd, &payload, Duration::from_secs(20), 4096)
+            .expect("child status is returned");
+
+        assert!(!outcome.success, "a truncated image must not be pasted");
+        assert!(!outcome.stderr.trim().is_empty());
+    }
+
+    /// The local transport consumes all input but forwards only a prefix to
+    /// the remote drop script. The receiver must reject its short file.
+    #[test]
+    fn drive_child_rejects_a_remote_file_shorter_than_the_payload() {
+        let dir = tempfile::tempdir().expect("temporary remote drop dir");
+        let payload = b"complete-payload";
+        let name = "img-short-test.png";
+        let script = thegn_core::paste_drop::remote_drop_script(
+            &dir.path().to_string_lossy(),
+            name,
+            24,
+            payload.len(),
+        );
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(
+                "tmp=$(mktemp); cat > \"$tmp\"; head -c 3 \"$tmp\" | sh -c \"$1\"; \
+                 result=$?; rm -f \"$tmp\"; exit \"$result\"",
+            )
+            .arg("transport")
+            .arg(script);
+
+        let outcome = drive_child(cmd, payload, Duration::from_secs(20), 4096)
+            .expect("transport process status is returned");
+
+        assert!(
+            !outcome.success,
+            "a truncated remote file must not be pasted"
+        );
+        assert!(outcome.stdout.trim().is_empty(), "no path on failure");
+        assert_eq!(std::fs::read(dir.path().join(name)).unwrap(), &payload[..3]);
     }
 }

@@ -61,6 +61,12 @@ precondition.
 - **THEN** the plugin applies or rejects the captured task A binding without
   retargeting it
 
+#### Scenario: The user reselects the current choice
+
+- **WHEN** the user confirms the choice that already matches the field value
+- **THEN** the choice popup closes without emitting a draft-change event or
+  advancing the draft version
+
 ### Requirement: Reliable app events acknowledge completed local acceptance
 
 Reliable app events (action, activate, submit, cancel, invoke, sort) SHALL be
@@ -80,12 +86,44 @@ automatically.
 App views SHALL be validated before replacement: at most 12 nesting levels,
 2048 widgets, 4096 rows, 64 fields, a 512x256 grid with at most 32768 cells,
 and an encoded frame under 1 MiB. Grid text MUST NOT contain terminal control
-sequences. The shared UI SHALL preserve editing state only within a matching
-state scope and form instance and bound field size, undo history and recovery
-storage (8 records, 8 MiB).
+sequences. A grid cell's optional `Span.slot` MUST be at most 128 UTF-8 bytes
+and MUST NOT contain control characters. The shared UI engine SHALL neutralize
+terminal controls, bidi controls and invisible formatting characters in the
+plugin text and diagnostics it renders, and bound status diagnostics to 8 KiB.
+The shared UI SHALL
+preserve editing state only within a matching state scope and form instance and
+bound field size, undo history and recovery storage (8 records, 8 MiB).
 
 #### Scenario: A refresh removes a dirty form
 
 - **WHEN** the new view omits the form or changes its editing identity
 - **THEN** the old edit remains recoverable and is excluded from the new
   submission
+
+#### Scenario: Text scrolling stops at the end of wrapped content
+
+- **WHEN** the user scrolls past the visible end of a text widget
+- **THEN** its scroll offset stays at the last viewport that contains content
+
+#### Scenario: Table sort direction resets when changing columns
+
+- **WHEN** the user changes the selected table column
+- **THEN** sorting that column starts from its default direction
+
+#### Scenario: An editable date field contains a nonempty value
+
+- **WHEN** a `Date` field has a nonempty editable value
+- **THEN** the value is accepted only when it is a valid calendar date with
+  ASCII digits in the `YYYY-MM-DD` format
+
+#### Scenario: Grid paste normalizes line endings
+
+- **WHEN** a grid receives a paste containing CRLF or bare CR line endings
+- **THEN** the delivered paste event contains LF line endings and the 32 KiB
+  event limit applies to the normalized payload
+#### Scenario: Plugin text carries bidi or invisible formatting controls
+
+- **WHEN** a plugin view or diagnostic rendered by the shared UI engine contains
+  bidi or invisible formatting controls
+- **THEN** rendered cells and the status line neutralize them instead of
+  passing them to the terminal

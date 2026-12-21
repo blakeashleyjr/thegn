@@ -2,136 +2,274 @@
 
 ## ADDED Requirements
 
-### Requirement: Automations consume normalized typed events
+### Requirement: Trusted rules map normalized typed facts to closed actions
 
-All rules SHALL consume `AutomationEvent` values with a closed event kind,
-stable event ID/key/time, typed optional facts, and optional origin ancestry.
-Shipped kinds SHALL cover notification, agent needs-you/finished/failed, PR
-checks/review, merge landed, worktree idle, and disk-low facts. Producers MUST
-emit at authoritative subsystem chokepoints rather than reconstructing facts by
-polling in the evaluator.
+Automation rules SHALL use ordered `when … if … then …` entries from trusted
+global or profile configuration. Repository configuration MUST NOT install
+persistent automation rules; an attempted repository rule is ignored and its
+trust restriction is surfaced. The closed event set SHALL include notification,
+agent attention/completion/failure, PR checks/review, merge landed, worktree
+idle, disk pressure, session exit, scheduled due, tracker `issue_matched`, and
+inbox `inbox_item`. A typed `session_state_changed` event remains planned.
 
-#### Scenario: A PR check fact carries its result
+The four baseline catalog actions SHALL be `sessions.open`, `merge.add`,
+`notify.push`, and `tools.run`. The shipped closed set additionally includes
+`merge.drain`, `pipeline.start`, `lead.wake`, and `autopilot.run`; these
+extensions SHALL follow their owning catalog, pipeline, Lead autonomy, and
+autopilot contracts. Rule-only actions SHALL remain constrained by configured
+rule source and autonomy validation. `inbox_item` content MUST remain untrusted
+data, MUST NOT be interpolated into spawn templates, and inbox-derived rules
+that read inbox items MUST be capped at review autonomy. `issue_matched` rules
+MUST use a valid tracker identity, checked both at live intake and when parsing
+fixtures.
 
-- **WHEN** PR hydration observes a checks transition
-- **THEN** it emits a `pr_checks` event with the typed check-result field and a
-  stable coalescing key
+Each rule SHALL select exactly one event in `when`, combine its bounded `if`
+predicates with AND semantics, and select one action through the single
+`then.cap` discriminator. Action parameters SHALL follow a closed,
+capability-specific schema. Unsupported actions and parameters MUST be rejected
+at validation. Configured agent/tool names MUST resolve against trusted
+configuration. Event values MAY fill validated bounded text templates but MUST
+NOT select the capability, executable, or shell fragment.
 
-### Requirement: Trusted rules map one event to one catalog action
+#### Scenario: Repository configuration cannot install a rule
 
-Ordered global/profile `[[automations.rules]]` entries SHALL use `when`, bounded
-AND-combined `if` predicates, and exactly one `then.cap`. Supported actions
-SHALL be `sessions.open`, `merge.add`, `notify.push`, and `tools.run`, each with
-its closed parameter schema. Event templates MUST NOT select capability IDs,
-configured agent/tool names, or shell fragments. Repo-overlay automation tables
-MUST be ignored with a surfaced warning.
+- **WHEN** a repository configuration declares automation rules
+- **THEN** those rules are ignored and the trusted-source restriction is
+  surfaced
 
-#### Scenario: Repo persistence is rejected
+#### Scenario: Overlapping PR refreshes emit one state transition
 
-- **WHEN** `.thegn.toml` declares automation rules
-- **THEN** no rule is loaded or executed and the ignored trusted-layer boundary
-  is reported
+- **WHEN** the UI and daemon refresh the same PR revision from the same cached
+  state during lease handover
+- **THEN** only the refresh that wins the cache compare-and-set emits the
+  persisted state-change notification and automation fact
+- **AND** a later revision can emit its own distinct transition
 
-#### Scenario: An unsupported action fails at load
+#### Scenario: Unsupported action is rejected
 
-- **WHEN** a rule selects a capability outside the four-action allowlist
-- **THEN** config validation rejects the rule before runtime starts
+- **WHEN** a rule names an action outside the supported closed action set
+- **THEN** configuration validation reports the unsupported action and does not
+  compile the rule
 
-### Requirement: Evaluation is pure, bounded, and auditable
+#### Scenario: An automation-caused event cannot recurse
 
-Evaluation SHALL depend only on rules, event, ledger, and injected time. It
-SHALL enforce enabled override, debounce, bounded once-per-key state, per-rule
-and per-action hourly limits, bounded templates, and origin loop suppression.
-Every matched rule SHALL produce either a rendered plan with its exact ledger
-transition or an explicit auditable skip reason.
+- **WHEN** an event carries automation origin metadata
+- **THEN** it remains visible to event consumers but matching automation rules
+  are suppressed
 
-#### Scenario: Origin suppresses recursion
+### Requirement: Evaluation is pure, deterministic, and preserves ledger semantics
 
-- **WHEN** an event contains automation origin ancestry
-- **THEN** a matching rule returns `loop_suppressed` and dispatches nothing
+Core evaluation SHALL depend only on rules, the normalized event, supplied
+ledger state, and injected evaluation time. It MUST perform no I/O. A matching
+rule SHALL produce a bounded rendered action plan and its exact state
+transition, or an explicit auditable skip outcome.
 
-#### Scenario: A once key is durable
+Debounce SHALL compare the injected current time with the recorded last-fire
+time; a last-fire timestamp later than the injected time after a clock step
+backwards MUST NOT suppress evaluation. Once-per-key state SHALL evict the
+oldest admitted key when its bounded capacity is exceeded, preserving the
+serialized key order as admission order for compatibility; it MUST NOT evict
+the lexicographically smallest key. For issue-refresh candidate selection, the
+reported overflow count SHALL agree with the selected candidates even when the
+old issue input contains duplicate IDs.
 
-- **WHEN** a once-per-key rule has already admitted the same stable event key
-- **THEN** subsequent evaluation returns `once_per_key`
+Evaluation SHALL apply enabled state, debounce, once-per-key, rule and action
+rate limits, template validation, and origin-based loop suppression, yielding
+explicit skip reasons for ineligible work. `issue_matched` events SHALL be
+limited to validated tracker facts at both live intake and fixture parsing.
 
-### Requirement: Admission and execution are durable and bounded
+#### Scenario: Clock moves backwards past a recorded fire
 
-Plan admission SHALL transactionally persist throttle/once state and the audit
-start row. A bounded event queue and bounded concurrency SHALL dispatch plans
-through the existing control seam with configured timeouts. Overflow, skips,
-success, failure, and timeout SHALL reach terminal audit outcomes; overflow
-MUST NOT block the producing subsystem, and failures SHALL emit an
-origin-tagged `automation_failed` notification.
+- **WHEN** the injected evaluation time is earlier than a rule's last-fire
+  timestamp
+- **THEN** that future timestamp does not trigger the debounce skip
 
-#### Scenario: Queue overflow is visible
+#### Scenario: Once-key storage reaches its bound
 
-- **WHEN** a producer submits beyond the bounded runtime queue
-- **THEN** it continues without waiting and a `queue_overflow` audit outcome is
-  persisted best-effort
+- **WHEN** a new key is admitted while the once-key ledger is full
+- **THEN** the oldest admitted key is evicted, including when keys were loaded
+  from previously serialized ordered state
 
-### Requirement: Current inspection and pure-test surfaces are cataloged
+#### Scenario: Duplicate old issue IDs are present during refresh
 
-`automations.list` SHALL report trusted rules, active/inert state, action, and
-recent outcome. `automations.test` SHALL evaluate one named rule against a
-typed JSON fixture with injected time, returning decisions while opening no
-runtime/store and executing no action. Both SHALL be capability-catalog entries
-projected to CLI, HTTP, gRPC, and MCP with their declared scopes.
+- **WHEN** issue-refresh candidates are bounded and the old issue input has
+  duplicate IDs
+- **THEN** the overflow count and candidate selection use the same deduplicated
+  identity set
 
-#### Scenario: Test never executes
+### Requirement: Admission and runtime execution are durable and bounded
 
-- **WHEN** a matching fixture is passed to `automations test`
-- **THEN** output reports the rendered plan and `executed = false`
+Plan admission SHALL persist throttle state and an initial audit record
+transactionally. Runtime execution SHALL use a bounded queue and enforce its
+concurrency limit across runtime generations. Reload SHALL drain already
+admitted work before the replacement runtime admits new work, and queued events
+superseded by reload SHALL be retired and audited. Queue overflow and runtime
+closure SHALL be best-effort audited with distinct `queue_overflow` and
+`runtime_closed` outcomes, without blocking event producers.
 
-### Requirement: Session lifecycle facts use the same envelope
+Terminal outcomes SHALL update the audit, bounded retention SHALL be applied,
+and action failures SHALL produce origin-tagged failure notifications. A
+terminal-persistence failure for one admitted plan MUST NOT prevent other
+admitted plans from executing. Lag reconciliation MUST recover retained session
+exit facts and MUST preserve unresolved event origins when reconciling exits.
+Configured action timeouts SHALL bound execution, and timed-out configured
+tools SHALL be stopped.
 
-The daemon SHALL produce typed `session_state_changed` and `session_exited`
-events from authoritative edges, carrying stable session/worktree/origin facts.
-Repeated observations without an edge MUST NOT produce duplicate events, and
-both kinds SHALL use ordinary evaluation, admission, and auditing.
+#### Scenario: Queue overflow does not block its producer
 
-#### Scenario: A state edge fires once
+- **WHEN** the bounded automation queue is full
+- **THEN** the producer returns without waiting and a queue-overflow audit is
+  attempted
 
-- **WHEN** a session changes from working to blocked
-- **THEN** one typed state-change event enters the ordinary runtime and a
-  repeated blocked observation emits nothing
+#### Scenario: A closed runtime receives an event
 
-### Requirement: Scheduled work is an ordinary typed producer
+- **WHEN** submission finds the runtime channel closed
+- **THEN** a best-effort `runtime_closed` audit is attempted, distinct from
+  `queue_overflow`
 
-A daemon-hosted scheduled-due producer SHALL emit normalized automation events
-through the same runtime. It MUST skip rather than catch up slots missed while
-the daemon is down, and MUST skip/audit a due occurrence while the same rule is
-still running. It MUST NOT dispatch actions directly or implement a parallel
-execution path.
+#### Scenario: Runtime reload encounters admitted work
 
-#### Scenario: Daemon downtime has no catch-up storm
+- **WHEN** a runtime generation is replaced while work is admitted or queued
+- **THEN** admitted work drains, superseded queued events are retired, and the
+  configured concurrency bound remains in force across generations
+
+#### Scenario: One terminal audit write fails
+
+- **WHEN** terminal persistence fails for one admitted plan
+- **THEN** other plans admitted for the event remain eligible to execute
+
+#### Scenario: Lag reconciliation observes a retained session exit
+
+- **WHEN** the event receiver lags and reconciliation finds retained exit
+  facts
+- **THEN** it recovers those facts and preserves origins that cannot be
+  resolved
+
+### Requirement: Spawn budgets and approvals are atomic
+
+Distinct approval decisions competing for one remaining automation spawn slot
+SHALL serialize the budget check and consumption so at most one distinct
+approval can consume that slot. The owning proposal/approval contract remains
+the authority for approval identity and policy.
+
+#### Scenario: Distinct approvals compete for one spawn slot
+
+- **WHEN** distinct valid approvals are processed with one spawn slot
+  remaining
+- **THEN** at most one approval consumes the slot
+
+### Requirement: Session and scheduled facts use the ordinary event path
+
+The daemon SHALL emit `session_exited` facts at the authoritative session exit
+edge through the ordinary event envelope and runtime. The remaining
+`session_state_changed` producer SHALL emit one event per authoritative state
+edge, with stable session, worktree, and origin facts; repeated observations
+without a state transition MUST NOT emit duplicates.
+
+Schedule configuration SHALL accept bounded five-field cron expressions and
+fixed intervals, with exactly one schedule form for `schedule_due`. Schedules
+are daemon producers of ordinary normalized due events, not a separate action
+execution path. A daemon restart MUST NOT replay missed slots. A due occurrence
+MUST be skipped and audited while that rule already has a live run. The
+documented bounded cron/interval syntax is the producer's contract; general
+cron/RRULE/timezone orchestration remains external.
+
+#### Scenario: A session state edge is emitted once
+
+- **WHEN** a session changes state
+- **THEN** one `session_state_changed` event enters the ordinary runtime and
+  repeated observations of that state emit no duplicate
+
+#### Scenario: Missed schedule slots are skipped
 
 - **WHEN** a schedule slot passes while the daemon is stopped
-- **THEN** startup emits no retroactive due event
+- **THEN** daemon startup emits no retroactive due event
 
-### Requirement: Management surfaces reuse catalog and audit policy
+#### Scenario: A schedule becomes due while its prior run is live
 
-The system SHALL add catalog capabilities and appropriately scoped CLI/control
-surfaces to read audited history, persist runtime enable/disable overrides, and
-explicitly run or dry-run a named rule. Explicit run MUST use the ordinary
-admission/execution/origin/audit path; dry-run MUST execute nothing.
+- **WHEN** a schedule occurrence is due while the same rule has a live run
+- **THEN** the due event is skipped and audited through the ordinary runtime
 
-#### Scenario: Runtime disable persists
+### Requirement: Operator inspection and management expose their actual scope
 
-- **WHEN** an authorized operator disables a rule and the daemon restarts
-- **THEN** the persisted override remains effective and is visible in list/
-  doctor output
+The operator surface SHALL support rule listing and pure fixture evaluation.
+Fixture evaluation MUST NOT execute actions and SHALL return `executed = false`;
+evaluation time SHALL be injected from the request or fixture occurrence time.
+The CLI config-fixture path SHALL not open the live automation store and SHALL
+refuse fixture files larger than 64 KiB before parsing. Control
+`automations.test` SHALL preserve its existing stored-Lead-rule lookup when the
+requested name is not a config rule; that lookup MAY access the live store.
+Both surfaces MUST preserve pure evaluation and execute no action.
 
-### Requirement: Operational state is diagnosable and tested end to end
+Rule listing SHALL expose active/inert state, action, and recent audited
+outcome. CLI and the declared HTTP, gRPC, and MCP projections SHALL describe
+their supported list, fixture-test, history, and management fields consistently
+with their implemented surface.
 
-Doctor SHALL distinguish active rules, daemon-dependent inert rules, trusted
-config sources, and channel/action restrictions. Hermetic end-to-end coverage
-SHALL exercise one live action, pure dry-run, repo-layer rejection, loop
-suppression, and overflow auditing; generated API/help/config artifacts SHALL
-match the final surfaces.
+Audited history SHALL be available through appropriately scoped catalog, CLI,
+and control APIs. The persistent per-rule enable/disable capability currently
+applies only to stored Lead rules. Config rules and synthesized autopilot rule
+IDs SHALL be rejected by that toggle; config rules remain read-only. A global
+pause is separate from per-rule state. The general acceptance criterion for
+persistent overrides across trusted config rules remains open until that scope
+is resolved and implemented. An explicit run SHALL use ordinary admission,
+execution, origin, and audit handling; a dry-run SHALL execute nothing.
 
-#### Scenario: Daemon-dependent rule is inert visibly
+#### Scenario: CLI fixture evaluation stays store-free
 
-- **WHEN** a daemon-dependent producer is configured but unavailable
-- **THEN** doctor/list identifies the rule and reason instead of claiming it is
-  active
+- **WHEN** an operator evaluates a valid config rule against a fixture with the
+  CLI
+- **THEN** the CLI evaluates at injected time, reports `executed = false`,
+  executes no action, and does not open the live automation store
+
+#### Scenario: Control fixture evaluation resolves a stored Lead rule
+
+- **WHEN** a control `automations.test` request names no config rule but names
+  a stored Lead rule
+- **THEN** control may read that rule from the store, then evaluates purely and
+  reports `executed = false`
+
+#### Scenario: CLI rejects an oversized fixture before parsing
+
+- **WHEN** a fixture file exceeds 64 KiB
+- **THEN** the CLI refuses it before parsing
+
+#### Scenario: Config rule toggle is refused
+
+- **WHEN** an operator requests a persistent enable/disable override for a
+  trusted config rule or synthesized autopilot ID
+- **THEN** the request conflicts or is refused and does not modify that rule
+
+#### Scenario: Lead rule toggle survives restart
+
+- **WHEN** an authorized operator disables a stored Lead rule
+- **THEN** the override remains effective after daemon restart and is visible
+  in rule inspection
+
+### Requirement: Operational state and documentation agree with behavior
+
+Doctor output SHALL distinguish active rules from daemon-dependent inert
+rules, identify trusted configuration sources, and explain channel or action
+restrictions. Hermetic end-to-end coverage SHALL exercise one live rule, a pure
+dry-run, repository-layer rejection, loop suppression, and queue-overflow
+auditing. Generated API documentation, help, configuration examples, and task
+status SHALL describe the same shipped contract and remaining work.
+
+#### Scenario: A daemon-dependent rule is reported inert
+
+- **WHEN** a rule depends on a daemon producer that is unavailable
+- **THEN** doctor output identifies the rule as inert and explains why
+
+### Requirement: Arming approval descriptions cannot be impersonated by predicate values
+
+The trusted owner-facing description of a Lead rule arming approval SHALL quote
+and escape each structural `if` selector value so a literal value cannot
+impersonate another selector or summary boundary, SHALL visibly mark truncated
+values, and SHALL continue to replace free-text predicates with a fixed
+placeholder instead of echoing their content.
+
+#### Scenario: Literal text resembles another selector
+
+- **WHEN** a stored rule selects the literal label `auto and project=core`
+- **THEN** the approval description renders it as one quoted label value and
+  not as a separate `project` selector

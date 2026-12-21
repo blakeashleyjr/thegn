@@ -26,10 +26,18 @@ pub(crate) fn warn_if_private_tmp(cfg: &Config, worktree: &str, prompt: &str) {
     if paths.is_empty() {
         return;
     }
-    for line in thegn_core::sandbox_tmp_hint::warning_lines(&env_name, &paths) {
+    for line in safe_warning_lines(&env_name, &paths) {
         eprintln!("{line}");
         tracing::warn!(target: "thegn::session", "{line}");
     }
+}
+
+fn safe_warning_lines(env_name: &str, paths: &[String]) -> Vec<String> {
+    let paths = paths
+        .iter()
+        .map(|path| thegn_core::pipeline_report::display_cell(path))
+        .collect::<Vec<_>>();
+    thegn_core::sandbox_tmp_hint::warning_lines(env_name, &paths)
 }
 
 fn resolve_spec(
@@ -64,4 +72,17 @@ fn resolve_spec(
     let name = thegn_core::sandbox::container_name_for_config_profile(worktree, &cfg.profile);
     let spec = thegn_core::sandbox::resolve(&environment.sandbox, &loc, &name)?;
     Some((env_name, spec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_warning_lines;
+
+    #[test]
+    fn warning_paths_cannot_add_terminal_control_or_diagnostic_lines() {
+        let lines = safe_warning_lines("local", &["/tmp/secret\u{1b}[31mforged".into()]);
+        assert_eq!(lines.len(), 1);
+        assert!(!lines[0].contains('\n'));
+        assert!(!lines[0].contains('\u{1b}'));
+    }
 }

@@ -25,18 +25,15 @@ pub struct Raster {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Policy {
     Run,
-    RunMarked,
     Refuse,
 }
 
 /// Select the renderer action without consulting the host platform at compile
-/// time. Linux refuses an uncontained renderer; other platforms can show the
-/// result with an explicit marker.
+/// time. Every platform refuses an uncontained renderer.
 pub(crate) const fn containment_policy(os_is_linux: bool, contained: bool) -> Policy {
     match (os_is_linux, contained) {
-        (true, true) | (false, true) => Policy::Run,
-        (true, false) => Policy::Refuse,
-        (false, false) => Policy::RunMarked,
+        (_, true) => Policy::Run,
+        (_, false) => Policy::Refuse,
     }
 }
 
@@ -114,10 +111,69 @@ const MAX_WORKTREE_ADMIN_ENTRIES: usize = 4096;
 /// Bound `.git`, `commondir`, and linked-worktree `gitdir` pointer files.
 const MAX_GIT_POINTER_BYTES: u64 = 4096;
 
-/// Owns all files visible to one renderer process. The tempdir is private and
-/// removed when the renderer has returned and this value is dropped.
+/// Owns all files visible to one renderer process. A random child directory is
+/// created atomically with owner-only permissions and removed after the job.
 struct RenderStage {
-    dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
+    stage: PathBuf,
+    identity: StageIdentity,
+    private: thegn_core::fsperm::PrivateDir,
+}
+
+#[derive(Clone, Copy)]
+struct StageIdentity {
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl StageIdentity {
+    fn read(path: &Path) -> Result<Self, String> {
+        let metadata =
+            std::fs::symlink_metadata(path).map_err(|e| format!("preview staging failed: {e}"))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err("preview staging failed: stage is not a directory".to_string());
+        }
+        if !thegn_core::fsperm::owned_by_current_user(&metadata) {
+            return Err(
+                "preview staging failed: stage is not owned by the current user".to_string(),
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.mode() & 0o077 != 0 {
+                return Err("preview staging failed: stage is not owner-only".to_string());
+            }
+            Ok(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+
+    fn matches(self, path: &Path) -> bool {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            metadata.dev() == self.device && metadata.ino() == self.inode
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
 }
 
 impl RenderStage {
@@ -126,15 +182,56 @@ impl RenderStage {
             .prefix("thegn-preview-")
             .tempdir()
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        std::fs::create_dir(dir.path().join("home"))
+        let mut random = [0u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|e| format!("preview staging failed: random name: {e}"))?;
+        let name = random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let stage = dir.path().join(format!("stage-{name}"));
+        thegn_core::fsperm::create_owner_only_dir_exclusive(&stage)
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        std::fs::create_dir(dir.path().join("tmp"))
+        let identity = StageIdentity::read(&stage)?;
+        let private = thegn_core::fsperm::open_private_dir(&stage)
             .map_err(|e| format!("preview staging failed: {e}"))?;
-        Ok(Self { dir })
+        std::fs::create_dir(stage.join("home"))
+            .map_err(|e| format!("preview staging failed: {e}"))?;
+        std::fs::create_dir(stage.join("tmp"))
+            .map_err(|e| format!("preview staging failed: {e}"))?;
+        Ok(Self {
+            _dir: dir,
+            stage,
+            identity,
+            private,
+        })
     }
 
     fn path(&self) -> &Path {
-        self.dir.path()
+        &self.stage
+    }
+
+    fn verify(&self) -> Result<(), String> {
+        if self.identity.matches(&self.stage) {
+            Ok(())
+        } else {
+            Err("preview staging failed: stage directory identity changed".to_string())
+        }
+    }
+}
+
+impl Drop for RenderStage {
+    fn drop(&mut self) {
+        if !self.identity.matches(&self.stage) {
+            tracing::error!(
+                path = %self.stage.display(),
+                "preview stage identity changed; refusing path-based cleanup"
+            );
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.stage) {
+            tracing::error!(%error, path = %self.stage.display(), "preview stage cleanup failed");
+        }
     }
 }
 
@@ -147,7 +244,8 @@ fn stage_input(
 ) -> Result<PathBuf, String> {
     use std::io::Read;
 
-    let file = open_regular_nonblocking(source)?;
+    stage.verify()?;
+    let file = open_renderer_input(source)?;
     let metadata = file.metadata().map_err(|e| format!("read failed: {e}"))?;
     if metadata.len() > cap {
         return Err(format!("file exceeds the {cap} byte preview cap"));
@@ -171,6 +269,20 @@ fn stage_input(
         ));
     }
     Ok(staged)
+}
+
+/// Open renderer input without following a workspace symlink or accepting a
+/// hardlinked inode that may also name data outside the selected entry.
+fn open_renderer_input(path: &Path) -> Result<std::fs::File, String> {
+    let file = crate::platform::open_read_nonblocking_nofollow(path)
+        .map_err(|e| format!("read failed: {e}"))?;
+    let metadata = file.metadata().map_err(|e| format!("read failed: {e}"))?;
+    if !metadata.is_file() {
+        return Err("not a regular file".to_string());
+    }
+    thegn_core::fsperm::ensure_single_link_regular_file(&metadata)
+        .map_err(|e| format!("renderer input refused: {e}"))?;
+    Ok(file)
 }
 
 /// Keep only renderer inputs that are safe and needed. PATH entries must be
@@ -254,11 +366,29 @@ impl RendererLookup {
     }
 }
 
-/// The nearest ancestor of `previewed` (a file) that holds a `.git` entry (directory or gitfile):
-/// the repository or worktree whose content is being previewed. `None` outside any repository.
+/// The nearest ancestor of `previewed` that holds a `.git` entry (directory or gitfile): the
+/// repository or worktree whose content is being previewed. A directory `previewed` (the doctor's
+/// working-directory fallback) is itself a candidate. `None` outside any repository.
 fn untrusted_root_for(previewed: &Path) -> Option<PathBuf> {
     let start = previewed.canonicalize().ok()?;
-    let dir = start.parent()?;
+    let dir = if start.is_dir() {
+        start.as_path()
+    } else {
+        start.parent()?
+    };
+    dir.ancestors()
+        .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+        .map(Path::to_path_buf)
+}
+
+/// The checkout containing the path as supplied by the preview caller. Unlike
+/// `untrusted_root_for`, this preserves the source side of a symlink.
+fn source_untrusted_root_for(previewed: &Path) -> Option<PathBuf> {
+    let dir = if previewed.is_dir() {
+        previewed
+    } else {
+        previewed.parent()?
+    };
     dir.ancestors()
         .find(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
         .map(Path::to_path_buf)
@@ -338,76 +468,88 @@ fn repository_common_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn untrusted_roots_for(previewed: &Path) -> Result<Vec<PathBuf>, RendererLookup> {
-    let Some(nearest) = untrusted_root_for(previewed) else {
-        return Ok(Vec::new());
-    };
-    let common = repository_common_dir(&nearest).map_err(RendererLookup::Unverifiable)?;
-    let mut roots = vec![nearest, common.clone()];
-    if common.file_name() == Some(OsStr::new(".git"))
-        && let Some(main_worktree) = common.parent()
-    {
-        roots.push(main_worktree.to_path_buf());
+    let mut candidates = Vec::new();
+    if let Some(source) = source_untrusted_root_for(previewed) {
+        candidates.push(source);
     }
-
-    let admin = common.join("worktrees");
-    let entries = match std::fs::read_dir(&admin) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(roots),
-        Err(error) => {
-            return Err(RendererLookup::Unverifiable(format!(
-                "{}: {error}",
-                admin.display()
-            )));
-        }
-    };
-    let mut seen: usize = 0;
-    for entry in entries {
-        seen += 1;
-        if seen > MAX_WORKTREE_ADMIN_ENTRIES {
-            return Err(RendererLookup::Unverifiable(format!(
-                "more than {MAX_WORKTREE_ADMIN_ENTRIES} worktree entries"
-            )));
-        }
-        let entry = entry.map_err(|error| {
-            RendererLookup::Unverifiable(format!("{}: {error}", admin.display()))
-        })?;
-        if !entry
-            .file_type()
-            .map_err(|error| {
-                RendererLookup::Unverifiable(format!("{}: {error}", entry.path().display()))
-            })?
-            .is_dir()
+    if let Some(target) = untrusted_root_for(previewed)
+        && !candidates.contains(&target)
+    {
+        candidates.push(target);
+    }
+    let mut roots = Vec::new();
+    for nearest in candidates {
+        let common = repository_common_dir(&nearest).map_err(RendererLookup::Unverifiable)?;
+        roots.push(nearest);
+        roots.push(common.clone());
+        if common.file_name() == Some(OsStr::new(".git"))
+            && let Some(main_worktree) = common.parent()
         {
-            continue;
+            roots.push(main_worktree.to_path_buf());
         }
-        let admin_entry = entry.path();
-        let gitdir_file = admin_entry.join("gitdir");
-        match std::fs::symlink_metadata(&gitdir_file) {
+
+        let admin = common.join("worktrees");
+        let entries = match std::fs::read_dir(&admin) {
+            Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => {
                 return Err(RendererLookup::Unverifiable(format!(
                     "{}: {error}",
-                    gitdir_file.display()
+                    admin.display()
                 )));
             }
-            Ok(_) => {}
-        }
-        let pointer = read_git_pointer(&gitdir_file).map_err(RendererLookup::Unverifiable)?;
-        let gitdir_path = Path::new(&pointer);
-        let gitdir = if gitdir_path.is_absolute() {
-            gitdir_path.to_path_buf()
-        } else {
-            admin_entry.join(gitdir_path)
         };
-        let gitdir = gitdir.canonicalize().unwrap_or(gitdir);
-        let worktree = gitdir.parent().ok_or_else(|| {
-            RendererLookup::Unverifiable(format!(
-                "{} does not name a worktree git directory",
-                gitdir_file.display()
-            ))
-        })?;
-        roots.push(worktree.to_path_buf());
+        let mut seen: usize = 0;
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_WORKTREE_ADMIN_ENTRIES {
+                return Err(RendererLookup::Unverifiable(format!(
+                    "more than {MAX_WORKTREE_ADMIN_ENTRIES} worktree entries"
+                )));
+            }
+            let entry = entry.map_err(|error| {
+                RendererLookup::Unverifiable(format!("{}: {error}", admin.display()))
+            })?;
+            if !entry
+                .file_type()
+                .map_err(|error| {
+                    RendererLookup::Unverifiable(format!("{}: {error}", entry.path().display()))
+                })?
+                .is_dir()
+            {
+                continue;
+            }
+            let admin_entry = entry.path();
+            let gitdir_file = admin_entry.join("gitdir");
+            match std::fs::symlink_metadata(&gitdir_file) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(RendererLookup::Unverifiable(format!(
+                        "{}: {error}",
+                        gitdir_file.display()
+                    )));
+                }
+                Ok(_) => {}
+            }
+            let pointer = read_git_pointer(&gitdir_file).map_err(RendererLookup::Unverifiable)?;
+            let gitdir_path = Path::new(&pointer);
+            let gitdir = if gitdir_path.is_absolute() {
+                gitdir_path.to_path_buf()
+            } else {
+                admin_entry.join(gitdir_path)
+            };
+            let gitdir = gitdir.canonicalize().unwrap_or(gitdir);
+            let worktree = gitdir.parent().ok_or_else(|| {
+                RendererLookup::Unverifiable(format!(
+                    "{} does not name a worktree git directory",
+                    gitdir_file.display()
+                ))
+            })?;
+            roots.push(worktree.to_path_buf());
+        }
     }
+    roots.sort();
+    roots.dedup();
     Ok(roots)
 }
 
@@ -473,7 +615,7 @@ fn renderer_bwrap_argv(
     stage: &Path,
     host_home: Option<&Path>,
     hide: &[PathBuf],
-    program_ro: Option<&Path>,
+    program_ro: &[PathBuf],
     inner: &[OsString],
 ) -> Vec<OsString> {
     // `--die-with-parent` and the pid namespace from `--unshare-all` ensure
@@ -502,7 +644,7 @@ fn renderer_bwrap_argv(
         argv.push(OsString::from("--tmpfs"));
         argv.push(home.as_os_str().to_owned());
     }
-    if let Some(program_ro) = program_ro {
+    for program_ro in program_ro {
         argv.extend([
             OsString::from("--ro-bind"),
             program_ro.as_os_str().to_owned(),
@@ -523,7 +665,7 @@ fn renderer_bwrap_argv(
 
 fn renderer_hidden_dirs() -> Vec<PathBuf> {
     let mut hidden = vec![PathBuf::from("/tmp")];
-    for dir in [PathBuf::from("/var/tmp"), PathBuf::from("/run/user")] {
+    for dir in [PathBuf::from("/var/tmp"), PathBuf::from("/run")] {
         if dir.is_dir() {
             hidden.push(dir);
         }
@@ -531,19 +673,55 @@ fn renderer_hidden_dirs() -> Vec<PathBuf> {
     hidden
 }
 
-fn renderer_prefix_under_home(home: Option<&Path>, canonical_program: &Path) -> Option<PathBuf> {
-    let home = home.filter(|home| *home != Path::new("/"))?;
-    if !canonical_program.starts_with(home) {
-        return None;
-    }
-    let parent = canonical_program.parent()?;
+/// Library and data directories, relative to an install prefix, that a
+/// contained poppler renderer may need from a prefix under HOME. Everything
+/// else in the prefix (`~/.local/share` keyrings, app data, state) stays
+/// hidden behind the HOME tmpfs.
+const RENDERER_PREFIX_DIRS: [&str; 3] = ["lib", "lib64", "share/poppler"];
+
+/// The read-only binds that expose a renderer installed under HOME inside the
+/// sandbox: the binary's own directory plus the prefix's library directories
+/// that exist and resolve within their intended subtrees. Never HOME itself
+/// and never the whole prefix, so symlinks cannot expose unrelated home data.
+fn renderer_binds_under_home(
+    home: Option<&Path>,
+    canonical_program: &Path,
+    is_dir: impl Fn(&Path) -> bool,
+    canonicalize_dir: impl Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let Some(home) = home.filter(|home| *home != Path::new("/")) else {
+        return Vec::new();
+    };
+    let Some(parent) = canonical_program.parent() else {
+        return Vec::new();
+    };
     // A binary directly in HOME cannot be exposed without rebinding the whole
     // home directory, which is intentionally hidden by the sandbox.
-    let grandparent = parent.parent();
-    grandparent
+    if !parent.starts_with(home) || parent == home {
+        return Vec::new();
+    }
+    let mut binds = vec![parent.to_path_buf()];
+    if let Some(prefix) = parent
+        .parent()
         .filter(|prefix| prefix.starts_with(home) && *prefix != home)
-        .or_else(|| (parent.starts_with(home) && parent != home).then_some(parent))
-        .map(Path::to_path_buf)
+    {
+        binds.extend(
+            RENDERER_PREFIX_DIRS
+                .iter()
+                .map(|dir| prefix.join(dir))
+                .filter(|dir| !dir.starts_with(parent) && is_dir(dir))
+                .filter_map(|dir| {
+                    let resolved = canonicalize_dir(&dir)?;
+                    // Keep the intended path lexical after the canonical
+                    // prefix. Canonicalizing `dir` alone would bless a `lib`
+                    // symlink into `share`, exactly the broad bind this
+                    // allowlist is meant to prevent.
+                    let intended = prefix.join(dir.strip_prefix(prefix).ok()?);
+                    resolved.starts_with(&intended).then_some(resolved)
+                }),
+        );
+    }
+    binds
 }
 
 fn canonical_renderer_home(home: Option<PathBuf>) -> Option<PathBuf> {
@@ -563,14 +741,47 @@ static BWRAP_PROBES: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 static BWRAP_PROBE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
 
+/// Transient probe outcomes retained only for one preview request.
+#[derive(Default)]
+pub(crate) struct PreviewProbeState {
+    timed_out: std::collections::HashSet<(PathBuf, bool)>,
+}
+
 fn bwrap_usable(
     bwrap: &Path,
     stage: &RenderStage,
     host_home: Option<&Path>,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
+) -> bool {
+    bwrap_usable_with_probe(bwrap, host_home, cancel, preview_probe, || {
+        let mut command = Command::new(bwrap);
+        command
+            .args(renderer_bwrap_argv(
+                stage.path(),
+                host_home,
+                &renderer_hidden_dirs(),
+                &[],
+                &[OsString::from("true")],
+            ))
+            .env_clear()
+            .envs(renderer_env(std::env::vars_os(), stage.path()));
+        crate::preview_jobs::run_renderer_quiet(&mut command, cancel)
+    })
+}
+
+fn bwrap_usable_with_probe(
+    bwrap: &Path,
+    host_home: Option<&Path>,
+    cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
+    probe: impl FnOnce() -> Result<(), crate::preview_jobs::CaptureError>,
 ) -> bool {
     let probes = BWRAP_PROBES.get_or_init(Default::default);
     let probe_key = (bwrap.to_path_buf(), host_home.is_some());
+    if preview_probe.timed_out.contains(&probe_key) {
+        return false;
+    }
     if let Some(usable) = probes
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -604,29 +815,33 @@ fn bwrap_usable(
         return usable;
     }
 
-    let mut command = Command::new(bwrap);
-    command
-        .args(renderer_bwrap_argv(
-            stage.path(),
-            host_home,
-            &renderer_hidden_dirs(),
-            None,
-            &[OsString::from("true")],
-        ))
-        .env_clear()
-        .envs(renderer_env(std::env::vars_os(), stage.path()));
-    let result = crate::preview_jobs::run_renderer_quiet(&mut command, cancel);
-    if matches!(&result, Err(crate::preview_jobs::CaptureError::Cancelled))
-        || cancel.load(std::sync::atomic::Ordering::Acquire)
-    {
+    let result = probe();
+    if cancel.load(std::sync::atomic::Ordering::Acquire) {
         return false;
     }
-    let usable = result.is_ok();
+    let Some(usable) = cacheable_probe_verdict(&result) else {
+        if matches!(result, Err(crate::preview_jobs::CaptureError::Timeout)) {
+            preview_probe.timed_out.insert(probe_key);
+        }
+        return false;
+    };
     probes
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .insert(probe_key, usable);
     usable
+}
+
+/// The process-lifetime verdict a bwrap probe outcome supports. A cancelled or
+/// timed-out probe (a loaded machine) says nothing about bwrap itself, so it is
+/// not cached: caching it would refuse every Linux PDF preview until restart.
+fn cacheable_probe_verdict(result: &Result<(), crate::preview_jobs::CaptureError>) -> Option<bool> {
+    use crate::preview_jobs::CaptureError as C;
+    match result {
+        Ok(()) => Some(true),
+        Err(C::Cancelled | C::Timeout) => None,
+        Err(C::Spawn(_) | C::Failed | C::Capped(_)) => Some(false),
+    }
 }
 
 fn renderer_launch(
@@ -648,7 +863,9 @@ fn renderer_launch(
             stage.path(),
             host_home,
             hide,
-            renderer_prefix_under_home(host_home, &canonical).as_deref(),
+            &renderer_binds_under_home(host_home, &canonical, Path::is_dir, |dir| {
+                dir.canonicalize().ok()
+            }),
             &[canonical.into_os_string()],
         ))
         .env_clear()
@@ -664,15 +881,18 @@ fn renderer_command_for_policy(
     host_home: Option<&Path>,
     os_is_linux: bool,
 ) -> Result<Command, RendererRefusal> {
+    stage
+        .verify()
+        .map_err(|_| RendererRefusal::ContainmentUnavailable)?;
     match containment_policy(os_is_linux, bwrap.is_some()) {
-        Policy::Refuse => Err(RendererRefusal::ContainmentUnavailable),
-        Policy::Run | Policy::RunMarked => Ok(renderer_launch(
+        Policy::Run => Ok(renderer_launch(
             program,
             stage,
             bwrap,
             host_home,
             &renderer_hidden_dirs(),
         )),
+        Policy::Refuse => Err(RendererRefusal::ContainmentUnavailable),
     }
 }
 
@@ -681,21 +901,15 @@ fn contained_renderer_command_with_cancel(
     stage: &RenderStage,
     previewed: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<Command, RendererRefusal> {
+    stage
+        .verify()
+        .map_err(|_| RendererRefusal::ContainmentUnavailable)?;
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let bwrap = renderer_for("bwrap", previewed)
         .ok()
-        .filter(|bwrap| bwrap_usable(bwrap, stage, host_home.as_deref(), cancel));
-    if matches!(
-        containment_policy(std::env::consts::OS == "linux", bwrap.is_some()),
-        Policy::RunMarked
-    ) {
-        tracing::debug!(
-            target: "thegn::preview",
-            program = %program.display(),
-            "renderer containment unavailable; running uncontained"
-        );
-    }
+        .filter(|bwrap| bwrap_usable(bwrap, stage, host_home.as_deref(), cancel, preview_probe));
     renderer_command_for_policy(
         program,
         stage,
@@ -716,7 +930,7 @@ pub(crate) struct RendererDoctorRow {
     /// `RendererLookup::describe` text when not ready.
     pub(crate) detail: Option<String>,
     pub(crate) contained: bool,
-    /// "bwrap" | "uncontained: no usable bwrap" | "uncontained: Mermaid containment is not implemented" | "not run"
+    /// "bwrap" | "refused: containment unavailable" | "not run"
     pub(crate) containment: &'static str,
 }
 
@@ -727,7 +941,9 @@ pub(crate) struct RendererDoctorReport {
     pub(crate) rows: Vec<RendererDoctorRow>,
 }
 
-/// Pure: classify resolved lookups. Order of `lookups` is kept.
+/// Pure: classify resolved lookups. Order of `lookups` is kept. On Linux an
+/// uncontained renderer is refused (see `containment_policy`), so the row
+/// says so instead of implying the preview would run uncontained.
 fn renderer_doctor_rows(
     lookups: Vec<(&'static str, Result<PathBuf, RendererLookup>)>,
     bwrap_usable: bool,
@@ -736,10 +952,10 @@ fn renderer_doctor_rows(
         .into_iter()
         .map(|(program, lookup)| match lookup {
             Ok(path) => {
-                let (contained, containment) = match program {
-                    "mmdc" => (false, "uncontained: Mermaid containment is not implemented"),
-                    "pdftoppm" | "pdftotext" if bwrap_usable => (true, "bwrap"),
-                    _ => (false, "uncontained: no usable bwrap"),
+                let (contained, containment) = if bwrap_usable {
+                    (true, "bwrap")
+                } else {
+                    (false, "refused: containment unavailable")
                 };
                 RendererDoctorRow {
                     program,
@@ -782,10 +998,17 @@ pub(crate) fn renderer_doctor_report(previewed: &Path) -> RendererDoctorReport {
     let bwrap = renderer_for("bwrap", previewed);
     let host_home = canonical_renderer_home(std::env::var_os("HOME").map(PathBuf::from));
     let cancel = AtomicBool::new(false);
+    let mut preview_probe = PreviewProbeState::default();
     let usable = stage.as_ref().is_some_and(|stage| {
-        bwrap
-            .as_deref()
-            .is_ok_and(|path| bwrap_usable(path, stage, host_home.as_deref(), &cancel))
+        bwrap.as_deref().is_ok_and(|path| {
+            bwrap_usable(
+                path,
+                stage,
+                host_home.as_deref(),
+                &cancel,
+                &mut preview_probe,
+            )
+        })
     });
     let lookups = ["pdftoppm", "pdftotext", "mmdc"]
         .into_iter()
@@ -846,6 +1069,15 @@ fn decode_and_fit(bytes: &[u8], limits: DecodeLimits) -> Result<Raster, String> 
         h,
         kitty: None,
     })
+}
+
+/// Renderer invocations request PNG explicitly; do not accept a different
+/// decoder format if a compromised or misconfigured renderer returns one.
+fn decode_png_and_fit(bytes: &[u8], limits: DecodeLimits) -> Result<Raster, String> {
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("renderer output is not PNG".to_string());
+    }
+    decode_and_fit(bytes, limits)
 }
 
 /// Read at most `cap` bytes from a REGULAR file. The kind is verified on the
@@ -946,26 +1178,30 @@ pub(crate) fn image_bytes_with_limits(
 /// reaped on every path. Blocking.
 #[cfg(test)]
 pub fn pdf_page1(path: &Path, cancel: &AtomicBool) -> Result<Raster, String> {
-    pdf_page1_with_status(path, cancel).map(|rendered| rendered.raster)
+    let mut preview_probe = PreviewProbeState::default();
+    pdf_page1_with_status_for_preview(path, cancel, &mut preview_probe)
+        .map(|rendered| rendered.raster)
 }
 
-pub(crate) fn pdf_page1_with_status(
+pub(crate) fn pdf_page1_with_status_for_preview(
     path: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<RenderedRaster, String> {
     let stage = RenderStage::new()?;
     let staged = stage_input(&stage, path, "input.pdf", MAX_PREVIEW_FILE_BYTES)
         .map_err(|e| format!("preview staging failed: {e}"))?;
     let program = renderer_for("pdftoppm", path)
         .map_err(|e| format!("pdftoppm: {}", e.describe("pdftoppm")))?;
-    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
-        .map_err(|error| error.to_string())?;
+    let mut cmd =
+        contained_renderer_command_with_cancel(&program, &stage, path, cancel, preview_probe)
+            .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftoppm_args(&staged));
     let out = crate::preview_jobs::run_renderer(&mut cmd, cancel)
         .map_err(|e| format!("pdftoppm: {}", capture_err(&e)))?;
     Ok(RenderedRaster {
-        raster: decode_and_fit(&out, PREVIEW_LIMITS)?,
+        raster: decode_png_and_fit(&out, PREVIEW_LIMITS)?,
         uncontained,
     })
 }
@@ -989,12 +1225,14 @@ fn pdftoppm_args(path: &Path) -> Vec<OsString> {
 /// truthful reason (absent tool, failure, timeout, cancel). Blocking.
 #[cfg(test)]
 pub fn pdf_text(path: &Path, cancel: &AtomicBool) -> Result<String, String> {
-    pdf_text_with_status(path, cancel).map(|rendered| rendered.text)
+    let mut preview_probe = PreviewProbeState::default();
+    pdf_text_with_status_for_preview(path, cancel, &mut preview_probe).map(|rendered| rendered.text)
 }
 
-pub(crate) fn pdf_text_with_status(
+pub(crate) fn pdf_text_with_status_for_preview(
     path: &Path,
     cancel: &AtomicBool,
+    preview_probe: &mut PreviewProbeState,
 ) -> Result<RenderedText, String> {
     use crate::preview_jobs::CaptureError as C;
     let stage = RenderStage::new()?;
@@ -1005,8 +1243,9 @@ pub(crate) fn pdf_text_with_status(
         Err(RendererLookup::Missing) => return Err("no text extractor available".to_string()),
         Err(error) => return Err(error.describe("pdftotext")),
     };
-    let mut cmd = contained_renderer_command_with_cancel(&program, &stage, path, cancel)
-        .map_err(|error| error.to_string())?;
+    let mut cmd =
+        contained_renderer_command_with_cancel(&program, &stage, path, cancel, preview_probe)
+            .map_err(|error| error.to_string())?;
     let uncontained = cmd.get_program() == program.as_os_str();
     cmd.args(pdftotext_args(&staged));
     match crate::preview_jobs::run_renderer(&mut cmd, cancel) {
@@ -1042,16 +1281,22 @@ pub(crate) fn mermaid_with_status(
     let tmp = stage.path().join("render.png");
     let program =
         renderer_for("mmdc", path).map_err(|e| format!("mmdc: {}", e.describe("mmdc")))?;
-    let uncontained = match containment_policy(std::env::consts::OS == "linux", false) {
-        Policy::Refuse => return Err(RendererRefusal::ContainmentUnavailable.to_string()),
-        Policy::RunMarked => true,
-        Policy::Run => false,
-    };
-    let mut cmd = renderer_command(&program, &stage);
+    let mut cmd = contained_renderer_command_with_cancel(
+        &program,
+        &stage,
+        path,
+        cancel,
+        &mut PreviewProbeState::default(),
+    )
+    .map_err(|error| error.to_string())?;
+    let uncontained = false;
     cmd.args(mermaid_args(&staged, &tmp));
     match crate::preview_jobs::run_renderer_quiet(&mut cmd, cancel) {
         Ok(()) => Ok(RenderedRaster {
-            raster: read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES)?,
+            raster: {
+                stage.verify()?;
+                read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES)?
+            },
             uncontained,
         }),
         Err(e) => Err(format!("mmdc: {}", capture_err(&e))),
@@ -1070,8 +1315,10 @@ fn mermaid_args(input: &Path, output: &Path) -> Vec<OsString> {
     .into()
 }
 
-fn read_mermaid_output(stage_root: &Path, name: &str, cap: u64) -> Result<Raster, String> {
-    let file = crate::platform::open_beneath::open_regular_beneath(stage_root, Path::new(name))
+fn read_mermaid_output(stage: &RenderStage, name: &str, cap: u64) -> Result<Raster, String> {
+    let file = stage
+        .private
+        .open_regular_nofollow(name)
         .map_err(|e| format!("mmdc output read failed: {e}"))?;
     let meta = file
         .metadata()
@@ -1084,7 +1331,7 @@ fn read_mermaid_output(stage_root: &Path, name: &str, cap: u64) -> Result<Raster
     let bytes =
         read_open_regular_capped(file, cap).map_err(|e| format!("mmdc output read failed: {e}"))?;
 
-    decode_and_fit(&bytes, PREVIEW_LIMITS)
+    decode_png_and_fit(&bytes, PREVIEW_LIMITS)
 }
 
 fn capture_err(e: &crate::preview_jobs::CaptureError) -> String {
@@ -1139,7 +1386,7 @@ mod tests {
             (true, true, Policy::Run),
             (true, false, Policy::Refuse),
             (false, true, Policy::Run),
-            (false, false, Policy::RunMarked),
+            (false, false, Policy::Refuse),
         ];
         for (os_is_linux, contained, expected) in cases {
             assert_eq!(containment_policy(os_is_linux, contained), expected);
@@ -1147,18 +1394,20 @@ mod tests {
     }
 
     #[test]
-    fn containment_refusal_never_returns_a_command_to_spawn() {
+    fn containment_refusal_never_returns_a_command_to_spawn_on_any_platform() {
         let stage = RenderStage::new().unwrap();
-        let result = renderer_command_for_policy(
-            Path::new("/tmp/fake-renderer-that-panics-if-run"),
-            &stage,
-            None,
-            None,
-            true,
-        );
-        match result {
-            Err(RendererRefusal::ContainmentUnavailable) => {}
-            Ok(_) => panic!("an uncontained Linux renderer must not be returned"),
+        for os_is_linux in [true, false] {
+            let result = renderer_command_for_policy(
+                Path::new("/tmp/fake-renderer-that-panics-if-run"),
+                &stage,
+                None,
+                None,
+                os_is_linux,
+            );
+            match result {
+                Err(RendererRefusal::ContainmentUnavailable) => {}
+                Ok(_) => panic!("an uncontained renderer must not be returned"),
+            }
         }
     }
 
@@ -1587,8 +1836,8 @@ mod tests {
         let argv = renderer_bwrap_argv(
             stage,
             Some(Path::new("/home/u")),
-            &[PathBuf::from("/tmp"), PathBuf::from("/run/user")],
-            None,
+            &[PathBuf::from("/tmp"), PathBuf::from("/run")],
+            &[],
             &[OsString::from("/usr/bin/pdftoppm")],
         );
         let strings: Vec<_> = argv
@@ -1603,7 +1852,7 @@ mod tests {
         for pair in [
             ["--tmpfs", "/home/u"],
             ["--tmpfs", "/tmp"],
-            ["--tmpfs", "/run/user"],
+            ["--tmpfs", "/run"],
             ["--chdir", "/stage/x"],
         ] {
             assert!(strings.windows(2).any(|window| window == pair));
@@ -1632,7 +1881,10 @@ mod tests {
             Path::new("/stage/x"),
             Some(Path::new("/home/u")),
             &[PathBuf::from("/tmp")],
-            Some(Path::new("/home/u/.local")),
+            &[
+                PathBuf::from("/home/u/.local/bin"),
+                PathBuf::from("/home/u/.local/lib"),
+            ],
             &[OsString::from("/home/u/.local/bin/pdftoppm")],
         );
         let strings: Vec<_> = argv
@@ -1643,45 +1895,113 @@ mod tests {
             .windows(2)
             .position(|window| window == ["--tmpfs", "/home/u"])
             .unwrap();
-        let ro_bind = strings
-            .windows(3)
-            .position(|window| window == ["--ro-bind", "/home/u/.local", "/home/u/.local"])
-            .unwrap();
         let bind = strings.iter().position(|arg| arg == "--bind").unwrap();
-        assert!(tmpfs < ro_bind && ro_bind < bind);
+        for dir in ["/home/u/.local/bin", "/home/u/.local/lib"] {
+            let ro_bind = strings
+                .windows(3)
+                .position(|window| window == ["--ro-bind", dir, dir])
+                .unwrap();
+            assert!(tmpfs < ro_bind && ro_bind < bind, "{dir}");
+        }
+        assert!(
+            !strings.iter().any(|arg| arg == "/home/u/.local"),
+            "the whole prefix is never bound"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renderer_binds_under_home_rejects_library_symlink_to_share() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let prefix = home.join(".local");
+        let bin = prefix.join("bin");
+        let share = prefix.join("share");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(share.join("poppler")).unwrap();
+        symlink(&share, prefix.join("lib")).unwrap();
+        let program = bin.join("pdftoppm");
+        std::fs::write(&program, b"renderer").unwrap();
+        let canonical_program = program.canonicalize().unwrap();
+
+        let binds =
+            renderer_binds_under_home(Some(&home), &canonical_program, Path::is_dir, |dir| {
+                dir.canonicalize().ok()
+            });
+
+        assert!(binds.contains(&bin.canonicalize().unwrap()));
+        assert!(binds.contains(&share.join("poppler").canonicalize().unwrap()));
+        // The `lib` symlink must not widen into binding the whole share
+        // tree; only its poppler subtree (asserted above) is bound.
+        let canonical_share = share.canonicalize().unwrap();
+        assert!(
+            !binds
+                .iter()
+                .any(|bind| bind == &share || bind == &canonical_share)
+        );
     }
 
     #[test]
-    fn renderer_bwrap_prefix_under_home_never_rebinds_the_whole_home() {
-        let cases = [
+    fn renderer_binds_under_home_never_rebind_home_or_the_whole_prefix() {
+        let present = [
+            "/home/u/.local/lib",
+            "/home/u/.local/share/poppler",
+            "/home/u/.local/share",
+            "/var/home/u/.local/lib64",
+        ];
+        let is_dir = |dir: &Path| present.iter().any(|known| dir == Path::new(known));
+        let paths = |dirs: &[&str]| dirs.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let cases: [(Option<&Path>, &Path, Vec<PathBuf>); 7] = [
+            // The binary's own directory plus only the existing library and
+            // poppler-data directories: never `~/.local` or `~/.local/share`.
             (
                 Some(Path::new("/home/u")),
                 Path::new("/home/u/.local/bin/pdftoppm"),
-                Some(Path::new("/home/u/.local")),
+                paths(&[
+                    "/home/u/.local/bin",
+                    "/home/u/.local/lib",
+                    "/home/u/.local/share/poppler",
+                ]),
             ),
+            // A prefix equal to HOME exposes no `~/lib`-style siblings.
             (
                 Some(Path::new("/home/u")),
                 Path::new("/home/u/bin/pdftoppm"),
-                Some(Path::new("/home/u/bin")),
+                paths(&["/home/u/bin"]),
             ),
             (
                 Some(Path::new("/var/home/u")),
                 Path::new("/var/home/u/.local/bin/pdftoppm"),
-                Some(Path::new("/var/home/u/.local")),
+                paths(&["/var/home/u/.local/bin", "/var/home/u/.local/lib64"]),
+            ),
+            // A binary directly in HOME cannot be exposed without HOME itself.
+            (
+                Some(Path::new("/home/u")),
+                Path::new("/home/u/pdftoppm"),
+                Vec::new(),
             ),
             (
                 Some(Path::new("/home/u")),
                 Path::new("/usr/bin/pdftoppm"),
-                None,
+                Vec::new(),
             ),
-            (None, Path::new("/home/u/bin/x"), None),
-            (Some(Path::new("/")), Path::new("/usr/bin/x"), None),
+            (None, Path::new("/home/u/bin/x"), Vec::new()),
+            (Some(Path::new("/")), Path::new("/usr/bin/x"), Vec::new()),
         ];
         for (home, program, expected) in cases {
-            assert_eq!(
-                renderer_prefix_under_home(home, program).as_deref(),
-                expected
-            );
+            let binds =
+                renderer_binds_under_home(home, program, is_dir, |dir| Some(dir.to_path_buf()));
+            assert_eq!(binds, expected, "{program:?}");
+            for bind in &binds {
+                assert!(
+                    !home.is_some_and(|home| bind == home)
+                        && bind != Path::new("/home/u/.local")
+                        && bind != Path::new("/home/u/.local/share"),
+                    "{bind:?} exposes more than the renderer needs"
+                );
+            }
         }
     }
 
@@ -1739,7 +2059,13 @@ mod tests {
         std::fs::create_dir(&fake_home).unwrap();
         if !thegn_core::testenv::require_or_skip(
             "bwrap with user namespaces",
-            bwrap_usable(&bwrap, &stage, None, &AtomicBool::new(false)),
+            bwrap_usable(
+                &bwrap,
+                &stage,
+                None,
+                &AtomicBool::new(false),
+                &mut PreviewProbeState::default(),
+            ),
         ) {
             return;
         }
@@ -1762,7 +2088,7 @@ mod tests {
             outside.as_os_str().to_owned(),
             stage.path().as_os_str().to_owned(),
         ];
-        let argv = renderer_bwrap_argv(stage.path(), None, &renderer_hidden_dirs(), None, &inner);
+        let argv = renderer_bwrap_argv(stage.path(), None, &renderer_hidden_dirs(), &[], &inner);
         let mut command = Command::new(&bwrap);
         command
             .args(argv)
@@ -1832,6 +2158,31 @@ mod tests {
     fn renderer_stage_is_removed_after_drop() {
         let stage = RenderStage::new().unwrap();
         let path = stage.path().to_path_buf();
+        drop(stage);
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renderer_stage_is_created_owner_only_and_refuses_path_substitution() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let stage = RenderStage::new().unwrap();
+        assert_eq!(
+            std::fs::metadata(stage.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let path = stage.path().to_path_buf();
+        let moved = path.with_extension("moved");
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(stage.verify().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::remove_dir_all(&moved).unwrap();
         drop(stage);
         assert!(!path.exists());
     }
@@ -1927,9 +2278,9 @@ mod tests {
         }
     }
 
-    // Positive control: a regular-file symlink is copied into the stage.
+    // Renderer input must be the selected entry itself, not a symlink target.
     #[test]
-    fn renderer_stage_input_stages_a_symlinked_regular_source_as_a_plain_copy() {
+    fn renderer_stage_input_refuses_a_symlinked_regular_source() {
         if !crate::platform::test_symlink_supported() {
             return;
         }
@@ -1940,15 +2291,23 @@ mod tests {
         crate::platform::test_symlink(&source, &link).unwrap();
         let stage = RenderStage::new().unwrap();
 
-        let staged = stage_input(&stage, &link, "input.pdf", 64).unwrap();
-        assert_eq!(std::fs::read(&staged).unwrap(), b"real bytes");
-        assert!(staged.starts_with(stage.path()));
-        assert!(
-            !std::fs::symlink_metadata(&staged)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
+        assert!(stage_input(&stage, &link, "input.pdf", 64).is_err());
+        assert!(stage_has_no_input(&stage));
+    }
+
+    #[test]
+    fn renderer_stage_input_refuses_a_hardlinked_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("real.pdf");
+        let alias = dir.path().join("selected.pdf");
+        std::fs::write(&source, b"real bytes").unwrap();
+        if std::fs::hard_link(&source, &alias).is_err() {
+            return;
+        }
+        let stage = RenderStage::new().unwrap();
+
+        assert!(stage_input(&stage, &alias, "input.pdf", 64).is_err());
+        assert!(stage_has_no_input(&stage));
     }
 
     #[test]
@@ -2163,13 +2522,24 @@ mod tests {
 
     #[test]
     fn mermaid_output_is_refused_at_its_byte_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let output = dir.path().join("render.png");
+        let stage = RenderStage::new().unwrap();
+        let output = stage.path().join("render.png");
         std::fs::write(&output, [0u8; 33]).unwrap();
-        let error = read_mermaid_output(dir.path(), "render.png", 32)
+        let error = read_mermaid_output(&stage, "render.png", 32)
             .err()
             .expect("must refuse");
         assert!(error.contains("mmdc output read failed: file exceeds the 32 byte preview cap"));
+    }
+
+    #[test]
+    fn mermaid_output_fifo_is_refused_without_blocking() {
+        if !crate::platform::test_fifo_supported() {
+            return;
+        }
+        let stage = RenderStage::new().unwrap();
+        crate::platform::test_fifo(&stage.path().join("render.png")).unwrap();
+
+        assert!(read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_err());
     }
 
     fn generated_test_png() -> Vec<u8> {
@@ -2193,7 +2563,7 @@ mod tests {
         let output = stage.path().join("render.png");
         crate::platform::test_symlink(&target, &output).unwrap();
 
-        let result = read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES);
+        let result = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES);
         assert!(matches!(result, Err(error) if error.starts_with("mmdc output read failed")));
     }
 
@@ -2206,13 +2576,27 @@ mod tests {
         std::fs::hard_link(&real, &link).unwrap();
 
         if thegn_core::fsperm::extra_hard_links(&std::fs::metadata(&link).unwrap()) > 0 {
-            let result = read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES);
+            let result = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES);
             assert!(matches!(result, Err(error) if error.contains("hardlink")));
         } else {
-            assert!(
-                read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok()
-            );
+            assert!(read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).is_ok());
         }
+    }
+
+    #[test]
+    fn mermaid_output_slot_rejects_a_valid_jpeg() {
+        let stage = RenderStage::new().unwrap();
+        let output = stage.path().join("render.png");
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3])))
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        std::fs::write(&output, bytes.into_inner()).unwrap();
+
+        assert!(matches!(
+            read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES),
+            Err(error) if error.contains("not PNG")
+        ));
     }
 
     #[test]
@@ -2221,8 +2605,7 @@ mod tests {
         let stage = RenderStage::new().unwrap();
         std::fs::write(stage.path().join("render.png"), generated_test_png()).unwrap();
 
-        let raster =
-            read_mermaid_output(stage.path(), "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
+        let raster = read_mermaid_output(&stage, "render.png", MAX_MERMAID_OUTPUT_BYTES).unwrap();
         assert_eq!((raster.w, raster.h), (2, 3));
     }
 
@@ -2232,17 +2615,18 @@ mod tests {
     }
 
     #[test]
-    fn renderer_doctor_rows_never_report_mermaid_contained() {
+    fn renderer_doctor_rows_report_mermaid_contained_only_with_bwrap() {
         let rows = renderer_doctor_rows(vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))], true);
+        assert!(rows[0].contained);
+        assert_eq!(rows[0].containment, "bwrap");
+
+        let rows = renderer_doctor_rows(vec![("mmdc", Ok(PathBuf::from("/usr/bin/mmdc")))], false);
         assert!(!rows[0].contained);
-        assert_eq!(
-            rows[0].containment,
-            "uncontained: Mermaid containment is not implemented"
-        );
+        assert_eq!(rows[0].containment, "refused: containment unavailable");
     }
 
     #[test]
-    fn renderer_doctor_rows_contain_pdf_renderers_only_with_usable_bwrap() {
+    fn renderer_doctor_rows_contain_document_renderers_only_with_usable_bwrap() {
         let lookups = || {
             vec![
                 ("pdftoppm", Ok(PathBuf::from("/usr/bin/pdftoppm"))),
@@ -2258,7 +2642,7 @@ mod tests {
         assert!(
             uncontained
                 .iter()
-                .all(|row| { row.containment == "uncontained: no usable bwrap" })
+                .all(|row| { row.containment == "refused: containment unavailable" })
         );
     }
 
@@ -2318,5 +2702,89 @@ mod tests {
             ["pdftoppm", "pdftotext", "mmdc"]
         );
         assert!(!report.rows[2].contained);
+    }
+
+    #[test]
+    fn untrusted_roots_for_a_repository_directory_include_that_repository() {
+        // The doctor falls back to the working directory (a directory, not a
+        // file); a repo-local renderer must still count as shadowed there.
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = renderer_fixture(temp.path());
+        let repo = fixture.repo.canonicalize().unwrap();
+        let roots = untrusted_roots_for(&fixture.repo).unwrap();
+        assert!(roots.contains(&repo), "{roots:?}");
+        let path = std::env::join_paths([fixture.repo_bin.as_os_str()]).unwrap();
+        assert!(matches!(
+            resolve_renderer("pdftoppm", Some(&path), &roots),
+            Err(RendererLookup::Shadowed(_))
+        ));
+    }
+
+    #[test]
+    fn previewed_symlink_keeps_source_checkout_in_renderer_shadow_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = renderer_fixture(temp.path());
+        let outside = temp.path().join("outside.pdf");
+        std::fs::write(&outside, b"pdf").unwrap();
+        let source = fixture.repo.join("linked.pdf");
+        crate::platform::test_symlink(&outside, &source).unwrap();
+
+        let roots = untrusted_roots_for(&source).unwrap();
+        let repo = fixture.repo.canonicalize().unwrap();
+        assert!(roots.contains(&repo), "{roots:?}");
+        let path = std::env::join_paths([fixture.repo_bin.as_os_str()]).unwrap();
+        assert!(matches!(
+            resolve_renderer("pdftoppm", Some(&path), &roots),
+            Err(RendererLookup::Shadowed(_))
+        ));
+    }
+
+    #[test]
+    fn pdf_fallback_reuses_probe_timeout_and_next_preview_retries() {
+        use crate::preview_jobs::CaptureError as C;
+
+        let temp = tempfile::tempdir().unwrap();
+        let bwrap = temp.path().join("bwrap");
+        let cancel = AtomicBool::new(false);
+        let mut preview_probe = PreviewProbeState::default();
+        let mut probes = 0;
+
+        // The first call represents the pdftoppm attempt. The fallback's
+        // pdftotext attempt shares its preview state and must reuse timeout.
+        assert!(!bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut preview_probe,
+            || {
+                probes += 1;
+                Err(C::Timeout)
+            }
+        ));
+        assert!(!bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut preview_probe,
+            || {
+                probes += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(probes, 1, "text fallback must reuse this preview's timeout");
+
+        // A fresh preview has fresh transient state and can retry successfully.
+        let mut next_preview = PreviewProbeState::default();
+        assert!(bwrap_usable_with_probe(
+            &bwrap,
+            None,
+            &cancel,
+            &mut next_preview,
+            || {
+                probes += 1;
+                Ok(())
+            }
+        ));
+        assert_eq!(probes, 2);
     }
 }

@@ -149,6 +149,7 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("worktree_mode", NextUse, H::None),
     ("name_scheme", NextUse, H::None),
     ("auto_remove_worktree", NextUse, H::None),
+    ("worktree.*", NextUse, H::None),
     ("confirm_delete", NextUse, H::None),
     ("repo_roots", NextUse, H::None),
     ("repo_scan_depth", NextUse, H::None),
@@ -179,6 +180,10 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Unlisted `[ui]` keys default to Restart (unsure they are re-read).
     ("ui.*", Restart, H::None),
     ("ui.sidebar_*", Live, H::Sidebar),
+    // Sidebar presentation settings rebuild from the new config, so emphasis
+    // and inactive-workspace folding apply live.
+    ("sidebar.emphasize", Live, H::Sidebar),
+    ("sidebar.inactive_workspaces", Live, H::Sidebar),
     ("ui.fullscreen_*", Live, H::Layout),
     ("ui.confirm_delete_project", NextUse, H::None),
     ("ui.confirm_quit", NextUse, H::None),
@@ -205,7 +210,6 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // The Metrics hook re-arms the supervisor from the reloaded section.
     ("metrics.*", Live, H::Metrics),
     ("apps.*", Live, H::AppHost),
-    ("observe.*", Restart, H::None),
     ("bars.*", Live, H::Bars),
     // The clock tick period follows the formats (`clock_period_secs`: 1s when
     // a format shows seconds); the Schedule hook also refreshes the bar
@@ -228,7 +232,15 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("watch.pr_interval_secs", Live, H::Schedule),
     ("log.*", Restart, H::None),
     ("diagnostics.*", Restart, H::None),
+    // Privacy policy is read by each scrub/output handoff.
+    ("privacy.*", NextUse, H::None),
+    // Harness worktree grouping in the sidebar (THE-3035); applied on restart.
+    ("sidebar", Restart, H::None),
+    ("sidebar.*", Restart, H::None),
     ("database.*", Restart, H::None),
+    // Client policy is published by the unconditional current_config swap;
+    // no plugin or automation worker needs rebuilding for these keys.
+    ("client.*", Live, H::None),
     // Sandbox policy (including `sandbox.git.*`) is resolved per launch.
     ("sandbox.*", NextUse, H::None),
     ("hooks.*", NextUse, H::None),
@@ -269,6 +281,9 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     // Read when `thegn job run` starts and when the daemon reconciles at start.
     ("jobs.*", NextUse, H::None),
     ("pipeline.*", NextUse, H::None),
+    // Workflow selection, pause policy, and charts are read on the next run.
+    ("workflow.*", NextUse, H::None),
+    ("workflows.*", NextUse, H::None),
     ("skills.*", NextUse, H::None),
     // Newly spawned panes pick up the reloaded replay settings.
     ("replay.*", NextUse, H::None),
@@ -308,10 +323,14 @@ pub const RELOAD_CLASSES: &[(&str, ReloadClass, ReloadHook)] = &[
     ("zone.*", NextUse, H::None),
     ("managed_tools.*", NextUse, H::None),
     // MCP servers/proxy are wired at launch (unsure: Restart).
+    // `profile_env` is a per-request exception: it reads the current config,
+    // while these Restart rows still guide launch-time consumers and `config set`.
     ("mcp_servers.*", Restart, H::None),
     ("mcp_proxy.*", Restart, H::None),
     ("lead.*", Restart, H::None),
     ("mcp.*", Restart, H::None),
+    // The key source is frozen into the process before threads start.
+    ("secrets.key_source", Restart, H::None),
     ("secrets.*", NextUse, H::None),
     ("credentials.*", NextUse, H::None),
     ("program_keybinds.*", Live, H::Keymap),
@@ -588,6 +607,7 @@ mod tests {
         assert_eq!(class_for("base_branch"), Some((NextUse, H::None)));
         assert_eq!(class_for("weather.location"), Some((Live, H::Weather)));
         assert_eq!(class_for("daemon.enabled"), Some((Restart, H::None)));
+        assert_eq!(class_for("secrets.key_source"), Some((Restart, H::None)));
         // The daemon arms its producers at start; rule edits re-arm live.
         assert_eq!(
             class_for("daemon.headless_producers"),
@@ -722,6 +742,8 @@ mod tests {
     fn pattern_grammar() {
         assert!(pattern_matches("env.*", "env"));
         assert!(pattern_matches("env.*", "env.a.b"));
+        assert!(pattern_matches("worktree.*", "worktree"));
+        assert!(pattern_matches("worktree.*", "worktree.auto_suspend_secs"));
         assert!(pattern_matches("env.*.sandbox", "env.a.sandbox.backend"));
         assert!(!pattern_matches("env.*.sandbox", "env.a"));
         assert!(!pattern_matches("env.*.sandbox", "env.a.git"));

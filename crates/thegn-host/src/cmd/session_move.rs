@@ -22,6 +22,8 @@ use thegn_svc::control::SessionInfo;
 use thegn_svc::control::client::ControlClient;
 
 use super::session::SessionAction;
+use super::session_move_prefs::{self as prefs_leg, PrefsAudit, PrefsLeg};
+use crate::client_prefs::FileStore;
 
 const OPAQUE_PAYLOAD_WARNING: &str = "opaque pane commands, scrollback, dispatch reports, and notes are carried unchanged and are not included in this audit";
 const HISTORY_DROPPED_NOTICE: &str = "content history is dropped by default (pass --include-history to include it); history contents are not included in this audit";
@@ -30,6 +32,7 @@ const KILL_CONFIRM_POLL: Duration = Duration::from_millis(25);
 
 trait MigrationControl {
     fn health(&self) -> BoxFuture<'_, Result<()>>;
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>>;
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>>;
     fn kill(&self, session: &str) -> BoxFuture<'_, Result<()>>;
     fn notify_push(&self, note: &thegn_svc::control::PushedNote) -> BoxFuture<'_, Result<i64>>;
@@ -38,6 +41,11 @@ trait MigrationControl {
 impl MigrationControl for ControlClient {
     fn health(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move { ControlClient::health(self).await })
+    }
+
+    fn verify_scope(&self, scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+        let scopes = scopes.to_vec();
+        Box::pin(async move { crate::daemon::client::verify_daemon_scope(self, &scopes).await })
     }
 
     fn sessions(&self) -> BoxFuture<'_, Result<Vec<SessionInfo>>> {
@@ -75,6 +83,9 @@ struct MigrationAudit {
     include_history: bool,
     opaque_payload_warning: String,
     notification: NotificationAudit,
+    /// Sidebar pins and collapse marks, which live in the client preferences
+    /// rather than the database.
+    client_prefs: PrefsAudit,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -108,6 +119,7 @@ impl MigrationAudit {
                 status: "not_attempted".to_string(),
                 warning: None,
             },
+            client_prefs: PrefsAudit::nothing(),
             error: None,
         }
     }
@@ -151,7 +163,25 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         Db::open().context("open source profile database")?
     };
     let session = thegn_core::db::session();
-    let bundle = source_db.migration_snapshot(&source.name, &target.name, &session, &worktree)?;
+    let mut bundle =
+        source_db.migration_snapshot(&source.name, &target.name, &session, &worktree)?;
+    // Each profile's client preferences, read without writing. A profile whose
+    // document already imported the legacy sidebar rows keeps its pins and
+    // collapse marks there, so the database copies are dead: neither carried
+    // nor allowed to conflict.
+    let source_side = prefs_leg::Side::read(FileStore::in_dir(
+        thegn_core::util::xdg_state_home().join("thegn"),
+    ));
+    let target_side = prefs_leg::Side::read(FileStore::in_dir(
+        target_db_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+    ));
+    if source_side.sidebar_migrated() {
+        bundle.ui_state.clear();
+        bundle.ui_state_in_prefs = true;
+    }
     let history = if include_history {
         HistoryPolicy::Include
     } else {
@@ -186,11 +216,19 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         })?
     };
 
-    let target_state = target_db
+    let mut target_state = target_db
         .as_ref()
         .map(|db| db.migration_target_snapshot(&session, &worktree))
         .transpose()?
         .unwrap_or_default();
+    if target_side.sidebar_migrated() {
+        target_state.ui_state.clear();
+    }
+    let group_names: Vec<String> = bundle
+        .groups
+        .iter()
+        .map(|group| group.name.clone())
+        .collect();
     let plan = match plan_migration(bundle, target_state, history) {
         Ok(plan) => plan,
         Err(conflict) => return fail(&mut audit, json, &conflict.to_string(), false),
@@ -207,6 +245,16 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
         }
     };
     audit.resumed = plan.resumed;
+
+    let selection = source_side.selection(&group_names).unwrap_or_default();
+    let leg_plan = prefs_leg::plan(
+        &selection,
+        &source_side,
+        &target_side,
+        profile::instance_running_at(&target),
+    );
+    let prefs_move = PrefsLeg::new(leg_plan, selection, source_side, target_side);
+    audit.client_prefs = prefs_move.audit();
 
     let (source_client, listed) = source_daemon(&source_db, &refs).await?;
     let live_ids = live_session_ids(&listed, &refs, &worktree);
@@ -254,10 +302,15 @@ pub async fn run(_cfg: &Config, action: SessionAction) -> Result<()> {
             target_db_path.display()
         )
     })?;
-    if let Err(error) = commit_target_then_cleanup(&source_db, &target_db, &plan, &mut audit) {
+    if let Err(error) =
+        commit_target_then_cleanup(&source_db, &target_db, &plan, &mut audit, &mut |audit| {
+            prefs_move.carry(&mut audit.client_prefs)
+        })
+    {
         let retryable = audit.target_committed;
-        return fail(&mut audit, json, &error.to_string(), retryable);
+        return fail(&mut audit, json, &format!("{error:#}"), retryable);
     }
+    prefs_move.release(&mut audit.client_prefs);
 
     audit.notification = notify_target(
         &target_db_path,
@@ -303,11 +356,15 @@ fn fill_bundle_audit(audit: &mut MigrationAudit, bundle: &MigrationBundle, histo
     };
 }
 
+/// Target import, read-back confirmation, then `carry_prefs` (the client
+/// preferences leg), and only then the source cleanup: every step that can
+/// fail and be retried runs while the source is still intact.
 fn commit_target_then_cleanup(
     source_db: &dyn SessionMigrationStore,
     target_db: &dyn SessionMigrationStore,
     plan: &thegn_core::session_migration::MigrationPlan,
     audit: &mut MigrationAudit,
+    carry_prefs: &mut dyn FnMut(&mut MigrationAudit) -> Result<()>,
 ) -> Result<()> {
     let imported = target_db
         .import_migration(plan)
@@ -328,6 +385,9 @@ fn commit_target_then_cleanup(
         bail!("target import read-back did not match its sanitized fingerprint");
     }
     audit.target_confirmed = true;
+
+    carry_prefs(audit)
+        .context("client preferences were not carried; the source is intact, rerun the move")?;
 
     let cleanup = source_db
         .cleanup_migration(&plan.bundle)
@@ -570,11 +630,7 @@ async fn notify_target(
     target_profile: &str,
     worktree: &str,
 ) -> NotificationAudit {
-    let scope = target_db_path
-        .parent()
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let Some(addr) = thegn_svc::control::client::discover(target_db, &scope, now_ms()) else {
+    let Some(addr) = discover_target_daemon(target_db_path, target_db, now_ms()) else {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some("target daemon is not registered".to_string()),
@@ -586,19 +642,56 @@ async fn notify_target(
         body: format!("{worktree}: {source_profile} → {target_profile}"),
         urgency: None,
         source: Some("session_migration".to_string()),
+        kind: None,
+        // Preserve the legacy host-global scope for migration notices.
+        worktree: None,
         automation_origin: None,
     };
-    notify_with_control(client.as_ref(), note).await
+    notify_with_control(client.as_ref(), note, &target_daemon_scopes(target_db_path)).await
+}
+
+/// Registry scopes a target-profile daemon may be registered under: the
+/// current `v1-<digest>` identity of its state dir first, then the legacy raw
+/// path spelling a pre-upgrade daemon used (UTF-8 paths only), matching
+/// `crate::daemon::scope_aliases` for the active profile.
+fn target_daemon_scopes(target_db_path: &Path) -> Vec<String> {
+    let Some(state_dir) = target_db_path.parent() else {
+        return Vec::new();
+    };
+    let mut scopes = vec![thegn_core::config_daemon::state_scope_identity(state_dir)];
+    if let Some(legacy) = state_dir.to_str() {
+        scopes.push(legacy.to_owned());
+    }
+    scopes
+}
+
+fn discover_target_daemon(
+    target_db_path: &Path,
+    target_db: &dyn ControlStore,
+    now_ms: i64,
+) -> Option<thegn_svc::control::client::ControlAddr> {
+    target_daemon_scopes(target_db_path)
+        .iter()
+        .find_map(|scope| thegn_svc::control::client::discover(target_db, scope, now_ms))
 }
 
 async fn notify_with_control(
     control: &dyn MigrationControl,
     note: thegn_svc::control::PushedNote,
+    scopes: &[String],
 ) -> NotificationAudit {
     if let Err(error) = control.health().await {
         return NotificationAudit {
             status: "unavailable".to_string(),
             warning: Some(format!("target daemon is unreachable: {error}")),
+        };
+    }
+    if let Err(error) = control.verify_scope(scopes).await {
+        return NotificationAudit {
+            status: "unavailable".to_string(),
+            warning: Some(format!(
+                "target daemon scope could not be verified: {error}"
+            )),
         };
     }
     match control.notify_push(&note).await {
@@ -669,6 +762,13 @@ fn human_report(audit: &MigrationAudit) -> String {
         "  opaque payload warning: {}",
         audit.opaque_payload_warning
     ));
+    lines.push(format!(
+        "  client prefs: {} (pins={} collapsed={})",
+        audit.client_prefs.status, audit.client_prefs.pins, audit.client_prefs.collapsed
+    ));
+    if let Some(warning) = &audit.client_prefs.warning {
+        lines.push(format!("  prefs warning: {}", terminal_safe(warning)));
+    }
     lines.push(format!("  notification: {}", audit.notification.status));
     if let Some(warning) = &audit.notification.warning {
         lines.push(format!("  warning: {}", terminal_safe(warning)));
@@ -771,6 +871,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct FakeControl {
         health_error: Option<String>,
+        scope_error: Option<String>,
         listings: Arc<Mutex<Vec<Vec<SessionInfo>>>>,
         sticky_listing: Vec<SessionInfo>,
         killed: Arc<Mutex<Vec<String>>>,
@@ -780,6 +881,16 @@ mod tests {
     impl MigrationControl for FakeControl {
         fn health(&self) -> BoxFuture<'_, Result<()>> {
             let error = self.health_error.clone();
+            Box::pin(async move {
+                match error {
+                    Some(error) => bail!(error),
+                    None => Ok(()),
+                }
+            })
+        }
+
+        fn verify_scope(&self, _scopes: &[String]) -> BoxFuture<'_, Result<()>> {
+            let error = self.scope_error.clone();
             Box::pin(async move {
                 match error {
                     Some(error) => bail!(error),
@@ -1047,7 +1158,8 @@ mod tests {
         let target = FakeStore::new(Arc::clone(&events));
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap();
+        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| Ok(()))
+            .unwrap();
         assert_eq!(
             *events.lock().unwrap(),
             vec!["target_import", "target_confirm", "source_cleanup"]
@@ -1055,6 +1167,68 @@ mod tests {
         assert!(audit.target_committed);
         assert!(audit.target_confirmed);
         assert!(audit.source_deleted);
+    }
+
+    #[test]
+    fn client_prefs_are_carried_after_confirmation_and_before_source_cleanup() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = FakeStore::new(Arc::clone(&events));
+        let target = FakeStore::new(Arc::clone(&events));
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+        let log = Arc::clone(&events);
+
+        commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| {
+            log.lock().unwrap().push("prefs_carry");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "target_import",
+                "target_confirm",
+                "prefs_carry",
+                "source_cleanup"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_prefs_carry_leaves_the_source_intact_and_the_move_retryable() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let source = FakeStore::new(Arc::clone(&events));
+        let target = FakeStore::new(Arc::clone(&events));
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+
+        let error =
+            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit, &mut |_| {
+                bail!("disk full")
+            })
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("client preferences were not carried"));
+        assert!(message.contains("disk full"));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["target_import", "target_confirm"]
+        );
+        assert!(audit.target_confirmed);
+        assert!(!audit.source_deleted);
+    }
+
+    #[test]
+    fn the_human_and_json_audit_report_the_prefs_leg() {
+        let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
+        audit.client_prefs.status = "carried".into();
+        audit.client_prefs.pins = 2;
+        audit.client_prefs.collapsed = 1;
+        audit.client_prefs.warning = Some("careful\nforged".into());
+        let human = human_report(&audit);
+        assert!(human.contains("client prefs: carried (pins=2 collapsed=1)"));
+        assert!(human.contains("prefs warning: careful\\nforged"));
+        let json = serde_json::to_value(&audit).unwrap();
+        assert_eq!(json["client_prefs"]["status"], "carried");
+        assert_eq!(json["client_prefs"]["pins"], 2);
     }
 
     #[test]
@@ -1067,8 +1241,14 @@ mod tests {
         };
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        let error =
-            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap_err();
+        let error = commit_target_then_cleanup(
+            &source,
+            &target,
+            &empty_plan(),
+            &mut audit,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("read-back"));
         assert_eq!(
             *events.lock().unwrap(),
@@ -1089,8 +1269,14 @@ mod tests {
         let target = FakeStore::new(Arc::clone(&events));
         let mut audit = MigrationAudit::new("source", "target", "/worktree", false);
 
-        let error =
-            commit_target_then_cleanup(&source, &target, &empty_plan(), &mut audit).unwrap_err();
+        let error = commit_target_then_cleanup(
+            &source,
+            &target,
+            &empty_plan(),
+            &mut audit,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("database busy"));
         assert!(audit.target_confirmed);
         assert!(!audit.source_deleted);
@@ -1107,12 +1293,88 @@ mod tests {
             body: "body".into(),
             urgency: None,
             source: Some("session_migration".into()),
+            kind: None,
+            worktree: None,
             automation_origin: None,
         };
 
-        let notification = futures::executor::block_on(notify_with_control(&control, note));
+        let notification = futures::executor::block_on(notify_with_control(&control, note, &[]));
         assert_eq!(notification.status, "unavailable");
         assert!(notification.warning.unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn foreign_scope_target_receives_no_notification() {
+        let control = FakeControl {
+            scope_error: Some("foreign daemon scope".into()),
+            ..Default::default()
+        };
+        let note = thegn_svc::control::PushedNote {
+            title: "Session migrated".into(),
+            body: "sensitive worktree and profile names".into(),
+            urgency: None,
+            source: Some("session_migration".into()),
+            kind: None,
+            worktree: None,
+            automation_origin: None,
+        };
+
+        let notification =
+            futures::executor::block_on(notify_with_control(&control, note, &["expected".into()]));
+        assert_eq!(notification.status, "unavailable");
+        assert!(control.notifications.lock().unwrap().is_empty());
+    }
+
+    fn target_daemon_row(scope: String, endpoint: &Path) -> DaemonRow {
+        DaemonRow {
+            daemon_id: "target".into(),
+            pid: 1,
+            scope,
+            endpoint: endpoint.to_string_lossy().into_owned(),
+            tcp_addr: None,
+            control_origin: None,
+            hostname: "build-host-1".into(),
+            version: "test".into(),
+            started_at: 1_000,
+            heartbeat_at: 2_000,
+        }
+    }
+
+    #[test]
+    fn target_notification_discovers_a_daemon_under_its_current_scope_identity() {
+        // A current daemon registers under `v1-<digest>` of its state dir, not
+        // the raw path; discovery under only the raw path never found it, so
+        // every move reported "target daemon is not registered".
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            thegn_core::config_daemon::state_scope_identity(&state_dir),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+    }
+
+    #[test]
+    fn target_notification_still_discovers_a_legacy_scope_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state/thegn");
+        let db_path = state_dir.join("thegn.db");
+        let endpoint = dir.path().join("target.sock");
+        let db = Db::open_memory().unwrap();
+        db.put_daemon(&target_daemon_row(
+            state_dir.to_str().unwrap().to_owned(),
+            &endpoint,
+        ))
+        .unwrap();
+
+        assert!(discover_target_daemon(&db_path, &db, 2_001).is_some());
+        let other = dir.path().join("other/state/thegn/thegn.db");
+        assert!(discover_target_daemon(&other, &db, 2_001).is_none());
     }
 
     #[test]
@@ -1173,6 +1435,7 @@ mod tests {
                 }],
             }],
             ui_state: Vec::new(),
+            ui_state_in_prefs: false,
             dispatches: vec![MigrationDispatch {
                 source_id: 1,
                 issue_id: "issue".into(),
@@ -1369,6 +1632,7 @@ mod tests {
                 tabs,
             }],
             ui_state: Vec::new(),
+            ui_state_in_prefs: false,
             dispatches: Vec::new(),
             notes: Vec::new(),
             pin_state: None,

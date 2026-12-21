@@ -20,6 +20,7 @@ PODMAN="${PODMAN:-podman}"
 GH="${GH:-gh}"
 GNU_TARGET=x86_64-unknown-linux-gnu
 MUSL_TARGET=x86_64-unknown-linux-musl
+work_dir=""
 
 # Image, release target, label. The gnu tarball runs on the glibc images; the
 # static musl tarball is the one for ubuntu:20.04 (oldest glibc in the set).
@@ -28,6 +29,7 @@ IMAGES=(
   "debian:12 $GNU_TARGET gnu"
   "fedora:41 $GNU_TARGET gnu"
   "ubuntu:20.04 $MUSL_TARGET musl"
+  "alpine:3.21 $MUSL_TARGET musl"
 )
 
 # Runs inside each container as root with the release directory mounted at
@@ -46,6 +48,8 @@ if command -v apt-get >/dev/null 2>&1; then
   apt-get install -y -qq git tar ca-certificates >/dev/null
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y -q git tar >/dev/null
+elif command -v apk >/dev/null 2>&1; then
+  apk add --no-cache git tar >/dev/null
 fi
 stage="$(mktemp -d)"
 tar -xzf "/dl/$TARBALL" -C "$stage"
@@ -180,8 +184,9 @@ main() {
   fi
   echo "clean-install-check: release $tag"
 
-  work="$(mktemp -d)"
-  trap 'rm -rf "$work"' EXIT
+  work_dir="$(mktemp -d)"
+  trap 'if [ -n "$work_dir" ]; then rm -rf "$work_dir"; fi' EXIT
+  work="$work_dir"
   dl="$work/release"
   logdir="$work/logs"
   mkdir -p "$dl" "$logdir"
@@ -204,7 +209,7 @@ main() {
     log="$logdir/${image//[^A-Za-z0-9]/_}.log"
     status=0
     "$PODMAN" run --rm -v "$dl:/dl:ro" -v "$work/inner.sh:/run/inner.sh:ro" \
-      -e "TARBALL=$archive" "$image" bash /run/inner.sh >"$log" 2>&1 || status=$?
+      -e "TARBALL=$archive" "$image" sh /run/inner.sh >"$log" 2>&1 || status=$?
     if [ "$status" -eq 0 ]; then
       echo "PASS $image ($label)"
     else

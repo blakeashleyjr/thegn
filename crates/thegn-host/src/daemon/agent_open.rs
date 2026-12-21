@@ -15,7 +15,7 @@
 //! environment is not the caller's and nothing had composed the credentials.
 //!
 //! So this module does not reimplement any of it. It resolves the command and
-//! then calls [`crate::agent::launch_spec_full`] — literally the function the
+//! then calls `crate::agent::launch_spec_full` — literally the function the
 //! new-worktree wizard calls — which needs no `Session` and no `Panes`, opens
 //! its own DB handle, and returns an argv that is already sandbox-wrapped and
 //! already CPU-capped. A daemon-launched agent and a TUI-launched agent are the
@@ -32,10 +32,22 @@ use thegn_core::command_authority::{
 };
 use thegn_core::config::Config;
 use thegn_core::db::Db;
-use thegn_core::store::WorkspaceStore;
+use thegn_core::store::{NotificationStore, WorkspaceStore};
 use thegn_svc::control::{AgentLaunch, OpenSpec};
 
 use crate::agent::{LaunchExtras, LaunchSpec};
+
+/// Run launch preparation on a blocking thread without holding the daemon's
+/// shared DB mutex. Resolvers open any DB connection they need themselves.
+pub(crate) async fn resolve_off_db_lock<T, F>(resolve: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(resolve)
+        .await
+        .context("launch resolution task failed")?
+}
 
 /// The worktree an [`OpenSpec`] launches in (`worktree`, else `cwd`).
 pub(crate) fn spec_worktree(spec: &OpenSpec) -> Option<String> {
@@ -59,16 +71,28 @@ pub(crate) async fn read_branch(worktree: Option<String>) -> Option<String> {
     .flatten()
 }
 
+/// A resolved agent launch and the `{prompt_file}` it reads, if any. The
+/// session spawned from `spec` must take `prompt_file`: it owns the file for
+/// its whole life and removes it when it ends (THE-3302).
+#[derive(Debug)]
+pub(crate) struct ResolvedLaunch {
+    pub spec: LaunchSpec,
+    pub prompt_file: Option<crate::agent_run::PromptFile>,
+}
+
 /// Resolve an agent launch into the same `LaunchSpec` an interactive pane gets.
 /// `branch` is the live branch, read by the caller outside the DB lock
-/// ([`read_branch`]).
+/// (`read_branch`). `assigned` is the id `assign_native_session_id`
+/// vouched for: only that id is handed to the harness as the fresh session's
+/// identity, never a caller-supplied `native_session_id`.
 pub(crate) fn resolve(
     cfg: &Config,
     db: &Db,
     spec: &OpenSpec,
     launch: &AgentLaunch,
     branch: Option<String>,
-) -> Result<LaunchSpec> {
+    assigned: Option<&str>,
+) -> Result<ResolvedLaunch> {
     // Keep direct callers on the same admission boundary as sessions.open.
     // A tools-only name must not become an agent merely because this resolver
     // can otherwise find a command for it.
@@ -122,12 +146,12 @@ pub(crate) fn resolve(
         };
         checked.map_err(anyhow::Error::new)?;
     }
-    resolve_inner(cfg, db, spec, launch, None, branch)
+    resolve_inner(cfg, db, spec, launch, None, branch, assigned)
 }
 
 /// Apply one named backend to a cloned role config. The daemon still resolves
 /// all credential and sandbox behavior through the ordinary launch path.
-fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
+pub(crate) fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<Config> {
     let mut selected = cfg.clone();
     let entry = selected
         .agents
@@ -147,6 +171,9 @@ fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<
     entry.provider = Some(backend.harness.clone());
     entry.harness = Some(backend.harness.clone());
     entry.model = backend.model.clone();
+    if backend.params.effort.is_some() {
+        entry.params = backend.params.clone();
+    }
     entry.env.extend(backend.env.clone());
     if let Some(account) = backend
         .account
@@ -169,7 +196,7 @@ fn config_with_backend(cfg: &Config, agent: &str, backend_name: &str) -> Result<
 
 /// Resolve `tools.run` exclusively through a fresh trusted `[[tools]]` entry.
 /// An agent or bare harness with the same name is intentionally invisible.
-/// Takes no `Db`: the branch is read from git by the caller ([`read_branch`]),
+/// Takes no `Db`: the branch is read from git by the caller (`read_branch`),
 /// not the registry.
 pub(crate) fn resolve_tool(
     cfg: &Config,
@@ -243,6 +270,30 @@ fn configured_tool_command<'a>(cfg: &'a Config, name: &str) -> Result<&'a str> {
         .with_context(|| format!("unknown configured tool `{name}`"))
 }
 
+pub(crate) fn ensure_configured_tool(cfg: &Config, name: &str) -> Result<()> {
+    configured_tool_command(cfg, name).map(|_| ())
+}
+
+#[derive(Debug)]
+pub(crate) enum AgentNameError {
+    ConfiguredTool(String),
+    Unknown(String),
+}
+
+impl std::fmt::Display for AgentNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConfiguredTool(name) => write!(
+                f,
+                "`{name}` is configured as a tool; `--agent` accepts configured agents or provider ids"
+            ),
+            Self::Unknown(name) => write!(f, "unknown configured agent `{name}`"),
+        }
+    }
+}
+
+impl std::error::Error for AgentNameError {}
+
 pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let tool_name = cfg.tools.iter().any(|tool| tool.name == name);
     let configured = !tool_name && cfg.agents.iter().any(|agent| agent.name == name);
@@ -252,12 +303,15 @@ pub(crate) fn ensure_configured_agent(cfg: &Config, name: &str) -> Result<()> {
     let registered_default = !tool_name
         && thegn_core::harness::harness(name)
             .is_some_and(|harness| harness.headless_template().is_some());
-    anyhow::ensure!(
-        configured || registered_default,
-        "unknown configured agent `{name}` (if it was added to config.toml after the daemon \
-         started, restart the daemon to load it)"
-    );
-    Ok(())
+    if configured || registered_default {
+        return Ok(());
+    }
+    let error = if tool_name {
+        AgentNameError::ConfiguredTool(name.to_owned())
+    } else {
+        AgentNameError::Unknown(name.to_owned())
+    };
+    Err(anyhow::Error::new(error))
 }
 
 /// Resolve a native fork while preserving the harness selected by the source
@@ -277,7 +331,9 @@ pub(crate) fn resolve_fork(
     // namespace on that route as well.
     ensure_configured_agent(cfg, launch.agent.trim())?;
     validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)?;
-    resolve_inner(cfg, db, spec, launch, Some(source_command), branch)
+    // A fork renders its own command and never writes a prompt file.
+    resolve_inner(cfg, db, spec, launch, Some(source_command), branch, None)
+        .map(|resolved| resolved.spec)
 }
 
 fn validate_fork_harness(
@@ -297,6 +353,15 @@ fn validate_fork_harness(
     Ok(())
 }
 
+pub(crate) fn ensure_fork_admissible(
+    cfg: &Config,
+    launch: &AgentLaunch,
+    source_harness: &str,
+) -> Result<()> {
+    ensure_configured_agent(cfg, launch.agent.trim())?;
+    validate_fork_harness(cfg, &launch.agent, launch.stage.as_deref(), source_harness)
+}
+
 fn resolve_inner(
     cfg: &Config,
     db: &Db,
@@ -304,7 +369,8 @@ fn resolve_inner(
     launch: &AgentLaunch,
     fork_command: Option<&str>,
     branch: Option<String>,
-) -> Result<LaunchSpec> {
+    assigned: Option<&str>,
+) -> Result<ResolvedLaunch> {
     // NOTE: `cfg` already carries the per-request agent/tool/pipeline registry:
     // `service.rs` re-loads the recorded config source, narrowly overlays those
     // registries on the boot snapshot, and falls back to that snapshot when the
@@ -399,10 +465,11 @@ fn resolve_inner(
     };
 
     // A fresh launch whose native session id the daemon assigned
-    // ([`assign_native_session_id`]) carries the harness's flag for it.
-    let cmd = match launch
-        .native_session_id
-        .as_deref()
+    // ([`assign_native_session_id`]) carries the harness's flag for it. The
+    // caller's own `launch.native_session_id` is untrusted (it may be kept on
+    // the launch for the fork recipe) and must never become the harness's
+    // session identity.
+    let cmd = match assigned
         .filter(|id| fresh && thegn_core::harness::session_id_ok(id))
         .and_then(|id| harness_for_agent_stage(cfg, agent, stage)?.assign_session_args(id))
     {
@@ -423,11 +490,30 @@ fn resolve_inner(
             crate::agent_run::MAX_RENDERED_COMMAND_BYTES,
         )
     });
+    let handoff_issue = if stage.is_some() {
+        match spec
+            .env
+            .iter()
+            .find(|(key, _)| key == thegn_core::issue::DISPATCH_ROW_ENV)
+        {
+            Some((_, value)) => {
+                let row = value
+                    .parse::<i64>()
+                    .context("pipeline launch has an invalid dispatch row id")?;
+                db.get_dispatch(row)?.and_then(|row| {
+                    crate::cmd::issue::handoff_issue_from_dispatch_id(&row.issue_id)
+                })
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
 
     // The one call that does everything: sandbox preparation, bundle/identity
     // env, credential directories, build-cache mounts, the CPU cap, and the
     // `worktrees.agent` record.
-    let mut spec = crate::agent::launch_spec_full(
+    let mut spec = crate::agent::launch_spec_full_with_db(
         cfg,
         &worktree,
         branch.as_deref(),
@@ -441,8 +527,10 @@ fn resolve_inner(
             stage,
             permissions: &launch.permissions,
             widen_permissions: launch.widen_permissions,
+            handoff_issue: handoff_issue.as_deref(),
             ..LaunchExtras::default()
         },
+        db,
     )?;
     // The audit-only caller label (THE-2184): daemon-launched agents say who
     // they are to `thegn mcp serve`. Never an authorization input.
@@ -459,14 +547,6 @@ fn resolve_inner(
         spec.env.retain(|(existing, _)| existing != &key);
         spec.env.push((key, value));
     }
-    // The launch is committed: the daemon-owned session outlives this call, so
-    // the prompt file stays until the age sweep in `prompt_file_dir` removes it.
-    // Any refusal above dropped the still-armed file instead.
-    if let Some(file) = prompt_file {
-        let path = file.persist();
-        tracing::debug!(target: "thegn::daemon", path = %path.display(), "prompt file handed to the session");
-    }
-
     if launch.bind_worktree {
         // Not just bookkeeping: this is what tells the sidebar's activity model
         // that the worktree carries an agent, so its needs-you dot stops being
@@ -476,7 +556,10 @@ fn resolve_inner(
         }
     }
 
-    Ok(spec)
+    // The launch is committed: the prompt file goes to the caller with the
+    // spec, for the daemon-owned session to hold for its whole life. Any
+    // refusal above dropped (and so removed) the file instead.
+    Ok(ResolvedLaunch { spec, prompt_file })
 }
 
 /// `(THEGN_SPRITE_HOLD_SECS, ceiling)` for an `autonomous` (headless or
@@ -514,7 +597,7 @@ fn sprite_hold_env(
 /// selection did not resolve to a remote `[env.<name>]`.
 fn effective_env_name(cfg: &Config, db: &Db, worktree: &str) -> Option<String> {
     let path = std::path::Path::new(worktree);
-    let location = thegn_core::remote::GitLoc::for_worktree_op(path, "sprite keep-awake")
+    let location = thegn_core::remote::GitLoc::for_worktree_op_in(db, path, "sprite keep-awake")
         .inspect_err(|error| {
             tracing::debug!(target: "thegn::sprites", %error, "keep-awake: worktree location unreadable; no hold");
         })
@@ -577,14 +660,12 @@ pub(crate) fn uuid_v4(mut b: [u8; 16]) -> String {
 /// - Exact resume (`resume = id`): the run continues that very conversation, so
 ///   the id is carried forward.
 /// - A fresh headless launch of a harness that can be told its session id
-///   ([`thegn_core::harness::Harness::assign_session_args`]): a new UUID is
-///   generated here (any caller-supplied value is discarded — the id must be
-///   one thegn minted).
+///   (`Harness::assign_session_args`): a new UUID is generated here (any
+///   caller-supplied value is discarded — the id must be one thegn minted).
 /// - Anything else (fork, continue-latest, interactive, harnesses thegn cannot
-///   assign an id to): `None` — no id is VOUCHED for, so nothing is persisted
-///   for exact-resume retries. The caller's own `native_session_id` (e.g. a
-///   codex id the UI learned) is kept on the launch as before, because the fork
-///   recipe relies on it; it is never returned, so a retry never resumes it.
+///   assign an id to): `None`. If the harness can accept assigned ids but this
+///   launch has no vouched id, the caller's id is discarded; otherwise a valid
+///   caller id is retained for the fork recipe (e.g. Codex).
 pub(crate) fn assign_native_session_id(
     cfg: &Config,
     launch: &mut thegn_svc::control::AgentLaunch,
@@ -598,7 +679,17 @@ pub(crate) fn assign_native_session_id(
         .take()
         .filter(|s| thegn_core::harness::session_id_ok(s));
     let vouched = vouched_native_session_id(cfg, launch, random);
-    launch.native_session_id = vouched.clone().or(caller);
+    let assignable = harness_for_agent_stage(cfg, launch.agent.trim(), launch.stage.as_deref())
+        .is_some_and(|harness| {
+            harness
+                .assign_session_args("00000000-0000-4000-8000-000000000000")
+                .is_some()
+        });
+    launch.native_session_id = if assignable {
+        vouched.clone()
+    } else {
+        vouched.clone().or(caller)
+    };
     vouched
 }
 
@@ -686,7 +777,7 @@ impl From<String> for RenderedCommand {
 /// written here is one the agent can read.
 fn ensure_local_prompt_file_placement(cfg: &Config, db: &Db, worktree: &str) -> Result<()> {
     let path = std::path::Path::new(worktree);
-    let location = thegn_core::remote::GitLoc::for_worktree_op(path, "prompt file")
+    let location = thegn_core::remote::GitLoc::for_worktree_op_in(db, path, "prompt file")
         .map_err(|error| anyhow::anyhow!("{{prompt_file}}: {error}"))?;
     if location.is_remote() {
         bail!(crate::agent_run::PROMPT_FILE_REMOTE_REFUSAL);
@@ -732,13 +823,18 @@ fn command_for_with(
         }
         let harness = harness_for_agent_stage(cfg, agent, stage)
             .with_context(|| format!("unknown agent `{agent}` — cannot resume"))?;
-        // A headless resume (an autonomous retry) uses the harness's
-        // non-interactive form so the worker exits when done and never waits on
-        // a permission prompt; the prompt rides inside the template.
-        if headless
-            && let Some(template) = harness.headless_resume_template(id)
-            && !prompt.trim().is_empty()
-        {
+        // A blank explicit headless resume must not fall back to an interactive
+        // command, including for harnesses without a non-interactive resume
+        // template. Such a command could wait on input forever.
+        if headless && prompt.trim().is_empty() {
+            bail!(
+                "a headless resume of agent `{agent}` needs a prompt: pass one, or resume interactively"
+            );
+        }
+        // Harnesses with a non-interactive resume form carry the prompt inside
+        // the template so the worker exits when done instead of waiting on a
+        // permission prompt.
+        if headless && let Some(template) = harness.headless_resume_template(id) {
             let cmd = thegn_core::agent_task::substitute_command(
                 &template,
                 prompt,
@@ -823,6 +919,13 @@ fn command_for_with(
         let cmd =
             thegn_core::agent_task::with_model(&eff.command, &eff.harness, eff.model.as_deref())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let cmd = thegn_core::agent_task::with_model_effort(
+            &cmd,
+            &eff.harness,
+            eff.model.as_deref(),
+            eff.params.effort,
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
         let autonomous = if stage.is_some() {
             eff.autonomous_args()
         } else {
@@ -925,7 +1028,7 @@ pub(crate) fn fork_command_for(
     stage: Option<&str>,
     native_session_id: &str,
 ) -> Result<String> {
-    if !thegn_core::harness::session_id_ok(native_session_id) {
+    if !thegn_core::harness::fork_session_id_ok(native_session_id) {
         bail!("invalid fork session id {native_session_id}");
     }
     let harness = harness_for_agent_stage(cfg, agent, stage)
@@ -947,6 +1050,8 @@ mod tests {
     fn named(name: &str, command: &str) -> thegn_core::config::NamedCommand {
         thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: name.into(),
@@ -993,6 +1098,17 @@ mod tests {
     }
 
     #[test]
+    fn configured_tool_name_has_a_typed_agent_refusal() {
+        let mut config = cfg();
+        config.tools.push(named("lazygit", "lazygit"));
+        let error = ensure_configured_agent(&config, "lazygit").unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<AgentNameError>(),
+            Some(AgentNameError::ConfiguredTool(name)) if name == "lazygit"
+        ));
+    }
+
+    #[test]
     fn ordinary_resolver_rejects_a_configured_tool_name_before_resolution() {
         let mut c = cfg();
         c.tools.push(named("tool-only", "codex"));
@@ -1011,9 +1127,12 @@ mod tests {
             fork: false,
             native_session_id: None,
         };
-        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None)
+        let err = resolve(&c, &db, &OpenSpec::default(), &launch, None, None)
             .expect_err("tool names are not native agents");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
         launch.agent = "claude".into();
         assert!(ensure_configured_agent(&c, &launch.agent).is_ok());
     }
@@ -1024,10 +1143,12 @@ mod tests {
             argv: vec!["trusted-tool".into(), "--version".into()],
             cwd: Some("/workspace/project/packages/app".into()),
             env: vec![("TOOL_MODE".into(), "safe".into())],
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         let receipt = admit_tool_launch("/workspace/project", &launch, Source::Mcp)
@@ -1048,10 +1169,12 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("/mnt/thegn-projection/project".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
         let at_root = LaunchSpec {
             cwd: None,
@@ -1071,10 +1194,12 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("sibling".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         assert!(matches!(
@@ -1089,10 +1214,12 @@ mod tests {
             argv: vec!["trusted-tool".into()],
             cwd: Some("/workspace/project/../sibling".into()),
             env: Vec::new(),
+            secret_env_file: None,
             backend: "host".into(),
             warnings: Vec::new(),
             degraded: false,
             remote: false,
+            provider_sandbox: false,
         };
 
         assert!(matches!(
@@ -1203,6 +1330,8 @@ mod tests {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             name: "worker".into(),
             command: "claude".into(),
             hints: Vec::new(),
@@ -1240,11 +1369,11 @@ mod tests {
         assert!(err.to_string().contains("stage"), "{err}");
     }
 
-    /// `pi` is a launchable bare harness id: headless is `pi -p <prompt>`.
+    /// `pi` is a launchable bare harness id: headless uses JSON mode and `-p`.
     #[test]
     fn a_bare_pi_launch_is_headless_via_dash_p() {
         let cmd = command_for(&cfg(), "pi", "reply OK", true, None, false, None).expect("resolves");
-        assert!(cmd.starts_with("pi -p "), "got {cmd}");
+        assert!(cmd.starts_with("pi --mode json -p "), "got {cmd}");
         assert!(cmd.contains("reply OK"));
     }
 
@@ -1396,6 +1525,10 @@ mod tests {
             adopt: false,
             already_capped: false,
             automation_origin: None,
+            pane_request_id: None,
+            secret_env_file_path: None,
+            program: None,
+            parent_session: None,
         };
         let launch = AgentLaunch {
             agent: "claude".into(),
@@ -1412,7 +1545,7 @@ mod tests {
             native_session_id: None,
         };
         let db = Db::open_memory().expect("in-memory db");
-        let err = resolve(&cfg(), &db, &spec, &launch, None).expect_err("should refuse");
+        let err = resolve(&cfg(), &db, &spec, &launch, None, None).expect_err("should refuse");
         assert!(err.to_string().contains("worktree"), "got {err}");
     }
 
@@ -1433,12 +1566,21 @@ mod tests {
             drawer_cwd: None,
             hints: Vec::new(),
             backends: vec![thegn_core::config::AgentBackend {
+                params: thegn_core::config::AgentBackendParams {
+                    effort: Some(thegn_core::config::AgentEffort::High),
+                },
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
                 name: "codex-pro".into(),
                 harness: "codex".into(),
                 model: Some("gpt-6-luna".into()),
                 env: Default::default(),
                 account: Some("/tmp/codex-home".into()),
             }],
+            failover: Default::default(),
+            params: Default::default(),
         });
         let cfg = config_with_backend(&cfg, "pipeline-coder", "codex-pro").expect("backend");
         let role = cfg
@@ -1453,6 +1595,40 @@ mod tests {
             role.env.get("CODEX_HOME").map(String::as_str),
             Some("/tmp/codex-home")
         );
+        let interactive = command_for_with(
+            &cfg,
+            "pipeline-coder",
+            "start work",
+            false,
+            None,
+            false,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .expect("fresh interactive command");
+        assert_eq!(
+            interactive.cmd,
+            "codex -m gpt-6-luna -c model_reasoning_effort=high 'start work'"
+        );
+        let headless = command_for_with(
+            &cfg,
+            "pipeline-coder",
+            "start work",
+            true,
+            None,
+            false,
+            None,
+            &[],
+            false,
+            None,
+        )
+        .expect("fresh headless command");
+        assert_eq!(
+            headless.cmd,
+            "codex exec --json 'start work' -m gpt-6-luna -c model_reasoning_effort=high"
+        );
     }
 
     #[test]
@@ -1460,6 +1636,8 @@ mod tests {
         let mut c = cfg();
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -1481,6 +1659,7 @@ mod tests {
                 .contains("configured for harness `codex`")
         );
         validate_fork_harness(&c, "worker", None, "codex").expect("matching native harness");
+        assert!(fork_command_for(&c, "worker", None, "--help").is_err());
     }
 
     #[test]
@@ -1492,6 +1671,8 @@ mod tests {
             let mut c = cfg();
             c.agents.push(thegn_core::config::NamedCommand {
                 backends: Vec::new(),
+                failover: Default::default(),
+                params: Default::default(),
                 drawer_scope: Default::default(),
                 drawer_cwd: Default::default(),
                 name: "worker".into(),
@@ -1566,7 +1747,10 @@ mod tests {
             None,
         )
         .expect_err("a configured tool is not a native agent");
-        assert!(err.to_string().contains("unknown configured agent"));
+        assert_eq!(
+            err.downcast_ref::<AgentNameError>().map(ToString::to_string),
+            Some("`tool-only` is configured as a tool; `--agent` accepts configured agents or provider ids".into())
+        );
     }
 
     #[test]
@@ -1579,6 +1763,8 @@ mod tests {
         env.insert("THEGN_TEST_FORK_AGENT_ENV".into(), "fresh-context".into());
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             drawer_scope: Default::default(),
             drawer_cwd: Default::default(),
             name: "worker".into(),
@@ -1671,12 +1857,139 @@ mod tests {
         let id = assign_native_session_id(&cfg(), &mut l, || Some([7; 16])).expect("assigned");
         assert_eq!(l.native_session_id.as_deref(), Some(id.as_str()));
         assert_ne!(id, "caller-supplied", "a caller value is never trusted");
-        // No entropy: nothing is vouched for (so nothing persists for a
-        // retry); the caller's own value stays on the launch for the fork
-        // recipe, exactly as before thegn minted ids.
+        // No entropy: no caller value is retained as the identity of a new
+        // Claude conversation.
         let mut l = launch("claude", "do it");
         assert_eq!(assign_native_session_id(&cfg(), &mut l, || None), None);
-        assert_eq!(l.native_session_id.as_deref(), Some("caller-supplied"));
+        assert_eq!(l.native_session_id, None);
+    }
+
+    #[test]
+    fn claude_recipe_keeps_only_the_identity_used_for_the_launch() {
+        let config = cfg();
+        let spec = OpenSpec::default();
+
+        let mut interactive = launch("claude", "");
+        interactive.native_session_id = Some("00000000-0000-4000-8000-000000000001".into());
+        assert_eq!(
+            assign_native_session_id(&config, &mut interactive, || Some([7; 16])),
+            None
+        );
+        let recipe = crate::daemon::fork::agent_recipe(&config, &interactive, &spec)
+            .expect("interactive Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: None,
+                ..
+            }
+        ));
+
+        let mut headless_without_entropy = launch("claude", "do it");
+        headless_without_entropy.native_session_id =
+            Some("00000000-0000-4000-8000-000000000002".into());
+        assert_eq!(
+            assign_native_session_id(&config, &mut headless_without_entropy, || None),
+            None
+        );
+        let recipe = crate::daemon::fork::agent_recipe(&config, &headless_without_entropy, &spec)
+            .expect("headless Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: None,
+                ..
+            }
+        ));
+
+        let mut minted = launch("claude", "do it");
+        let assigned = assign_native_session_id(&config, &mut minted, || Some([7; 16]))
+            .expect("minted Claude id");
+        let recipe = crate::daemon::fork::agent_recipe(&config, &minted, &spec)
+            .expect("minted Claude recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                native_session_id: Some(native_session_id),
+                ..
+            } if native_session_id == assigned
+        ));
+    }
+
+    #[test]
+    fn named_backend_controls_native_identity_and_retained_recipe() {
+        let mut config = cfg();
+        config.agents.push(thegn_core::config::NamedCommand {
+            name: "worker".into(),
+            command: "claude".into(),
+            provider: Some("claude".into()),
+            harness: Some("claude".into()),
+            model: None,
+            env: Default::default(),
+            permissions: Vec::new(),
+            resume: false,
+            route_via_proxy: false,
+            drawer_scope: None,
+            drawer_cwd: None,
+            hints: Vec::new(),
+            backends: vec![thegn_core::config::AgentBackend {
+                name: "codex-backend".into(),
+                harness: "codex".into(),
+                model: None,
+                env: Default::default(),
+                account: None,
+                params: Default::default(),
+                headroom: Default::default(),
+                timeout_secs: None,
+                cost_class: Default::default(),
+                allow_metered: false,
+            }],
+            failover: Default::default(),
+            params: Default::default(),
+        });
+        let mut codex_launch = launch("worker", "task");
+        codex_launch.backend = Some("codex-backend".into());
+        codex_launch.native_session_id = Some("native-codex".into());
+        let codex_config =
+            config_with_backend(&config, "worker", "codex-backend").expect("select Codex backend");
+        assert_eq!(
+            assign_native_session_id(&codex_config, &mut codex_launch, || Some([7; 16])),
+            None
+        );
+        let recipe =
+            crate::daemon::fork::agent_recipe(&codex_config, &codex_launch, &OpenSpec::default())
+                .expect("Codex backend recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                harness,
+                native_session_id: Some(native_session_id),
+                ..
+            } if harness == "codex" && native_session_id == "native-codex"
+        ));
+
+        config.agents[0].command = "codex".into();
+        config.agents[0].provider = Some("codex".into());
+        config.agents[0].harness = Some("codex".into());
+        config.agents[0].backends[0].harness = "claude".into();
+        let mut claude_launch = launch("worker", "task");
+        claude_launch.backend = Some("codex-backend".into());
+        let claude_config =
+            config_with_backend(&config, "worker", "codex-backend").expect("select Claude backend");
+        let assigned =
+            assign_native_session_id(&claude_config, &mut claude_launch, || Some([7; 16]))
+                .expect("Claude backend gets a minted identity");
+        let recipe =
+            crate::daemon::fork::agent_recipe(&claude_config, &claude_launch, &OpenSpec::default())
+                .expect("Claude backend recipe");
+        assert!(matches!(
+            recipe,
+            thegn_core::session_fork::DaemonRecipe::Agent {
+                harness,
+                native_session_id: Some(native_session_id),
+                ..
+            } if harness == "claude" && native_session_id == assigned
+        ));
     }
 
     #[test]
@@ -1713,6 +2026,38 @@ mod tests {
             assign_native_session_id(&cfg(), &mut l, || Some([1; 16])).as_deref(),
             Some("sess-9")
         );
+    }
+
+    /// An explicit headless resume with no prompt has nothing to put in the
+    /// non-interactive template; it is refused rather than silently opening the
+    /// interactive resume form, which would wait on input forever (THE-3409).
+    #[test]
+    fn headless_resume_without_a_prompt_is_refused_not_interactive() {
+        for prompt in ["", "   \n"] {
+            let err = command_for(&cfg(), "claude", prompt, true, Some("sess-1"), false, None)
+                .expect_err("an empty headless resume must not resolve");
+            assert!(
+                err.to_string().contains("headless resume"),
+                "names the refusal: {err}"
+            );
+
+            let err = command_for(&cfg(), "codex", prompt, true, Some("sess-1"), false, None)
+                .expect_err("a blank headless resume without a template must not resolve");
+            assert!(
+                err.to_string().contains("headless resume"),
+                "names the refusal: {err}"
+            );
+        }
+        // The interactive resume with no prompt is still the plain resume form.
+        let interactive = command_for(&cfg(), "claude", "", false, Some("sess-1"), false, None)
+            .expect("resolves");
+        assert!(
+            interactive.starts_with("claude --resume "),
+            "got {interactive}"
+        );
+        let interactive =
+            command_for(&cfg(), "codex", "", false, Some("sess-1"), false, None).expect("resolves");
+        assert_eq!(interactive, "codex resume sess-1");
     }
 
     /// A headless resume (the autonomous retry) is the non-interactive form
@@ -1774,7 +2119,7 @@ mod tests {
             fork: false,
             native_session_id: None,
         };
-        let err = resolve(&config, &db, &spec, &headless, None).expect_err("must refuse");
+        let err = resolve(&config, &db, &spec, &headless, None, None).expect_err("must refuse");
         assert!(err.to_string().contains("local parity"), "got {err}");
 
         let interactive = AgentLaunch {
@@ -1783,7 +2128,7 @@ mod tests {
             ..headless
         };
         config.sandbox.enabled = false;
-        let interactive_error = match resolve(&config, &db, &spec, &interactive, None) {
+        let interactive_error = match resolve(&config, &db, &spec, &interactive, None, None) {
             Ok(_) => None,
             Err(error) => Some(error.to_string()),
         };
@@ -1825,7 +2170,7 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        let error = resolve(&current, &db, &spec, &launch, None).expect_err("drift refuses");
+        let error = resolve(&current, &db, &spec, &launch, None, None).expect_err("drift refuses");
         assert!(
             error
                 .to_string()
@@ -1860,11 +2205,12 @@ mod tests {
                 "rendered prompt",
             )
         };
-        let error = resolve(&config, &db, &spec, &launch, None).expect_err("unknown agent refuses");
-        assert_eq!(
-            error.to_string(),
-            "unknown configured agent `pipeline-smoke-agent-that-is-not-configured` (if it was \
-             added to config.toml after the daemon started, restart the daemon to load it)"
+        let error =
+            resolve(&config, &db, &spec, &launch, None, None).expect_err("unknown agent refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown configured agent `pipeline-smoke-agent-that-is-not-configured`")
         );
     }
 
@@ -1895,7 +2241,7 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        if let Err(error) = resolve(&config, &db, &spec, &launch, None) {
+        if let Err(error) = resolve(&config, &db, &spec, &launch, None, None) {
             assert!(
                 !error
                     .to_string()
@@ -1933,7 +2279,8 @@ mod tests {
             stage: Some("review".into()),
             ..launch("worker", "rendered prompt")
         };
-        let error = resolve(&config, &db, &spec, &launch, None).expect_err("digest is required");
+        let error =
+            resolve(&config, &db, &spec, &launch, None, None).expect_err("digest is required");
         assert!(
             error.to_string().contains("no stage configuration digest"),
             "got {error}"
@@ -1964,7 +2311,7 @@ mod tests {
             worktree: Some(worktree.path().to_string_lossy().into_owned()),
             ..OpenSpec::default()
         };
-        if let Err(error) = resolve(&config, &db, &spec, &launch, None) {
+        if let Err(error) = resolve(&config, &db, &spec, &launch, None, None) {
             assert!(
                 !error.to_string().contains("no stage configuration digest")
                     && !error
@@ -2019,7 +2366,7 @@ mod tests {
             native_session_id: None,
         };
 
-        let error = match resolve(&config, &db, &spec, &launch, None) {
+        let error = match resolve(&config, &db, &spec, &launch, None, None) {
             Ok(_) => panic!("oversized launch command must be refused"),
             Err(error) => error,
         };
@@ -2119,9 +2466,12 @@ mod tests {
             native_session_id: None,
         };
 
-        let resolved = resolve(&config, &db, &spec, &launch, None).expect("small prompt resolves");
+        let resolved =
+            resolve(&config, &db, &spec, &launch, None, None).expect("small prompt resolves");
+        assert!(resolved.prompt_file.is_none());
         assert!(
             resolved
+                .spec
                 .env
                 .iter()
                 .any(|(key, value)| key == "THEGN_PROMPT" && value == &launch.prompt),
@@ -2133,6 +2483,80 @@ mod tests {
                 .as_deref(),
             Some("claude"),
             "the small prompt still binds the selected agent"
+        );
+    }
+
+    /// Regression: a caller-supplied `native_session_id` on a launch the
+    /// daemon did not vouch for (interactive, or no entropy) was appended as
+    /// `--session-id <caller value>`, so claude was handed an id thegn never
+    /// minted (and refuses to start on a non-UUID one). Only the assigned id
+    /// may become the harness's session identity.
+    #[test]
+    fn only_the_assigned_native_id_reaches_the_harness() {
+        let worktree = tempfile::tempdir().expect("isolated worktree");
+        let _state = crate::testenv::IsolatedState::new();
+        let db = Db::open_memory().expect("in-memory db");
+        let worktree_path = worktree.path().to_string_lossy().into_owned();
+        db.put_workspace(&worktree_path, "test", "dir")
+            .expect("register workspace");
+        db.put_worktree(
+            "test/main",
+            &worktree_path,
+            &worktree_path,
+            "main",
+            None,
+            None,
+        )
+        .expect("register worktree");
+        let config = Config {
+            sandbox: thegn_core::config::SandboxConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..cfg()
+        };
+        let spec = OpenSpec {
+            cwd: Some(worktree_path.clone()),
+            worktree: Some(worktree_path.clone()),
+            ..OpenSpec::default()
+        };
+        let joined = |resolved: &ResolvedLaunch| resolved.spec.argv.join(" ");
+
+        // Interactive: nothing is vouched, and the caller's value must not
+        // become either the command identity or the retained fork identity.
+        let mut interactive = launch("claude", "");
+        let assigned = assign_native_session_id(&config, &mut interactive, || Some([7; 16]));
+        assert_eq!(assigned, None);
+        assert_eq!(interactive.native_session_id, None);
+        let resolved = resolve(&config, &db, &spec, &interactive, None, assigned.as_deref())
+            .expect("interactive resolves");
+        assert!(
+            !joined(&resolved).contains("--session-id"),
+            "{:?}",
+            resolved.spec.argv
+        );
+
+        // Headless without entropy: still nothing vouched, still no flag.
+        let mut headless = launch("claude", "do it");
+        let assigned = assign_native_session_id(&config, &mut headless, || None);
+        let resolved = resolve(&config, &db, &spec, &headless, None, assigned.as_deref())
+            .expect("headless resolves");
+        assert!(
+            !joined(&resolved).contains("caller-supplied"),
+            "{:?}",
+            resolved.spec.argv
+        );
+
+        // Headless with entropy: the minted id is the session identity.
+        let mut headless = launch("claude", "do it");
+        let assigned =
+            assign_native_session_id(&config, &mut headless, || Some([7; 16])).expect("minted");
+        let resolved = resolve(&config, &db, &spec, &headless, None, Some(&assigned))
+            .expect("headless resolves");
+        assert!(
+            joined(&resolved).contains(&format!("--session-id {assigned}")),
+            "{:?}",
+            resolved.spec.argv
         );
     }
 
@@ -2235,7 +2659,7 @@ mod tests {
         let prompt = "SECRET-PROMPT-THE-1986".to_string();
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt.clone());
 
-        let result = resolve(&config, &db, &spec, &launch, None);
+        let result = resolve(&config, &db, &spec, &launch, None, None);
         if crate::agent_run::headless_unsupported().is_some() {
             let message = format!("{:#}", result.expect_err("no prompt file off unix"));
             assert!(message.contains("{prompt_file}"), "got {message}");
@@ -2250,7 +2674,7 @@ mod tests {
         if let Some(mode) = thegn_core::fsperm::mode_bits(path).expect("prompt file mode") {
             assert_eq!(mode, 0o600, "prompt file must be owner-only");
         }
-        let argv = resolved.argv.join(" ");
+        let argv = resolved.spec.argv.join(" ");
         assert!(
             argv.contains(path.to_str().expect("utf-8 path")),
             "the command names the prompt file: {argv}"
@@ -2260,16 +2684,29 @@ mod tests {
             "a prompt-file launch keeps the prompt out of argv: {argv}"
         );
         assert!(
-            resolved.env.iter().all(|(key, _)| key != "THEGN_PROMPT"),
+            resolved
+                .spec
+                .env
+                .iter()
+                .all(|(key, _)| key != "THEGN_PROMPT"),
             "a prompt-file launch keeps the prompt out of the environment"
         );
         assert!(
             resolved
+                .spec
                 .env
                 .iter()
                 .all(|(_, value)| !value.contains(&prompt)),
             "no environment value carries the prompt"
         );
+        // THE-3302: the file goes to the session with the spec, and lives
+        // exactly as long as whoever holds it.
+        let file = resolved
+            .prompt_file
+            .expect("the session receives the prompt file");
+        assert_eq!(file.path(), path.as_path());
+        drop(file);
+        assert!(!path.exists(), "the session's end removes its prompt file");
     }
 
     #[test]
@@ -2279,7 +2716,7 @@ mod tests {
         let prompt = "x".repeat(2 * 1024 * 1024);
         let (db, config, spec, launch) = prompt_file_fixture(worktree.path(), prompt);
 
-        let message = match resolve(&config, &db, &spec, &launch, None) {
+        let message = match resolve(&config, &db, &spec, &launch, None, None) {
             Ok(_) => panic!("a 2 MiB payload must be refused"),
             Err(error) => format!("{error:#}"),
         };
@@ -2335,6 +2772,8 @@ mod tests {
         c.sandbox.enabled = false;
         c.agents.push(thegn_core::config::NamedCommand {
             backends: Vec::new(),
+            failover: Default::default(),
+            params: Default::default(),
             provider: Some("codex".into()),
             ..named("worker", "codex")
         });
@@ -2413,10 +2852,12 @@ mod tests {
             argv: vec!["thegn".into(), "sprite-exec".into()],
             cwd: None,
             env: Vec::new(),
+            secret_env_file: None,
             backend: "provider".into(),
             warnings: Vec::new(),
             degraded,
             remote,
+            provider_sandbox: false,
         }
     }
 

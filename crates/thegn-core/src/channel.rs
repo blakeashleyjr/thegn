@@ -81,20 +81,25 @@ pub enum Stability {
 /// enumerated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
-    /// The remaining experimental remote surface: Kubernetes placements
+    /// The remote surface: remote worktrees over SSH/mosh (`[sandbox.remote]`,
+    /// `[env.*] placement = "ssh"`), Kubernetes placements
     /// (`[env.*] placement = "k8s"`) and the direct-iroh control listener
-    /// (`serve --iroh-direct`, `pair direct`). Remote worktrees over SSH/mosh
-    /// (`[sandbox.remote]`, `[env.*] placement = "ssh"`) graduated out of this
-    /// gate and are stable; the clamp keeps them and drops only the rest.
+    /// (`serve --iroh-direct`, `serve --iroh-relay`, `pair direct`). Graduated to
+    /// [`Stable`](Stability::Stable) with remote offload (THE-2633): the clamp
+    /// keeps all of it. Direct mode and pairing run on stable; relay mode has
+    /// an additional dev-only gate until M-POL-15. The gate stays so the verbs
+    /// remain intent-tagged and doctor can report it.
     Remote,
-    /// Cloud execution providers (Fly / DO / VPS / Machine0 / Daytona / custom)
-    /// and the managed-sprite pool (`[host.*]`). Sprites and Vercel `[env.*]`
-    /// environments graduated out of this gate and are stable
-    /// (`EnvProviderKind::stable_channel`; the clamp keeps them).
+    /// Cloud execution providers (Sprites / Vercel / Fly / DO / VPS / Machine0 /
+    /// Daytona / custom) and the managed host pool (`[host.*]`, `thegn host`).
+    /// Graduated to [`Stable`](Stability::Stable) with remote offload
+    /// (THE-2633): the config clamp keeps every provider env and `[host.*]`.
+    /// The env wizard and `thegn fleet` still offer only the kinds
+    /// `EnvProviderKind::stable_channel` names (Sprites and Vercel) on stable;
+    /// that is their own guard, not this gate.
     Providers,
-    /// The Observe dashboards + fleet-view app tab (`[observe]`).
-    Observe,
-    /// The multi-host placement / host-as-resource engine (`[placement]`).
+    /// The multi-host placement / host-as-resource engine (`[placement]`,
+    /// `thegn placement`). Stable since remote offload graduated (THE-2633).
     Placement,
     /// Voice dictation (`[voice]`): stable, opt-in by config.
     Voice,
@@ -126,17 +131,17 @@ pub enum Feature {
     PrivateCopy,
     /// In-pane escalation requests. Added by WS00-P1-01; gating owned by WS11.
     Escalation,
-    /// Agent-only cloud workers; experimental until the first provider graduates.
+    /// Agent-only cloud workers; stable only after the Claude Cloud worker
+    /// adapter and live release proofs are complete (THE-2868).
     CloudWorkers,
 }
 
 impl Feature {
     /// Every gated feature, for exhaustive iteration (e.g. the `doctor` table
     /// and the config clamp). Order is stable and display-friendly.
-    pub const ALL: [Feature; 17] = [
+    pub const ALL: [Feature; 16] = [
         Feature::Remote,
         Feature::Providers,
-        Feature::Observe,
         Feature::Placement,
         Feature::Voice,
         Feature::PluginApps,
@@ -174,7 +179,6 @@ impl Feature {
         match self {
             Feature::Remote => "remote",
             Feature::Providers => "providers",
-            Feature::Observe => "observe",
             Feature::Placement => "placement",
             Feature::Voice => "voice",
             Feature::PluginApps => "plugin_apps",
@@ -196,12 +200,12 @@ impl Feature {
     /// graduates from dev-only to shippable.
     pub const fn stability(self) -> Stability {
         match self {
-            // Remote offload graduated (THE-2633): Sprites/Vercel envs and
-            // placement ship on stable.
+            // Remote offload graduated (THE-2633): the whole remote surface
+            // (SSH, k8s, direct iroh), every provider env plus `[host.*]`, and
+            // placement ship on stable. Nothing for them is clamped or refused.
             Feature::Remote | Feature::Providers | Feature::Placement => Stability::Stable,
-            // Observe stays dev-only until its dashboards are redesigned.
             // The confirmed experimental set for the pre-alpha.
-            Feature::Observe | Feature::Lead => Stability::Experimental,
+            Feature::Lead => Stability::Experimental,
             // The sandbox + remote programme (WS00-P1-01): experimental until each
             // owner item graduates its feature.
             Feature::SandboxBackends
@@ -274,18 +278,11 @@ mod tests {
     }
 
     #[test]
-    fn observe_is_dev_only_until_redesigned() {
-        assert_eq!(Feature::Observe.stability(), Stability::Experimental);
-        assert!(!Feature::Observe.allowed_in(Channel::Stable));
-        assert!(Feature::Observe.allowed_in(Channel::Dev));
-    }
-
-    #[test]
     fn all_is_exhaustive_and_ids_unique() {
         // ALL must cover every variant so the clamp/doctor never miss one.
         // (Compile-time exhaustiveness is enforced by `stability`'s match; this
         // guards ALL against drift.)
-        assert_eq!(Feature::ALL.len(), 17);
+        assert_eq!(Feature::ALL.len(), 16);
         assert_eq!(Feature::Lead.id(), "lead");
         assert_eq!(Feature::Lead.stability(), Stability::Experimental);
         let mut ids: Vec<&str> = Feature::ALL.iter().map(|f| f.id()).collect();
@@ -345,24 +342,24 @@ mod tests {
             assert!(f.allowed_in(Channel::Dev), "{f} must be allowed in dev");
             assert!(Feature::ALL.contains(&f), "{f} must be in ALL");
         }
-        // The seven pre-programme feature ids and their display order are part
+        // The six pre-programme feature ids and their display order are part
         // of doctor JSON compatibility. The programme appends to that surface.
-        let existing_ids: Vec<&str> = Feature::ALL[..7].iter().map(|f| f.id()).collect();
+        let existing_ids: Vec<&str> = Feature::ALL[..6].iter().map(|f| f.id()).collect();
         assert_eq!(
             existing_ids,
             [
                 "remote",
                 "providers",
-                "observe",
                 "placement",
                 "voice",
                 "plugin_apps",
                 "lead",
             ]
         );
-        assert_eq!(&Feature::ALL[7..16], &Feature::PROGRAMME[..]);
-        assert_eq!(Feature::ALL[16], Feature::CloudWorkers);
+        assert_eq!(&Feature::ALL[6..15], &Feature::PROGRAMME[..]);
+        assert_eq!(Feature::ALL[15], Feature::CloudWorkers);
         assert_eq!(Feature::CloudWorkers.stability(), Stability::Experimental);
         assert!(!Feature::CloudWorkers.allowed_in(Channel::Stable));
+        assert!(Feature::CloudWorkers.allowed_in(Channel::Dev));
     }
 }

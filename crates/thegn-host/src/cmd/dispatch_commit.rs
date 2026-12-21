@@ -30,22 +30,67 @@ pub(crate) struct CommitOutcome {
     pub retried: bool,
 }
 
-fn git(worktree: &Path, args: &[&str]) -> GitOutcome {
-    git_run(
-        worktree,
-        args,
-        &GitPolicy::read(COMMIT_GIT_DEADLINE),
-        &NO_CANCEL,
-    )
+fn git(worktree: &Path, args: &[&str], deadline: Duration) -> GitOutcome {
+    git_run(worktree, args, &GitPolicy::read(deadline), &NO_CANCEL)
 }
 
-fn git_checked(worktree: &Path, args: &[&str]) -> Result<()> {
-    let outcome = git(worktree, args);
+fn git_checked(worktree: &Path, args: &[&str], deadline: Duration) -> Result<()> {
+    let outcome = git(worktree, args, deadline);
     if outcome.is_success() {
         Ok(())
     } else {
         bail!("git {}: {outcome}", args.first().copied().unwrap_or(""))
     }
+}
+
+/// True when the index differs from `HEAD`.
+fn anything_staged(worktree: &Path, deadline: Duration) -> Result<bool> {
+    // `diff --cached --quiet` exits 1 when something is staged. A configured
+    // diff helper must not decide that either.
+    match git(
+        worktree,
+        &[
+            "diff",
+            "--cached",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+        ],
+        deadline,
+    ) {
+        GitOutcome::Exit { code: Some(1), .. } => Ok(true),
+        o if o.is_success() => Ok(false),
+        other => bail!("git diff --cached: {other}"),
+    }
+}
+
+fn is_hook_rejection(outcome: &GitOutcome) -> bool {
+    matches!(outcome, GitOutcome::Exit { code: Some(code), .. } if *code != 0)
+}
+
+fn merge_is_pending(worktree: &Path, deadline: Duration) -> Result<bool> {
+    match git(
+        worktree,
+        &["rev-parse", "--verify", "-q", "MERGE_HEAD"],
+        deadline,
+    ) {
+        outcome if outcome.is_success() => Ok(true),
+        GitOutcome::Exit { code: Some(1), .. } => Ok(false),
+        other => bail!("git rev-parse MERGE_HEAD: {other}"),
+    }
+}
+
+fn verify_worktree_root(worktree: &Path, deadline: Duration) -> Result<()> {
+    let top = git(worktree, &["rev-parse", "--show-toplevel"], deadline)
+        .into_text()
+        .map_err(|error| anyhow::anyhow!("git rev-parse --show-toplevel: {error}"))?;
+    let top = std::fs::canonicalize(top.trim()).context("canonicalizing Git worktree root")?;
+    let path = std::fs::canonicalize(worktree).context("canonicalizing dispatch worktree")?;
+    if path != top {
+        bail!("dispatch path is not the root of its Git worktree");
+    }
+    Ok(())
 }
 
 /// Pure row validation: the worktree must be set, the worker finished, and
@@ -70,13 +115,19 @@ fn check_row(id: i64, worktree_path: &str, status: AgentDispatchStatus) -> Resul
     Ok(worktree)
 }
 
-pub(crate) fn run(id: i64, msg_file: &Path, trailers: &[String], json: bool) -> Result<()> {
+pub(crate) fn run(
+    cfg: &thegn_core::config::Config,
+    id: i64,
+    msg_file: &Path,
+    trailers: &[String],
+    json: bool,
+) -> Result<()> {
     let db = Db::open()?;
     let row = db
         .get_dispatch(id)?
         .ok_or_else(|| anyhow::anyhow!("no dispatch with id {id}"))?;
     let worktree = check_row(id, &row.worktree_path, row.status)?;
-    let outcome = commit_in(worktree, msg_file, trailers)?;
+    let outcome = commit_in_with_policy(cfg, worktree, msg_file, trailers)?;
     if json {
         outln!(
             "{}",
@@ -94,11 +145,35 @@ pub(crate) fn run(id: i64, msg_file: &Path, trailers: &[String], json: bool) -> 
     Ok(())
 }
 
+fn commit_in_with_policy(
+    cfg: &thegn_core::config::Config,
+    worktree: &Path,
+    msg_file: &Path,
+    trailers: &[String],
+) -> Result<CommitOutcome> {
+    let raw = std::fs::read_to_string(msg_file)
+        .with_context(|| format!("reading message file {}", msg_file.display()))?;
+    let scrubbed = super::scrub::scrub_outgoing(cfg, worktree, "pre-commit-lane", &raw)?;
+    let mut temp = tempfile::NamedTempFile::new().context("creating scrubbed temp message file")?;
+    temp.write_all(scrubbed.as_bytes())?;
+    temp.flush()?;
+    commit_in(worktree, temp.path(), trailers)
+}
+
 /// Stage everything in `worktree` and commit it; see the module docs.
 pub(crate) fn commit_in(
     worktree: &Path,
     msg_file: &Path,
     trailers: &[String],
+) -> Result<CommitOutcome> {
+    commit_in_within(worktree, msg_file, trailers, COMMIT_GIT_DEADLINE)
+}
+
+fn commit_in_within(
+    worktree: &Path,
+    msg_file: &Path,
+    trailers: &[String],
+    deadline: Duration,
 ) -> Result<CommitOutcome> {
     let raw = std::fs::read_to_string(msg_file)
         .with_context(|| format!("reading message file {}", msg_file.display()))?;
@@ -117,42 +192,65 @@ pub(crate) fn commit_in(
     let tmp_path = tmp.path().to_string_lossy().into_owned();
 
     let _scope = thegn_core::util::GitWriteScope::begin();
-    git_checked(worktree, &["add", "-A"])?;
-    // `diff --cached --quiet` exits 1 when something is staged.
-    match git(worktree, &["diff", "--cached", "--quiet"]) {
-        GitOutcome::Exit { code: Some(1), .. } => {}
-        o if o.is_success() => {
-            return Ok(CommitOutcome {
-                committed: false,
-                sha: None,
-                retried: false,
-            });
-        }
-        other => bail!("git diff --cached: {other}"),
+    let nothing = |retried| CommitOutcome {
+        committed: false,
+        sha: None,
+        retried,
+    };
+    verify_worktree_root(worktree, deadline)?;
+    git_checked(worktree, &["add", "-A"], deadline)?;
+    if !anything_staged(worktree, deadline)? {
+        return Ok(nothing(false));
     }
 
     let commit_args = ["commit", "-q", "-F", tmp_path.as_str()];
     let mut retried = false;
-    let first = git(worktree, &commit_args);
+    let first = git(worktree, &commit_args, deadline);
     if !first.is_success() {
+        // Only a commit that Git itself rejected (a hook exiting non-zero) can
+        // be a formatter rewrite. A timed-out or unsupervisable attempt is
+        // reported as is: retrying would run the hung hook a second time.
+        if !is_hook_rejection(&first) {
+            bail!("git commit failed: {first}");
+        }
         // `add -A` just staged everything, so unstaged tracked changes now
-        // mean a hook rewrote files.
-        let rewritten = match git(worktree, &["diff", "--name-only"]) {
-            GitOutcome::Ok(_) => true,
-            GitOutcome::EmptyOk => false,
-            outcome => bail!("git diff --name-only: {outcome}"),
+        // mean a hook rewrote files. `--quiet` exits 1 on a difference and
+        // captures no output, so a huge rewrite cannot hit the stdout cap.
+        // Dirty submodule contents are ignored: `add -A` cannot stage them,
+        // so they are never a hook rewrite.
+        // Configured diff helpers and text converters must not decide whether
+        // Git's worktree comparison found a rewrite.
+        let rewritten = match git(
+            worktree,
+            &[
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+            ],
+            deadline,
+        ) {
+            GitOutcome::Exit { code: Some(1), .. } => true,
+            o if o.is_success() => false,
+            outcome => bail!("git diff --quiet: {outcome}"),
         };
-        if !rewritten {
+        let staged_after_hook = anything_staged(worktree, deadline)?;
+        if !rewritten && staged_after_hook {
             bail!("git commit failed: {first}");
         }
         retried = true;
-        git_checked(worktree, &["add", "-A"])?;
-        let second = git(worktree, &commit_args);
+        git_checked(worktree, &["add", "-A"], deadline)?;
+        // The formatter may have reverted the only change back to `HEAD`.
+        if !anything_staged(worktree, deadline)? && !merge_is_pending(worktree, deadline)? {
+            return Ok(nothing(true));
+        }
+        let second = git(worktree, &commit_args, deadline);
         if !second.is_success() {
             bail!("git commit failed after re-staging hook changes: {second}");
         }
     }
-    let sha = git(worktree, &["rev-parse", "--short", "HEAD"])
+    let sha = git(worktree, &["rev-parse", "--short", "HEAD"], deadline)
         .into_text()
         .map(|s| s.trim().to_string())
         .map_err(|e| anyhow::anyhow!("git rev-parse: {e}"))?;
@@ -268,6 +366,34 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_commit_retries_when_configured_external_diff_hides_rewrite() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let helper = dir.path().join("diff-helper");
+        std::fs::write(&helper, "#!/bin/sh\nexit 0\n").unwrap();
+        crate::managed_tool::make_executable(&helper).unwrap();
+        sh_git(
+            &root,
+            &["config", "diff.external", helper.to_str().unwrap()],
+        );
+        sh_git(&root, &["config", "diff.trustExitCode", "true"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  echo formatted >> a.txt\n  exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: external diff rewrite\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert!(out.committed && out.retried, "{out:?}");
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
     fn dispatch_commit_second_failure_surfaces() {
         let _state = crate::testenv::IsolatedState::new();
         let (dir, root) = repo();
@@ -285,8 +411,11 @@ mod tests {
         let (dir, root) = repo();
         std::fs::remove_dir_all(root.join(".git")).unwrap();
         let m = msg(dir.path(), "feat: unavailable\n");
-        let error = commit_in(&root, &m, &[]).unwrap_err();
-        assert!(error.to_string().contains("git add"), "{error}");
+        let error = commit_in(&root, &m, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("git rev-parse --show-toplevel") || error.contains("git add"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -299,9 +428,256 @@ mod tests {
         std::fs::write(root.join("a.txt"), "changed\n").unwrap();
         let m = msg(dir.path(), "feat: diff failure\n");
         let error = commit_in(&root, &m, &[]).unwrap_err();
-        assert!(
-            error.to_string().contains("git diff --name-only"),
-            "{error}"
+        assert!(error.to_string().contains("git diff --quiet"), "{error}");
+    }
+
+    #[test]
+    fn dispatch_commit_rewrite_detection_survives_a_huge_path_list() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        // Deep, long-named paths so roughly ten thousand files list past the
+        // 8 MiB stdout cap of `GitPolicy::read`.
+        let component = "d".repeat(180);
+        let mut deep = std::path::PathBuf::new();
+        for _ in 0..4 {
+            deep.push(&component);
+        }
+        std::fs::create_dir_all(root.join(&deep)).unwrap();
+        let rel_len = deep.as_os_str().len() + 202;
+        let count = (8 * 1024 * 1024) / rel_len + 200;
+        for i in 0..count {
+            let name = format!("{i:0>200}");
+            std::fs::write(root.join(&deep).join(name), "x\n").unwrap();
+        }
+        sh_git(&root, &["add", "-A"]);
+        sh_git(&root, &["commit", "-q", "-m", "many"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  for f in {}/*; do echo y >> \"$f\"; done\n  exit 1\nfi\nexit 0\n",
+                deep.display()
+            ),
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: huge rewrite\n");
+        let out = commit_in(&root, &m, &[]).unwrap();
+        assert!(out.committed && out.retried, "{out:?}");
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn dispatch_commit_dirty_submodule_is_not_a_hook_rewrite() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let sub = root.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        sh_git(&sub, &["init", "-q"]);
+        sh_git(&sub, &["config", "user.email", "t@t"]);
+        sh_git(&sub, &["config", "user.name", "t"]);
+        std::fs::write(sub.join("s.txt"), "one\n").unwrap();
+        sh_git(&sub, &["add", "-A"]);
+        sh_git(&sub, &["commit", "-q", "-m", "sub"]);
+        sh_git(&root, &["add", "sub"]);
+        sh_git(&root, &["commit", "-q", "-m", "add submodule"]);
+        // Uncommitted change inside the submodule: `add -A` cannot stage it.
+        std::fs::write(sub.join("s.txt"), "dirty\n").unwrap();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho lint failed >&2\nexit 1\n").unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: submodule\n");
+        let error = commit_in(&root, &m, &[]).unwrap_err().to_string();
+        assert!(error.starts_with("git commit failed:"), "{error}");
+        assert!(!error.contains("after re-staging"), "{error}");
+        assert!(error.contains("lint failed"), "{error}");
+    }
+
+    #[test]
+    fn dispatch_commit_reports_nothing_when_the_hook_reverts_the_only_change() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  printf 'one\\n' > a.txt\n  exit 1\nfi\nexit 0\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "one   \n").unwrap();
+        let m = msg(dir.path(), "style: whitespace\n");
+        let out = commit_in(&root, &m, &[]).unwrap();
+        assert_eq!(
+            out,
+            CommitOutcome {
+                committed: false,
+                sha: None,
+                retried: true
+            }
+        );
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn dispatch_commit_finishes_a_merge_when_the_hook_reverts_its_only_change() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let original = sh_git(&root, &["branch", "--show-current"])
+            .trim()
+            .to_string();
+        sh_git(&root, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(root.join("merge.txt"), "from side\n").unwrap();
+        sh_git(&root, &["add", "-A"]);
+        sh_git(&root, &["commit", "-q", "-m", "side"]);
+        let side = sh_git(&root, &["rev-parse", "HEAD"]).trim().to_string();
+        sh_git(&root, &["checkout", "-q", &original]);
+        std::fs::write(root.join("main.txt"), "from main\n").unwrap();
+        sh_git(&root, &["add", "-A"]);
+        sh_git(&root, &["commit", "-q", "-m", "main"]);
+        sh_git(&root, &["merge", "--no-commit", "side"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  rm -f merge.txt\n  exit 1\nfi\nexit 0\n").unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        let m = msg(dir.path(), "merge: finish\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert!(out.committed && out.retried);
+        let parents = sh_git(&root, &["show", "-s", "--format=%P", "HEAD"]);
+        let parents = parents.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(parents.len(), 2);
+        assert!(parents.contains(&side.as_str()));
+    }
+
+    #[test]
+    fn dispatch_commit_keeps_a_staged_submodule_update_with_ignore_submodules_all() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        sh_git(&source, &["init", "-q"]);
+        sh_git(&source, &["config", "user.email", "t@t"]);
+        sh_git(&source, &["config", "user.name", "t"]);
+        std::fs::write(source.join("module.txt"), "one\n").unwrap();
+        sh_git(&source, &["add", "-A"]);
+        sh_git(&source, &["commit", "-q", "-m", "initial submodule"]);
+        sh_git(
+            &root,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                source.to_str().unwrap(),
+                "modules/example",
+            ],
+        );
+        sh_git(&root, &["commit", "-q", "-m", "add submodule"]);
+        let module = root.join("modules/example");
+        sh_git(&module, &["config", "user.email", "t@t"]);
+        sh_git(&module, &["config", "user.name", "t"]);
+        std::fs::write(module.join("module.txt"), "two\n").unwrap();
+        sh_git(&module, &["add", "-A"]);
+        sh_git(&module, &["commit", "-q", "-m", "update submodule"]);
+        let updated = sh_git(&module, &["rev-parse", "HEAD"]);
+        sh_git(&root, &["add", "modules/example"]);
+        sh_git(&root, &["config", "diff.ignoreSubmodules", "all"]);
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nif [ ! -f .git/hook-ran ]; then\n  touch .git/hook-ran\n  printf 'one\\n' > a.txt\n  exit 1\nfi\nexit 0\n").unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "ordinary edit\n").unwrap();
+        let m = msg(dir.path(), "chore: update module\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert!(out.committed && out.retried);
+        assert_eq!(
+            sh_git(&root, &["rev-parse", "HEAD:modules/example"]),
+            updated
+        );
+    }
+
+    #[test]
+    fn dispatch_commit_noops_when_hook_stages_its_revert() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf 'one\\n' > a.txt\ngit add a.txt\nexit 1\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "temporary edit\n").unwrap();
+        let m = msg(dir.path(), "style: reverted\n");
+
+        let out = commit_in(&root, &m, &[]).unwrap();
+
+        assert_eq!(
+            out,
+            CommitOutcome {
+                committed: false,
+                sha: None,
+                retried: true
+            }
+        );
+        assert!(sh_git(&root, &["status", "--porcelain"]).trim().is_empty());
+    }
+
+    #[test]
+    fn dispatch_commit_does_not_retry_a_signalled_git_failure() {
+        let signalled = GitOutcome::Exit {
+            code: None,
+            stderr_tail: String::new(),
+        };
+        let rejected = GitOutcome::Exit {
+            code: Some(1),
+            stderr_tail: String::new(),
+        };
+        assert!(!is_hook_rejection(&signalled));
+        assert!(is_hook_rejection(&rejected));
+    }
+
+    #[test]
+    fn dispatch_commit_refuses_a_repository_subdirectory_before_staging() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: wrong root\n");
+
+        let error = commit_in(&nested, &m, &[]).unwrap_err();
+
+        assert!(error.to_string().contains("not the root"), "{error}");
+        assert!(!anything_staged(&root, COMMIT_GIT_DEADLINE).unwrap());
+    }
+
+    #[test]
+    fn dispatch_commit_does_not_retry_a_timed_out_commit() {
+        let _state = crate::testenv::IsolatedState::new();
+        let (dir, root) = repo();
+        let hook = root.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\necho run >> .git/hook-runs\necho formatted >> a.txt\nexec sleep 30\n",
+        )
+        .unwrap();
+        crate::managed_tool::make_executable(&hook).unwrap();
+        std::fs::write(root.join("a.txt"), "changed\n").unwrap();
+        let m = msg(dir.path(), "feat: hang\n");
+        let error = commit_in_within(&root, &m, &[], Duration::from_secs(2)).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(!text.contains("re-staging"), "{text}");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".git/hook-runs"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
         );
     }
 

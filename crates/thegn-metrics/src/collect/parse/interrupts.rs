@@ -7,16 +7,17 @@ pub const MAX_NAMED: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrqRow {
     pub irq: u32,
-    pub counts: Vec<u32>,
+    pub counts: Vec<u64>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamedRow {
     pub hash: u64,
-    pub counts: Vec<u32>,
+    pub counts: Vec<u64>,
 }
 #[derive(Debug)]
 pub struct InterruptsTable {
     pub cpu_count: usize,
+    pub truncated: bool,
     pub cpu_ids: [u16; MAX_CPUS],
     pub numeric: Vec<IrqRow>,
     pub named: Vec<NamedRow>,
@@ -25,6 +26,7 @@ impl InterruptsTable {
     pub fn with_capacity() -> Self {
         Self {
             cpu_count: 0,
+            truncated: false,
             cpu_ids: [0; MAX_CPUS],
             numeric: Vec::with_capacity(MAX_ROWS),
             named: Vec::with_capacity(MAX_NAMED),
@@ -39,21 +41,26 @@ impl Default for InterruptsTable {
 
 pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
     out.cpu_count = 0;
+    out.truncated = false;
     let mut numeric_rows = 0;
     let mut named_rows = 0;
+    let mut columns = 0;
     let mut lines = bytes.split(|byte| *byte == b'\n');
     let Some(header) = lines.next() else {
         return false;
     };
     for field in fields(header) {
-        if let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64)
-            && id < MAX_CPUS as u64
-            && out.cpu_count < MAX_CPUS
-        {
-            out.cpu_ids[out.cpu_count] = id as u16;
-            out.cpu_count += 1;
+        if let Some(id) = field.strip_prefix(b"CPU").and_then(parse_u64) {
+            if id < MAX_CPUS as u64 && out.cpu_count < MAX_CPUS {
+                out.cpu_ids[out.cpu_count] = id as u16;
+                out.cpu_count += 1;
+            } else {
+                out.truncated = true;
+            }
+            columns += 1;
         }
     }
+    out.truncated |= columns > MAX_CPUS;
     if out.cpu_count == 0 {
         return false;
     }
@@ -80,7 +87,7 @@ pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
             row.irq = irq as u32;
             row.counts.clear();
             for token in fields(tail) {
-                let Some(value) = parse_u64(token).and_then(|v| u32::try_from(v).ok()) else {
+                let Some(value) = parse_u64(token) else {
                     break;
                 };
                 if row.counts.len() == out.cpu_count {
@@ -106,7 +113,7 @@ pub fn parse(bytes: &[u8], out: &mut InterruptsTable) -> bool {
         row.hash = name_hash(label);
         row.counts.clear();
         for token in fields(tail) {
-            let Some(value) = parse_u64(token).and_then(|v| u32::try_from(v).ok()) else {
+            let Some(value) = parse_u64(token) else {
                 break;
             };
             if row.counts.len() == out.cpu_count {
@@ -200,5 +207,35 @@ mod tests {
         assert_eq!(table.named[2].counts.as_slice(), &[6, 7, 8]);
         assert!(table.named.iter().any(|row| row.hash == name_hash(b"XYZ")));
         assert_eq!(table.numeric.len(), 1);
+    }
+
+    #[test]
+    fn sparse_high_cpu_id_marks_capture_truncated() {
+        let mut table = InterruptsTable::with_capacity();
+        assert!(parse(
+            b" CPU0 CPU512\nRES: 10 100\n7: 10 100 dev\n",
+            &mut table
+        ));
+        assert_eq!(table.cpu_count, 1);
+        assert_eq!(table.cpu_ids[0], 0);
+        assert!(table.truncated);
+        assert_eq!(table.named[0].counts.as_slice(), &[10]);
+        assert_eq!(table.numeric[0].counts.as_slice(), &[10]);
+    }
+
+    #[test]
+    fn keeps_rows_with_counts_above_u32() {
+        let mut table = InterruptsTable::with_capacity();
+        assert!(parse(
+            b" CPU0 CPU1\nLOC: 4294967296 5 local\n7: 4294967296 1 dev\n",
+            &mut table
+        ));
+        assert_eq!(table.numeric.len(), 1);
+        assert_eq!(table.numeric[0].irq, 7);
+        assert_eq!(u128::from(table.numeric[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.numeric[0].counts[1]), 1);
+        assert_eq!(table.named.len(), 1);
+        assert_eq!(u128::from(table.named[0].counts[0]), 4_294_967_296);
+        assert_eq!(u128::from(table.named[0].counts[1]), 5);
     }
 }

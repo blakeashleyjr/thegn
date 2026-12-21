@@ -75,9 +75,16 @@ pub fn select_medium(facts: &[IfaceFact]) -> NetMedium {
 
 /// Choose the path medium and retain its interface and selection rationale.
 pub fn select_medium_explained(facts: &[IfaceFact]) -> MediumSelection {
+    select_medium_explained_by(facts, |fact| is_loopback(&fact.name))
+}
+
+pub(crate) fn select_medium_explained_by(
+    facts: &[IfaceFact],
+    is_loopback: impl Fn(&IfaceFact) -> bool,
+) -> MediumSelection {
     let defaults: Vec<_> = facts
         .iter()
-        .filter(|fact| !is_loopback(&fact.name) && fact.default_route)
+        .filter(|fact| !is_loopback(fact) && fact.default_route)
         .collect();
     if !defaults.is_empty() {
         if defaults.len() > 1 {
@@ -105,14 +112,14 @@ pub fn select_medium_explained(facts: &[IfaceFact]) -> MediumSelection {
 
     let active_unknown = facts
         .iter()
-        .any(|fact| !is_loopback(&fact.name) && fact.up && fact.medium == NetMedium::Unknown);
+        .any(|fact| !is_loopback(fact) && fact.up && fact.medium == NetMedium::Unknown);
     if active_unknown {
         return selection(NetMedium::Unknown, None, MediumReason::ActiveUnknownLink);
     }
 
     let active: Vec<_> = facts
         .iter()
-        .filter(|fact| !is_loopback(&fact.name) && fact.up && is_physical(fact.medium))
+        .filter(|fact| !is_loopback(fact) && fact.up && is_physical(fact.medium))
         .collect();
     if active.len() == 1 {
         selection(
@@ -135,8 +142,11 @@ fn selection(medium: NetMedium, iface: Option<String>, reason: MediumReason) -> 
     }
 }
 
-fn is_loopback(name: &str) -> bool {
-    name == "lo" || name.starts_with("lo")
+/// `lo` (Linux) or `lo<digits>` (`lo0` on macOS/BSD). A bare `lo` prefix is
+/// not enough: `lowpan0` and user-named links such as `lomain` are real links.
+pub(crate) fn is_loopback(name: &str) -> bool {
+    name.strip_prefix("lo")
+        .is_some_and(|unit| unit.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn is_physical(medium: NetMedium) -> bool {
@@ -241,6 +251,19 @@ mod tests {
         for (name, facts, expected) in fixtures {
             assert_eq!(select_medium(&facts), expected, "{name}");
         }
+    }
+
+    /// Only `lo` and `lo<digits>` are loopback; a 6LoWPAN link named
+    /// `lowpan0` that carries the default route must still be selected.
+    #[test]
+    fn lo_prefixed_real_link_is_not_treated_as_loopback() {
+        assert!(super::is_loopback("lo"));
+        assert!(super::is_loopback("lo0"));
+        assert!(!super::is_loopback("lowpan0"));
+        assert!(!super::is_loopback("local-lan"));
+        let selected = select_medium_explained(&[fact("lowpan0", NetMedium::Unknown, true, true)]);
+        assert_eq!(selected.reason, MediumReason::DefaultRouteNotPhysical);
+        assert_eq!(selected.iface.as_deref(), Some("lowpan0"));
     }
 
     #[test]

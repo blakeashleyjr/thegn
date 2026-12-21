@@ -102,8 +102,11 @@ pub(crate) fn collect(main_path: &Path, repo_context: Option<&Path>) -> ConfigHe
     let explicit = (main_path != thegn_core::config::Config::path()).then_some(main_path);
     let overrides = crate::config_source::overrides();
     match crate::config_startup::check_sources(explicit, &overrides) {
-        Ok(warnings) => {
+        Ok((warnings, effective_config)) => {
             for warning in warnings {
+                add_warning(&mut health, main_path, warning);
+            }
+            for warning in crate::agent_run::headless_settings_warnings(&effective_config) {
                 add_warning(&mut health, main_path, warning);
             }
         }
@@ -202,9 +205,6 @@ fn validate_toml_file(health: &mut ConfigHealth, layer: Layer, path: &Path) {
                 ),
             );
         }
-        for warning in crate::agent_run::headless_settings_warnings(&cfg) {
-            add_warning(health, path, warning);
-        }
         if let Some(warning) = sandbox_rules_advisory_warning(&cfg) {
             add_warning(health, path, warning);
         }
@@ -233,6 +233,23 @@ fn sandbox_rules_advisory_warning(cfg: &thegn_core::config::Config) -> Option<St
 fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
     if let Some(candidate) = discovery.selected() {
         health.repo_path = Some(candidate.path.clone());
+    } else if discovery.is_ambiguous() {
+        let path = discovery
+            .candidates
+            .first()
+            .map(|candidate| candidate.path.clone())
+            .or_else(|| {
+                discovery
+                    .unreadable_candidates()
+                    .first()
+                    .map(|candidate| candidate.path.clone())
+            });
+        if let Some(path) = path {
+            health.repo_path = Some(path.clone());
+            if let Some(message) = discovery.conflict_message() {
+                add_problem(health, Layer::Repo, &path, message);
+            }
+        }
     } else if let Some(candidate) = discovery.unreadable_candidates().first() {
         // There is no selected readable layer, but an existing unreadable
         // candidate is still the repo layer that validation must identify.
@@ -252,9 +269,6 @@ fn collect_repo(health: &mut ConfigHealth, discovery: &RepoOverlayDiscovery) {
         return;
     };
 
-    if let Some(warning) = discovery.shadow_warning() {
-        add_warning(health, &candidate.path, warning);
-    }
     for diagnostic in
         thegn_core::config_repo::validate_repo_overlay(&candidate.body, candidate.format)
     {
@@ -395,6 +409,51 @@ mod tests {
                 && finding.path == path
                 && finding.message.contains("[merge_queue]")
                 && finding.message.contains("not supported on this platform")
+        }));
+    }
+
+    #[test]
+    fn headless_queue_settings_warn_for_workspace_enablement_with_inherited_command() {
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[autopilot]\nenabled = false\nagent_command = \"claude -p {prompt}\"\n\
+             [workspace.app.autopilot]\nenabled = true\n",
+        )
+        .unwrap();
+
+        let health = collect(&path, Some(dir.path()));
+
+        assert_eq!(health.problems(), 0);
+        assert!(health.findings().any(|finding| {
+            finding.warning
+                && finding.message.contains("[workspace.app.autopilot]")
+                && finding.message.contains("agent_command")
+                && finding.message.contains("not supported on this platform")
+        }));
+    }
+
+    #[test]
+    fn headless_queue_settings_warn_for_profile_workspace_override_with_inherited_command() {
+        let _unsupported = crate::agent_run::force_headless_unsupported();
+        let mut effective = toml::from_str::<thegn_core::config::Config>(
+            "[autopilot]\nenabled = false\nagent_command = \"claude -p {prompt}\"\n",
+        )
+        .unwrap();
+        let profile = toml::from_str::<thegn_core::config::Config>(
+            "[project.app.autopilot]\nenabled = true\n",
+        )
+        .unwrap();
+        effective.workspace.extend(profile.workspace);
+
+        let warnings = crate::agent_run::headless_settings_warnings(&effective);
+
+        assert!(warnings.iter().any(|warning| {
+            warning.contains("[workspace.app.autopilot]")
+                && warning.contains("agent_command")
+                && warning.contains("not supported on this platform")
         }));
     }
 
@@ -576,16 +635,15 @@ mod tests {
     }
 
     #[test]
-    fn selected_repo_winner_and_shadow_warning_are_reported() {
+    fn non_repo_path_does_not_report_repo_overlay_candidates() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".thegn.toml"), "mystery = true\n").unwrap();
         std::fs::write(dir.path().join(".thegn.yaml"), "sandbox: {}\n").unwrap();
         let main = dir.path().join("config.toml");
         std::fs::write(&main, "").unwrap();
 
-        // This test supplies a directory only when it is a git repo; the
-        // discovery API itself is covered in core.  The host collector should
-        // remain quiet for an ordinary non-repo path.
+        // The host collector only associates repo overlays with a discovered
+        // worktree. The core discovery API covers the files in this directory.
         let health = collect(&main, Some(dir.path()));
         assert_eq!(health.problems(), 0);
         assert!(health.repo_path.is_none());
@@ -654,7 +712,14 @@ mod tests {
         let unreadable = dir.path().join(".thegn.toml");
         let selected = dir.path().join(".thegn.yaml");
         assert_eq!(health.repo_path.as_deref(), Some(selected.as_path()));
-        assert_eq!(health.repo_problems, 1);
+        assert_eq!(health.repo_problems, 2);
+        assert!(health.findings().any(|finding| {
+            finding
+                .message
+                .contains("multiple repo overlay formats are present")
+                && finding.message.contains(&unreadable.display().to_string())
+                && finding.message.contains(&selected.display().to_string())
+        }));
         assert!(health.findings().any(|finding| {
             finding.path == unreadable && finding.message.starts_with("cannot read repo overlay:")
         }));

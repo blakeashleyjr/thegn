@@ -5,7 +5,7 @@
 //!
 //! The rows table carries a cursor (`↑↓`). A row bound to a worktree takes
 //! `s` (stop: park the VM) and `d` (destroy: pull commits back, then delete),
-//! both as [`DetailAction::FleetDown`]; the loop confirms and then runs
+//! both as `DetailAction::FleetDown`; the loop confirms and then runs
 //! `thegn env down [--stop] --worktree=<wt>` (`fleet_down_argv`) in a
 //! visible tab, so the CLI's pull-back and refusals are reused and never
 //! forced. Orphan rows (no worktree) take no keys.
@@ -13,7 +13,7 @@
 //! Built from the loop-owned `FrameModel::fleet` snapshot only, so opening it
 //! costs no I/O; `refresh_open` rebuilds it in place when a new read lands
 //! (riding the `RefreshKind::Fleet` drain, no wake source of its own). A child
-//! module of `detail` so it reaches the private [`DetailOverlay`] fields.
+//! module of `detail` so it reaches the private `DetailOverlay` fields.
 
 use super::{
     Cell, DetailAction, DetailOverlay, Placement, RowActs, Section, SectionsCursor, SectionsDetail,
@@ -28,7 +28,7 @@ use thegn_core::remote_table;
 use thegn_core::theme::Hue;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The overlay title — also the marker [`refresh_open`] (and the loop's
+/// The overlay title — also the marker `refresh_open` (and the loop's
 /// "popup open" check for the poll cadence) recognise the popup by.
 pub(crate) const TITLE: &str = "Fleet";
 
@@ -86,7 +86,7 @@ pub(crate) fn fleet_down_tag(stop: bool) -> &'static str {
     if stop { "fleet-stop" } else { "fleet-destroy" }
 }
 
-/// The inverse of [`fleet_down_tag`]: `Some(stop)` for a fleet tag, `None`
+/// The inverse of `fleet_down_tag`: `Some(stop)` for a fleet tag, `None`
 /// for any other confirm.
 pub(crate) fn stop_for_tag(tag: &str) -> Option<bool> {
     match tag {
@@ -383,7 +383,7 @@ fn remotes_sections(snap: &FleetSnapshot, now_ms: i64, health: &dyn HealthSource
     ]
 }
 
-/// [`build_sections`] with the health source injected (tests use a local
+/// `build_sections` with the health source injected (tests use a local
 /// cache; the popup reads the process-wide one). The `mem` / `up` / `life`
 /// columns and the warnings block appear only when some listed row has a
 /// reading, so a fleet with no sampled sandbox renders exactly as before.
@@ -546,6 +546,10 @@ fn build_sections_with(
                 .collect(),
             sel: None,
         }));
+        let more = view.missing.len().saturating_sub(MAX_ROWS);
+        if more > 0 {
+            secs.push(heading(format!("+{more} more"), None));
+        }
     }
 
     secs.push(spacer());
@@ -570,6 +574,13 @@ fn build_sections_with(
         totals.push((
             "unpriced".to_string(),
             cost.unpriced.to_string(),
+            Tok::Hue(Hue::Amber),
+        ));
+    }
+    if cost.sprites.is_some_and(|s| s.partial) {
+        totals.push((
+            "sprites usage".to_string(),
+            "partial window: lower bound".to_string(),
             Tok::Hue(Hue::Amber),
         ));
     }
@@ -643,6 +654,7 @@ mod tests {
             view,
             cost,
             ai: Default::default(),
+            workers: Default::default(),
         }
     }
 
@@ -859,6 +871,29 @@ mod tests {
         assert_theme_tokens_only(&secs);
     }
 
+    /// THE-3460: a partial Sprites usage window shows in the totals as a
+    /// lower bound, in the amber warning hue.
+    #[test]
+    fn partial_sprites_usage_is_flagged_in_the_totals() {
+        let mut s = snap(FleetView::default());
+        s.cost.sprites = Some(fleet_cost::SpritesSpend::default());
+        let lines = texts(&build_sections(&s, NOW).sections);
+        assert!(!lines.iter().any(|l| l.starts_with("sprites usage=")));
+        s.cost.sprites = Some(fleet_cost::SpritesSpend {
+            partial: true,
+            ..fleet_cost::SpritesSpend::default()
+        });
+        let secs = build_sections(&s, NOW).sections;
+        let lines = texts(&secs);
+        assert!(
+            lines
+                .iter()
+                .any(|l| l == "sprites usage=partial window: lower bound"),
+            "{lines:?}"
+        );
+        assert_theme_tokens_only(&secs);
+    }
+
     #[test]
     fn down_and_unrecorded_counts_are_neutral() {
         let mut unrecorded = row("tg-unrecorded", None);
@@ -919,6 +954,38 @@ mod tests {
             .unwrap();
         assert_eq!(table.rows.len(), MAX_ROWS);
         assert!(texts(&secs).iter().any(|l| l == "+6 more: "));
+    }
+
+    #[test]
+    fn missing_rows_cap_with_a_more_line() {
+        let missing: Vec<RecordedSandbox> = (0..MAX_ROWS + 3)
+            .map(|i| RecordedSandbox {
+                worktree: format!("/wt/{i}"),
+                provider: "fly".into(),
+                env: "fly-dev".into(),
+                id: format!("tg-gone-{i}"),
+            })
+            .collect();
+        let secs = build_sections(
+            &snap(FleetView {
+                missing,
+                ..FleetView::default()
+            }),
+            NOW,
+        )
+        .sections;
+        let table = secs
+            .iter()
+            .find_map(|s| match s {
+                Section::Table(t) if t.header.len() == 3 => Some(t),
+                _ => None,
+            })
+            .expect("missing table");
+        assert_eq!(table.rows.len(), MAX_ROWS);
+        assert!(
+            texts(&secs).iter().any(|l| l == "+3 more: "),
+            "the hidden missing rows are counted"
+        );
     }
 
     #[test]

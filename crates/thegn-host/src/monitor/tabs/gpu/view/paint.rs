@@ -138,8 +138,9 @@ fn paint_sparkline_runs(
     plot: Rect,
     surface: &mut Surface,
 ) {
-    let braille = crate::monitor::graphs::table().braille;
-    let graph = crate::monitor::kit::history_rect::graph_rect(plot, values.len(), braille);
+    // A sparkline cell holds one sample whatever the raster table, so the
+    // plot is sized one column per sample even on braille tables.
+    let graph = crate::monitor::kit::history_rect::graph_rect(plot, values.len(), false);
     if values.iter().all(|value| value.is_finite()) {
         crate::monitor::graphs::paint_sparkline(values, graph.cols, ramp, graph, surface);
         return;
@@ -823,4 +824,54 @@ fn clock_label(current: Option<u32>, levels: &[u32], absent: &str) -> String {
 
 fn bytes(value: u64) -> String {
     crate::monitor::kit::edge_fmt(NumFmt::default()).fmt(value as f64, Unit::Bytes, 8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::paint_sparkline_runs;
+    use crate::caps;
+    use crate::compositor::Rect;
+    use termwiz::surface::Surface;
+    use thegn_core::termcaps::UnicodeLevel;
+
+    fn inked_cells(surface: &Surface) -> usize {
+        surface.screen_lines()[0]
+            .visible_cells()
+            .filter(|cell| cell.str() != " " && !cell.str().is_empty())
+            .count()
+    }
+
+    #[test]
+    fn short_sparklines_keep_one_column_per_sample_on_braille_tables() {
+        // A sparkline cell holds one sample even when the raster table is
+        // braille, so a 10-sample history in a 40-column row needs 10 cells.
+        for values in [[0.5_f32; 10], {
+            let mut gap = [0.5_f32; 10];
+            gap[4] = f32::NAN;
+            gap
+        }] {
+            let mut surface = Surface::new(40, 1);
+            caps::test_override::with_unicode(UnicodeLevel::Full, || {
+                assert!(crate::monitor::graphs::table().braille);
+                paint_sparkline_runs(
+                    &values,
+                    thegn_core::theme::RampId::Util,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        cols: 40,
+                        rows: 1,
+                    },
+                    &mut surface,
+                );
+            });
+            let finite = values.iter().filter(|value| value.is_finite()).count();
+            assert_eq!(
+                inked_cells(&surface),
+                finite,
+                "every finite sample keeps its own cell: {:?}",
+                surface.screen_chars_to_string()
+            );
+        }
+    }
 }

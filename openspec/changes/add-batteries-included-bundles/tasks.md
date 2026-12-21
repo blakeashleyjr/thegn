@@ -14,7 +14,10 @@
       matrix, including bundled/delegated components and fallbacks.
 - [x] 2.2 Add explicit standalone-Linux batteries mode or a deterministic
       package-native equivalent without implicit terminal/font replacement.
-- [ ] 2.3 Complete the macOS terminal/font/config/binary artifact and launcher.
+- [ ] 2.3 Add opt-in macOS app generation with bundled Thegn, Alacritty, and
+      Fira Code Nerd Font; generate user-local Alacritty/Fontconfig state and
+      cover the bundle and launch flow with fixtures. Clean-host rehearsal is
+      tracked separately in 3.2.
 - [x] 2.4 Defer Windows batteries support to THE-140/THE-145 and document the
       supported Linux-host fallback; implement it only after native evidence
       is green. This satisfies the explicit-decision branch of the contract,

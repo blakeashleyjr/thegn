@@ -40,6 +40,11 @@ pub struct ComputeMeterRow {
 
 pub trait ComputeLedgerStore {
     fn compute_budget(&self, scope: &str) -> Result<Option<ComputeBudgetRow>>;
+    /// Capped ledger scopes with a `zone:` prefix, including zones absent from config.
+    fn capped_zone_compute_budget_scopes(&self) -> Result<Vec<String>>;
+    /// Backfill a monthly reset for legacy rows that have spend but no window.
+    /// Existing spend and kill-switch state are preserved.
+    fn recover_compute_budget_window(&self, scope: &str, now_ms: i64) -> Result<()>;
     /// Set caps only — spend is never clobbered (the `sync_budget_caps`
     /// contract).
     fn set_compute_budget_limits(
@@ -54,6 +59,10 @@ pub trait ComputeLedgerStore {
     /// Returns `(spent_after, killed)`.
     fn add_compute_spend(&self, scope: &str, cost: f64, now_ms: i64) -> Result<(f64, bool)>;
     fn start_compute_meter(&self, m: &ComputeMeterRow) -> Result<()>;
+    /// Atomically admit one managed-host meter if registered managed hosts
+    /// plus outstanding fixed meters are below `max_hosts`. The inserted
+    /// meter is the durable create reservation and remains live until stopped.
+    fn admit_managed_host_meter(&self, m: &ComputeMeterRow, max_hosts: u32) -> Result<bool>;
     /// All meters not yet stopped.
     fn live_compute_meters(&self) -> Result<Vec<ComputeMeterRow>>;
     /// Advance one meter's watermark to `now_ms`, returning the cost accrued

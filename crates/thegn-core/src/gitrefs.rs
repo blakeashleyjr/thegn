@@ -204,7 +204,7 @@ fn parse_track(track: &str) -> anyhow::Result<(usize, usize, bool)> {
 }
 
 /// Parse `git for-each-ref refs/heads --sort=-committerdate --format=
-/// %(HEAD)%x1f%(refname:short)%x1f%(upstream:short)%x1f%(upstream:track)%x1f%(objectname)%x1f%(committerdate:unix)%x1f%(contents:subject)`
+/// %(HEAD)%x1f%(refname)%x1f%(upstream:short)%x1f%(upstream:track)%x1f%(objectname)%x1f%(committerdate:unix)%x1f%(contents:subject)`
 /// output. `%(HEAD)` is "*" on the current branch (detached HEAD simply emits
 /// no starred row). An empty `%(upstream:short)` means no upstream. Non-empty
 /// output must end with `\n` (git terminates every record); otherwise it is
@@ -238,7 +238,11 @@ fn parse_branches_with_limits(
                 "malformed branch marker on row {}",
                 line_no + 1
             );
-            let name = it.next().ok_or_else(malformed)?.to_string();
+            let name = it.next().ok_or_else(malformed)?;
+            let name = name
+                .strip_prefix("refs/heads/")
+                .ok_or_else(malformed)?
+                .to_string();
             anyhow::ensure!(!name.is_empty(), "empty branch name on row {}", line_no + 1);
             anyhow::ensure!(
                 names.insert(name.clone()),
@@ -517,7 +521,7 @@ pub fn parse_bisect(
 }
 
 /// Scan bisect command stdout for the culprit line, anchored to the start of a
-/// line with a 40-hex sha (so a commit subject quoting the phrase mid-line can't
+/// line with a full 40- or 64-hex sha (so a commit subject quoting the phrase mid-line can't
 /// fool it). git prints `"<full-sha> is the first <term> commit"`, where older
 /// git used the bare term (`bad`) and git >= 2.55 quotes it (`'bad'`); custom
 /// bisect terms flow through the same way (`'broken'`). We accept a single
@@ -525,8 +529,10 @@ pub fn parse_bisect(
 /// matches every form without being fooled by a subject that keeps going.
 pub fn find_culprit(stdout: &str) -> Option<String> {
     stdout.lines().find_map(|line| {
-        let (sha, rest) = line.split_at_checked(40)?;
-        if !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        // SHA-1 repos print 40 hex digits, `objectFormat=sha256` repos 64.
+        let hex_len = line.bytes().take_while(u8::is_ascii_hexdigit).count();
+        let (sha, rest) = line.split_at(hex_len);
+        if !valid_oid(sha) {
             return None;
         }
         let term = rest
@@ -538,14 +544,22 @@ pub fn find_culprit(stdout: &str) -> Option<String> {
 }
 
 /// Parse `git version` output ("git version 2.43.0"; vendor suffixes like
-/// "2.39.2.windows.1" only contribute their first three components) into
-/// (major, minor, patch). A missing/non-numeric patch is 0; anything without
+/// "2.39.2.windows.1" or "2.39.3 (Apple Git-146)" only contribute their
+/// first three components) into (major, minor, patch). The patch is its
+/// leading digits; a missing/non-numeric patch is 0; anything without
 /// numeric major.minor is `None`.
 pub fn parse_git_version(out: &str) -> Option<(u32, u32, u32)> {
-    let mut it = out.trim().strip_prefix("git version ")?.split('.');
+    let version = out.trim().strip_prefix("git version ")?.split_whitespace().next()?;
+    let mut it = version.split('.');
     let major = it.next()?.parse().ok()?;
     let minor = it.next()?.parse().ok()?;
-    let patch = it.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = it
+        .next()
+        .and_then(|p| {
+            let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+            p[..digits].parse().ok()
+        })
+        .unwrap_or(0);
     Some((major, minor, patch))
 }
 
@@ -687,7 +701,7 @@ mod tests {
     fn branch_row(head: &str, name: &str, upstream: &str, track: &str) -> String {
         [
             head,
-            name,
+            &format!("refs/heads/{name}"),
             upstream,
             track,
             &"d".repeat(40),
@@ -1084,6 +1098,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn culprit_found_in_sha256_repository() {
+        // `extensions.objectFormat=sha256` repos print a 64-hex culprit sha.
+        let sha = "0123456789abcdef".repeat(4);
+        let out =
+            format!("Bisecting: 0 revisions left\n{sha} is the first bad commit\ncommit {sha}\n");
+        assert_eq!(find_culprit(&out).as_deref(), Some(sha.as_str()));
+        assert_eq!(
+            find_culprit(&format!("{sha} is the first 'broken' commit")).as_deref(),
+            Some(sha.as_str())
+        );
+        // Neither a 63/65-digit run nor a 41-digit run is a full object id.
+        for len in [41, 63, 65] {
+            assert_eq!(
+                find_culprit(&format!("{} is the first bad commit", "a".repeat(len))),
+                None,
+                "{len}-digit sha accepted"
+            );
+        }
+        // parse_bisect already accepts 64-hex refs and HEAD; pin it.
+        let good = "1".repeat(64);
+        let st = parse_bisect(
+            &format!("bad{US}{sha}\ngood-{good}{US}{good}\n"),
+            None,
+            &sha,
+        )
+        .unwrap();
+        assert_eq!(st.bad.as_deref(), Some(sha.as_str()));
+        assert_eq!(st.good, vec![good]);
+        assert_eq!(st.current, sha);
+    }
+
     // --- version ---
 
     #[test]
@@ -1096,10 +1142,35 @@ mod tests {
         );
         // Two-component versions get patch 0.
         assert_eq!(parse_git_version("git version 2.30"), Some((2, 30, 0)));
+        // Apple's build appends a parenthesised vendor tag to the patch.
+        assert_eq!(
+            parse_git_version("git version 2.39.3 (Apple Git-146)\n"),
+            Some((2, 39, 3))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.50.0-rc1"),
+            Some((2, 50, 0))
+        );
         assert_eq!(parse_git_version("garbage"), None);
         assert_eq!(parse_git_version(""), None);
         assert_eq!(parse_git_version("git version x.y.z"), None);
         assert_eq!(parse_git_version("git version 2.nope.0"), None);
+    }
+
+    #[test]
+    fn version_two_component_with_vendor_suffix() {
+        // THE-3382: the minor token "50 (vendor)" must contribute its digits.
+        let v = parse_git_version("git version 2.50 (vendor)");
+        assert_eq!(v, Some((2, 50, 0)));
+        assert!(supports_stash_staged(v.unwrap()));
+        assert_eq!(
+            parse_git_version("git version 2.50 (Vendor 1.2.3)"),
+            Some((2, 50, 0))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.34 (Apple Git-1)"),
+            Some((2, 34, 0))
+        );
     }
 
     #[test]
@@ -1271,7 +1342,7 @@ mod tests {
             _ => (" ", "origin/gone", "[gone]"),
         };
         format!(
-            "{head}{US}feat/\u{e9}-{n}{US}{upstream}{US}{track}{US}{}{US}{}{US}{LINE_HOSTILE}\n",
+            "{head}{US}refs/heads/feat/\u{e9}-{n}{US}{upstream}{US}{track}{US}{}{US}{}{US}{LINE_HOSTILE}\n",
             oid(n + 1),
             300 + n
         )
@@ -1645,7 +1716,7 @@ mod tests {
         let row_with = |index: usize, value: &str| {
             let mut fields: [String; 7] = [
                 "*".to_string(),
-                "main".to_string(),
+                "refs/heads/main".to_string(),
                 "origin/main".to_string(),
                 "[ahead 1, behind 2]".to_string(),
                 oid(1),
@@ -1655,7 +1726,7 @@ mod tests {
             fields[index] = value.to_string();
             format!("{}\n", fields.join("\u{1f}"))
         };
-        let good = row_with(1, "main");
+        let good = row_with(1, "refs/heads/main");
         let short = good.replacen("\u{1f}subject", "", 1);
         let doubled = good.replacen("main\u{1f}", "main\u{1f}\u{1f}", 1);
         let table = vec![
@@ -1664,7 +1735,7 @@ mod tests {
                 row_with(0, "x"),
                 "malformed branch marker on row 1",
             ),
-            ("empty name", row_with(1, ""), "empty branch name on row 1"),
+            ("empty name", row_with(1, "refs/heads/"), "empty branch name on row 1"),
             (
                 "bad track",
                 row_with(3, "[ahead x]"),
@@ -1724,7 +1795,9 @@ mod tests {
 
     #[test]
     fn branches_signed_date_is_rejected_and_extra_separator_fields_are_accepted() {
-        let row = |date: &str| format!("*{US}main{US}{US}{US}{}{US}{date}{US}a{US}b\n", oid(1));
+        let row = |date: &str| {
+            format!("*{US}refs/heads/main{US}{US}{US}{}{US}{date}{US}a{US}b\n", oid(1))
+        };
         let table = [
             ("plus-signed date", row("+5"), "malformed branch row 1"),
             ("minus-signed date", row("-5"), "malformed branch row 1"),

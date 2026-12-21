@@ -4,7 +4,7 @@
 //! CSV tables and Jupyter notebooks render as aligned text through the same
 //! `FilePreview` line list the plain-text route uses — no new render substrate,
 //! no graphics. (Image / Mermaid / PDF-page rasters take the graphics path in
-//! [`crate::graphics`] instead.) Kept pure + unit-tested here; the host just
+//! `crate::graphics` instead.) Kept pure + unit-tested here; the host just
 //! feeds the resulting lines to the preview pane.
 
 use thegn_core::preview::{CellKind, CsvTable, Notebook};
@@ -19,36 +19,154 @@ pub fn csv_lines(table: &CsvTable) -> Vec<String> {
         return vec!["(empty table)".to_string()];
     }
     let widths = &table.col_widths;
-    let mut out = Vec::with_capacity(table.rows.len() + 2);
-
-    let render_row = |cells: &[String]| -> String {
-        (0..table.cols)
-            .map(|c| {
-                let cell = cells.get(c).map(String::as_str).unwrap_or("");
-                pad_or_truncate(cell, widths.get(c).copied().unwrap_or(0))
-            })
-            .collect::<Vec<_>>()
-            .join(SEP)
-    };
+    let mut out = Vec::with_capacity(table.rows.len().min(crate::preview_pane::PREVIEW_MAX_LINES));
+    let mut total_bytes = 0;
 
     let mut iter = table.rows.iter();
     if let Some(header) = iter.next() {
-        out.push(render_row(header));
+        if !push_csv_line(
+            &mut out,
+            render_row(header, table.cols, widths),
+            &mut total_bytes,
+        ) {
+            return out;
+        }
         // Underline the header, matching the grid layout (─ under cells, ┼ under separators).
-        let underline = widths
-            .iter()
-            .map(|w| "─".repeat(*w))
-            .collect::<Vec<_>>()
-            .join("─┼─");
-        out.push(underline);
+        if !push_csv_line(
+            &mut out,
+            render_underline(table.cols, widths),
+            &mut total_bytes,
+        ) {
+            return out;
+        }
     }
     for row in iter {
-        out.push(render_row(row));
+        if out.len() >= crate::preview_pane::PREVIEW_MAX_LINES
+            || total_bytes >= crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES
+        {
+            push_csv_marker(&mut out, &mut total_bytes);
+            return out;
+        }
+        if !push_csv_line(
+            &mut out,
+            render_row(row, table.cols, widths),
+            &mut total_bytes,
+        ) {
+            return out;
+        }
     }
     if table.truncated {
-        out.push(format!("… (truncated at {} rows)", table.rows.len()));
+        let line = format!("… (truncated at {} rows)", table.rows.len());
+        if !push_csv_line(&mut out, line, &mut total_bytes) {
+            return out;
+        }
     }
     out
+}
+
+/// Replace each control character (tab, a quoted newline, ESC, …) with one
+/// space. One char in, one char out keeps the core's column widths exact, and
+/// nothing downstream (`bounded_line` expands tabs) can widen the cell later.
+fn printable_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    if cell.chars().any(char::is_control) {
+        cell.chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect::<String>()
+            .into()
+    } else {
+        cell.into()
+    }
+}
+
+fn render_row(cells: &[String], cols: usize, widths: &[usize]) -> String {
+    let mut line = String::new();
+    for c in 0..cols {
+        if c > 0 && !append_bounded(&mut line, SEP) {
+            break;
+        }
+        let cell = cells.get(c).map(String::as_str).unwrap_or("");
+        let width = widths
+            .get(c)
+            .copied()
+            .unwrap_or(0)
+            .min(thegn_core::preview::MAX_COL_WIDTH);
+        let cell = pad_or_truncate(&printable_cell(cell), width);
+        if !append_bounded(&mut line, &cell) {
+            break;
+        }
+    }
+    line
+}
+
+fn render_underline(cols: usize, widths: &[usize]) -> String {
+    let mut line = String::new();
+    for c in 0..cols {
+        if c > 0 && !append_bounded(&mut line, "─┼─") {
+            break;
+        }
+        let width = widths
+            .get(c)
+            .copied()
+            .unwrap_or(0)
+            .min(thegn_core::preview::MAX_COL_WIDTH);
+        for _ in 0..width {
+            if !append_bounded(&mut line, "─") {
+                return line;
+            }
+        }
+    }
+    line
+}
+
+/// Append a small rendering fragment, replacing the tail with an ellipsis if
+/// the line would exceed the shared preview line budget.
+fn append_bounded(line: &mut String, fragment: &str) -> bool {
+    let max = crate::preview_pane::PREVIEW_MAX_LINE_BYTES;
+    if line.len().saturating_add(fragment.len()) <= max {
+        line.push_str(fragment);
+        return true;
+    }
+
+    let ellipsis = crate::caps::active_glyphs().ellipsis;
+    let limit = max.saturating_sub(ellipsis.len());
+    let mut boundary = line.len().min(limit);
+    while !line.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    line.truncate(boundary);
+    line.push_str(ellipsis);
+    false
+}
+
+/// Retain a rendered CSV line, or stop with a marker before exceeding either
+/// shared preview cap. Rows are rendered incrementally, so discarded rows do
+/// not allocate their padded grid strings.
+fn push_csv_line(out: &mut Vec<String>, line: String, total_bytes: &mut usize) -> bool {
+    if out.len() < crate::preview_pane::PREVIEW_MAX_LINES
+        && (*total_bytes).saturating_add(line.len()) <= crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES
+    {
+        *total_bytes += line.len();
+        out.push(line);
+        true
+    } else {
+        push_csv_marker(out, total_bytes);
+        false
+    }
+}
+
+fn push_csv_marker(out: &mut Vec<String>, total_bytes: &mut usize) {
+    let marker = crate::caps::active_glyphs().ellipsis;
+    while out.len() >= crate::preview_pane::PREVIEW_MAX_LINES
+        || (*total_bytes).saturating_add(marker.len())
+            > crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES
+    {
+        let Some(dropped) = out.pop() else {
+            break;
+        };
+        *total_bytes -= dropped.len();
+    }
+    *total_bytes += marker.len();
+    out.push(marker.to_string());
 }
 
 /// Pad `s` with spaces to display width `w`, or truncate to `w` with a trailing
@@ -162,10 +280,46 @@ mod tests {
         assert!(lines[0].ends_with('…'));
     }
 
+    /// Regression (THE-3502): a tab inside a quoted cell was measured as one
+    /// char but expanded to four spaces by `bounded_line`, shifting every later
+    /// column. Control characters must render one column wide.
+    #[test]
+    fn csv_control_chars_in_cells_keep_columns_aligned() {
+        let t = CsvTable::parse(Path::new("a.csv"), "a,b\n\"x\ty\",z\n\"p\nq\",r\nplain,s\n");
+        let lines: Vec<String> = csv_lines(&t)
+            .iter()
+            .map(|l| crate::preview_pane::bounded_line(l))
+            .collect();
+        assert_eq!(lines[2], "x y   │ z");
+        assert_eq!(lines[3], "p q   │ r");
+        let sep_col = |l: &str| l.chars().position(|c| c == '│');
+        for line in [&lines[0], &lines[2], &lines[3], &lines[4]] {
+            assert_eq!(sep_col(line), sep_col(&lines[4]), "{lines:?}");
+        }
+    }
+
     #[test]
     fn csv_empty_is_placeholder() {
         let t = CsvTable::parse(Path::new("a.csv"), "");
         assert_eq!(csv_lines(&t), vec!["(empty table)".to_string()]);
+    }
+
+    #[test]
+    fn csv_ragged_rows_stop_rendering_at_total_byte_budget() {
+        let cols = 1_000;
+        let mut input = format!("{}{}\n", "x".repeat(40), ",".repeat(cols - 1));
+        input.push_str(&"x\n".repeat(1_500));
+        let table = CsvTable::parse(Path::new("ragged.csv"), &input);
+
+        let lines = csv_lines(&table);
+        let total_bytes: usize = lines.iter().map(String::len).sum();
+
+        assert!(total_bytes <= crate::preview_pane::PREVIEW_MAX_TOTAL_BYTES);
+        assert!(lines.len() < table.rows.len() + 2);
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(crate::caps::active_glyphs().ellipsis)
+        );
     }
 
     #[test]

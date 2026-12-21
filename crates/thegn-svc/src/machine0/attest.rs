@@ -8,6 +8,8 @@ pub struct Attestation {
     pub version: u32,
     pub vm_name: String,
     pub vm_id: String,
+    pub controller_id: String,
+    pub provider_authority: String,
     pub flake_identity: String,
     pub attested_at: i64,
 }
@@ -87,7 +89,7 @@ pub fn load_in(root: &Path, vm_name: &str) -> Option<Attestation> {
             return None;
         }
     };
-    if record.version != 1 || record.vm_name != checked {
+    if record.version != 2 || record.vm_name != checked {
         tracing::warn!(
             path = %path.display(),
             version = record.version,
@@ -114,17 +116,34 @@ pub fn remove_in(root: &Path, vm_name: &str) -> std::io::Result<()> {
     let name = crate::vps::registry::checked_name(vm_name).map_err(|error| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
     })?;
-    match std::fs::remove_file(dir_in(root).join(format!("{name}.json"))) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    // Cleanup must not create directories or change their permissions. Walk
+    // only existing components without following links, and keep the unlink
+    // relative to the checked directory.
+    let Some(dir) =
+        thegn_core::fsperm::open_existing_dir_beneath(root, Path::new("machine0/attest"))?
+    else {
+        return Ok(());
+    };
+    dir.remove_file(&format!("{name}.json"))?;
+    Ok(())
 }
 
-pub fn attested(record: Option<&Attestation>, vm_id: &str, flake_identity: &str) -> bool {
+pub fn attested(
+    record: Option<&Attestation>,
+    vm_id: &str,
+    controller_id: &str,
+    provider_authority: &str,
+    flake_identity: &str,
+) -> bool {
     !vm_id.is_empty()
-        && record
-            .is_some_and(|record| record.vm_id == vm_id && record.flake_identity == flake_identity)
+        && !controller_id.is_empty()
+        && !provider_authority.is_empty()
+        && record.is_some_and(|record| {
+            record.vm_id == vm_id
+                && record.controller_id == controller_id
+                && record.provider_authority == provider_authority
+                && record.flake_identity == flake_identity
+        })
 }
 
 #[cfg(test)]
@@ -133,26 +152,98 @@ mod tests {
 
     fn sample() -> Attestation {
         Attestation {
-            version: 1,
+            version: 2,
             vm_name: "dev".to_string(),
             vm_id: "vm-1".to_string(),
+            controller_id: "controller-1".to_string(),
+            provider_authority: "https://app.machine0.io:443".to_string(),
             flake_identity: "tree:abc".to_string(),
             attested_at: 123,
         }
     }
 
     #[test]
-    fn attested_requires_same_vm_id_and_identity() {
+    fn attested_requires_same_vm_controller_provider_and_flake_identity() {
         let record = sample();
         let cases = [
-            (Some(&record), "vm-1", "tree:abc", true),
-            (Some(&record), "vm-2", "tree:abc", false),
-            (Some(&record), "vm-1", "tree:def", false),
-            (Some(&record), "", "tree:abc", false),
-            (None, "vm-1", "tree:abc", false),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                true,
+            ),
+            (
+                Some(&record),
+                "vm-2",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-2",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://other.example:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:def",
+                false,
+            ),
+            (
+                Some(&record),
+                "",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
+            (
+                Some(&record),
+                "vm-1",
+                "controller-1",
+                "",
+                "tree:abc",
+                false,
+            ),
+            (
+                None,
+                "vm-1",
+                "controller-1",
+                "https://app.machine0.io:443",
+                "tree:abc",
+                false,
+            ),
         ];
-        for (record, vm_id, identity, expected) in cases {
-            assert_eq!(attested(record, vm_id, identity), expected);
+        for (record, vm_id, controller_id, authority, identity, expected) in cases {
+            assert_eq!(
+                attested(record, vm_id, controller_id, authority, identity),
+                expected
+            );
         }
     }
 
@@ -295,12 +386,106 @@ mod tests {
     }
 
     #[test]
+    fn load_treats_legacy_attestation_version_as_unattested() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = dir_in(root.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "vm_name": "dev",
+            "vm_id": "vm-1",
+            "flake_identity": "tree:abc",
+            "attested_at": 123
+        });
+        std::fs::write(dir.join("dev.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        assert!(load_in(root.path(), "dev").is_none());
+    }
+
+    #[test]
     fn remove_is_idempotent() {
         let root = tempfile::tempdir().unwrap();
         store_in(root.path(), &sample()).unwrap();
         remove_in(root.path(), "dev").unwrap();
         remove_in(root.path(), "dev").unwrap();
         assert!(load_in(root.path(), "dev").is_none());
+    }
+
+    #[test]
+    fn remove_without_an_attest_directory_is_ok_and_creates_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        remove_in(root.path(), "dev").unwrap();
+        assert!(std::fs::symlink_metadata(root.path().join("machine0")).is_err());
+    }
+
+    #[test]
+    fn remove_does_not_change_existing_attest_directory_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        match thegn_core::fsperm::set_mode_for_test(&dir, 0o755) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("fixture mode: {error}"),
+        }
+
+        remove_in(root.path(), "dev").unwrap();
+
+        assert_eq!(thegn_core::fsperm::mode_bits(&dir).unwrap(), Some(0o755));
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_attest_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let machine0 = root.path().join("machine0");
+        let dir = machine0.join("attest");
+        let victim = root.path().join("victim");
+        std::fs::create_dir(&machine0).unwrap();
+        thegn_core::fsperm::restrict_dir_to_owner(&machine0).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("dev.json"), b"victim").unwrap();
+        if let Err(error) = thegn_core::fsperm::create_symlink(&victim, &dir, true) {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(std::fs::read(victim.join("dev.json")).unwrap(), b"victim");
+    }
+
+    #[test]
+    fn remove_refuses_a_symlinked_machine0_directory_without_touching_victim() {
+        let root = tempfile::tempdir().unwrap();
+        let victim = root.path().join("victim");
+        std::fs::create_dir_all(victim.join("attest")).unwrap();
+        std::fs::write(victim.join("attest").join("dev.json"), b"victim").unwrap();
+        if let Err(error) =
+            thegn_core::fsperm::create_symlink(&victim, &root.path().join("machine0"), true)
+        {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                ),
+                "unexpected symlink fixture error: {error}"
+            );
+            return;
+        }
+
+        assert!(remove_in(root.path(), "dev").is_err());
+        assert_eq!(
+            std::fs::read(victim.join("attest").join("dev.json")).unwrap(),
+            b"victim"
+        );
     }
 
     #[test]

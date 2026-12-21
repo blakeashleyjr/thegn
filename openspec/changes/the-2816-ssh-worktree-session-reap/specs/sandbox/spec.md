@@ -24,6 +24,20 @@ host that is unreachable MUST produce a warning without preventing removal.
 - **WHEN** the remote session reaper runs after the worktree's session is gone
 - **THEN** it succeeds without changing unrelated sessions
 
+#### Scenario: Worktree paths contain backslashes or repeated whitespace
+
+- **WHEN** `wt rm` reaps sessions for a remote worktree whose path contains a
+  backslash, repeated spaces, or a tab
+- **THEN** it matches the exact command arguments for that path and stops only
+  the associated session masters
+
+#### Scenario: Select the session master by its program name
+
+- **WHEN** the worktree's process tree contains a `dtach` or `mosh-server`
+  program and another process merely mentions that name in its arguments
+- **THEN** the reaper stops the actual master and leaves the other process
+  running
+
 #### Scenario: Tear down an SSH environment
 
 - **WHEN** `env down` pulls back and removes an SSH worktree

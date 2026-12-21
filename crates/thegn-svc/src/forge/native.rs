@@ -196,7 +196,7 @@ query($owner:String!,$repo:String!,$head:String!){
     pullRequests(headRefName:$head, first:20, states:[OPEN,MERGED,CLOSED],
                  orderBy:{field:UPDATED_AT, direction:DESC}){
       nodes{
-        number title state url author{login ... on User{id}} isDraft headRefName headRefOid baseRefName
+        number title body labels(first:100){nodes{name}} state url author{login ... on User{id}} isDraft headRefName headRefOid baseRefName
         headRepositoryOwner{login}
         headRepository{nameWithOwner}
         mergeable mergeStateStatus reviewDecision
@@ -378,6 +378,17 @@ fn parse_graphql_pr_status_for(
             let mut pr = PrStatus {
                 number,
                 title: s("title"),
+                body: node.get("body").and_then(Value::as_str).map(str::to_owned),
+                labels: node
+                    .get("labels")
+                    .and_then(|labels| labels.get("nodes"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|label| {
+                        label.get("name").and_then(Value::as_str).map(str::to_owned)
+                    })
+                    .collect(),
                 state: s("state"),
                 url: s("url"),
                 author: node
@@ -614,7 +625,7 @@ pub fn poll_backoff_error() -> Option<ForgeError> {
 fn shared_http_client() -> Result<&'static reqwest::Client, ForgeError> {
     HTTP_CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
+            crate::reqwest_client_builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .no_gzip()
                 .no_brotli()
@@ -959,22 +970,27 @@ fn retry_delay(
     headers: &reqwest::header::HeaderMap,
     rate_limited: bool,
 ) -> Option<std::time::Duration> {
-    let retry_after = headers.get(reqwest::header::RETRY_AFTER).and_then(|value| {
-        let value = value.to_str().ok()?.trim();
-        if let Ok(seconds) = value.parse::<u64>() {
-            return Some(std::time::Duration::from_secs(seconds));
-        }
-        let retry_at = chrono::DateTime::parse_from_rfc2822(value)
-            .ok()?
-            .timestamp();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs() as i64;
-        Some(std::time::Duration::from_secs(
-            retry_at.saturating_sub(now).max(0) as u64,
-        ))
-    });
+    let retry_after = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| {
+            let value = value.to_str().ok()?.trim();
+            if let Ok(seconds) = value.parse::<u64>() {
+                return Some(std::time::Duration::from_secs(seconds));
+            }
+            let retry_at = chrono::DateTime::parse_from_rfc2822(value)
+                .ok()?
+                .timestamp();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs() as i64;
+            Some(std::time::Duration::from_secs(
+                retry_at.saturating_sub(now).max(0) as u64,
+            ))
+        })
+        // `Retry-After: 0` (or a past HTTP date) carries no backoff; let a future
+        // `x-ratelimit-reset` decide instead of opening the circuit for zero time.
+        .filter(|delay| !delay.is_zero());
     let reset = headers
         .get("x-ratelimit-reset")
         .and_then(|value| value.to_str().ok())
@@ -1450,7 +1466,8 @@ mod tests {
         // StatusContext + one pending CheckRun.
         let resp = serde_json::json!({
           "data": { "repository": { "pullRequests": { "nodes": [{
-            "number": 42, "title": "Add native host", "state": "OPEN",
+            "number": 42, "title": "Add native host", "body": "Description", "state": "OPEN",
+            "labels": {"nodes": [{"name":"feature"}]},
             "url": "https://github.com/x/y/pull/42", "isDraft": false,
             "headRefName": "feat", "baseRefName": "main",
             "headRepository": {"nameWithOwner": "x/y"},
@@ -1470,6 +1487,8 @@ mod tests {
             PanelState::Pr(pr) => {
                 assert_eq!(pr.number, 42);
                 assert_eq!(pr.title, "Add native host");
+                assert_eq!(pr.body.as_deref(), Some("Description"));
+                assert_eq!(pr.labels, ["feature"]);
                 assert_eq!(pr.state, "OPEN");
                 assert_eq!(pr.base_ref_name, "main");
                 assert_eq!(pr.review_decision.as_deref(), Some("APPROVED"));

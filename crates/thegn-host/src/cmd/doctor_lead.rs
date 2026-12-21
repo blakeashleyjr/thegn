@@ -170,6 +170,20 @@ pub(crate) fn check_network(network: thegn_core::config_lead::LeadNetwork) -> Ch
     }
 }
 
+pub(crate) fn check_macos_keychain(platform: &str, allowed: bool) -> Option<Check> {
+    (platform == "macos").then(|| {
+        check(
+            "keychain",
+            Level::Info,
+            format!(
+                "login keychain access is {} ([lead] macos_keychain = {allowed})",
+                if allowed { "allowed" } else { "denied" }
+            ),
+            None,
+        )
+    })
+}
+
 pub(crate) struct DaemonFacts {
     pub enabled: bool,
     pub answers: bool,
@@ -464,8 +478,8 @@ pub(crate) fn check_push(f: &PushFacts) -> Check {
         return check("push", Level::Warn, "push: no topic configured", None);
     }
     let mut problems = Vec::new();
-    if !f.token_is_secret_ref {
-        problems.push("a push topic's token is not a secret ref (env:/file:)");
+    if f.inbox_enabled && f.redeem_allowed && !f.token_is_secret_ref {
+        problems.push("phone approvals require token-protected push topics (env:/file:)");
     }
     if !f.inbox_enabled {
         problems.push("inbox disabled");
@@ -665,6 +679,9 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         ));
         checks.push(check_sandbox(crate::platform::lead_sandbox_available()));
         checks.push(check_network(lead.network));
+        if let Some(keychain) = check_macos_keychain(std::env::consts::OS, lead.macos_keychain) {
+            checks.push(keychain);
+        }
         let probe = if cfg.daemon.enabled {
             super::doctor::probe_daemon_channel(cfg)
         } else {
@@ -807,22 +824,7 @@ pub(crate) fn inspect(cfg: &Config) -> LeadReadiness {
         max_spawns_per_day: auto.max_spawns_per_day,
         paused,
     }));
-    let push = &cfg.notifications.push;
-    let is_ref = |t: &str| {
-        let t = t.trim();
-        t.starts_with("env:") || t.starts_with("file:")
-    };
-    checks.push(check_push(&PushFacts {
-        topic_set: !push.topic.trim().is_empty(),
-        token_is_secret_ref: is_ref(&push.token)
-            && push
-                .sinks
-                .iter()
-                .all(|s| s.topic.trim().is_empty() || is_ref(&s.token)),
-        inbox_enabled: push.inbox.enabled,
-        inbox_secret_set: !push.inbox.inbox_secret.trim().is_empty(),
-        redeem_allowed: push.inbox.allow.iter().any(|a| a == "approvals.redeem"),
-    }));
+    checks.push(check_push(&push_facts(&cfg.notifications.push)));
     let reply = if cfg.daemon.enabled {
         super::inbox::daemon_producers_status(cfg)
     } else {
@@ -864,6 +866,29 @@ fn worker_facts(cfg: &Config, root: &str) -> WorkerFacts {
     }
 }
 
+/// Push facts over the sinks that actually publish (`effective_sinks`: the
+/// scalar fields only when no `[[sinks]]` are listed). An empty token is a
+/// public topic, not a raw secret.
+fn push_facts(push: &thegn_core::config_push::PushConfig) -> PushFacts {
+    let is_ref = |t: &str| {
+        let t = t.trim();
+        t.starts_with("env:") || t.starts_with("file:")
+    };
+    PushFacts {
+        topic_set: push.is_configured(),
+        // Approval delivery checks both legacy fields and every named sink,
+        // even when named sinks take over ordinary notification publishing.
+        token_is_secret_ref: (push.topic.trim().is_empty() || is_ref(&push.token))
+            && push
+                .sinks
+                .iter()
+                .all(|s| s.topic.trim().is_empty() || is_ref(&s.token)),
+        inbox_enabled: push.inbox.enabled,
+        inbox_secret_set: !push.inbox.inbox_secret.trim().is_empty(),
+        redeem_allowed: push.inbox.allow.iter().any(|a| a == "approvals.redeem"),
+    }
+}
+
 fn inbox_facts(
     cfg: &Config,
     reply: Option<&thegn_core::producer_status::ProducersStatusReply>,
@@ -894,25 +919,8 @@ fn inbox_facts(
 }
 
 fn producer_facts(cfg: &Config, db: Option<&thegn_core::db::Db>) -> ProducerFacts {
-    let mut rules = cfg
-        .effective_automations()
-        .compiled_rules()
-        .unwrap_or_default();
-    if let Some(db) = db {
-        rules = crate::automation_runtime::with_lead_rules(db, rules);
-    }
-    let push = &cfg.notifications.push;
-    let inputs = thegn_core::producer_arm::ArmInputs {
-        daemon_enabled: cfg.daemon.enabled,
-        headless: cfg.daemon.headless_producers,
-        rules: &rules,
-        autopilot_any: cfg.autopilot.enabled,
-        pr_queue_enabled: cfg.pr_queue.enabled,
-        github_mentions: cfg.notifications.github_mentions,
-        push_configured: !push.topic.trim().is_empty(),
-        inbox_any: thegn_core::producer_arm::inbox_armable(cfg),
-    };
-    let armed = thegn_core::producer_arm::armed_kinds(&inputs);
+    // The daemon's own arming, so doctor never disagrees with what it runs.
+    let armed = crate::daemon::producers::armed_kinds_for(cfg, db);
     let leases = db
         .and_then(|d| d.producer_leases().ok())
         .unwrap_or_default();
@@ -987,6 +995,64 @@ mod tests {
     }
 
     #[test]
+    fn producer_arming_counts_every_push_sink_like_the_daemon() {
+        // A webhook sink with no ntfy topic: the daemon arms mentions.
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.notifications.github_mentions = true;
+        cfg.notifications.push.sinks = vec![thegn_core::config_push::PushSinkConfig {
+            name: "hook".into(),
+            kind: thegn_core::config_push::PushKind::Webhook,
+            url: "env:THEGN_TEST_HOOK".into(),
+            ..Default::default()
+        }];
+        let daemon = crate::daemon::producers::armed_kinds_for(&cfg, None);
+        assert!(daemon.contains(&thegn_core::producer_lease::ProducerKind::Mentions));
+        let facts = producer_facts(&cfg, None);
+        let mentions = facts
+            .kinds
+            .iter()
+            .find(|(kind, _, _)| kind == "mentions")
+            .expect("mentions kind reported");
+        assert!(mentions.1, "doctor must agree with the daemon's arming");
+    }
+
+    #[test]
+    fn doctor_reports_tracker_armed_for_repo_only_autopilot() {
+        use thegn_core::store::WorkspaceStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let db = thegn_core::db::Db::open_at(&dir.path().join("doctor.db")).unwrap();
+        db.put_workspace(&root, "example", "repo").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.workspace.insert(
+            "example".into(),
+            thegn_core::config::WorkspaceConfig {
+                repo_path: Some(root),
+                autopilot: thegn_core::config::AutopilotOverlay {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        assert!(!cfg.autopilot.enabled);
+
+        let facts = producer_facts(&cfg, Some(&db));
+        let tracker = facts
+            .kinds
+            .iter()
+            .find(|(kind, _, _)| kind == "tracker")
+            .expect("tracker kind reported");
+        assert!(tracker.1, "doctor must include registered repo autopilot");
+    }
+
+    #[test]
     fn agent_ok_and_miss() {
         assert_eq!(lv(&check_agent("a", Some("claude"))), Level::Ok);
         assert_eq!(lv(&check_agent("a", Some("codex"))), Level::Fail);
@@ -1043,6 +1109,15 @@ mod tests {
             check_network(thegn_core::config_lead::LeadNetwork::Isolated).level,
             Level::Ok
         );
+    }
+
+    #[test]
+    fn doctor_reports_macos_keychain_setting() {
+        let allowed = check_macos_keychain("macos", true).unwrap();
+        assert!(allowed.text.contains("login keychain access is allowed"));
+        let denied = check_macos_keychain("macos", false).unwrap();
+        assert!(denied.text.contains("login keychain access is denied"));
+        assert!(check_macos_keychain("linux", true).is_none());
     }
 
     #[test]
@@ -1248,7 +1323,94 @@ mod tests {
         };
         let c = check_push(&bad);
         assert_eq!(c.level, Level::Warn);
-        assert!(c.text.contains("secret ref") && c.text.contains("approvals.redeem"));
+        assert!(c.text.contains("approvals.redeem"), "{}", c.text);
+        let unprotected = PushFacts {
+            token_is_secret_ref: false,
+            ..good
+        };
+        let c = check_push(&unprotected);
+        assert_eq!(c.level, Level::Warn);
+        assert!(c.text.contains("token-protected push topics"), "{}", c.text);
+    }
+
+    #[test]
+    fn push_readiness_reports_public_topic_cannot_carry_phone_approvals() {
+        let push = thegn_core::config_push::PushConfig {
+            topic: "thegn-alerts".into(),
+            ..Default::default()
+        };
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        let readiness = check_push(&f);
+        assert_eq!(readiness.level, Level::Warn);
+        assert!(readiness.text.contains("token-protected push topics"));
+    }
+
+    #[test]
+    fn push_readiness_checks_protected_named_sink_and_legacy_topic() {
+        let mut push = thegn_core::config_push::PushConfig {
+            sinks: vec![thegn_core::config_push::PushSinkConfig {
+                name: "phone".into(),
+                topic: "phone-private".into(),
+                token: "env:PHONE_TOKEN".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        assert_eq!(check_push(&f).level, Level::Ok);
+
+        push.topic = "legacy-public".into();
+        let mut f = push_facts(&push);
+        f.inbox_enabled = true;
+        f.inbox_secret_set = true;
+        f.redeem_allowed = true;
+        let readiness = check_push(&f);
+        assert_eq!(readiness.level, Level::Warn);
+        assert!(readiness.text.contains("token-protected push topics"));
+    }
+
+    #[test]
+    fn push_facts_read_explicit_sinks() {
+        let push = thegn_core::config_push::PushConfig {
+            sinks: vec![thegn_core::config_push::PushSinkConfig {
+                name: "phone".into(),
+                topic: "thegn-alerts".into(),
+                token: "tk_raw".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let f = push_facts(&push);
+        assert!(f.topic_set, "a sink with a topic is a configured push");
+        assert!(!f.token_is_secret_ref, "the sink's raw token is flagged");
+        let c = check_push(&f);
+        assert!(!c.text.contains("no topic configured"), "{}", c.text);
+    }
+
+    #[test]
+    fn producer_facts_arm_mentions_for_a_sinks_only_push() {
+        let mut cfg = Config::default();
+        cfg.daemon.enabled = true;
+        cfg.daemon.headless_producers = true;
+        cfg.notifications.github_mentions = true;
+        cfg.notifications.push.sinks = vec![thegn_core::config_push::PushSinkConfig {
+            name: "phone".into(),
+            topic: "thegn-alerts".into(),
+            ..Default::default()
+        }];
+        let f = producer_facts(&cfg, None);
+        let mentions = thegn_core::producer_lease::ProducerKind::Mentions.as_str();
+        assert!(
+            f.kinds.iter().any(|(k, armed, _)| k == mentions && *armed),
+            "{:?}",
+            f.kinds
+        );
     }
 
     #[test]

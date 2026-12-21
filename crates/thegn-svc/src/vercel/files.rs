@@ -21,24 +21,33 @@ pub(crate) const FILE_TRANSFER_BODY_LIMIT: usize = 256 * 1024 * 1024;
 
 /// Regular-file mode for [`ProviderFiles::write`].
 const MODE_FILE: u32 = 0o644;
+/// Owner-only mode for [`ProviderFiles::write_private`].
+const MODE_PRIVATE: u32 = 0o600;
 /// Executable mode for [`ProviderFiles::write_exec`].
 const MODE_EXEC: u32 = 0o755;
 
 /// The fixed `list_dir` script. `$1` is the directory (passed as argv, never
-/// interpolated). Prints `type\tsize\tname` records, NUL-terminated; `type` is
-/// `d` (a real directory) or `f` (a regular file). Symlinks and special files
-/// are skipped, so a download never follows a link out of the tree.
+/// interpolated). Prints hex-encoded `type\tsize\tname` records,
+/// NUL-terminated; `type` is `d` (a real directory) or `f` (a regular file).
+/// Framing sentinels make a tail-truncated stdout fail closed. Symlinks and
+/// special files are skipped, so a download never follows a link out of tree.
 const LIST_DIR_SCRIPT: &str = r#"cd -- "$1" || exit 2
+printf 'THEGN-LIST-BEGIN\n'
 for f in * .[!.]* ..?*; do
   if [ -L "$f" ]; then continue; fi
+  name_hex=$(printf '%s' "$f" | od -An -tx1 | tr -d ' \n') || exit 3
   if [ -d "$f" ]; then
-    printf 'd\t0\t%s\0' "$f"
+    printf 'd\t0\t%s\0' "$name_hex"
   elif [ -f "$f" ]; then
     s=$(wc -c < "$f" 2>/dev/null) || continue
-    printf 'f\t%s\t%s\0' "$s" "$f"
+    printf 'f\t%s\t%s\0' "$s" "$name_hex"
   fi
 done
+printf 'THEGN-LIST-END\n'
 "#;
+
+const LIST_BEGIN: &str = "THEGN-LIST-BEGIN\n";
+const LIST_END: &str = "THEGN-LIST-END\n";
 
 /// Gzip `data` for the `fs/write` upload body.
 pub(crate) fn gzip(data: &[u8]) -> Result<Vec<u8>> {
@@ -76,15 +85,19 @@ fn check_abs_path(path: &str) -> Result<()> {
 }
 
 /// Split an absolute file path into `(parent dir, basename)`. The basename
-/// must be a valid single component; `..` segments anywhere are refused.
+/// must be a valid single component; `..` segments anywhere and a trailing
+/// `/` (a directory-shaped path) are refused.
 pub(crate) fn split_parent(path: &str) -> Result<(String, String)> {
     check_abs_path(path)?;
-    let trimmed = path.trim_end_matches('/');
     ensure!(
-        !trimmed.split('/').any(|seg| seg == ".."),
+        !path.ends_with('/'),
+        "vercel: sandbox file path must not end in `/`"
+    );
+    ensure!(
+        !path.split('/').any(|seg| seg == ".."),
         "vercel: sandbox file path must not contain `..`"
     );
-    let (parent, base) = trimmed
+    let (parent, base) = path
         .rsplit_once('/')
         .ok_or_else(|| anyhow!("vercel: sandbox file path has no parent"))?;
     ensure!(
@@ -111,22 +124,30 @@ pub(crate) fn single_file_targz(base: &str, data: &[u8], mode: u32) -> Result<Ve
     gzip(&tar)
 }
 
-/// Parse the [`LIST_DIR_SCRIPT`] output. Any unsafe name, unknown type or
-/// malformed record fails the whole listing (the provider.rs download walk
-/// contract: an unsafe component is an error, never a silent skip).
+/// Parse the ASCII, hex-encoded `LIST_DIR_SCRIPT` output. Both framing
+/// sentinels are required because command stdout retains only its final bytes.
+/// Invalid UTF-8, unsafe names, unknown types and malformed records fail the
+/// whole listing (the provider.rs download walk contract never silently skips).
 pub(crate) fn parse_list_output(out: &str) -> Result<Vec<FileEntry>> {
+    let framed = out
+        .strip_prefix(LIST_BEGIN)
+        .and_then(|body| body.strip_suffix(LIST_END))
+        .ok_or_else(|| anyhow!("vercel: incomplete directory listing"))?;
     let mut entries = Vec::new();
-    for record in out.split('\0') {
+    for record in framed.split('\0') {
         if record.is_empty() {
             continue;
         }
         let mut parts = record.splitn(3, '\t');
-        let (Some(kind), Some(size), Some(name)) = (parts.next(), parts.next(), parts.next())
+        let (Some(kind), Some(size), Some(name_hex)) = (parts.next(), parts.next(), parts.next())
         else {
             bail!("vercel: malformed directory listing record");
         };
+        let name_bytes = decode_hex(name_hex)?;
+        let name = String::from_utf8(name_bytes)
+            .map_err(|_| anyhow!("vercel: a sandbox file name is not valid UTF-8"))?;
         ensure!(
-            valid_remote_component(name),
+            valid_remote_component(&name),
             "provider returned an unsafe path component"
         );
         let is_dir = match kind {
@@ -138,13 +159,34 @@ pub(crate) fn parse_list_output(out: &str) -> Result<Vec<FileEntry>> {
             .trim()
             .parse::<u64>()
             .map_err(|_| anyhow!("vercel: malformed directory entry size"))?;
-        entries.push(FileEntry {
-            name: name.to_string(),
-            is_dir,
-            size,
-        });
+        entries.push(FileEntry { name, is_dir, size });
     }
     Ok(entries)
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>> {
+    ensure!(
+        hex.len().is_multiple_of(2),
+        "vercel: malformed directory entry name"
+    );
+    hex.as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digit = |byte: u8| match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                b'A'..=b'F' => Some(byte - b'A' + 10),
+                _ => None,
+            };
+            let high =
+                digit(pair[0]).ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
+            let low =
+                digit(pair[1]).ok_or_else(|| anyhow!("vercel: malformed directory entry name"))?;
+            Ok((high << 4) | low)
+        })
+        .collect()
 }
 
 impl VercelProvider {
@@ -193,27 +235,39 @@ impl VercelProvider {
     }
 }
 
+impl VercelProvider {
+    /// Read a sandbox file through the fs API, refusing it past `cap` bytes
+    /// (the body streams and the read stops at the cap).
+    async fn read_capped(&self, id: &str, path: &str, cap: usize) -> Result<Vec<u8>> {
+        check_abs_path(path)?;
+        let session = self.session_for(id, Wake::Allow).await?;
+        let data = match self.api().fs_read(&session, path, cap).await {
+            Ok(data) => data,
+            Err(error) if Self::is_session_stopped(&error) => {
+                self.forget_session(id);
+                let session = self.session_for(id, Wake::Allow).await?;
+                self.api().fs_read(&session, path, cap).await?
+            }
+            Err(error) => return Err(error),
+        };
+        data.ok_or_else(|| anyhow!("vercel: sandbox file not found"))
+    }
+}
+
 impl ProviderFiles for VercelProvider {
     fn read<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<u8>>> {
+        Box::pin(async move { self.read_capped(id, path, FILE_TRANSFER_BODY_LIMIT).await })
+    }
+
+    fn read_limited<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        max: usize,
+    ) -> BoxFuture<'a, Result<Vec<u8>>> {
         Box::pin(async move {
-            check_abs_path(path)?;
-            let session = self.session_for(id, Wake::Allow).await?;
-            let data = match self
-                .api()
-                .fs_read(&session, path, FILE_TRANSFER_BODY_LIMIT)
+            self.read_capped(id, path, max.min(FILE_TRANSFER_BODY_LIMIT))
                 .await
-            {
-                Ok(data) => data,
-                Err(error) if Self::is_session_stopped(&error) => {
-                    self.forget_session(id);
-                    let session = self.session_for(id, Wake::Allow).await?;
-                    self.api()
-                        .fs_read(&session, path, FILE_TRANSFER_BODY_LIMIT)
-                        .await?
-                }
-                Err(error) => return Err(error),
-            };
-            data.ok_or_else(|| anyhow!("vercel: sandbox file not found"))
         })
     }
 
@@ -233,6 +287,15 @@ impl ProviderFiles for VercelProvider {
         data: &'a [u8],
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move { self.write_mode(id, path, data, MODE_EXEC).await })
+    }
+
+    fn write_private<'a>(
+        &'a self,
+        id: &'a str,
+        path: &'a str,
+        data: &'a [u8],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move { self.write_mode(id, path, data, MODE_PRIVATE).await })
     }
 
     fn list_dir<'a>(&'a self, id: &'a str, path: &'a str) -> BoxFuture<'a, Result<Vec<FileEntry>>> {
@@ -332,19 +395,37 @@ mod tests {
     }
 
     #[test]
+    fn write_private_archive_has_owner_only_mode() {
+        let targz =
+            single_file_targz("settings.toml", b"token = 'secret'\n", MODE_PRIVATE).expect("targz");
+        let (name, mode, data) = decode_single(&targz);
+        assert_eq!(name, "settings.toml");
+        assert_eq!(mode & 0o7777, 0o600);
+        assert_eq!(data, b"token = 'secret'\n");
+    }
+
+    #[test]
     fn split_parent_refuses_relative_dotdot_nul_and_root() {
         assert_eq!(
             split_parent("/top.txt").expect("root child"),
             ("/".to_string(), "top.txt".to_string())
         );
-        for bad in ["rel/x", "/a/../b", "/a/..", "/a/b\0c", "/", ""] {
+        for bad in [
+            "rel/x", "/a/../b", "/a/..", "/a/b\0c", "/", "", "/a/b/", "/a//",
+        ] {
             assert!(split_parent(bad).is_err(), "accepted {bad:?}");
         }
     }
 
     #[test]
     fn list_output_parses_files_and_dirs() {
-        let out = "d\t0\tsrc\0f\t12\tREADME.md\0f\t   7\t.env.example\0";
+        let out = concat!(
+            "THEGN-LIST-BEGIN\n",
+            "d\t0\t737263\0",
+            "f\t12\t524541444d452e6d64\0",
+            "f\t   7\t2e656e762e6578616d706c65\0",
+            "THEGN-LIST-END\n"
+        );
         let entries = parse_list_output(out).expect("parse");
         assert_eq!(entries.len(), 3);
         assert_eq!(entries[0].name, "src");
@@ -353,24 +434,45 @@ mod tests {
         assert_eq!(entries[1].size, 12);
         assert!(!entries[1].is_dir);
         assert_eq!(entries[2].size, 7);
-        assert!(parse_list_output("").expect("empty").is_empty());
+        assert!(
+            parse_list_output("THEGN-LIST-BEGIN\nTHEGN-LIST-END\n")
+                .expect("empty")
+                .is_empty()
+        );
     }
 
     #[test]
     fn list_output_rejects_unsafe_names() {
         for out in [
-            "f\t1\t../escape\0",
-            "f\t1\t..\0",
-            "d\t0\t.\0",
-            "f\t1\ta/b\0",
-            "f\t1\ta\\b\0",
-            "f\t1\tbad\nname\0",
-            "f\t1\tC:evil\0",
-            "x\t1\tok\0",
-            "f\tnope\tok\0",
-            "f\t1\0",
+            "THEGN-LIST-BEGIN\nf\t1\t2e2e2f657363617065\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t2e2e\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nd\t0\t2e\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t612f62\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t615c62\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t6261640a6e616d65\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t433a6576696c\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nx\t1\t6f6b\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\tnope\t6f6b\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\tzz\0THEGN-LIST-END\n",
+            "THEGN-LIST-BEGIN\nf\t1\t626164ff6e616d65\0THEGN-LIST-END\n",
         ] {
             assert!(parse_list_output(out).is_err(), "accepted {out:?}");
         }
+    }
+
+    #[test]
+    fn list_output_preserves_literal_replacement_character() {
+        let entries =
+            parse_list_output("THEGN-LIST-BEGIN\nf\t1\t626164efbfbd6e616d65\0THEGN-LIST-END\n")
+                .expect("literal replacement character is valid UTF-8");
+        assert_eq!(entries[0].name, "bad�name");
+    }
+
+    #[test]
+    fn list_output_rejects_missing_framing_after_tail_truncation() {
+        let suffix = "f\t1\t6c617465722d66696c65\0THEGN-LIST-END\n";
+        assert!(parse_list_output(suffix).is_err());
+        assert!(parse_list_output("THEGN-LIST-BEGIN\nf\t1\t6c617465722d66696c65\0").is_err());
     }
 }

@@ -12,6 +12,12 @@
 - **THEN** no further automatic re-queries occur until resumed, and no refresh
   ticker remains active
 
+#### Scenario: Zero refresh period uses the safe fallback
+
+- **WHEN** an Observe engine is configured with a zero refresh period
+- **THEN** the initial query runs immediately, and subsequent automatic refreshes
+  use a one-second cadence
+
 ### Requirement: Keyboard time navigation
 
 [S] On a focused time-series panel the user SHALL be able to zoom into a sub-range, zoom out, and pan via the keyboard; [S] per-panel relative time-range overrides MUST be supported.

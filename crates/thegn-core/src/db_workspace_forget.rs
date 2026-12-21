@@ -20,8 +20,7 @@ use crate::autopilot::AutopilotState;
 use crate::db::Db;
 use crate::issue::AgentDispatchStatus;
 use crate::store::{
-    AutopilotStore, HibernationStore, NotificationStore, PoolStore, WorkspaceStore,
-    WorktreeAuxStore,
+    AutopilotStore, NotificationStore, PoolStore, WorkspaceStore, WorktreeAuxStore,
 };
 
 /// Actor recorded on the merge-queue history events this prune writes.
@@ -177,6 +176,10 @@ impl Db {
     }
 
     fn forget_autopilot_open(&self, repo_path: &str) -> Result<Vec<(i64, AutopilotState)>> {
+        anyhow::ensure!(
+            !repo_path.contains('\u{fffd}'),
+            "cannot inspect autopilot runs for an ambiguous repository path"
+        );
         let mut stmt = self
             .conn()
             .prepare("SELECT id, state FROM autopilot_runs WHERE repo_root=?1 ORDER BY id")?;
@@ -239,12 +242,18 @@ impl Db {
         {
             return Err(anyhow::Error::new(PrQueueLeased { key: entry.key }));
         }
+        // A landed row's expired claim is not live: the removal path reaps it
+        // (`reap_expired_landed_claim`) before deleting the row, so it must
+        // not refuse here either (a stopped instance never reaps it itself).
+        let now_ms = crate::util::now_ms();
         for path in paths {
             let claimed = self
                 .conn()
                 .query_row(
-                    "SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL",
-                    params![path],
+                    "SELECT 1 FROM merge_queue WHERE worktree=?1 AND claim_owner IS NOT NULL
+                       AND NOT (status='landed' AND claim_lease_until_ms IS NOT NULL
+                                AND claim_lease_until_ms<?2)",
+                    params![path, now_ms],
                     |_| Ok(()),
                 )
                 .optional()?;
@@ -277,11 +286,12 @@ impl Db {
                 "SELECT COUNT(*) FROM pool_targets WHERE repo_path=?1",
                 params![repo],
             )?,
-            hibernations: self
-                .hibernations()?
-                .iter()
-                .filter(|row| row.repo_path == repo || paths.contains(&row.worktree_path))
-                .count(),
+            hibernations: self.forget_count(
+                "SELECT COUNT(*) FROM worktree_hibernations
+                 WHERE repo_path=?1 OR worktree_path IN
+                   (SELECT worktree FROM worktrees WHERE repo_path=?1)",
+                params![repo],
+            )?,
             forwards: self
                 .list_forwards()?
                 .iter()
@@ -387,11 +397,12 @@ impl Db {
         }
         self.conn()
             .execute("DELETE FROM pool_targets WHERE repo_path=?1", params![repo])?;
-        for row in self.hibernations()? {
-            if row.repo_path == repo || paths.contains(&row.worktree_path) {
-                self.delete_hibernation(&row.worktree_path)?;
-            }
-        }
+        self.conn().execute(
+            "DELETE FROM worktree_hibernations
+             WHERE repo_path=?1 OR worktree_path IN
+               (SELECT worktree FROM worktrees WHERE repo_path=?1)",
+            params![repo],
+        )?;
         for row in self.list_forwards()? {
             if paths.contains(&row.worktree) {
                 self.delete_forward(&row.worktree, row.container_port)?;
@@ -416,7 +427,7 @@ impl Db {
         }
 
         // The registry half, as the UI's keep-files removal does it.
-        self.del_worktrees_for_repo(repo)?;
+        crate::db_workspace::del_worktrees_for_repo_preserving_forget_history(self, repo)?;
         self.del_workspace(repo)?;
         self.del_repo_slug(repo)?;
         self.tombstone_workspace(repo)?;

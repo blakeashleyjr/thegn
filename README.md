@@ -2,12 +2,12 @@
 
 **A terminal-native Git worktree IDE that is its own multiplexer.**
 
-> **Status: public alpha** (`0.1.0-alpha.159`). **x86_64 Linux and macOS on
+> **Status: public alpha** (`0.1.0-alpha.183`). **x86_64 Linux and macOS on
 > Apple silicon are supported;** on macOS install with `brew install blakeashleyjr/thegn/thegn`,
 > the release tarball (see [Install](#install)), the flake, or a source build. Pull requests run lean CI checks
 > (format, lint, test, smoke); the full gate runs nightly and on demand, and
-> the interactive on-device checklist is unfinished. Windows is deferred and
-> has no release binary.
+> the interactive on-device checklist is unfinished. Native Windows remains
+> under development, with no published release binary.
 > Expect rough edges; see [`CHANGELOG.md`](CHANGELOG.md) and
 > [`KNOWN_ISSUES.md`](KNOWN_ISSUES.md), and please file issues.
 
@@ -47,7 +47,10 @@ sandbox-and-credentials note under [First run](#3-first-run).
 
 ## Quickstart (Linux x86_64)
 
-Linux x86_64 and macOS on Apple silicon are supported; Windows is deferred. On Windows, run the Linux build inside WSL2: see `docs/help/wsl2.md` for the Ubuntu 24.04 steps. See [Install](#install) for platform details.
+Linux x86_64 and macOS on Apple silicon are supported. Native Windows remains
+under development and is not a supported install path; use the Linux build
+inside WSL2 on Windows. See [`docs/help/wsl2.md`](docs/help/wsl2.md) for the
+Ubuntu 24.04 steps and [Install](#install) for platform details.
 
 ### 1. Install
 
@@ -56,23 +59,37 @@ For a no-build Linux x86_64 install, use the published release tarball (the same
 distributions, and put `$HOME/.local/bin` on `PATH`:
 
 ```sh
+set -e
 TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
-sha256sum -c "$CHECKSUM"
-tar -xzf "$ARCHIVE" thegn thegn-musl
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' 0
+trap 'exit 1' 1 2 15
+cd "$STAGE"
+curl -fL -o "$ARCHIVE" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -fL -o "$CHECKSUM" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+EXPECTED="$(awk -v archive="$ARCHIVE" '$2 == archive { print $1 }' "$CHECKSUM")"
+[ -n "$EXPECTED" ] || { echo "checksum file does not contain $ARCHIVE" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | sha256sum -c -
+else
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | shasum -a 256 -c -
+fi
+if [ "${VERIFY_ATTESTATION:-0}" = 1 ]; then
+  gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
+fi
+mkdir extract
+tar -xzf "$ARCHIVE" -C extract thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
-install -m 755 thegn "$HOME/.local/bin/thegn"
-install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
+install -m 755 extract/thegn "$HOME/.local/bin/thegn"
+install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 Replace `vREPLACE_WITH_RELEASE_TAG` with the tag shown on the [releases
-page][releases]. The optional `gh attestation verify "$ARCHIVE" --repo
-blakeashleyjr/thegn` command checks build provenance and requires GitHub CLI
-authentication.
+page][releases]. Set `VERIFY_ATTESTATION=1` to require `gh attestation verify`
+before extraction and installation; this requires an authenticated GitHub CLI.
 
 With Nix, you can also run it straight from the flake. There is no public binary
 cache yet, so this compiles the workspace from source (expect a long first run):
@@ -231,6 +248,22 @@ familiar IDE chords._
 
 ## Install
 
+### Windows (native, experimental)
+
+Native Windows builds are under development and are not a supported install
+path. There is no Windows binary in public releases. Contributors and early
+testers can build from source with rustup's `x86_64-pc-windows-msvc` toolchain
+and Visual Studio Build Tools ("Desktop development with C++"), then run
+`cargo install --locked --path crates/thegn-host` inside Windows Terminal.
+Windows child processes are scoped by kill-on-close Job Objects, so closing
+the app cleans up its process tree. The
+`windows` CI job is opt-in and retains a candidate artifact named
+`thegn-x86_64-pc-windows-msvc`; it is not a download or install channel, and
+the job is not routine until a complete build, kernel-test, and downloaded
+artifact smoke run passes. See
+[CONTRIBUTING.md](CONTRIBUTING.md#windows-native-notes) for the current
+validation status and development notes.
+
 ### One-command try (Nix)
 
 `nix run github:blakeashleyjr/thegn` builds the stable host from the flake and
@@ -340,13 +373,14 @@ rehearsal before it becomes an install instruction.
 state; “host” remains the user's responsibility. A buildable path is not called
 supported until its clean-host rehearsal is recorded.
 
-| Path                        | Terminal                                                                                      | Font                                                                      | Config                                                                          | Binary                                | Status and fallback                                                                                |
-| --------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| Linux, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | shipped x86_64 Linux path; run `nix run github:blakeashleyjr/thegn#batteries`                      |
-| Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path |
-| macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                   |
-| macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; use Nix or the source install while signing and full bundle rehearsal remain open         |
-| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | deferred; use a supported x86_64 Linux host when verified behavior is required                     |
+| Path                        | Terminal                                                                                      | Font                                                                      | Config                                                                          | Binary                                | Status and fallback                                                                                                                                     |
+| --------------------------- | --------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | shipped x86_64 Linux path; run `nix run github:blakeashleyjr/thegn#batteries`                                                                           |
+| Linux, standalone installer | host terminal; host Alacritty reused or pinned user-local Alacritty 0.17.0 with `--batteries` | host, or verified FiraCode Nerd Font v3.5.0 user-local with `--batteries` | generated Thegn config; writable user-local Alacritty config with `--batteries` | installed source build                | partial; no clean-host rehearsal; use the ordinary current-terminal path or the Nix batteries path                                                      |
+| macOS, Nix batteries        | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | flake-built Thegn                     | composition exists; the macOS clean-host checklist is still open                                                                                        |
+| macOS app launcher          | selected host terminal                                                                        | host                                                                      | generated Thegn config and local `.app` launcher                                | installed source build or PATH binary | partial; see the [Finder rehearsal record](docs/release/macos-finder-rehearsal.md); clean-host evidence remains pending                                 |
+| macOS app batteries         | bundled Alacritty                                                                             | bundled FiraCode Nerd Font                                                | generated user-local copy                                                       | verified Darwin release binary        | opt-in builder path; clean-host rehearsal remains open                                                                                                  |
+| Windows native              | host Windows Terminal                                                                         | host                                                                      | host                                                                            | source build only                     | deferred; under development and unsupported; no release binary; use WSL2 (Linux binary; maintainer validation pending) or a supported x86_64 Linux host |
 
 ### nix-darwin (macOS)
 
@@ -386,17 +420,32 @@ page][releases]; the following downloads the GNU archive and its checksum
 without GitHub CLI:
 
 ```sh
+set -e
 TAG=vREPLACE_WITH_RELEASE_TAG
 TARGET=x86_64-unknown-linux-gnu
 ARCHIVE="thegn-${TAG}-${TARGET}.tar.gz"
 CHECKSUM="thegn-${TAG}-${TARGET}.sha256"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
-curl -LO "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
-sha256sum -c "$CHECKSUM"
-tar -xzf "$ARCHIVE" thegn thegn-musl
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' 0
+trap 'exit 1' 1 2 15
+cd "$STAGE"
+curl -fL -o "$ARCHIVE" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${ARCHIVE}"
+curl -fL -o "$CHECKSUM" "https://github.com/blakeashleyjr/thegn/releases/download/${TAG}/${CHECKSUM}"
+EXPECTED="$(awk -v archive="$ARCHIVE" '$2 == archive { print $1 }' "$CHECKSUM")"
+[ -n "$EXPECTED" ] || { echo "checksum file does not contain $ARCHIVE" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | sha256sum -c -
+else
+  printf '%s  %s\n' "$EXPECTED" "$ARCHIVE" | shasum -a 256 -c -
+fi
+if [ "${VERIFY_ATTESTATION:-0}" = 1 ]; then
+  gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn
+fi
+mkdir extract
+tar -xzf "$ARCHIVE" -C extract thegn thegn-musl
 mkdir -p "$HOME/.local/bin"
-install -m 755 thegn "$HOME/.local/bin/thegn"
-install -m 755 thegn-musl "$HOME/.local/bin/thegn-musl"
+install -m 755 extract/thegn "$HOME/.local/bin/thegn"
+install -m 755 extract/thegn-musl "$HOME/.local/bin/thegn-musl"
 ```
 
 The musl build is statically linked and works on any Linux distribution. The
@@ -405,21 +454,23 @@ anything older, use the musl archive. The archive contains `thegn`,
 `thegn-musl`, `README.md` and licence files at its root. Keep `thegn-musl`
 beside `thegn`: the host looks for that sibling executable when starting the
 remote bridge used by Sprites and Vercel environments. The `.sha256` sidecar
-checks the archive digest. Optionally, run
-`gh attestation verify "$ARCHIVE" --repo blakeashleyjr/thegn` to check its
-build provenance; this extra check requires GitHub CLI authentication. Put
-`$HOME/.local/bin` on `PATH` if it is not already there.
+checks the archive digest. Uncomment the optional `gh attestation verify` line
+when you have the authenticated GitHub CLI installed. Put `$HOME/.local/bin` on
+`PATH` if it is not already there.
 `git` is required at runtime. `fzf` or `gum`, `yazi`, `gdu`, `lazygit` and
 `gh` are optional for their related pickers, files drawer, worktree-size
 inspector, Git UI and GitHub PR/CI fallback; `delta` is not needed because diff
 highlighting is built in. The flake wraps these optional tools onto `PATH`.
 
 **macOS (Apple silicon):** `brew install blakeashleyjr/thegn/thegn`. Homebrew
-does not quarantine its downloads, so this needs no extra step. The
-`aarch64-apple-darwin` release tarball works too, but it is not yet signed or
-notarized, so downloads are quarantined by Gatekeeper. To install it manually,
-use `TARGET=aarch64-apple-darwin` in the download commands above and verify
-with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
+installs `thegn`, `thegn-musl`, and the `tg` symlink. `thegn-musl` is a Linux
+x86_64 musl resident bridge helper for supported remote sandboxes such as
+Sprites; it cannot run on macOS itself. Vercel uses `vercel-exec` instead of a
+resident bridge. Homebrew does not quarantine its downloads, so this needs no
+extra step. The `aarch64-apple-darwin` release tarball works too, but it is not
+yet signed or notarized, so downloads are quarantined by Gatekeeper. To install
+it manually, use `TARGET=aarch64-apple-darwin` in the download commands above
+and verify with `shasum -a 256 -c "$CHECKSUM"`; extract both `thegn` and `thegn-musl`,
 then install both in the same directory (for example,
 `$HOME/.local/bin`). If downloaded through a browser, clear quarantine on both
 with `xattr -d com.apple.quarantine ./thegn ./thegn-musl` before launching.
@@ -475,14 +526,28 @@ thegn is a TUI, so on macOS the launcher entry is a generated `thegn.app` in
 `~/Applications` that opens a terminal emulator running thegn — Spotlight,
 Raycast, Alfred and the Dock all index it. `./install.sh` writes it
 automatically; for Nix installs or Homebrew, generate it from a
-checkout. Safe staging requires Python 3.9 or newer (`python3`); the generator
-checks for it before changing the app destination:
+checkout. Safe staging requires Python 3.9 or newer (`python3`); batteries
+release verification requires Python 3.11 or newer because it uses `tomllib`.
+The generator checks the applicable minimum before it pins or changes the app
+destination:
 
 ```sh
 just macos-app                                  # points at `thegn` on PATH
 just macos-app "$(command -v thegn)" /Applications
 ./packaging/macos/make-app.sh --help            # the generator's own options
 ```
+
+The opt-in batteries bundle stages an enabled Darwin executable through the
+shared release verifier before promotion. The verifier uses the pinned
+`https://github.com/blakeashleyjr/thegn` repository, obtains the signed release
+manifest attestation and workflow run from GitHub CLI, checks the current
+annotated tag through Git, and compares the release source commit with the
+checked-out source independently of the manifest. Pass `--batteries`, the
+Alacritty and font inputs, `--release-tag`, `--release-assets`,
+`--release-manifest`, and the exact Darwin `--target`; the builder carries the
+verified executable and `Contents/Resources/thegn-release-identity.json` into
+the staged app before promotion. Ordinary `--bin` launches remain available
+for development and local installs.
 
 It picks the first terminal it finds — Ghostty, WezTerm, kitty, Alacritty, then
 Terminal.app — and runs thegn through a login shell so the tools it shells out
@@ -493,18 +558,21 @@ prebuilt `.app` would need Developer ID signing and notarization first. Re-run
 after moving or reinstalling the binary (the launcher falls back to searching
 the usual prefixes, but the baked path is what it prefers).
 
-**macOS (Apple silicon) is supported; Windows is deferred.** Use the release
-tarball, the flake or the source setup; pull requests run lean CI checks, the full gate runs nightly and on demand,
-and the interactive on-device checklist is unfinished (see
-[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no release binary; source
-build notes below are for contributors, not a supported install path:
+**macOS (Apple silicon) is supported; native Windows remains under
+development.** Use the release tarball, the flake or the source setup; pull
+requests run lean CI checks, the full gate runs nightly and on demand, and the
+interactive on-device checklist is unfinished (see
+[`KNOWN_ISSUES.md`](KNOWN_ISSUES.md)). Windows has no published release
+binary; its source build path is for contributors and early testers, not a
+supported install path:
 
 - **macOS:** `./setup-macos.sh` checks every prerequisite (Xcode CLT, Nix or
   rustup + Homebrew deps) and offers to install what's missing, then builds.
   Nothing is installed without asking.
-- **Windows (native, no WSL):** contributor build notes are in CONTRIBUTING
-  "Windows (native) notes". Windows is deferred and no release binary is
-  published.
+- **Windows (native, no WSL):** use the experimental source path above and
+  contributor build notes in CONTRIBUTING "Windows (native) notes". For the
+  suggested Windows-host path, use the supported Linux binary inside WSL2;
+  maintainers have not yet verified WSL2.
 
 Reports from either platform are welcome.
 

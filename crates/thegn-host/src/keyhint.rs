@@ -31,6 +31,14 @@ pub struct HintGroup {
 /// bucketed by a coarse category derived from their id, so the overlay reads as
 /// sections rather than one long list. Actions without a chord are skipped.
 pub fn cheatsheet_groups(cfg: &thegn_core::config::Config) -> Vec<HintGroup> {
+    let layers = cfg.effective_keybinds(None, None);
+    cheatsheet_groups_with_layers(cfg, &layers)
+}
+
+pub(crate) fn cheatsheet_groups_with_layers(
+    cfg: &thegn_core::config::Config,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<HintGroup> {
     use thegn_core::keymap;
     let mut lifecycle = Vec::new();
     let mut nav = Vec::new();
@@ -38,7 +46,7 @@ pub fn cheatsheet_groups(cfg: &thegn_core::config::Config) -> Vec<HintGroup> {
     let mut view = Vec::new();
     let mut other = Vec::new();
 
-    for a in keymap::effective(cfg) {
+    for a in keymap::effective_with_keybind_layers(cfg, layers) {
         let Some(chord) = a.chords.first() else {
             continue;
         };
@@ -90,12 +98,23 @@ pub fn cheatsheet_groups(cfg: &thegn_core::config::Config) -> Vec<HintGroup> {
 /// statusbar renders as key chips + dim labels: what works right now, given
 /// the focused zone (and the panel's view when it owns the keyboard).
 /// (Extracted from `run.rs`, kept flat.)
+#[cfg(test)]
 pub(crate) fn context_hints(
     focus: &crate::focus::FocusState,
     panel_ui: &crate::panel::PanelUi,
     cfg: &thegn_core::config::Config,
 ) -> Vec<(String, String)> {
-    let mut resolved = thegn_core::keymap::effective(cfg);
+    let layers = cfg.effective_keybinds(None, None);
+    context_hints_with_layers(focus, panel_ui, cfg, &layers)
+}
+
+pub(crate) fn context_hints_with_layers(
+    focus: &crate::focus::FocusState,
+    panel_ui: &crate::panel::PanelUi,
+    cfg: &thegn_core::config::Config,
+    layers: &[thegn_core::config::KeybindConfig],
+) -> Vec<(String, String)> {
+    let mut resolved = thegn_core::keymap::effective_with_keybind_layers(cfg, layers);
     resolved.sort_by_key(|a| std::cmp::Reverse(a.priority));
 
     let focus_context = match focus.zone {
@@ -580,6 +599,22 @@ mod tests {
             "has a worktree row: {all:?}"
         );
         assert!(all.iter().all(|r| !r.chord.is_empty()));
+    }
+
+    #[test]
+    fn cheatsheet_uses_workspace_keybind_overrides() {
+        let cfg: thegn_core::config::Config = toml::from_str(
+            "[workspace.myrepo.keybinds]\nnew-worktree = \"Ctrl Alt w\"\n",
+        )
+        .unwrap();
+        let layers = cfg.effective_keybinds(None, Some("myrepo"));
+        let groups = cheatsheet_groups_with_layers(&cfg, &layers);
+        let row = groups
+            .iter()
+            .flat_map(|group| &group.rows)
+            .find(|row| row.label.contains("worktree"))
+            .expect("worktree binding is listed");
+        assert_eq!(row.chord, "Ctrl-Alt-w");
     }
 
     /// The statusbar strip is supposed to be *contextual*. It only is if the

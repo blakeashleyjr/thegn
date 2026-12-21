@@ -1,0 +1,29 @@
+[package]
+name = "thegn-ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+license.workspace = true
+description = "thegn's substrate-free UI core, shared by the TUI and the graphical client"
+
+# Geometry, the center pane tree, the pure render decision and the idle-poll
+# policy — the parts of the frontend that do not care how a frame reaches a
+# screen. A LEAF crate: no terminal library, no async runtime, no process
+# spawning and no C build deps, so it compiles for native targets and
+# `wasm32-unknown-unknown`. `thegn-host` re-exports each module under its old
+# path. Keep heavy deps out; `crate_boundaries.rs` enforces the list.
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+# `Instant` for `idle_poll::fold_deadline`. On native targets it re-exports
+# `std::time::Instant` (the same type, so the TUI is unaffected); on
+# wasm32-unknown-unknown, where `std::time::Instant::now()` panics, it is a
+# `performance.now()` clock a browser shell can actually create.
+web-time = "1.1"
+# The persisted `pane_tree` / pane-map JSON the session model converts to and
+# from (`session::persist`); pure serde, no I/O.
+serde_json.workspace = true

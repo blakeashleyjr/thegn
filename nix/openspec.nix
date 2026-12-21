@@ -39,7 +39,15 @@ stdenv.mkDerivation (finalAttrs: {
   pnpmDeps = fetchPnpmDeps {
     inherit (finalAttrs) pname version src;
     fetcherVersion = 4;
-    hash = "sha256-z0QBDoWTZzIgK/iWoGqkld6QG/ImcBeTPnfW7dI99aM=";
+    # The fetch output observed on aarch64-darwin differed from x86_64-linux:
+    # `sha256-BAVL...` versus `sha256-z0QB...`. The locked fetcher uses --force
+    # to include optional packages for other platforms, so the cause is unknown.
+    # Regression check: on native Apple silicon, cold-fetch this output and run
+    # `nix develop -c true`; it exercises the default shell that `.#ci` omits.
+    hash =
+      if stdenv.hostPlatform.isDarwin
+      then "sha256-BAVLKmZBCBPAIilBrvRG/cRcQtg62L8ZOI8cdGrUDEI="
+      else "sha256-z0QBDoWTZzIgK/iWoGqkld6QG/ImcBeTPnfW7dI99aM=";
   };
 
   # The postinstall script only prints a shell-completions tip; CI=1 +

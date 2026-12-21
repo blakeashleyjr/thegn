@@ -1,7 +1,7 @@
 //! Guarded CI-failure handoff to the existing PR-queue agent seam.
 //!
 //! This coordinator is deliberately small: CI owns evidence collection, the
-//! PR queue owns agent policy, and [`crate::agent_run`] owns process mechanics.
+//! PR queue owns agent policy, and `crate::agent_run` owns process mechanics.
 //! Every entry point here is called from a blocking refresh worker.
 
 use std::path::Path;
@@ -19,6 +19,13 @@ pub(crate) fn consider(full: &Config, db: &thegn_core::db::Db, entry: &CiLogEntr
     consider_candidate(full, db, entry, false);
 }
 
+/// Convert an authorization failure into status-line feedback for the action worker.
+pub(crate) fn authorization_status(result: Result<(), String>) -> Option<String> {
+    result
+        .err()
+        .map(|error| format!("CI autofix authorization failed: {error}"))
+}
+
 /// Authorize a human-requested handoff from a cached CI-log candidate.  The
 /// cache entry is re-read in the blocking action worker, then all of the same
 /// PR/head/agent gates used by automatic mode are applied before the atomic
@@ -27,32 +34,115 @@ pub(crate) fn authorize(
     full: &Config,
     db: &thegn_core::db::Db,
     candidate: &thegn_core::ci_log::CiLogCandidate,
-) {
-    let Some(entry) = db
-        .get_ci_log(&candidate.worktree, &candidate.run_id, &candidate.job_id)
-        .ok()
-        .flatten()
-    else {
-        return;
-    };
-    if entry.candidate() != *candidate || entry.text.trim().is_empty() {
-        return;
-    }
-    let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
-        .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
+) -> Result<(), String> {
+    authorize_with_forge(full, db, candidate, None)
+}
+
+fn authorize_with_forge(
+    full: &Config,
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+    selected_forge: Option<&dyn Forge>,
+) -> Result<(), String> {
+    let root = thegn_core::repo::main_worktree(Path::new(&candidate.worktree))
+        .unwrap_or_else(|| Path::new(&candidate.worktree).to_path_buf());
     if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
-        return;
+        return Ok(());
     }
+    let entry = match db.get_ci_log_for_attempt(
+        &candidate.worktree,
+        &candidate.run_id,
+        &candidate.job_id,
+        candidate.attempt,
+    ) {
+        Ok(Some(entry)) if entry.candidate() == *candidate && !entry.text.trim().is_empty() => {
+            entry
+        }
+        // The keypress must not end in silence: retention, a re-run attempt or
+        // a provider-context purge replaced the evidence this action names.
+        Ok(_) => {
+            return match notify_candidate_unavailable(
+                db,
+                candidate,
+                "its cached log is no longer current",
+            ) {
+                Ok(()) => Err(
+                    "The cached CI log is no longer current; refresh CI and authorize the new candidate"
+                        .into(),
+                ),
+                Err(error) => Err(format!(
+                    "The cached CI log is no longer current and its hold notification could not be saved ({error})"
+                )),
+            };
+        }
+        Err(error) => {
+            tracing::debug!(target: "thegn::ci_autofix", %error, "could not read the cached CI log for an authorized handoff");
+            return match notify_candidate_unavailable(
+                db,
+                candidate,
+                "its cached log could not be read",
+            ) {
+                Ok(()) => Err(format!("Could not read the cached CI log: {error}")),
+                Err(write_error) => Err(format!(
+                    "Could not read the cached CI log ({error}) and could not save its hold notification ({write_error})"
+                )),
+            };
+        }
+    };
     let location = db.location_for(&entry.worktree).ok().flatten();
     let loc = thegn_core::remote::GitLoc::from_db(&entry.worktree, location.as_deref());
     // Remote/provider readers deliberately have no current context: resolving it would run git
     // through a remote control path, so known-context cached logs fail closed until refreshed.
-    let current = crate::ci_refresh::reader_cache_context(&loc, &full.repo_ci(&root));
-    authorize_entry(full, db, &entry, current.as_deref(), None);
+    let current = selected_forge
+        .map(|_| entry.context.clone())
+        .or_else(|| crate::ci_refresh::reader_cache_context(&loc, &full.repo_ci(&root)));
+    if let Some(code) = authorize_entry(full, db, &entry, current.as_deref(), selected_forge) {
+        return Err(format!(
+            "CI autofix held [{}]: unsupported headless platform",
+            code.as_str()
+        ));
+    }
+    Ok(())
+}
+
+/// Report that a human-authorized candidate could not be handed off because
+/// its cached evidence is gone or stale; nothing is claimed or spent.
+fn notify_candidate_unavailable(
+    db: &thegn_core::db::Db,
+    candidate: &thegn_core::ci_log::CiLogCandidate,
+    reason: &str,
+) -> Result<(), String> {
+    let message = format!(
+        "CI autofix for run {} job {} held: {reason}; refresh CI and authorize the new candidate",
+        candidate.run_id, candidate.job_id
+    );
+    let source_ref = candidate_ref_id(candidate);
+    match db.update_notification_message_by_source(
+        "pr_queue_needs_human",
+        &source_ref,
+        &message,
+        &candidate.worktree,
+    ) {
+        Ok(updated) if updated > 0 => Ok(()),
+        Ok(_) => match db.has_notification("pr_queue_needs_human", &source_ref) {
+            Ok(true) => Ok(()),
+            Ok(false) => db
+                .put_notification_once(
+                    "pr_queue_needs_human",
+                    &source_ref,
+                    &message,
+                    &candidate.worktree,
+                )
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The notification source reference for one cached-log candidate. The format is parsed back by
-/// [`candidate_from_notification`].
+/// `candidate_from_notification`.
 fn candidate_ref_id(candidate: &thegn_core::ci_log::CiLogCandidate) -> String {
     let mut ref_id = format!(
         "ci-autofix:{}:{}:{}:{}",
@@ -95,30 +185,36 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
     if newer_exists {
         return;
     }
-    let mut job_names = notifications
-        .iter()
-        .find(|notification| {
-            notification.kind.as_str() == kind
-                && notification.source_ref == source_ref
-                && notification.worktree_path == entry.worktree
-        })
-        .and_then(|notification| {
-            notification
-                .message
-                .split_once("failed jobs: ")
-                .map(|(_, jobs)| jobs.to_string())
-        })
-        .map(|jobs| {
-            jobs.split(", ")
-                .filter(|job| !job.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if !job_names.iter().any(|job| job == &entry.job_name) {
-        job_names.push(entry.job_name.clone());
+    // This ledger records only jobs verified as failed by CI refresh. It is
+    // independent of the user-facing log cache, which can also contain
+    // successful jobs and is pruned by retention.
+    if let Err(error) = db.record_ci_run_failed_job(
+        &entry.worktree,
+        &entry.run_id,
+        &entry.job_id,
+        &entry.job_name,
+    ) {
+        tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist the failed CI job identity");
     }
+    let mut job_names = match db.list_ci_run_failed_jobs(&entry.worktree, &entry.run_id) {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            tracing::debug!(target: "thegn::ci_autofix", %error, "could not read cached CI jobs for the run notification");
+            let exists = notifications.iter().any(|notification| {
+                notification.kind.as_str() == kind
+                    && notification.source_ref == source_ref
+                    && notification.worktree_path == entry.worktree
+            });
+            if exists {
+                // Keep the existing job list rather than shrink it to one job.
+                return;
+            }
+            Vec::new()
+        }
+    };
+    job_names.push(entry.job_name.clone());
     job_names.sort();
+    job_names.dedup();
     let message = format!(
         "CI run {} failed; failed jobs: {}",
         entry.run_id,
@@ -141,24 +237,21 @@ fn notify_ci_run_failed(db: &thegn_core::db::Db, entry: &CiLogEntry) {
         }
     }
 
-    match db.update_notification_message_by_source(kind, &source_ref, &message, &entry.worktree) {
-        Ok(0) => match db.has_notification(kind, &source_ref) {
-            Ok(true) => {}
-            Ok(false) => {
-                if let Err(error) =
-                    db.put_notification_once(kind, &source_ref, &message, &entry.worktree)
-                {
-                    tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI run failure notification");
-                }
-            }
-            Err(error) => {
-                tracing::debug!(target: "thegn::ci_autofix", %error, "could not check CI run failure notification");
-            }
-        },
-        Ok(_) => {}
-        Err(error) => {
-            tracing::debug!(target: "thegn::ci_autofix", %error, "could not update CI run failure notification");
-        }
+    upsert_notification(db, kind, &source_ref, &message, &entry.worktree);
+}
+
+/// Keep one notification per `(kind, source_ref)`: replace the message while
+/// preserving its read state, consolidate legacy duplicates, and insert only
+/// when none exists. Best-effort, like every notification write here.
+fn upsert_notification(
+    db: &thegn_core::db::Db,
+    kind: &str,
+    source_ref: &str,
+    message: &str,
+    worktree: &str,
+) {
+    if let Err(error) = db.upsert_notification_by_source(kind, source_ref, message, worktree) {
+        tracing::debug!(target: "thegn::ci_autofix", %error, kind, "could not upsert CI notification");
     }
 }
 
@@ -170,12 +263,12 @@ fn authorize_entry(
     entry: &CiLogEntry,
     current_context: Option<&str>,
     selected_forge: Option<&dyn Forge>,
-) {
+) -> Option<thegn_core::agent_task::HeadlessCapabilityCode> {
     // Keep Off mode silent even when a human clicks a candidate that has gone stale.
     let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
         .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
     if full.repo_ci(&root).autofix.mode == CiAutofixMode::Off {
-        return;
+        return None;
     }
     if !thegn_core::ci_log::cached_log_context_matches(entry, current_context) {
         tracing::info!(
@@ -184,30 +277,30 @@ fn authorize_entry(
             "holding CI autofix authorization because cached provider context differs"
         );
         let ref_id = candidate_ref_id(&entry.candidate());
-        match db.has_notification("pr_queue_needs_human", &ref_id) {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(error) => {
-                tracing::debug!(
-                    target: "thegn::ci_autofix",
-                    %error,
-                    "could not check for an existing CI autofix notification"
-                );
-                return;
-            }
-        }
         let message = format!(
             "CI job {} failed, but its cached log belongs to another provider context than this worktree's current one; autofix is held until the log is refreshed",
             entry.job_name
         );
-        if let Err(error) =
-            db.put_notification_once("pr_queue_needs_human", &ref_id, &message, &entry.worktree)
-        {
+        if let Err(error) = db.put_notification_if_source_absent(
+            "pr_queue_needs_human",
+            &ref_id,
+            &message,
+            &entry.worktree,
+        ) {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix context notification");
         }
-        return;
+        return None;
     }
-    consider_candidate_with_forge(full, db, entry, true, selected_forge);
+    let mut unsupported_hold = None;
+    consider_candidate_with_forge_result(
+        full,
+        db,
+        entry,
+        true,
+        selected_forge,
+        Some(&mut unsupported_hold),
+    );
+    unsupported_hold
 }
 
 /// Parse the candidate carried by a `pr_queue_needs_human` notification.  The
@@ -280,6 +373,17 @@ fn consider_candidate_with_forge(
     human_authorized: bool,
     selected_forge: Option<&dyn Forge>,
 ) {
+    consider_candidate_with_forge_result(full, db, entry, human_authorized, selected_forge, None);
+}
+
+fn consider_candidate_with_forge_result(
+    full: &Config,
+    db: &thegn_core::db::Db,
+    entry: &CiLogEntry,
+    human_authorized: bool,
+    selected_forge: Option<&dyn Forge>,
+    unsupported_hold: Option<&mut Option<thegn_core::agent_task::HeadlessCapabilityCode>>,
+) {
     let root = thegn_core::repo::main_worktree(Path::new(&entry.worktree))
         .unwrap_or_else(|| Path::new(&entry.worktree).to_path_buf());
     let ci = full.repo_ci(&root);
@@ -289,12 +393,16 @@ fn consider_candidate_with_forge(
 
     let candidate = entry.candidate();
     let ref_id = candidate_ref_id(&candidate);
+    // One row per candidate: a changed hold reason replaces the existing
+    // message (and re-arms it) instead of adding another unread row.
     let notify = |message: String| {
-        if let Err(error) =
-            db.put_notification_once("pr_queue_needs_human", &ref_id, &message, &entry.worktree)
-        {
-            tracing::debug!(target: "thegn::ci_autofix", %error, "could not save CI autofix notification");
-        }
+        upsert_notification(
+            db,
+            "pr_queue_needs_human",
+            &ref_id,
+            &message,
+            &entry.worktree,
+        );
     };
 
     if entry.text.trim().is_empty() {
@@ -305,8 +413,19 @@ fn consider_candidate_with_forge(
         return;
     }
 
-    let item = match queue_row_for_worktree(db.list_pr_queue().unwrap_or_default(), &entry.worktree)
-    {
+    let rows = match db.list_pr_queue() {
+        Ok(rows) => rows,
+        Err(error) => {
+            // A locked or corrupt queue is not "no PR": report the read
+            // failure as a hold rather than a generic CI-run notification.
+            notify(format!(
+                "CI autofix for job {} held: could not read the PR queue ({error}); agent dispatch refused",
+                entry.job_name
+            ));
+            return;
+        }
+    };
+    let item = match queue_row_for_worktree(rows, &entry.worktree) {
         QueueRowPick::One(row) => *row,
         QueueRowPick::None => {
             notify_ci_run_failed(db, entry);
@@ -570,12 +689,42 @@ fn consider_candidate_with_forge(
     }
 
     if let Some(reason) = crate::agent_run::headless_unsupported() {
-        notify(format!("CI autofix for PR #{} held: {reason}", item.number));
+        let code = crate::agent_run::headless_capability()
+            .task_kinds
+            .into_iter()
+            .find(|capability| capability.kind == thegn_core::agent_task::TaskKind::PrCiFailure)
+            .and_then(|capability| capability.reason_code);
+        let detail = code.map_or(reason.clone(), |code| code.hold_detail(&reason));
+        notify(format!("CI autofix for PR #{} held: {detail}", item.number));
+        if code.is_some() {
+            if let Err(error) = db.update_pr_status(
+                &item.key,
+                PrqStatus::BlockedCi.as_str(),
+                Some("ci"),
+                Some(&reason),
+                Some(&fetched.pr.head_ref_oid),
+            ) {
+                tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist unsupported-platform CI hold status");
+            }
+            record_refusal(
+                db,
+                &item.key,
+                Some(fetched.pr.head_ref_oid.as_str()),
+                Some(fetched.pr.head_ref_oid.as_str()),
+                &AgentAdmissionRefusal::UnsupportedHeadlessPlatform {
+                    kind: thegn_core::agent_task::TaskKind::PrCiFailure,
+                },
+            );
+        }
+        if let Some(hold) = unsupported_hold {
+            *hold = code;
+        }
         return;
     }
 
-    let dispatch = crate::agent_run::agent_floor_gate(
+    let dispatch = crate::agent_run::agent_floor_gate_with_db(
         full,
+        db,
         worktree,
         pq.agent_sandbox,
         pq.agent_isolation_floor,
@@ -665,16 +814,25 @@ fn consider_candidate_with_forge(
         notify(reason.into());
         return;
     }
-    if let Err(reason) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
-        let detail = reason.replace("before effect", "before agent dispatch");
-        let moved = detail.contains("head moved before agent dispatch");
+    if let Err(refusal) = crate::pr_driver::reattest(db, provider, &loc, &item, &fetched) {
+        let detail = refusal.detail("agent dispatch");
+        let moved = matches!(refusal, crate::pr_driver::ReattestRefusal::HeadMoved);
+        // A settled row (a hold that arrived mid-pass) keeps its own status
+        // (THE-3524).
+        let held = matches!(refusal, crate::pr_driver::ReattestRefusal::Held { .. });
         let status = if moved {
             PrqStatus::Watching
         } else {
             PrqStatus::NeedsHuman
         };
-        if let Err(error) =
-            db.update_pr_status(&item.key, status.as_str(), None, Some(&detail), None)
+        if !held
+            && let Err(error) = db.update_pr_status_if_unsettled(
+                &item.key,
+                status.as_str(),
+                None,
+                Some(&detail),
+                None,
+            )
         {
             tracing::debug!(target: "thegn::ci_autofix", %error, "could not persist pre-dispatch attestation hold");
         }
@@ -1323,12 +1481,40 @@ mod tests {
         consider(&handoff, false);
 
         let row = handoff.db.list_pr_queue().unwrap().remove(0);
-        assert_eq!(row.status, PrqStatus::BlockedCi.as_str());
+        assert_eq!(row.status, PrqStatus::BlockedCi.as_str(),);
         assert!(
             row.detail
                 .as_deref()
                 .is_some_and(|detail| detail.starts_with("CI autofix finished"))
         );
+    }
+
+    #[test]
+    fn dispatch_gate_reads_the_fixture_worktree_isolation_pin() {
+        let fixture = Fixture::new();
+        let db = thegn_core::db::Db::open_at(&fixture.dir.path().join("ci.db")).unwrap();
+        let worktree = fixture.dir.path().join("not-created").display().to_string();
+        db.set_worktree_sandbox_profile(
+            &worktree,
+            Some(thegn_core::config::SandboxProfile::Sealed),
+        )
+        .unwrap();
+        let mut full = Config::default();
+        full.sandbox.isolation_floor = Some(thegn_core::config::IsolationFloor::Off);
+
+        let dispatch = crate::agent_run::agent_floor_gate_with_db(
+            &full,
+            &db,
+            &worktree,
+            false,
+            thegn_core::config::IsolationFloor::Off,
+            thegn_core::config::OnFloorMiss::Degrade,
+        );
+        assert!(matches!(
+            dispatch,
+            crate::agent_run::AgentDispatch::InfraHold(reason)
+                if reason.contains("sealed worktree")
+        ));
     }
 
     #[test]
@@ -1379,6 +1565,31 @@ mod tests {
         assert!(detail.contains(
             "PR #7: the agent committed locally but the PR head did not move; nothing was pushed"
         ));
+    }
+
+    #[test]
+    fn unreadable_head_after_autofix_holds_the_row_for_a_human() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = true;
+        handoff.config.pr_queue.agent_command = [
+            "git -c user.name=Agent -c user.email=agent@example.invalid -c commit.gpgsign=false",
+            "commit --allow-empty -m agent && printf broken > .git/HEAD",
+        ]
+        .join(" ");
+
+        consider(&handoff, false);
+
+        // Post-agent authorship revalidation cannot read the checkout, so the
+        // row is held rather than recorded as a finished BlockedCi attempt.
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.status, PrqStatus::NeedsHuman.as_str());
+        let detail = row.detail.as_deref().unwrap();
+        assert!(!detail.contains("CI autofix finished"), "{detail}");
+        assert!(
+            !detail.contains("the next refresh re-evaluates the row"),
+            "{detail}"
+        );
     }
 
     #[test]
@@ -1472,6 +1683,9 @@ mod tests {
             let mut entry = handoff.entry.clone();
             entry.job_id = job_id.into();
             entry.job_name = job_name.into();
+            // Production caches the log before `consider` runs; the job list is
+            // rendered from that cache.
+            handoff.db.put_ci_log(&entry).unwrap();
             consider_candidate_with_forge(&handoff.config, &handoff.db, &entry, false, None);
         }
 
@@ -1493,6 +1707,7 @@ mod tests {
         next_run.run_id = "next-run".into();
         next_run.job_id = "job-4".into();
         next_run.job_name = "nightly".into();
+        handoff.db.put_ci_log(&next_run).unwrap();
         consider_candidate_with_forge(&handoff.config, &handoff.db, &next_run, false, None);
 
         let all = handoff.db.get_all_notifications(usize::MAX).unwrap();
@@ -1534,6 +1749,247 @@ mod tests {
     }
 
     #[test]
+    fn ci_run_failed_job_list_survives_commas_and_unbalanced_brackets() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let base = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "300".into(),
+            head_sha: "a".repeat(40),
+            text: "failure".into(),
+            ..Default::default()
+        };
+        let jobs = [
+            ("job-1", "deploy ("),
+            ("job-2", "test (ubuntu-latest, stable)"),
+            ("job-3", "lint"),
+        ];
+        let mut successful = base.clone();
+        successful.job_id = "successful-job".into();
+        successful.job_name = "deploy-successfully".into();
+        db.put_ci_log(&successful).unwrap();
+        let mut entries = Vec::new();
+        for (job_id, job_name) in jobs {
+            let mut entry = base.clone();
+            entry.job_id = job_id.into();
+            entry.job_name = job_name.into();
+            db.put_ci_log(&entry).unwrap();
+            notify_ci_run_failed(&db, &entry);
+            entries.push(entry);
+        }
+        // A later refresh sees every job again.
+        for entry in &entries {
+            notify_ci_run_failed(&db, entry);
+        }
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(
+            notifications[0].message,
+            "CI run 300 failed; failed jobs: deploy (, lint, test (ubuntu-latest, stable)"
+        );
+        assert!(!notifications[0].message.contains("deploy-successfully"));
+    }
+
+    #[test]
+    fn ci_run_failed_job_list_survives_log_pruning_and_a_later_refresh() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut first = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "301".into(),
+            job_id: "job-1".into(),
+            job_name: "linux".into(),
+            ..Default::default()
+        };
+        db.put_ci_log(&first).unwrap();
+        notify_ci_run_failed(&db, &first);
+        db.retain_ci_logs("/wt/ci", &[]).unwrap();
+
+        first.job_id = "job-2".into();
+        first.job_name = "macos".into();
+        notify_ci_run_failed(&db, &first);
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("linux"));
+        assert!(notifications[0].message.contains("macos"));
+    }
+
+    #[test]
+    fn candidate_notification_upsert_consolidates_dismissed_legacy_rows() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let source = "ci-autofix:/wt/ci:run:job:head";
+        db.put_notification("pr_queue_needs_human", source, "old one", "/wt/ci")
+            .unwrap();
+        db.put_notification("pr_queue_needs_human", source, "old two", "/wt/ci")
+            .unwrap();
+        for notification in db.get_all_notifications(usize::MAX).unwrap() {
+            db.mark_notification_read(notification.id).unwrap();
+        }
+
+        upsert_notification(
+            &db,
+            "pr_queue_needs_human",
+            source,
+            "updated refusal",
+            "/wt/ci",
+        );
+
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, "updated refusal");
+        assert!(notifications[0].read);
+    }
+
+    #[test]
+    fn candidate_notification_upsert_serializes_competing_connections() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("notifications.db");
+        drop(thegn_core::db::Db::open_at(&path).unwrap());
+        let source = "ci-autofix:/wt/ci:run:job:head";
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_barrier = barrier.clone();
+        let second_barrier = barrier;
+        let first_path = path.clone();
+        let second_path = path.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                first_barrier.wait();
+                let db = thegn_core::db::Db::open_at(&first_path).unwrap();
+                upsert_notification(
+                    &db,
+                    "pr_queue_needs_human",
+                    source,
+                    "refresh refusal",
+                    "/wt/ci",
+                );
+            });
+            scope.spawn(move || {
+                second_barrier.wait();
+                let db = thegn_core::db::Db::open_at(&second_path).unwrap();
+                upsert_notification(
+                    &db,
+                    "pr_queue_needs_human",
+                    source,
+                    "human authorization refusal",
+                    "/wt/ci",
+                );
+            });
+        });
+        let first_db = thegn_core::db::Db::open_at(&path).unwrap();
+        let notifications = first_db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(matches!(
+            notifications[0].message.as_str(),
+            "refresh refusal" | "human authorization refusal"
+        ));
+    }
+
+    #[test]
+    fn pr_queue_read_error_holds_with_the_error_instead_of_a_ci_run_notification() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
+        let conn = rusqlite::Connection::open(&handoff.db_path).unwrap();
+        conn.execute_batch("ALTER TABLE pr_queue RENAME TO pr_queue_unreadable;")
+            .unwrap();
+        drop(conn);
+
+        consider(&handoff, false);
+
+        assert!(!handoff.sentinel.exists());
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1, "{notifications:?}");
+        assert_eq!(
+            notifications[0].kind,
+            thegn_core::notification::NotificationKind::PrQueueNeedsHuman
+        );
+        let message = &notifications[0].message;
+        assert!(
+            message.contains("held: could not read the PR queue (") && message.contains("pr_queue"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn changed_hold_reason_replaces_the_candidate_notification() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        handoff
+            .db
+            .set_pr_agent_attempts(&row.key, handoff.config.pr_queue.agent_max_attempts)
+            .unwrap();
+        consider(&handoff, false);
+
+        // The next refresh holds the same candidate for a different reason.
+        handoff.db.set_pr_agent_attempts(&row.key, 0).unwrap();
+        consider(&handoff, false);
+
+        let ref_id = candidate_ref_id(&handoff.entry.candidate());
+        let rows: Vec<_> = handoff
+            .db
+            .get_all_notifications(usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|notification| notification.source_ref == ref_id)
+            .collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(!rows[0].read);
+        assert!(
+            rows[0].message.contains("ready for a PR-agent handoff"),
+            "{}",
+            rows[0].message
+        );
+    }
+
+    #[test]
+    fn no_pr_context_keeps_unmatched_bracket_job_names_and_read_state_stable() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let mut entry = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "200".into(),
+            job_id: "1".into(),
+            job_name: "build (".into(),
+            ..Default::default()
+        };
+        notify_ci_run_failed(&db, &entry);
+        entry.job_id = "2".into();
+        entry.job_name = "lint".into();
+        notify_ci_run_failed(&db, &entry);
+
+        let expected = "CI run 200 failed; failed jobs: build (, lint";
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, expected);
+
+        // Re-seeing `lint` must not let the unmatched `(` in the other job's
+        // name absorb it and re-raise a notification the user dismissed.
+        db.mark_notification_read(notifications[0].id).unwrap();
+        notify_ci_run_failed(&db, &entry);
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(notifications[0].message, expected);
+        assert!(notifications[0].read);
+    }
+
+    #[test]
+    fn no_pr_context_keeps_comma_in_a_matrix_job_name_when_it_is_the_only_job() {
+        let db = thegn_core::db::Db::open_memory().unwrap();
+        let entry = CiLogEntry {
+            worktree: "/wt/ci".into(),
+            run_id: "200".into(),
+            job_name: "test (ubuntu, stable)".into(),
+            ..Default::default()
+        };
+        notify_ci_run_failed(&db, &entry);
+        let notifications = db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert_eq!(
+            notifications[0].message,
+            "CI run 200 failed; failed jobs: test (ubuntu, stable)"
+        );
+    }
+
+    #[test]
     // Positive control: legacy notification references still preserve provider context.
     fn notification_candidate_keeps_the_provider_context() {
         let notification = thegn_core::notification::Notification {
@@ -1561,12 +2017,15 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(!handoff.sentinel.exists());
@@ -1598,17 +2057,151 @@ mod tests {
     }
 
     #[test]
+    fn authorize_reports_a_candidate_whose_cached_log_is_gone_or_replaced() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+        let source_ref = candidate_ref_id(&candidate);
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &source_ref,
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
+
+        // Nothing cached for the candidate (retention or a context purge).
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
+        assert!(status.contains("no longer current"));
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("no longer current"));
+        assert_eq!(notifications[0].source_ref, source_ref);
+        assert!(
+            !notifications[0]
+                .message
+                .contains("CI log evidence is ready")
+        );
+
+        // Reauthorizing the same missing candidate updates the same hold row.
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
+        assert!(status.contains("no longer current"));
+        assert_eq!(
+            handoff.db.get_all_notifications(usize::MAX).unwrap().len(),
+            1
+        );
+        let notification = handoff
+            .db
+            .get_all_notifications(usize::MAX)
+            .unwrap()
+            .remove(0);
+        handoff.db.mark_notification_read(notification.id).unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
+        assert!(status.contains("no longer current"));
+        let notifications = handoff.db.get_all_notifications(usize::MAX).unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].read);
+
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+
+        // A replacement attempt is an independent case and also retires the
+        // evidence-ready action instead of leaving a stale `f` suggestion.
+        let fixture = Fixture::new();
+        let mut handoff = self::handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &candidate_ref_id(&candidate),
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
+        handoff.entry.attempt = Some(2);
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        let status =
+            authorization_status(authorize(&handoff.config, &handoff.db, &candidate)).unwrap();
+        assert!(status.contains("no longer current"));
+        let notifications = handoff.db.get_unread_notifications().unwrap();
+        assert_eq!(notifications.len(), 1);
+        assert!(notifications[0].message.contains("no longer current"));
+        assert!(
+            !notifications[0]
+                .message
+                .contains("CI log evidence is ready")
+        );
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+
+        // Off mode stays silent even for a missing candidate.
+        handoff.config.ci.autofix.mode = CiAutofixMode::Off;
+        let missing = thegn_core::ci_log::CiLogCandidate {
+            run_id: "other-run".into(),
+            ..candidate
+        };
+        assert!(authorization_status(authorize(&handoff.config, &handoff.db, &missing)).is_none());
+        assert_eq!(handoff.db.get_unread_notifications().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn authorize_surfaces_cache_read_and_hold_write_failures_without_dispatch() {
+        let fixture = Fixture::new();
+        let handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        let candidate = handoff.entry.candidate();
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &candidate_ref_id(&candidate),
+                "CI job failed; CI log evidence is ready for a PR-agent handoff",
+                &candidate.worktree,
+            )
+            .unwrap();
+        handoff
+            .db
+            .conn_for_test()
+            .execute_batch(
+                "DROP TABLE ci_log_cache;
+                 CREATE TRIGGER reject_ci_autofix_notification_update
+                 BEFORE UPDATE OF message ON notifications
+                 BEGIN SELECT RAISE(ABORT, 'notification write denied'); END;",
+            )
+            .unwrap();
+
+        let result = authorize(&handoff.config, &handoff.db, &candidate);
+        let status = authorization_status(result).unwrap();
+        assert!(status.contains("authorization failed"));
+        assert!(status.contains("Could not read the cached CI log"));
+        assert!(status.contains("could not save its hold notification"));
+        assert!(!handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+    }
+
+    #[test]
     fn authorize_off_mode_stays_silent_for_a_context_mismatch() {
         let fixture = Fixture::new();
         let mut handoff = handoff(&fixture, CiAutofixMode::Off, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(handoff.db.get_unread_notifications().unwrap().is_empty());
@@ -1632,7 +2225,7 @@ mod tests {
             .set_worktree_location(&handoff.entry.worktree, &provider_location)
             .unwrap();
 
-        authorize(&handoff.config, &handoff.db, &handoff.entry.candidate());
+        assert!(authorize(&handoff.config, &handoff.db, &handoff.entry.candidate()).is_ok());
 
         assert!(!handoff.sentinel.exists());
         assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 0);
@@ -1658,12 +2251,15 @@ mod tests {
             Some(&handoff.forge),
         );
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         let notifications = handoff.db.get_unread_notifications().unwrap();
@@ -1683,12 +2279,15 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/other".into();
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            None,
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                None,
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(!handoff.sentinel.exists());
@@ -1713,12 +2312,15 @@ mod tests {
         let fixture = Fixture::new();
         let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(!handoff.sentinel.exists());
@@ -1744,12 +2346,15 @@ mod tests {
         let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
         handoff.entry.context = "github:github.com/acme/repo".into();
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            Some("github:github.com/acme/repo"),
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                Some("github:github.com/acme/repo"),
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(handoff.sentinel.exists());
@@ -1763,12 +2368,15 @@ mod tests {
         let fixture = Fixture::new();
         let handoff = handoff(&fixture, CiAutofixMode::Auto, &fixture.pr.head_ref_oid);
 
-        authorize_entry(
-            &handoff.config,
-            &handoff.db,
-            &handoff.entry,
-            None,
-            Some(&handoff.forge),
+        assert!(
+            authorize_entry(
+                &handoff.config,
+                &handoff.db,
+                &handoff.entry,
+                None,
+                Some(&handoff.forge),
+            )
+            .is_none()
         );
 
         assert!(!handoff.sentinel.exists());
@@ -2549,9 +3157,97 @@ mod tests {
                 db.get_unread_notifications()
                     .unwrap()
                     .iter()
-                    .any(|notification| notification.message.contains("THE-235"))
+                    .any(|notification| {
+                        notification.message.contains("THE-235")
+                            && notification
+                                .message
+                                .contains("[thegn-headless-hold:v1:unsupported_headless_platform]")
+                    })
             );
         }
+    }
+
+    #[test]
+    fn human_ci_autofix_action_projection_reports_typed_unsupported_platform_hold() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        handoff.entry.context = "fixture-provider-context".into();
+        let candidate = handoff.entry.candidate();
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        let source_ref = candidate_ref_id(&candidate);
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &source_ref,
+                "prior notification",
+                &candidate.worktree,
+            )
+            .unwrap();
+        handoff
+            .db
+            .conn_for_test()
+            .execute_batch(
+                "CREATE TRIGGER reject_ci_autofix_notification_update
+                 BEFORE UPDATE OF message ON notifications
+                 BEGIN SELECT RAISE(ABORT, 'notification write denied'); END;",
+            )
+            .unwrap();
+        let unsupported = crate::agent_run::force_headless_unsupported();
+        let result = authorize_with_forge(
+            &handoff.config,
+            &handoff.db,
+            &candidate,
+            Some(&handoff.forge),
+        );
+        drop(unsupported);
+
+        assert!(
+            result
+                .unwrap_err()
+                .contains("unsupported_headless_platform")
+        );
+        assert!(!handoff.sentinel.exists());
+        let row = handoff.db.list_pr_queue().unwrap().remove(0);
+        assert_eq!(row.agent_attempts, 0);
+        assert_eq!(row.ci_rerun_head, None);
+        assert_eq!(row.status, PrqStatus::BlockedCi.as_str());
+        assert_eq!(
+            row.headless_hold_code(),
+            Some(thegn_core::agent_task::HeadlessCapabilityCode::UnsupportedHeadlessPlatform)
+        );
+        assert!(handoff.db.claim_ci_autofix(&candidate).unwrap());
+    }
+
+    #[test]
+    fn supported_human_ci_autofix_ignores_a_prior_unsupported_notification() {
+        let fixture = Fixture::new();
+        let mut handoff = handoff(&fixture, CiAutofixMode::Suggest, &fixture.pr.head_ref_oid);
+        handoff.config.pr_queue.own_prs_only = false;
+        handoff.entry.context = "fixture-provider-context".into();
+        let candidate = handoff.entry.candidate();
+        handoff.db.put_ci_log(&handoff.entry).unwrap();
+        handoff
+            .db
+            .put_notification_once(
+                "pr_queue_needs_human",
+                &candidate_ref_id(&candidate),
+                "CI autofix for PR #7 held: unsupported platform\n[thegn-headless-hold:v1:unsupported_headless_platform]",
+                &candidate.worktree,
+            )
+            .unwrap();
+
+        let result = authorize_with_forge(
+            &handoff.config,
+            &handoff.db,
+            &candidate,
+            Some(&handoff.forge),
+        );
+
+        assert!(result.is_ok());
+        assert!(handoff.sentinel.exists());
+        assert_eq!(handoff.db.list_pr_queue().unwrap()[0].agent_attempts, 1);
     }
 
     fn handoff_with_prompt_capture(

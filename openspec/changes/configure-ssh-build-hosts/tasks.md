@@ -1,0 +1,5 @@
+- [x] Add SSH connection options to `env create` and `host add` and persist them.
+- [x] Preserve explicit ports and unbracketed IPv6 SSH targets.
+- [x] Keep SSH control sockets isolated from explicit jump routes.
+- [x] Surface bounded SSH seeding diagnostics through CLI rendering.
+- [ ] Run central verification and reconcile any compile or test failures.

@@ -14,6 +14,12 @@ same current session object it will mutate. Missing controls and an unknown
 play/pause state SHALL return `Unsupported` without issuing `Try*`. A failed
 WinRT read SHALL remain an observable backend error.
 
+SMTC snapshots SHALL preserve a reported position of zero as the start of the
+track and SHALL discard a position greater than a successfully decoded end.
+They SHALL decode explicit WinRT playback types as Unknown=Unknown, Music=Audio,
+Video=Video, and Image=Unknown, regardless of source-name hints. Missing or
+unrecognized playback types may use the existing source-name heuristic.
+
 #### Scenario: The player rejects a transport or setting operation
 
 - **WHEN** an SMTC `Try*Async` operation resolves to `false`
@@ -38,6 +44,28 @@ WinRT read SHALL remain an observable backend error.
 - **WHEN** forward addition or duration conversion exceeds WinRT's signed
   100-nanosecond tick range
 - **THEN** seek returns an error and does not write a position
+
+#### Scenario: SMTC snapshot reports the track start
+
+- **WHEN** SMTC reports a zero position and a zero or missing end
+- **THEN** the snapshot retains position zero and treats zero length as unknown
+
+#### Scenario: SMTC playback type identifies an image
+
+- **WHEN** the WinRT playback type is Image and the source name resembles a
+  video player
+- **THEN** the snapshot reports Unknown media kind rather than Video
+
+#### Scenario: SMTC playback type explicitly identifies an unknown kind
+
+- **WHEN** the WinRT playback type is Unknown and the source name resembles a
+  video player
+- **THEN** the snapshot reports Unknown media kind rather than Video
+
+#### Scenario: SMTC playback type is absent or unrecognized
+
+- **WHEN** the WinRT playback type is absent or has an unrecognized value
+- **THEN** the snapshot may use the existing source-name heuristic
 
 ### Requirement: SMTC snapshots and subscriptions report observed support
 

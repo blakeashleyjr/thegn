@@ -1,6 +1,6 @@
 //! Diff/ref fs-watch event classification + the main-checkout self-heal it drives.
 //!
-//! The diff watcher ([`crate::hydrate::retarget_diff_watcher`]) fires on every
+//! The diff watcher (`crate::hydrate::retarget_diff_watcher`) fires on every
 //! filesystem event under the active worktree. These pure predicates decide which
 //! events are worth a panel rehydrate ([`watcher_path_triggers_refresh`] /
 //! [`is_git_state_path`]) and which are a branch-ref move ([`is_ref_move_path`])
@@ -18,6 +18,39 @@ use crate::hydrate::RefreshKind;
 /// metadata churn doesn't drive a refresh loop.
 pub(crate) fn in_dot_git(p: &std::path::Path) -> bool {
     p.components().any(|c| c.as_os_str() == ".git")
+}
+
+/// Return the path below the most specific resolved Git directory, or below
+/// the last literal `.git` component when no resolved directory matches.
+/// Using a relative path keeps ancestor names such as `logs` and `refs` out of
+/// Git state classification for relocated repositories.
+pub(crate) fn git_state_relative_path(
+    p: &std::path::Path,
+    roots: &[std::path::PathBuf],
+) -> std::path::PathBuf {
+    if let Some(root) = roots
+        .iter()
+        .filter(|root| p.starts_with(root.as_path()))
+        .max_by_key(|root| root.components().count())
+    {
+        return std::path::Path::new(".git").join(p.strip_prefix(root.as_path()).unwrap_or(p));
+    }
+    below_dot_git(p).to_path_buf()
+}
+
+/// The part of `p` below its last `.git` component, or `p` itself when no
+/// component is `.git`. The git-path predicates match directory names such as
+/// `refs` and `logs`; reading them from the whole path would also match a
+/// directory of that name ABOVE the repository (`~/logs/repo/.git/index`).
+fn below_dot_git(p: &std::path::Path) -> &std::path::Path {
+    let mut tail = p;
+    let mut rest = p.components();
+    while let Some(component) = rest.next() {
+        if component.as_os_str() == ".git" {
+            tail = rest.as_path();
+        }
+    }
+    tail
 }
 
 /// True for the subset of `.git`-internal paths that signal a real *git-state*
@@ -40,7 +73,7 @@ pub(crate) fn is_git_state_path(p: &std::path::Path) -> bool {
     // `logs/HEAD` (reflog) is appended on commit/checkout/reset/merge/rebase;
     // `refs/…` + `packed-refs` move on branch/tag updates; the rebase-* dirs
     // and *_HEAD pseudo-refs track an in-progress sequencer operation.
-    p.components().any(|c| {
+    below_dot_git(p).components().any(|c| {
         matches!(
             c.as_os_str().to_str(),
             Some("refs") | Some("logs") | Some("rebase-merge") | Some("rebase-apply")
@@ -70,7 +103,7 @@ pub(crate) fn is_ref_move_path(p: &std::path::Path) -> bool {
     if name == "packed-refs" {
         return true;
     }
-    let comps: Vec<&str> = p
+    let comps: Vec<&str> = below_dot_git(p)
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -90,7 +123,7 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
     if name.ends_with(".lock") {
         return false; // react to the final write, not the lock churn
     }
-    let comps: Vec<&str> = p
+    let comps: Vec<&str> = below_dot_git(p)
         .components()
         .filter_map(|c| c.as_os_str().to_str())
         .collect();
@@ -107,8 +140,10 @@ pub(crate) fn is_remote_ref_path(p: &std::path::Path) -> bool {
 pub(crate) fn is_head_move_path(p: &std::path::Path) -> bool {
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
     name == "HEAD"
-        && p.components().any(|c| c.as_os_str() == ".git")
-        && !p.components().any(|c| c.as_os_str() == "logs")
+        && in_dot_git(p)
+        && !below_dot_git(p)
+            .components()
+            .any(|c| c.as_os_str() == "logs")
 }
 
 /// A path in the form the fs-watcher will report it in.
@@ -363,7 +398,7 @@ fn plan_descend_capped(
 /// all of `.thegn` is a one-line change.
 const PANEL_EXCLUDED_PATHS: &[&str] = &[".thegn/pipeline", ".thegn/maintenance"];
 
-fn is_panel_excluded_path(p: &std::path::Path, root: &std::path::Path) -> bool {
+pub(crate) fn is_panel_excluded_path(p: &std::path::Path, root: &std::path::Path) -> bool {
     p.strip_prefix(root).is_ok_and(|relative| {
         PANEL_EXCLUDED_PATHS
             .iter()
@@ -421,14 +456,15 @@ pub(crate) fn is_tool_state_path(p: &std::path::Path, root: &std::path::Path) ->
 ///    pure waste — and a cargo/agent running in the tree churns them constantly.
 ///    Everything else (real edits to tracked/untracked source files) refreshes.
 ///
-/// Pure (given a prebuilt matcher), so the precedence is unit-tested.
+/// Uses the prebuilt matcher and no-follow metadata to classify the event entry.
+/// The precedence is unit-tested.
 pub(crate) fn watcher_path_triggers_refresh(
     p: &std::path::Path,
     roots: &[std::path::PathBuf],
     ignore: &crate::diff_watch::IgnoreRules,
 ) -> bool {
-    if in_dot_git(p) || roots.iter().any(|r| p.starts_with(r)) {
-        return is_git_state_path(p);
+    if in_dot_git(p) || roots.iter().any(|root| p.starts_with(root)) {
+        return is_git_state_path(&git_state_relative_path(p, roots));
     }
     // `matched_path_or_any_parents` PANICS on a path outside its root (a
     // documented precondition, asserted unless the matcher is empty) — and
@@ -444,8 +480,10 @@ pub(crate) fn watcher_path_triggers_refresh(
         return false;
     }
     // Gitignored build churn is dropped; everything else (real source edits)
-    // refreshes.
-    !ignore.is_ignored(p)
+    // refreshes. Matched by the path's real kind: a dir-only `build/` pattern
+    // must not drop edits to a FILE named `build` that Git still lists.
+    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|metadata| metadata.file_type().is_dir());
+    !ignore.is_ignored_as(p, is_dir)
 }
 
 /// Off-loop, guarded fast-forward of the canonical main checkout after its branch
@@ -464,16 +502,12 @@ pub(crate) fn spawn_main_checkout_heal(
 ) {
     tokio::task::spawn_blocking(move || {
         // off-loop: inside spawn_blocking
-        #[expect(clippy::disallowed_methods)]
-        let Some(common_parent) = thegn_core::util::git_cmd(&from)
-            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| std::path::PathBuf::from(s.trim()))
-            .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        else {
+        let Some(common_parent) = thegn_core::util::git_out_path(
+            &from,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+        .ok()
+        .and_then(|common_dir| common_dir.parent().map(std::path::Path::to_path_buf)) else {
             return;
         };
         if thegn_core::util::heal_main_checkout_worktree(&common_parent)
@@ -572,6 +606,40 @@ mod tests {
     }
 
     #[test]
+    fn git_path_predicates_ignore_refs_and_logs_dirs_above_the_repo() {
+        use std::path::{Path, PathBuf};
+        // A repository living under a directory named `logs` or `refs`: the
+        // ancestor must not make index/object churn look like git state
+        // (the refresh storm), nor hide real ref/HEAD moves.
+        for base in ["/home/u/logs/repo", "/srv/refs/repo"] {
+            let at = |rel: &str| PathBuf::from(format!("{base}/{rel}"));
+            assert!(!is_git_state_path(&at(".git/index")), "{base}");
+            assert!(!is_git_state_path(&at(".git/objects/ab/cd")), "{base}");
+            assert!(!is_git_state_path(&at(".git/COMMIT_EDITMSG")), "{base}");
+            assert!(is_git_state_path(&at(".git/refs/heads/main")), "{base}");
+            assert!(is_git_state_path(&at(".git/logs/HEAD")), "{base}");
+            assert!(is_ref_move_path(&at(".git/refs/heads/main")), "{base}");
+            assert!(!is_ref_move_path(&at(".git/logs/refs/heads/main")));
+            assert!(is_head_move_path(&at(".git/HEAD")), "{base}");
+            assert!(!is_head_move_path(&at(".git/logs/HEAD")), "{base}");
+            assert!(is_remote_ref_path(&at(".git/refs/remotes/origin/main")));
+            assert!(!is_remote_ref_path(&at(".git/logs/refs/remotes/origin/x")));
+        }
+
+        // A bare common-dir root (no `.git` component) under `logs/`.
+        let ig = crate::diff_watch::IgnoreRules::new(
+            Path::new("/home/u/wt"),
+            ignore::gitignore::Gitignore::empty(),
+        );
+        let roots = vec![PathBuf::from("/srv/logs/repo.git")];
+        let fires = |p: &str| watcher_path_triggers_refresh(Path::new(p), &roots, &ig);
+        assert!(!fires("/srv/logs/repo.git/index"));
+        assert!(!fires("/srv/logs/repo.git/objects/ab/cd"));
+        assert!(fires("/srv/logs/repo.git/refs/heads/main"));
+        assert!(fires("/srv/logs/repo.git/HEAD"));
+    }
+
+    #[test]
     fn watcher_drops_gitignored_churn_but_keeps_source_and_git_state() {
         use std::path::{Path, PathBuf};
         // Matcher built like the live watcher, but from inline patterns so the
@@ -599,6 +667,65 @@ mod tests {
         // Git-internal churn stays dropped (index/objects).
         assert!(!fires("/repo/.git/index"));
         assert!(!fires("/repo/.git/objects/ab/cdef"));
+    }
+
+    #[test]
+    fn git_events_use_the_most_specific_resolved_git_root() {
+        use std::path::{Path, PathBuf};
+
+        let linked_roots = vec![
+            PathBuf::from("/repo/.git/worktrees/refs"),
+            PathBuf::from("/repo/.git"),
+        ];
+        let linked_index = Path::new("/repo/.git/worktrees/refs/index");
+        let linked_rel = git_state_relative_path(linked_index, &linked_roots);
+        assert!(!watcher_path_triggers_refresh(
+            linked_index,
+            &linked_roots,
+            &crate::diff_watch::IgnoreRules::new(
+                Path::new("/repo/refs"),
+                ignore::gitignore::Gitignore::empty(),
+            ),
+        ));
+        assert!(!is_ref_move_path(&linked_rel));
+        let linked_head =
+            git_state_relative_path(Path::new("/repo/.git/worktrees/refs/HEAD"), &linked_roots);
+        assert!(watcher_path_triggers_refresh(
+            Path::new("/repo/.git/worktrees/refs/HEAD"),
+            &linked_roots,
+            &crate::diff_watch::IgnoreRules::new(
+                Path::new("/repo/refs"),
+                ignore::gitignore::Gitignore::empty(),
+            ),
+        ));
+        assert!(is_head_move_path(&linked_head));
+        let linked_ref =
+            git_state_relative_path(Path::new("/repo/.git/refs/heads/main"), &linked_roots);
+        assert!(is_ref_move_path(&linked_ref));
+
+        let relocated = vec![PathBuf::from("/srv/logs/repo.git")];
+        let relocated_refresh = |path: &str| {
+            watcher_path_triggers_refresh(
+                Path::new(path),
+                &relocated,
+                &crate::diff_watch::IgnoreRules::new(
+                    Path::new("/worktree"),
+                    ignore::gitignore::Gitignore::empty(),
+                ),
+            )
+        };
+        assert!(!relocated_refresh("/srv/logs/repo.git/index"));
+        let branch =
+            git_state_relative_path(Path::new("/srv/logs/repo.git/refs/heads/main"), &relocated);
+        assert!(relocated_refresh("/srv/logs/repo.git/refs/heads/main"));
+        assert!(is_ref_move_path(&branch));
+        let remote = git_state_relative_path(
+            Path::new("/srv/logs/repo.git/refs/remotes/origin/main"),
+            &relocated,
+        );
+        assert!(is_remote_ref_path(&remote));
+        let head = git_state_relative_path(Path::new("/srv/logs/repo.git/HEAD"), &relocated);
+        assert!(is_head_move_path(&head));
     }
 
     /// A worktree shaped like this repo: gitignored build output at the top,

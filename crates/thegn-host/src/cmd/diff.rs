@@ -84,19 +84,17 @@ pub fn run(
         Ok(())
     };
 
-    if let Some(fp) = file_path {
-        return emit_highlighted(&["diff", "--no-color", &target, "--", &fp], Some(&fp));
-    }
-
+    let git_args = diff_git_args(&target, stat, file_path.as_deref());
+    let git_args: Vec<&str> = git_args.iter().map(String::as_str).collect();
     if !stat {
-        return emit_highlighted(&["diff", "--no-color", &target], None);
+        return emit_highlighted(&git_args, file_path.as_deref());
     }
 
     // --stat: stream straight through (colors / large diffs).
     // CLI path: `thegn diff` runs synchronously, no event loop.
     #[expect(clippy::disallowed_methods)]
     let status = loc
-        .git_command(&["-c", "color.ui=always", "diff", "--stat", &target])
+        .git_command(&git_args)
         .status()
         .context("failed to run git diff --stat")?;
     // Propagate git's failure: exit non-zero so scripts/CI notice.
@@ -104,6 +102,23 @@ pub fn run(
         bail!("git diff --stat failed");
     }
     Ok(())
+}
+
+/// The `git` argv for the diff: a colored `--stat` summary or the plain diff the
+/// highlighter reads, limited to `file` when one is given. `--stat` stays a
+/// summary even with `--file`, so the pair asks for that file's stat line.
+fn diff_git_args(target: &str, stat: bool, file: Option<&str>) -> Vec<String> {
+    let head: &[&str] = if stat {
+        &["-c", "color.ui=always", "diff", "--stat"]
+    } else {
+        &["diff", "--no-color"]
+    };
+    let mut args: Vec<String> = head.iter().map(|arg| (*arg).to_string()).collect();
+    args.push(target.to_string());
+    if let Some(file) = file {
+        args.extend(["--".to_string(), file.to_string()]);
+    }
+    args
 }
 
 pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
@@ -127,6 +142,34 @@ pub(crate) fn resolve_target(loc: &GitLoc, base: &str) -> Result<String> {
     }
 }
 
+/// Resolve an exact selected ref to a commit without changing repository state.
+#[cfg(test)]
+pub(crate) fn resolve_comparison_ref(loc: &GitLoc, refname: &str) -> Result<String, String> {
+    let expression = format!("{refname}^{{commit}}");
+    loc.git_text(&["rev-parse", "--verify", "--quiet", &expression])
+        .map_err(|error| {
+            if git_exit_is_one(&error) {
+                format!("unknown comparison ref '{refname}'")
+            } else {
+                format!("could not resolve comparison ref '{refname}': {error}")
+            }
+        })
+}
+
+/// Fetch the tracked worktree comparison used by the internal diff viewer.
+pub(crate) fn fetch_worktree_comparison(loc: &GitLoc, target: &str) -> Result<String, String> {
+    loc.git_text(&[
+        "-c",
+        "diff.autoRefreshIndex=false",
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        target,
+    ])
+    .map_err(|error| format!("git diff failed: {error}"))
+}
+
 fn git_exit_is_one(error: &GitTextError) -> bool {
     matches!(
         error,
@@ -140,17 +183,12 @@ fn git_exit_is_one(error: &GitTextError) -> bool {
 /// The repo's default branch (origin/HEAD, else main/master, else HEAD),
 /// preserving failures from Git probes. Shared with the in-app diff viewer.
 pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
-    match loc.git_text(&[
-        "symbolic-ref",
-        "--quiet",
-        "--short",
-        "refs/remotes/origin/HEAD",
-    ]) {
+    match loc.git_text(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
         Ok(ref_name) if !ref_name.is_empty() => {
-            return Ok(ref_name
-                .strip_prefix("origin/")
-                .unwrap_or(&ref_name)
-                .to_string());
+            return match ref_name.strip_prefix("refs/remotes/origin/") {
+                Some(branch) => remote_default_base(loc, branch, &ref_name),
+                None => Ok(ref_name),
+            };
         }
         Ok(_) => {}
         Err(error) if git_exit_is_one(&error) => {}
@@ -163,7 +201,7 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
             "--quiet",
             &format!("refs/heads/{branch}"),
         ]) {
-            Ok(_) => return Ok(branch.to_string()),
+            Ok(_) => return Ok(format!("refs/heads/{branch}")),
             Err(error) if git_exit_is_one(&error) => {}
             Err(error) => {
                 return Err(format!(
@@ -175,9 +213,58 @@ pub(crate) fn default_branch_checked(loc: &GitLoc) -> Result<String, String> {
     Ok("HEAD".to_string())
 }
 
+/// Pick the base for an `origin/HEAD` that names `origin/<branch>`: the local
+/// branch when it is current, else the remote-tracking ref. A clone with no
+/// local `<branch>` diffs against `origin/<branch>` instead of failing, and a
+/// local `<branch>` that is strictly behind its remote-tracking ref (a stale
+/// branch point) yields to it. A local branch that is level, ahead, or diverged
+/// is the user's own and stays the base.
+fn remote_default_base(loc: &GitLoc, branch: &str, remote_ref: &str) -> Result<String, String> {
+    let local = format!("refs/heads/{branch}");
+    let remote = remote_ref;
+    match loc.git_text(&["show-ref", "--verify", "--quiet", &local]) {
+        Ok(_) => {}
+        Err(error) if git_exit_is_one(&error) => return Ok(remote_ref.to_string()),
+        Err(error) => {
+            return Err(format!(
+                "could not check default branch '{branch}': {error}"
+            ));
+        }
+    }
+    // A dangling origin/HEAD (its remote-tracking ref pruned) is no reason to
+    // fail the diff: the local branch is still a valid base.
+    match loc.git_text(&["show-ref", "--verify", "--quiet", remote]) {
+        Ok(_) => {}
+        Err(error) if git_exit_is_one(&error) => return Ok(local),
+        Err(error) => return Err(format!("could not check '{remote_ref}': {error}")),
+    }
+    match loc.git_text(&["merge-base", "--is-ancestor", &local, remote]) {
+        Ok(_) => {}
+        // Diverged or ahead: keep the local branch.
+        Err(error) if git_exit_is_one(&error) => return Ok(local),
+        Err(error) => {
+            return Err(format!(
+                "could not compare '{branch}' with '{remote_ref}': {error}"
+            ));
+        }
+    }
+    let oids = loc
+        .git_text(&["rev-parse", &local, remote])
+        .map_err(|error| format!("could not resolve default branch '{branch}': {error}"))?;
+    let mut lines = oids.lines();
+    if lines.next() == lines.next() {
+        Ok(local)
+    } else {
+        Ok(remote_ref.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{default_branch_checked, git_exit_is_one, resolve_target};
+    use super::{
+        default_branch_checked, diff_git_args, fetch_worktree_comparison, git_exit_is_one,
+        resolve_comparison_ref, resolve_target,
+    };
     use std::path::Path;
     use thegn_core::git_run::{GitOutcome, GitTextError};
     use thegn_core::remote::GitLoc;
@@ -206,8 +293,11 @@ mod tests {
 
     fn committed_repo(dir: &Path) {
         git(dir, &["init", "-q", "-b", "main"]);
-        std::fs::write(dir.join("fixture"), "first\n").expect("write fixture");
-        git(dir, &["add", "fixture"]);
+        std::fs::write(dir.join("staged"), "staged original\n").expect("write staged");
+        std::fs::write(dir.join("unstaged"), "unstaged original\n").expect("write unstaged");
+        std::fs::write(dir.join("unchanged"), "unchanged\n").expect("write unchanged");
+        std::fs::write(dir.join(".gitattributes"), "* diff=hostile\n").expect("write attributes");
+        git(dir, &["add", "."]);
         git(dir, &["commit", "-q", "-m", "initial"]);
     }
 
@@ -315,6 +405,34 @@ mod tests {
     }
 
     #[test]
+    fn stat_with_a_file_stays_a_summary_of_that_file() {
+        assert_eq!(
+            diff_git_args("abc123", true, Some("src/lib.rs")),
+            [
+                "-c",
+                "color.ui=always",
+                "diff",
+                "--stat",
+                "abc123",
+                "--",
+                "src/lib.rs"
+            ]
+        );
+        assert_eq!(
+            diff_git_args("abc123", true, None),
+            ["-c", "color.ui=always", "diff", "--stat", "abc123"]
+        );
+        assert_eq!(
+            diff_git_args("abc123", false, Some("-odd name")),
+            ["diff", "--no-color", "abc123", "--", "-odd name"]
+        );
+        assert_eq!(
+            diff_git_args("HEAD", false, None),
+            ["diff", "--no-color", "HEAD"]
+        );
+    }
+
+    #[test]
     fn unknown_base_is_reported() {
         let repo = tempfile::tempdir().expect("local repo");
         committed_repo(repo.path());
@@ -322,6 +440,86 @@ mod tests {
         let result = resolve_target(&GitLoc::Local(repo.path().to_path_buf()), "nope");
         assert!(matches!(result, Err(error)
             if error.to_string() == "unknown base ref 'nope'"));
+    }
+
+    #[test]
+    fn selected_branch_comparison_uses_observed_tip_sanitizes_helpers_and_preserves_index() {
+        let repo = tempfile::tempdir().expect("local repo");
+        committed_repo(repo.path());
+        git(repo.path(), &["checkout", "-q", "-b", "selected"]);
+        std::fs::write(repo.path().join("target-only"), "selected branch bytes\n")
+            .expect("write selected branch file");
+        git(repo.path(), &["add", "target-only"]);
+        git(repo.path(), &["commit", "-q", "-m", "selected branch"]);
+        let selected_tip = resolve_comparison_ref(
+            &GitLoc::Local(repo.path().to_path_buf()),
+            "refs/heads/selected",
+        )
+        .expect("selected branch resolves");
+        git(
+            repo.path(),
+            &["update-ref", "refs/remotes/origin/selected", &selected_tip],
+        );
+        let remote_location = GitLoc::Local(repo.path().to_path_buf());
+        let remote_tip = resolve_comparison_ref(&remote_location, "refs/remotes/origin/selected")
+            .expect("remote-tracking tip resolves");
+        assert_eq!(
+            remote_tip, selected_tip,
+            "remote row carries its observed tip"
+        );
+        git(repo.path(), &["checkout", "-q", "main"]);
+        git(repo.path(), &["checkout", "-q", "-b", "working"]);
+        std::fs::write(repo.path().join("head-only"), "working head bytes\n")
+            .expect("write working branch file");
+        git(repo.path(), &["add", "head-only"]);
+        git(repo.path(), &["commit", "-q", "-m", "working branch"]);
+
+        std::fs::write(repo.path().join("staged"), "staged bytes\n").expect("write staged file");
+        git(repo.path(), &["add", "staged"]);
+        std::fs::write(repo.path().join("unstaged"), "unstaged bytes\n")
+            .expect("write unstaged file");
+        git(repo.path(), &["config", "diff.autoRefreshIndex", "true"]);
+        git(repo.path(), &["config", "diff.external", "false"]);
+        git(repo.path(), &["config", "diff.hostile.textconv", "false"]);
+        std::fs::write(repo.path().join("unchanged"), "unchanged\n").expect("stale unchanged stat");
+        let unchanged = repo.path().join("unchanged");
+        let stale_mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        std::fs::File::open(&unchanged)
+            .expect("open unchanged file")
+            .set_times(std::fs::FileTimes::new().set_modified(stale_mtime))
+            .expect("set stale stat data");
+        let location = GitLoc::Local(repo.path().to_path_buf());
+        let main_tip =
+            resolve_comparison_ref(&location, "refs/heads/main").expect("main branch resolves");
+        git(
+            repo.path(),
+            &["update-ref", "refs/tags/selected", &main_tip],
+        );
+        let short_name_target =
+            resolve_comparison_ref(&location, "selected").expect("competing short ref resolves");
+        assert_ne!(
+            short_name_target, selected_tip,
+            "tag wins short-name lookup in fixture"
+        );
+        let index = repo.path().join(".git/index");
+        let before_index = std::fs::read(&index).expect("read index before comparison");
+        let raw = fetch_worktree_comparison(&location, &selected_tip)
+            .expect("working-tree comparison succeeds");
+        assert!(raw.contains("staged bytes"), "diff: {raw}");
+        assert!(raw.contains("unstaged bytes"), "diff: {raw}");
+        assert!(
+            raw.contains("selected branch bytes"),
+            "diff used the selected branch tip: {raw}"
+        );
+        assert!(
+            raw.contains("working head bytes"),
+            "diff compares against selected tip, not merge-base: {raw}"
+        );
+        let after_index = std::fs::read(&index).expect("read index after comparison");
+        assert_eq!(
+            after_index, before_index,
+            "comparison leaves the actual index bytes untouched"
+        );
     }
 
     #[test]
@@ -334,7 +532,7 @@ mod tests {
             git(repo.path(), &["commit", "-q", "-m", "initial"]);
             assert_eq!(
                 default_branch_checked(&GitLoc::Local(repo.path().to_path_buf())).unwrap(),
-                branch
+                format!("refs/heads/{branch}")
             );
         }
     }
@@ -376,7 +574,7 @@ mod tests {
         git(repo.path(), &["checkout", "-q", "--detach"]);
         assert_eq!(
             default_branch_checked(&GitLoc::Local(repo.path().to_path_buf())).unwrap(),
-            "main"
+            "refs/heads/main"
         );
     }
 
@@ -392,7 +590,7 @@ mod tests {
             let location = failing_provider(
                 wrapper_dir.path(),
                 repo.path(),
-                "symbolic-ref --quiet --short",
+                "symbolic-ref --quiet refs/remotes/origin/HEAD",
                 exit_code,
             );
             let result = default_branch_checked(&location);
@@ -401,6 +599,97 @@ mod tests {
                     && error.contains("Connection refused")
                     && error != "HEAD"));
         }
+    }
+
+    /// An upstream repo on `main` and a clone of it, so the clone has
+    /// `origin/HEAD -> origin/main`.
+    fn cloned_repo(scratch: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let upstream = scratch.join("upstream");
+        let clone = scratch.join("clone");
+        std::fs::create_dir(&upstream).expect("upstream dir");
+        committed_repo(&upstream);
+        git(
+            scratch,
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().expect("utf-8 path"),
+                clone.to_str().expect("utf-8 path"),
+            ],
+        );
+        (upstream, clone)
+    }
+
+    #[test]
+    fn default_branch_checked_falls_back_to_origin_when_local_branch_is_missing() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let (_upstream, clone) = cloned_repo(scratch.path());
+        git(&clone, &["checkout", "-q", "-b", "feature"]);
+        git(&clone, &["branch", "-q", "-D", "main"]);
+        let loc = GitLoc::Local(clone.clone());
+        let base = default_branch_checked(&loc).unwrap();
+        assert_eq!(base, "refs/remotes/origin/main");
+        // The base must resolve: before the fix this was "unknown base ref 'main'".
+        resolve_target(&loc, &base).expect("origin/main resolves as a base");
+    }
+
+    #[test]
+    fn resolved_default_branch_is_not_shadowed_by_a_same_named_tag() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let upstream = scratch.path().join("upstream");
+        let clone = scratch.path().join("clone");
+        std::fs::create_dir(&upstream).expect("upstream dir");
+        committed_repo(&upstream);
+        git(&upstream, &["tag", "main"]);
+        std::fs::write(upstream.join("fixture"), "current default\n")
+            .expect("advance default branch");
+        git(&upstream, &["add", "fixture"]);
+        git(&upstream, &["commit", "-q", "-m", "current default"]);
+        git(
+            scratch.path(),
+            &[
+                "clone",
+                "-q",
+                upstream.to_str().expect("utf-8 path"),
+                clone.to_str().expect("utf-8 path"),
+            ],
+        );
+
+        let loc = GitLoc::Local(clone);
+        let base = default_branch_checked(&loc).expect("default branch resolves");
+        assert_eq!(base, "refs/heads/main");
+        let target = resolve_target(&loc, &base).expect("qualified branch resolves");
+        let branch_oid = loc
+            .git_text(&["rev-parse", "refs/heads/main"])
+            .expect("read current branch oid");
+
+        assert_eq!(target, branch_oid);
+    }
+
+    #[test]
+    fn default_branch_checked_prefers_origin_when_local_branch_is_stale() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let (upstream, clone) = cloned_repo(scratch.path());
+        let loc = GitLoc::Local(clone.clone());
+        // Level with origin: the local branch stays the base.
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
+
+        std::fs::write(upstream.join("fixture"), "second\n").expect("advance upstream");
+        git(&upstream, &["add", "fixture"]);
+        git(&upstream, &["commit", "-q", "-m", "second"]);
+        git(&clone, &["fetch", "-q", "origin"]);
+        // Local main is now strictly behind origin/main: a stale branch point.
+        assert_eq!(
+            default_branch_checked(&loc).unwrap(),
+            "refs/remotes/origin/main"
+        );
+
+        // Local main ahead of (diverged from) origin/main is the user's own.
+        git(&clone, &["checkout", "-q", "main"]);
+        std::fs::write(clone.join("local"), "mine\n").expect("local change");
+        git(&clone, &["add", "local"]);
+        git(&clone, &["commit", "-q", "-m", "local"]);
+        assert_eq!(default_branch_checked(&loc).unwrap(), "refs/heads/main");
     }
 
     #[test]

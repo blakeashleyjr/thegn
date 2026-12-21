@@ -14,8 +14,9 @@ is rendered in-process.
 
 This is a public alpha. Linux on x86_64 and macOS on Apple silicon are supported;
 the macOS sandbox is best-effort (it needs Apple `container`, podman or docker,
-and `sealed` needs podman or docker). There is no native Windows build; on Windows, run
-the Linux build inside WSL2 ([[wsl2]]). Install from the GitHub release
+and `sealed` needs podman or docker). Native Windows is under development and
+is not a supported install path; no Windows binary is published. On Windows,
+run the Linux build inside WSL2 ([[wsl2]]). Install from the GitHub release
 archive or the Nix flake (the README's Install section has both).
 
 In the `F1` overlay, press `/` to search every page; `Tab` switches between
@@ -44,16 +45,19 @@ the page for whatever has focus.
 ## Doing things
 
 - [[command-palette]] — fuzzy-run any action, open anything
+- [[cli-ui-inventory]] — CLI paths mapped to UI actions and internal entry points
 - [[theming]] — build, preview, save, and import color themes
 - [[search]] — the three search surfaces
 - [[copy-and-select]] — selections, scrollback, registers
 - [[git-and-diffs]] — the git tab, diffs, push/pull/rollback
 - [[workflows]] — task-oriented guides: [[review-a-pr]],
-  [[merge-queue]], [[sandboxing]], [[environments]], [[sprites]], [[vercel-sandbox]]
+  [[merge-queue]], [[sandboxing]], [[environments]], [[sprites]], [[vercel-sandbox]],
+  [[cloud-workers]], [[stop-owned-work]], [[atuin]]
 
 ## Beyond one machine
 
 - [[daemon-and-sessions]] — detach, reattach, and serve thin clients
+- [[native-client]] — open the desktop client, pair a browser, and enter TUI mode
 - [[share-and-forward]] — expose a port, forward a service
 - [[cli]] — every command, for scripts and agents
 - [[upgrading-and-uninstalling]] — upgrade, roll back, back up your state, uninstall

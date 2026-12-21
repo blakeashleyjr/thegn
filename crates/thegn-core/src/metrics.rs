@@ -27,7 +27,7 @@ fn parse_sample_line(line: &str) -> Option<MetricSample> {
         return None;
     }
 
-    let (name_and_labels, rest) = split_first_ws(line)?;
+    let (name_and_labels, rest) = split_sample(line)?;
     let value_str = rest.split_whitespace().next()?;
     let value = value_str.parse::<f64>().ok()?;
     if !value.is_finite() {
@@ -42,18 +42,52 @@ fn parse_sample_line(line: &str) -> Option<MetricSample> {
     })
 }
 
-fn split_first_ws(s: &str) -> Option<(&str, &str)> {
-    let idx = s.find(char::is_whitespace)?;
-    let left = &s[..idx];
+/// Split a sample line into `name{labels}` and the rest. Quoted label values
+/// may contain whitespace and braces, so a label set ends at the first `}`
+/// outside quotes rather than at the first whitespace.
+fn split_sample(s: &str) -> Option<(&str, &str)> {
+    let ws = s.find(char::is_whitespace);
+    let open = s.find('{');
+    let idx = match open {
+        Some(open) if ws.is_none_or(|ws| open <= ws || s[ws..open].trim().is_empty()) => {
+            let close = open + 1 + label_set_end(&s[open + 1..])?;
+            close + 1
+        }
+        _ => ws?,
+    };
+    let left = s[..idx].trim_end();
     let right = s[idx..].trim_start();
     (!left.is_empty() && !right.is_empty()).then_some((left, right))
+}
+
+/// Byte offset of the `}` closing a label set, skipping quoted values. Input
+/// starts after the opening `{`.
+fn label_set_end(s: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if in_quotes {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_quotes = false,
+                _ => {}
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '}' {
+            return Some(idx);
+        }
+    }
+    None
 }
 
 fn parse_name_and_labels(s: &str) -> Option<(String, BTreeMap<String, String>)> {
     let Some(open) = s.find('{') else {
         return valid_metric_name(s).then(|| (s.to_string(), BTreeMap::new()));
     };
-    let name = &s[..open];
+    let name = s[..open].trim_end();
     if !valid_metric_name(name) || !s.ends_with('}') {
         return None;
     }
@@ -248,8 +282,8 @@ go_goroutines 42
 
     #[test]
     fn rejects_lines_missing_value_or_name() {
-        // Only whitespace after trimming the name → split_first_ws yields None
-        // (handled as no-value); also a name-only line with no value token.
+        // Only whitespace after the name → split_sample has no value field;
+        // a name-only line likewise has no value token.
         assert!(parse_metrics("lonely\n").is_empty());
         // A line that is only a value with leading whitespace collapses to one
         // token after trim, so there is no value field.
@@ -280,6 +314,43 @@ go_goroutines 42
         // Empty allowlist + empty label filter → everything passes.
         let all = filter_samples(&samples, &[], &BTreeMap::new());
         assert_eq!(all.len(), 3);
+    }
+
+    #[test]
+    fn label_values_and_label_sets_may_contain_whitespace() {
+        // Prometheus label values are arbitrary UTF-8, so a space inside a quoted
+        // value (or after a comma) must not split the sample at that point.
+        let samples = parse_metrics(
+            "http_requests_total{path=\"/a b\", user_agent=\"curl 8.0\"} 7 1700000000\n",
+        );
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(samples[0].name, "http_requests_total");
+        assert_eq!(samples[0].value, 7.0);
+        assert_eq!(
+            samples[0].labels.get("path").map(String::as_str),
+            Some("/a b")
+        );
+        assert_eq!(
+            samples[0].labels.get("user_agent").map(String::as_str),
+            Some("curl 8.0")
+        );
+        // A brace inside a quoted value does not end the label set early.
+        let samples = parse_metrics("m{a=\"x} y\"} 2\n");
+        assert_eq!(samples.len(), 1, "{samples:?}");
+        assert_eq!(samples[0].labels.get("a").map(String::as_str), Some("x} y"));
+        // Still rejected: an unterminated label set.
+        assert!(parse_metrics("m{a=\"x y\" 2\n").is_empty());
+    }
+
+    #[test]
+    fn label_sets_allow_whitespace_before_open_and_no_space_after_close() {
+        for line in ["m {a=\"x y\"} 2", "m\t{a=\"x y\"} 2", "m{a=\"x y\"}2"] {
+            let samples = parse_metrics(line);
+            assert_eq!(samples.len(), 1, "{line}");
+            assert_eq!(samples[0].name, "m");
+            assert_eq!(samples[0].value, 2.0);
+            assert_eq!(samples[0].labels.get("a").map(String::as_str), Some("x y"));
+        }
     }
 
     #[test]

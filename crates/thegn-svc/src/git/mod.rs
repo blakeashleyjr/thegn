@@ -23,6 +23,7 @@ mod commit;
 mod custom;
 pub mod filter_process;
 mod native_diff;
+mod panel_reads;
 mod patch;
 mod plumbing;
 mod read_budget;
@@ -44,13 +45,19 @@ pub use custom::{
     CUSTOM_OUTCOME_EXITED, CUSTOM_OUTCOME_READ, CUSTOM_OUTCOME_SPAWN, CUSTOM_OUTCOME_TIMEOUT,
     CUSTOM_OUTCOME_WAIT, CustomOps,
 };
+pub use panel_reads::{
+    PanelGitRead, PanelSubmoduleScan, panel_hunks, panel_submodule_preview, panel_submodule_scan,
+};
 pub use patch::PatchOps;
 pub use plumbing::{CasOutcome, MergeTreeOutcome, PlumbingOps};
 pub use read_budget::{ReadPriority, current_read_priority, with_read_priority};
-pub use rebase::{PauseReason, RebaseOps, RebaseOpts, RebaseOutcome, RebaseState, RebaseStatus};
+pub use rebase::{
+    PauseReason, RebaseOps, RebaseOpts, RebaseOutcome, RebaseState, RebaseStatus,
+    validate_author_metadata,
+};
 pub use stage::StageOps;
 pub use stash::StashOps;
-pub use undo::UndoOps;
+pub use undo::{ResetAppliedStashKept, UndoOps};
 
 /// Diff flags for any output that will later be fed to `git apply`: user
 /// config (`diff.noprefix`), external diff drivers, and rename headers all
@@ -69,17 +76,20 @@ pub(crate) const SANITIZED_DIFF: &[&str] = &[
     "-U3",
 ];
 
-/// F18 audit: UI Git reads must not invoke repository-configured fsmonitor or
-/// hooks. Keep this in the service read runners; the core Git helper also
-/// serves writes, which intentionally retain the user's hooks and signers.
+/// F18 audit: UI Git reads must not invoke repository-configured hooks or
+/// inherit automatic submodule recursion from repository config. Local
+/// commands get the shared fsmonitor override from `util::git_cmd`; remote
+/// commands preserve this runner's existing argv contract.
 const READ_ONLY_CONFIG: &[&str] = &[
+    "-c",
+    "core.hooksPath=/dev/null",
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    "submodule.recurse=false",
 ];
 
-fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
+pub(super) fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     // Remote and provider locations run git on the remote host through their
     // own exec contract, which expects the caller's argv unchanged; the fence
     // protects the local host's git, so it applies to local locations only.
@@ -89,6 +99,44 @@ fn read_argv<'a>(loc: &GitLoc, args: &[&'a str]) -> Vec<&'a str> {
     let mut argv: Vec<&'a str> = Vec::with_capacity(READ_ONLY_CONFIG.len() + args.len());
     argv.extend(READ_ONLY_CONFIG.iter().copied());
     argv.extend(args.iter().copied());
+    // Git may inspect a gitlink's worktree while collecting status/diff data,
+    // which can start nested Git and load sandbox-controlled config. Status
+    // keeps recorded pointer changes; worktree diffs ignore all submodule
+    // state. Cached and tree-to-tree diffs (two revisions, or `A..B`) read only
+    // superproject objects and the index, never a submodule worktree, so they
+    // need no filter and keep their gitlink rows.
+    if let Some(command_index) = args
+        .iter()
+        .position(|arg| matches!(*arg, "status" | "diff"))
+    {
+        let command = args[command_index];
+        let diff_args = || {
+            args.iter()
+                .skip(command_index + 1)
+                .take_while(|arg| **arg != "--")
+        };
+        let cached_diff = command == "diff" && diff_args().any(|arg| *arg == "--cached");
+        let revisions: Vec<&str> = diff_args()
+            .filter(|arg| !arg.starts_with('-'))
+            .copied()
+            .collect();
+        let tree_diff = command == "diff"
+            && (revisions.len() >= 2 || revisions.iter().any(|rev| rev.contains("..")));
+        let policy = if command == "status" {
+            Some("--ignore-submodules=dirty")
+        } else if cached_diff || tree_diff {
+            None
+        } else {
+            Some("--ignore-submodules=all")
+        };
+        if let Some(policy) = policy {
+            let end = argv
+                .iter()
+                .position(|arg| *arg == "--")
+                .unwrap_or(argv.len());
+            argv.insert(end, policy);
+        }
+    }
     argv
 }
 
@@ -105,7 +153,7 @@ fn bridge_git_argv(loc: &GitLoc, args: &[&str]) -> Vec<String> {
 /// commits yet), else `None`. The id depends on the repository's object format.
 fn unborn_head_empty_tree(loc: &GitLoc) -> Result<Option<String>> {
     let (exit, _) = run_status(loc, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
-    if exit == 0 {
+    if classify_presence_exit(exit, "HEAD")? {
         return Ok(None);
     }
     let (exit, format) = run_status(loc, &["rev-parse", "--show-object-format"])?;
@@ -163,6 +211,37 @@ pub struct DiffEntry {
 pub struct Branch {
     pub name: String,
     pub is_head: bool,
+}
+
+/// The namespace a row in the Branches panel came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchRefKind {
+    Local,
+    RemoteTracking,
+    Tag,
+}
+
+impl BranchRefKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::RemoteTracking => "remote",
+            Self::Tag => "tag",
+        }
+    }
+}
+
+/// A Git ref shown in the Branches panel. `full_ref` is the canonical refname
+/// (for example `refs/heads/main` or `refs/tags/main`), so equal short names
+/// in different namespaces remain distinct through selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    pub kind: BranchRefKind,
+    pub full_ref: String,
+    pub name: String,
+    pub sha: String,
+    pub date: i64,
+    pub subject: String,
 }
 
 #[derive(Debug, Clone)]
@@ -327,13 +406,22 @@ fn is_graph_char(ch: char) -> bool {
     matches!(ch, '*' | '|' | '/' | '\\' | '_' | '-' | '.' | ' ')
 }
 
-fn log_graph_args(n: &str, local: bool) -> Vec<&str> {
-    let mut args = vec!["log", "--graph"];
-    if local {
-        args.extend(["--no-show-signature", "--color=never"]);
-    }
-    args.extend(["--format=%x1f%h%x1f%D%x1f%s", "-n", n]);
-    args
+/// `git log --graph` argv for [`parse_log_graph`]. Signature and colour
+/// output are disabled for every location (local, remote and provider alike):
+/// `log.showSignature` or `color.ui=always` would otherwise splice verifier or
+/// ANSI text into the graph and make the parser reject the whole read. Both
+/// flags predate every git the remote paths support (`reflog` already passes
+/// `--no-show-signature` unconditionally).
+fn log_graph_args(n: &str) -> Vec<&str> {
+    vec![
+        "log",
+        "--graph",
+        "--no-show-signature",
+        "--color=never",
+        "--format=%x1f%h%x1f%D%x1f%s",
+        "-n",
+        n,
+    ]
 }
 
 /// Parse unified-diff output (`git diff -U3 -- <path>`) into hunks, capping
@@ -374,6 +462,11 @@ pub fn parse_unified_hunks(diff: &str, max_lines: usize) -> Vec<Hunk> {
 /// Reads go native (gix) for local locs; writes and remote stay CLI.
 pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>>;
+    /// Exact number of changed paths, for list surfaces that display an
+    /// uncapped count. Native backends should avoid materializing file rows.
+    fn status_count(&self, loc: &GitLoc) -> Result<usize> {
+        Ok(self.status(loc)?.len())
+    }
     fn dirty_and_count(&self, loc: &GitLoc, cap: u32) -> Result<(bool, Option<u32>)> {
         let status = self.status(loc)?;
         let count = branch_meta::dirty_count(status.len(), cap).unwrap_or_default();
@@ -388,10 +481,45 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn diff_files(&self, loc: &GitLoc, base: &str) -> Result<Vec<DiffEntry>>;
     fn branches(&self, loc: &GitLoc) -> Result<Vec<Branch>>;
     fn current_branch(&self, loc: &GitLoc) -> Result<String>;
+    /// The canonical symbolic HEAD ref, or `None` for detached / unborn HEAD.
+    fn current_branch_ref(&self, loc: &GitLoc) -> Result<Option<String>> {
+        let (exit, reference) = run_status(loc, &["symbolic-ref", "--quiet", "HEAD"])?;
+        if exit == 1 {
+            return Ok(None);
+        }
+        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+        let reference = reference.trim().to_string();
+        anyhow::ensure!(
+            reference.starts_with("refs/heads/"),
+            "HEAD points outside refs/heads"
+        );
+        Ok(Some(reference))
+    }
     /// Commits the current branch is `(ahead, behind)` its upstream tracking
     /// branch. `None` when the branch has no configured upstream (or HEAD is
     /// detached) — the sidebar simply omits the ↑/↓ glyphs in that case.
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>>;
+    /// Counts relative to an explicitly selected base, including detached
+    /// HEADs. The pair is `(ahead, behind)`.
+    fn ahead_behind_from_base(&self, loc: &GitLoc, base: &str) -> Result<(usize, usize)> {
+        let output = loc.git_text(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...HEAD"),
+        ])?;
+        let mut counts = output.split_whitespace();
+        let behind = counts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid git rev-list count output"))?
+            .parse::<usize>()?;
+        let ahead = counts
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("invalid git rev-list count output"))?
+            .parse::<usize>()?;
+        anyhow::ensure!(counts.next().is_none(), "invalid git rev-list count output");
+        Ok((ahead, behind))
+    }
 
     /// The sidebar glyph's reads — dirty / ahead-behind / current-branch plus
     /// the two `--numstat` diffs — as one unit, each field independently
@@ -401,16 +529,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn glyph_reads(&self, loc: &GitLoc) -> GlyphReads {
         self.glyph_reads_with_submodules(loc, true)
     }
-    /// Sidebar reads with an explicit submodule-state policy.  The ordinary
-    /// `glyph_reads` API keeps its historical behavior for callers that do not
-    /// have config context; host hydration uses this switch so `[git]
-    /// submodules = "off"` really avoids the recursive status read.
+    /// Sidebar reads with an explicit submodule-state policy. Host hydration
+    /// uses this switch so `[git] submodules = "off"` avoids the additional
+    /// gitlink metadata read.
     fn glyph_reads_with_submodules(&self, loc: &GitLoc, include_submodules: bool) -> GlyphReads {
         local_glyph_reads(self, loc, include_submodules)
     }
-    /// Recursive gitlink state plus targeted dirty/untracked evidence. The
-    /// default is the bounded CLI provider; native backends may override it
-    /// without changing callers.
+    /// Top-level gitlink state from superproject metadata. Nested worktree
+    /// cleanliness is unknown unless an authorized sandbox read supplies it.
     fn submodule_states(&self, loc: &GitLoc) -> Result<Vec<thegn_core::submodule::SubmoduleState>> {
         submodule::states(loc)
     }
@@ -503,28 +629,35 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // On a local loc keep the cheap `std::fs` read.
         let rebasing = if let Some(gd) = &local_gitdir {
             let merge = probe_file(&gd.join("rebase-merge/onto"))?;
-            if merge {
-                true
-            } else {
-                probe_file(&gd.join("rebase-apply/onto"))?
-            }
+            let apply = probe_file(&gd.join("rebase-apply/onto"))?;
+            merge || apply
         } else if crate::bridge::for_loc(loc).is_some() {
             bridged_rebase_in_progress(loc)?
         } else {
             remote_rebase_marker(|rel| loc.read_git_path_checked(rel))?
         };
+        let cherry_pick_in_progress = exists("CHERRY_PICK_HEAD")?;
+        let revert_in_progress = exists("REVERT_HEAD")?;
         let kind = if merge_in_progress {
             Some((MergeKind::Merge, "MERGE_HEAD"))
         } else if rebasing {
             Some((MergeKind::Rebase, "REBASE_HEAD"))
-        } else if exists("CHERRY_PICK_HEAD")? {
+        } else if cherry_pick_in_progress {
             Some((MergeKind::CherryPick, "CHERRY_PICK_HEAD"))
-        } else if exists("REVERT_HEAD")? {
+        } else if revert_in_progress {
             Some((MergeKind::Revert, "REVERT_HEAD"))
         } else {
             None
         };
         let info = match kind {
+            // A rebase paused at a `break`/`exec` stop (or before its first
+            // pick) has its state dir but no `REBASE_HEAD`; `name-rev` then
+            // prints nothing. The rebase is still live, so keep the banner
+            // with an empty (unresolvable) `onto` rather than failing the probe.
+            Some((MergeKind::Rebase, head)) if !exists(head)? => Some(MergeInfo {
+                kind: MergeKind::Rebase,
+                onto: String::new(),
+            }),
             Some((kind, head)) => Some(MergeInfo {
                 kind,
                 onto: name_of(head)?,
@@ -537,7 +670,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// The last `n` commits as graph rows (glyph prefix + sha/subject/refs).
     fn log_graph(&self, loc: &GitLoc, n: usize) -> Result<Vec<LogRow>> {
         let n = n.to_string();
-        let out = run(loc, &log_graph_args(&n, !loc.is_remote()))?;
+        let out = run(loc, &log_graph_args(&n))?;
         parse_log_graph(&out)
     }
 
@@ -545,7 +678,18 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     /// commit-calendar feed. Cheap: one line per commit.
     fn commit_times(&self, loc: &GitLoc, weeks: usize) -> Result<Vec<i64>> {
         let since = format!("{weeks}.weeks");
-        let out = run(loc, &["log", "--since", &since, "--format=%ct"])?;
+        // `log.showSignature` would interleave verifier output with the
+        // timestamps (and run the configured gpg program on a read).
+        let out = run(
+            loc,
+            &[
+                "log",
+                "--no-show-signature",
+                "--since",
+                &since,
+                "--format=%ct",
+            ],
+        )?;
         parse_commit_times(&out)
     }
 
@@ -560,19 +704,38 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     ) -> Result<Vec<Hunk>> {
         // External diff and textconv drivers are repo-configurable helpers that
         // emit output the parser cannot use and must not execute during reads.
-        let out = run(
-            loc,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "-U3",
-                base,
-                "--",
-                path,
-            ],
-        )?;
+        let args = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-U3",
+            base,
+            "--",
+            path,
+        ];
+        let out = match run(loc, &args) {
+            Ok(out) => return Ok(parse_unified_hunks(&out, max_lines)),
+            Err(diff_error) if base == "HEAD" => {
+                // Only probe for an unborn HEAD after the ordinary diff fails;
+                // valid HEAD previews stay on their original single Git call.
+                let Some(empty_tree) = unborn_head_empty_tree(loc)? else {
+                    return Err(diff_error);
+                };
+                let unborn_args = [
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-color",
+                    "-U3",
+                    empty_tree.as_str(),
+                    "--",
+                    path,
+                ];
+                run(loc, &unborn_args)?
+            }
+            Err(diff_error) => return Err(diff_error),
+        };
         Ok(parse_unified_hunks(&out, max_lines))
     }
 
@@ -588,7 +751,8 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 
     /// The last `n` commits as structured records (parents included — the
-    /// commit-graph / commits-view feed).
+    /// commit-graph / commits-view feed). Signature display is disabled, as
+    /// for [`Self::reflog`]: verifier output would corrupt the NUL framing.
     fn log_commits(&self, loc: &GitLoc, n: usize) -> Result<Vec<Commit>> {
         let n = n.to_string();
         let out = run(
@@ -596,9 +760,40 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
+            ],
+        )?;
+        thegn_core::gitrefs::parse_commits(&out)
+    }
+
+    /// One bounded page of commits reachable from the captured `tip`.
+    /// Pinning the revision keeps later ref movement from shifting page
+    /// boundaries while the caller loads older history.
+    fn log_commits_page(
+        &self,
+        loc: &GitLoc,
+        tip: &str,
+        offset: usize,
+        n: usize,
+    ) -> Result<Vec<Commit>> {
+        let tip = op::revision(tip)?;
+        let offset = offset.to_string();
+        let n = n.min(80).to_string();
+        let out = run(
+            loc,
+            &[
+                "log",
+                "-z",
+                "--no-show-signature",
+                "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
+                "-n",
+                &n,
+                "--skip",
+                &offset,
+                tip,
             ],
         )?;
         thegn_core::gitrefs::parse_commits(&out)
@@ -615,6 +810,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             &[
                 "log",
                 "-z",
+                "--no-show-signature",
                 "--format=%H%x00%h%x00%an%x00%ae%x00%ct%x00%P%x00%D%x00%s",
                 "-n",
                 &n,
@@ -629,16 +825,34 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
         // NB: `for-each-ref` uses `%XX` for hex bytes, NOT `git log`'s `%xXX`
         // — `%x1f` would emit the literal text "%x1f". Pass a real 0x1f byte so
         // `parse_branches` finds its separators (see the round-trip test).
-        let out = run(
+        let out = run_text_strict(
             loc,
             &[
                 "for-each-ref",
                 "refs/heads",
                 "--sort=-committerdate",
-                "--format=%(HEAD)\u{1f}%(refname:short)\u{1f}%(upstream:short)\u{1f}%(upstream:track)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
+                "--format=%(HEAD)\u{1f}%(refname)\u{1f}%(upstream:short)\u{1f}%(upstream:track)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
             ],
         )?;
         thegn_core::gitrefs::parse_branches(&out)
+    }
+
+    /// All local branches, remote-tracking refs, and tags for the Branches
+    /// panel. Ref names stay fully qualified so overlapping short names are
+    /// unambiguous to readers and action dispatch.
+    fn branch_refs(&self, loc: &GitLoc) -> Result<Vec<BranchRef>> {
+        let out = run_text_strict(
+            loc,
+            &[
+                "for-each-ref",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+                "--sort=-committerdate",
+                "--format=%(refname)\u{1f}%(objectname)\u{1f}%(committerdate:unix)\u{1f}%(contents:subject)",
+            ],
+        )?;
+        parse_branch_refs(&out)
     }
 
     /// The stash as structured entries (empty on a stash-less repo). Routes
@@ -687,14 +901,14 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     fn unstaged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// One file's index-vs-HEAD diff, sanitized for `git apply` round-trips.
     fn staged_diff(&self, loc: &GitLoc, path: &str) -> Result<String> {
         let mut args = SANITIZED_DIFF.to_vec();
         args.extend(["--cached", "--", path]);
-        run(loc, &args)
+        run_with_env(loc, &[("GIT_LITERAL_PATHSPECS", "1")], &args)
     }
 
     /// A synthesized all-add diff for an untracked worktree file. Unlike
@@ -727,6 +941,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
             "-c",
             "diff.noprefix=false",
             "show",
+            "--no-show-signature",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
@@ -743,6 +958,9 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 
     /// Full commit metadata and first-parent diff for the read-only detail region.
+    /// `--no-show-signature`: a UI read must not execute the repo's configured
+    /// `gpg.program` (honoured via `log.showSignature`), and verifier text is
+    /// not part of the detail view.
     fn commit_show(&self, loc: &GitLoc, sha: &str) -> Result<String> {
         run(
             loc,
@@ -750,6 +968,7 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
                 "-c",
                 "diff.noprefix=false",
                 "show",
+                "--no-show-signature",
                 "--no-color",
                 "--no-ext-diff",
                 "--no-textconv",
@@ -794,6 +1013,60 @@ pub trait GitBackend: thegn_core::seam::Probe + Send + Sync {
     }
 }
 
+fn parse_branch_refs(out: &str) -> Result<Vec<BranchRef>> {
+    thegn_core::gitrefs::check_git_output(
+        out,
+        thegn_core::gitrefs::MAX_GIT_OUTPUT_BYTES,
+        thegn_core::gitrefs::MAX_GIT_FIELD_BYTES,
+    )?;
+    anyhow::ensure!(
+        out.is_empty() || out.ends_with('\n'),
+        "malformed ref list: missing final newline"
+    );
+    out.split_terminator('\n')
+        .enumerate()
+        .map(|(index, line)| {
+            let malformed = || anyhow::anyhow!("malformed ref row {}", index + 1);
+            let mut fields = line.splitn(4, '\u{1f}');
+            let full_ref = fields.next().ok_or_else(malformed)?.to_string();
+            let (kind, prefix) = if full_ref.starts_with("refs/heads/") {
+                (BranchRefKind::Local, "refs/heads/")
+            } else if full_ref.starts_with("refs/remotes/") {
+                (BranchRefKind::RemoteTracking, "refs/remotes/")
+            } else if full_ref.starts_with("refs/tags/") {
+                (BranchRefKind::Tag, "refs/tags/")
+            } else {
+                anyhow::bail!("unsupported ref namespace on row {}", index + 1);
+            };
+            let name = full_ref
+                .strip_prefix(prefix)
+                .filter(|name| !name.is_empty())
+                .ok_or_else(malformed)?
+                .to_string();
+            let sha = fields.next().ok_or_else(malformed)?.to_string();
+            anyhow::ensure!(
+                matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                "malformed ref object id on row {}",
+                index + 1
+            );
+            let date = fields
+                .next()
+                .ok_or_else(malformed)?
+                .parse::<i64>()
+                .unwrap_or(0);
+            let subject = fields.next().ok_or_else(malformed)?.to_string();
+            Ok(BranchRef {
+                kind,
+                full_ref,
+                name,
+                sha,
+                date,
+                subject,
+            })
+        })
+        .collect()
+}
+
 /// The permanent fallback: every op via the `git` CLI (through `GitLoc`, so it
 /// works for both local and remote locs). The native impl composes over this.
 pub struct CliGit;
@@ -834,14 +1107,24 @@ fn run_bridge(
 }
 
 fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
+    run_with_env(loc, &[], args)
+}
+
+/// Run a read-only Git command with additional environment entries.
+pub(super) fn run_with_env(loc: &GitLoc, envs: &[(&str, &str)], args: &[&str]) -> Result<String> {
     // Route through the resident bridge when one is connected for this worktree
     // (no-op/None for local locs — see `bridge::for_loc`'s fast path).
     if let Some(b) = crate::bridge::for_loc(loc) {
-        return run_bridge(&b, loc, args, &[], true);
+        let envs: Vec<(String, String)> = envs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect();
+        return run_bridge(&b, loc, args, &envs, true);
     }
     let guarded_args = read_argv(loc, args);
-    let out = output_bounded(loc.git_command(&guarded_args), args)
-        .with_context(|| format!("git {}", args.join(" ")))?;
+    let mut command = loc.git_command(&guarded_args);
+    command.envs(envs.iter().copied());
+    let out = output_bounded(command, args).with_context(|| format!("git {}", args.join(" ")))?;
     if !out.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
@@ -859,7 +1142,7 @@ fn run(loc: &GitLoc, args: &[&str]) -> Result<String> {
 fn decode_strict(bytes: Vec<u8>, args: &[&str]) -> Result<String> {
     String::from_utf8(bytes).map_err(|_| {
         anyhow::anyhow!(
-            "git {} output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode",
+            "git {} output is not valid UTF-8 (path or commit metadata); refusing a lossy decode",
             args.join(" ")
         )
     })
@@ -972,9 +1255,10 @@ fn bridged_rebase_in_progress(loc: &GitLoc) -> Result<bool> {
 }
 
 fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>) -> Result<bool> {
+    let mut present = false;
     for rel in ["rebase-merge/onto", "rebase-apply/onto"] {
         match read(rel) {
-            Ok(Some(_)) => return Ok(true),
+            Ok(Some(_)) => present = true,
             Ok(None) => {}
             Err(error) => {
                 return Err(
@@ -983,7 +1267,7 @@ fn remote_rebase_marker(read: impl Fn(&str) -> std::io::Result<Option<Vec<u8>>>)
             }
         }
     }
-    Ok(false)
+    Ok(present)
 }
 
 /// Classify Git's expected absence exit (1) separately from transport,
@@ -998,8 +1282,9 @@ fn classify_presence_exit(exit: i32, probe: &str) -> Result<bool> {
 
 /// Test for a state file while preserving filesystem errors other than absence.
 fn probe_file(path: &Path) -> Result<bool> {
-    match std::fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file()),
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => Ok(true),
+        Ok(_) => anyhow::bail!("git state marker is not a regular file: {}", path.display()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("stat git state file {}", path.display())),
     }
@@ -1041,7 +1326,7 @@ fn git_read_timeout() -> Option<std::time::Duration> {
     let secs = std::env::var("THEGN_GIT_READ_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(60);
+        .unwrap_or(thegn_core::git_run::READ_DEADLINE.as_secs());
     (secs > 0).then(|| std::time::Duration::from_secs(secs))
 }
 
@@ -1116,7 +1401,14 @@ fn git_subcommand<'a>(args: &[&'a str]) -> Option<&'a str> {
 /// never the compositor loop, so the poll costs nothing the UI can feel.
 #[track_caller]
 fn output_bounded(cmd: std::process::Command, args: &[&str]) -> Result<std::process::Output> {
-    output_bounded_with(cmd, args, git_read_timeout())
+    output_bounded_with_input_caps(
+        cmd,
+        args,
+        None,
+        git_read_timeout(),
+        thegn_core::git_run::READ_STDOUT_CAP,
+        GIT_STDERR_CAP,
+    )
 }
 
 /// Every `git` process this crate has spawned, process-wide.
@@ -1282,7 +1574,7 @@ fn output_bounded_with_input_caps(
 /// staged/unstaged flags and truncating the path. Disabling rename detection
 /// reports the change as a plain delete + add, each a well-formed XY row, which
 /// is exactly what a dirty-flag list wants.
-fn parse_status_porcelain(out: &str) -> Result<Vec<FileStatus>> {
+pub(super) fn parse_status_porcelain(out: &str) -> Result<Vec<FileStatus>> {
     if !out.is_empty() && !out.ends_with('\0') {
         anyhow::bail!("status output truncated: missing final NUL");
     }
@@ -1390,10 +1682,19 @@ fn worktree_head_oid(s: &str) -> bool {
 ///
 /// Every field ends with NUL and every record ends with an empty field, so a complete listing ends with two NULs.
 /// A record opens with `worktree <path>`; `HEAD <oid>`, `branch <ref>`, `detached`, `bare`, `locked[ <reason>]` and
-/// `prunable[ <reason>]` follow. Unknown field labels are accepted and ignored for forward compatibility with newer git.
+/// `prunable[ <reason>]` follow. Unknown labels are rejected so a changed
+/// grammar cannot be mistaken for a complete record.
 /// The head maps as the line parser did: `branch` -> Branch (refs/heads/ stripped), `detached` -> Detached, otherwise
 /// Unborn (including a bare entry).
 pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
+    const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_RECORDS: usize = 10_000;
+    const MAX_RECORD_BYTES: usize = 64 * 1024;
+    const MAX_PATH_BYTES: usize = 32 * 1024;
+    anyhow::ensure!(
+        out.len() <= MAX_OUTPUT_BYTES,
+        "worktree list exceeds byte limit"
+    );
     if out.is_empty() {
         return Ok(Vec::new());
     }
@@ -1404,16 +1705,38 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     let mut has_head = false;
     let mut has_branch = false;
     let mut has_detached = false;
+    let mut has_bare = false;
+    let mut has_locked = false;
+    let mut has_prunable = false;
+    let mut record_bytes = 0usize;
+    let mut paths = std::collections::HashSet::new();
     for field in out[..out.len() - 1].split(|byte| *byte == 0) {
+        record_bytes = record_bytes.saturating_add(field.len() + 1);
+        anyhow::ensure!(
+            record_bytes <= MAX_RECORD_BYTES,
+            "worktree record exceeds byte limit"
+        );
         let field = std::str::from_utf8(field).context("worktree list contains non-UTF-8 field")?;
         if field.is_empty() {
             let worktree = current
                 .take()
                 .context("malformed worktree list: empty record")?;
+            anyhow::ensure!(
+                (has_head && !has_bare) || (!has_head && has_bare),
+                "worktree record has neither HEAD nor bare, or has inconsistent attributes"
+            );
+            anyhow::ensure!(
+                worktrees.len() < MAX_RECORDS,
+                "worktree list has too many records"
+            );
             worktrees.push(worktree);
             has_head = false;
             has_branch = false;
             has_detached = false;
+            has_bare = false;
+            has_locked = false;
+            has_prunable = false;
+            record_bytes = 0;
             continue;
         }
         if let Some(path) = field.strip_prefix("worktree ") {
@@ -1422,6 +1745,11 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
                 "malformed worktree list: nested worktree record"
             );
             anyhow::ensure!(!path.is_empty(), "malformed worktree list: empty path");
+            anyhow::ensure!(
+                path.len() <= MAX_PATH_BYTES,
+                "worktree path exceeds byte limit"
+            );
+            anyhow::ensure!(paths.insert(path.to_owned()), "duplicate worktree path");
             current = Some(WorktreeInfo {
                 path: path.to_string(),
                 head: WorktreeHead::Unborn,
@@ -1441,6 +1769,7 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::ensure!(worktree_head_oid(oid), "malformed worktree HEAD object id");
             has_head = true;
         } else if let Some(branch) = field.strip_prefix("branch ") {
+            anyhow::ensure!(has_head && !has_bare, "worktree branch before HEAD");
             anyhow::ensure!(
                 !has_branch && !has_detached,
                 "duplicate worktree head field"
@@ -1454,11 +1783,34 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
             anyhow::bail!("malformed worktree branch field");
         } else if field == "detached" {
             anyhow::ensure!(
+                has_head && !has_bare,
+                "worktree detached marker before HEAD"
+            );
+            anyhow::ensure!(
                 !has_detached && !has_branch,
                 "duplicate worktree head field"
             );
             worktree.head = WorktreeHead::Detached;
             has_detached = true;
+        } else if field == "bare" {
+            anyhow::ensure!(!has_bare && !has_head, "inconsistent worktree bare field");
+            has_bare = true;
+        } else if field == "locked" || field.starts_with("locked ") {
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree locked field before HEAD or bare"
+            );
+            anyhow::ensure!(!has_locked, "duplicate worktree locked field");
+            has_locked = true;
+        } else if field == "prunable" || field.starts_with("prunable ") {
+            anyhow::ensure!(
+                has_head || has_bare,
+                "worktree prunable field before HEAD or bare"
+            );
+            anyhow::ensure!(!has_prunable, "duplicate worktree prunable field");
+            has_prunable = true;
+        } else {
+            anyhow::bail!("unknown worktree field");
         }
     }
     anyhow::ensure!(current.is_none(), "truncated worktree record");
@@ -1466,7 +1818,8 @@ pub(crate) fn parse_worktrees_z(out: &[u8]) -> Result<Vec<WorktreeInfo>> {
     Ok(worktrees)
 }
 
-/// Strictly parse `git worktree list --porcelain` without `-z` (remote and bridge gits; THE-376 slice e).
+/// Strictly parse the legacy line-framed worktree format for compatibility tests.
+#[cfg(test)]
 pub(crate) fn parse_worktrees_lines(out: &str) -> Result<Vec<WorktreeInfo>> {
     if out.trim().is_empty() {
         return Ok(Vec::new());
@@ -2185,6 +2538,38 @@ fn stat_gitdir(loc: &GitLoc) -> Option<std::path::PathBuf> {
     }
 }
 
+/// The bridged glyph batch's branch read. `symbolic-ref` (not `rev-parse
+/// --abbrev-ref HEAD`) so an unborn branch — a worktree with no commits yet —
+/// still names its branch, matching the local CLI/gix reads.
+const GLYPH_BRANCH_ARGV: [&str; 4] = ["symbolic-ref", "--quiet", "--short", "HEAD"];
+
+/// Map a `GLYPH_BRANCH_ARGV` result to the branch glyph: exit 0 is the
+/// branch name, exit 1 is a detached HEAD (reported as `"HEAD"`, like the
+/// other backends), anything else is a failed read. Pure.
+fn glyph_branch_from_symbolic_ref(exit: i32, stdout: &str, stderr: &str) -> Result<String> {
+    match exit {
+        0 => Ok(stdout.trim().to_string()),
+        1 => Ok("HEAD".to_string()),
+        _ => Err(anyhow::anyhow!(
+            "git symbolic-ref HEAD failed (exit {exit}): {}",
+            stderr.trim()
+        )),
+    }
+}
+
+/// Classify `git config --get branch.<b>.merge` when the branch has no
+/// resolvable tracking ref: exit 1 (key absent) is the genuine no-upstream
+/// state, exit 0 (merge ref configured but unmappable) and any other exit (a
+/// config read error, e.g. 3 for an unparsable file) are failed reads, so the
+/// caller keeps its last-known counts. Pure.
+fn no_upstream_from_merge_config(code: i32) -> Result<Option<(usize, usize)>> {
+    match code {
+        1 => Ok(None),
+        0 => anyhow::bail!("configured upstream cannot be resolved to a tracking ref"),
+        _ => anyhow::bail!("git config --get branch merge exited with status {code}"),
+    }
+}
+
 /// The bridged half of [`GitBackend::glyph_reads`]: for a **bridged** loc the
 /// reads ride ONE `exec.batch` over the persistent connection instead of two
 /// bridge RPCs plus a per-op `sprite exec` spawn for ahead-behind. `None`
@@ -2199,12 +2584,19 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
     if let Some(b) = crate::bridge::for_loc(loc) {
         let branch_range = base.as_ref().map(|b| format!("{b}...HEAD"));
         let mut specs: Vec<Vec<&str>> = vec![
-            vec!["status", "--porcelain=v1", "-z", "--no-renames"],
+            vec![
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--no-renames",
+                "--ignore-submodules=dirty",
+            ],
             vec!["rev-list", "--left-right", "--count", "@{u}...HEAD"],
-            vec!["rev-parse", "--abbrev-ref", "HEAD"],
+            GLYPH_BRANCH_ARGV.to_vec(),
             // Uncommitted working-tree stat (staged + unstaged) vs HEAD.
             vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2220,6 +2612,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             let idx = specs.len();
             specs.push(vec![
                 "diff",
+                "--ignore-submodules=all",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--numstat",
@@ -2242,10 +2635,13 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
             specs.push(vec!["log", "-1", "--format=%ct%x00%an%x00%s", "HEAD"]);
             idx
         };
-        let submodule_status_idx = include_submodules.then_some(specs.len());
-        if include_submodules {
-            specs.push(vec!["submodule", "status", "--recursive"]);
-        }
+        let gitlinks_idx = if include_submodules {
+            let idx = specs.len();
+            specs.push(vec!["ls-files", "--stage", "-z", "--"]);
+            Some(idx)
+        } else {
+            None
+        };
         let want = specs.len();
         let cmds: Vec<Vec<String>> = specs
             .iter()
@@ -2257,14 +2653,7 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 let ahead_behind = Ok((r[1].exit == 0)
                     .then(|| parse_ahead_behind(&r[1].stdout))
                     .flatten());
-                let branch = if r[2].exit == 0 {
-                    Ok(r[2].stdout.trim().to_string())
-                } else {
-                    Err(anyhow::anyhow!(
-                        "git rev-parse failed: {}",
-                        r[2].stderr.trim()
-                    ))
-                };
+                let branch = glyph_branch_from_symbolic_ref(r[2].exit, &r[2].stdout, &r[2].stderr);
                 let uncommitted = if r[3].exit == 0 {
                     typed_numstat_z(r[3].stdout.as_bytes())
                 } else {
@@ -2279,25 +2668,20 @@ fn bridged_glyph_reads(loc: &GitLoc, include_submodules: bool) -> Option<GlyphRe
                 } else {
                     Ok(None)
                 };
-                let submodule_dirty = if let Some(idx) = submodule_status_idx {
-                    match r.get(idx) {
-                        Some(res) if res.exit == 0 && r[0].exit == 0 => {
-                            submodule::dirty_from_outputs(&res.stdout, &r[0].stdout)
-                                .map_err(|e| anyhow::anyhow!(e))
-                        }
-                        Some(res) if res.exit != 0 => Err(anyhow::anyhow!(
-                            "git submodule status failed: {}",
+                let submodule_dirty = match gitlinks_idx {
+                    None => Ok(false),
+                    Some(idx) => match r.get(idx) {
+                        Some(res) if res.exit == 0 => submodule::parse_stage_gitlinks(&res.stdout)
+                            .map(|gitlinks| !gitlinks.is_empty())
+                            .map_err(|error| anyhow::anyhow!(error)),
+                        Some(res) => Err(anyhow::anyhow!(
+                            "git ls-files --stage failed: {}",
                             res.stderr.trim()
                         )),
-                        Some(_) => {
-                            Err(anyhow::anyhow!("git status failed: {}", r[0].stderr.trim()))
-                        }
                         None => Err(anyhow::anyhow!(
-                            "git submodule status result missing from batch"
+                            "git ls-files --stage result missing from batch"
                         )),
-                    }
-                } else {
-                    Ok(false)
+                    },
                 };
                 let status = if r[0].exit == 0 {
                     parse_status_porcelain(&r[0].stdout)
@@ -2872,6 +3256,66 @@ fn parse_commit_times(out: &str) -> Result<Vec<i64>> {
         .collect()
 }
 
+fn cli_ahead_behind_with(
+    loc: &GitLoc,
+    mut run: impl FnMut(&GitLoc, &[&str]) -> Result<(i32, String)>,
+) -> Result<Option<(usize, usize)>> {
+    // Resolve the symbolic branch and its configured upstream separately so
+    // an expected missing upstream stays distinct from a failed count read.
+    // Routes through the persistent bridge when connected (no per-op spawn).
+    let (exit, branch) = run(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if exit == 1 {
+        return Ok(None);
+    }
+    anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
+    let branch_ref = format!("refs/heads/{}", branch.trim());
+    let (exit, upstream) = run(
+        loc,
+        &[
+            "for-each-ref",
+            "--format=%(upstream)",
+            "--count=1",
+            &branch_ref,
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git for-each-ref upstream lookup exited with status {exit}"
+    );
+    let upstream = upstream.trim();
+    if upstream.is_empty() {
+        // A configured merge ref the remote cannot map to a tracking ref is
+        // a failed read, not the genuine no-upstream state.
+        let (code, _) = run(
+            loc,
+            &[
+                "config",
+                "--get",
+                &format!("branch.{}.merge", branch.trim()),
+            ],
+        )?;
+        return no_upstream_from_merge_config(code);
+    }
+    let (exit, out) = run(
+        loc,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{upstream}...HEAD"),
+        ],
+    )?;
+    anyhow::ensure!(
+        exit == 0,
+        "git rev-list upstream count exited with status {exit}"
+    );
+    // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
+    // right side is HEAD (commits ahead).
+    parse_ahead_behind(&out)
+        .map(Some)
+        .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+}
+
 impl GitBackend for CliGit {
     fn status(&self, loc: &GitLoc) -> Result<Vec<FileStatus>> {
         parse_status_porcelain(&run(
@@ -2935,74 +3379,35 @@ impl GitBackend for CliGit {
     }
 
     fn current_branch(&self, loc: &GitLoc) -> Result<String> {
-        Ok(run(loc, &["rev-parse", "--abbrev-ref", "HEAD"])?
-            .trim()
-            .to_string())
+        // The full ref avoids Git's short-name disambiguation when a tag has
+        // the same name as the checked-out branch; an unborn HEAD errors,
+        // matching the gix backend.
+        let full = run(loc, &["rev-parse", "--symbolic-full-name", "HEAD"])?;
+        let full = full.trim();
+        Ok(full.strip_prefix("refs/heads/").unwrap_or(full).to_string())
     }
 
     fn ahead_behind(&self, loc: &GitLoc) -> Result<Option<(usize, usize)>> {
-        // Resolve the symbolic branch and its configured upstream separately so
-        // an expected missing upstream stays distinct from a failed count read.
-        // Routes through the persistent bridge when connected (no per-op spawn).
-        let (exit, branch) = run_status(loc, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
-        if exit == 1 {
-            return Ok(None);
-        }
-        anyhow::ensure!(exit == 0, "git symbolic-ref HEAD exited with status {exit}");
-        let branch_ref = format!("refs/heads/{}", branch.trim());
-        let (exit, upstream) = run_status(
-            loc,
-            &[
-                "for-each-ref",
-                "--format=%(upstream)",
-                "--count=1",
-                &branch_ref,
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git for-each-ref upstream lookup exited with status {exit}"
-        );
-        let upstream = upstream.trim();
-        if upstream.is_empty() {
-            // A configured merge ref the remote cannot map to a tracking ref is
-            // a failed read, not the genuine no-upstream state.
-            let (code, _) = run_status(
-                loc,
-                &[
-                    "config",
-                    "--get",
-                    &format!("branch.{}.merge", branch.trim()),
-                ],
-            )?;
-            anyhow::ensure!(
-                code != 0,
-                "configured upstream cannot be resolved to a tracking ref"
-            );
-            return Ok(None);
-        }
-        let (exit, out) = run_status(
-            loc,
-            &[
-                "rev-list",
-                "--left-right",
-                "--count",
-                &format!("{upstream}...HEAD"),
-            ],
-        )?;
-        anyhow::ensure!(
-            exit == 0,
-            "git rev-list upstream count exited with status {exit}"
-        );
-        // Output is "<behind>\t<ahead>": left side is @{u} (commits we lack),
-        // right side is HEAD (commits ahead).
-        parse_ahead_behind(&out)
-            .map(Some)
-            .ok_or_else(|| anyhow::anyhow!("git rev-list returned invalid upstream counts"))
+        cli_ahead_behind_with(loc, run_status)
     }
 
     fn worktrees(&self, root: &Path) -> Result<Vec<WorktreeInfo>> {
-        let loc = GitLoc::for_worktree(root);
+        let loc = GitLoc::for_worktree_checked(root).map_err(anyhow::Error::msg)?;
+        if let Some(bridge) = crate::bridge::for_loc(&loc) {
+            let argv = bridge_git_argv(&loc, &["worktree", "list", "--porcelain", "-z"]);
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let output = bridge.exec_read(&refs, None, &[])?;
+            anyhow::ensure!(
+                !output.stdout_truncated,
+                "git worktree list -z exceeded the bridge output limit"
+            );
+            anyhow::ensure!(
+                output.exit == 0,
+                "git worktree list -z failed: {}",
+                output.stderr.trim()
+            );
+            return parse_worktrees_z(&output.stdout_bytes()?);
+        }
         if local_cli(&loc) {
             let out = run_status_bytes(&loc, &["worktree", "list", "--porcelain", "-z"], true)?;
             anyhow::ensure!(
@@ -3012,16 +3417,31 @@ impl GitBackend for CliGit {
             );
             return parse_worktrees_z(&out.stdout);
         }
-        parse_worktrees_lines(&run(&loc, &["worktree", "list", "--porcelain"])?)
+        let output = loc.git_run(
+            &["worktree", "list", "--porcelain", "-z"],
+            &thegn_core::git_run::GitPolicy::read(thegn_core::remote::GITLOC_READ_DEADLINE),
+            &std::sync::atomic::AtomicBool::new(false),
+        );
+        let stdout = match output {
+            thegn_core::git_run::GitOutcome::Ok(stdout) => stdout,
+            thegn_core::git_run::GitOutcome::EmptyOk => Vec::new(),
+            outcome => anyhow::bail!("git worktree list -z failed: {outcome}"),
+        };
+        parse_worktrees_z(&stdout)
     }
 
     fn add_worktree(&self, root: &Path, branch: &str, base: &str, path: &Path) -> Result<()> {
         let (branch, base) = (op::branch_name(branch)?, op::revision(base)?);
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "add", "-b", branch, &p, base])
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
+        run_root(root, &["worktree", "add", "-b", branch, p, base])
     }
 
     fn remove_worktree(&self, root: &Path, path: &Path, delete_branch: bool) -> Result<()> {
+        let p = path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("worktree path is not valid UTF-8"))?;
         // Resolve the branch name *before* removal — `git branch -D` needs the
         // branch, not the worktree filesystem path (passing the path just fails,
         // silently no-op'ing the delete). Match the worktree entry by canonical
@@ -3046,8 +3466,7 @@ impl GitBackend for CliGit {
         // Compute before removal: after the directory disappears, local
         // identity resolution can no longer follow its `.git` pointer.
         let removed_identity = repo_execution_identity(&GitLoc::Local(path.to_path_buf()));
-        let p = path.to_string_lossy();
-        run_root(root, &["worktree", "remove", "--force", &p])?;
+        run_root(root, &["worktree", "remove", "--force", p])?;
         invalidate_glyph_base_identity(removed_identity);
         if let Some(branch) = branch {
             // Best-effort: the branch may still be checked out elsewhere.
@@ -3069,6 +3488,12 @@ impl GitBackend for CliGit {
 /// engine" stance made concrete.
 pub struct GixGit {
     fallback: CliGit,
+}
+
+/// Worktree diff memo hits, exposed for the reproducible benchmark harness.
+#[doc(hidden)]
+pub fn native_diff_memo_hits() -> u64 {
+    native_diff::worktree_diff_memo_hits()
 }
 
 impl Default for GixGit {
@@ -3103,7 +3528,9 @@ impl thegn_core::seam::Probe for GixGit {
             ),
         };
         thegn_core::seam::ProbeReport::new("git", "gix", availability)
-            .note("native reads: is_dirty, current_branch, branches, ahead_behind")
+            .note(
+                "native reads: status counts, base counts, is_dirty, current_branch, branches, ahead_behind",
+            )
             .note("writes + everything else: `git` CLI fallback")
     }
 }
@@ -3200,7 +3627,11 @@ impl GitBackend for GixGit {
             return self.fallback.current_branch(loc);
         }
         let repo = gix::discover(loc.path()).context("gix discover")?;
-        match repo.head_name().context("gix head_name")? {
+        let head = repo.head().context("gix head")?;
+        if head.is_unborn() {
+            anyhow::bail!("unborn HEAD has no current branch");
+        }
+        match head.referent_name() {
             Some(name) => Ok(name.shorten().to_string()),
             None => Ok("HEAD".to_string()), // detached
         }
@@ -3282,6 +3713,65 @@ impl GitBackend for GixGit {
         let ahead = count_excluding(head_id.detach(), upstream_id.detach())?;
         let behind = count_excluding(upstream_id.detach(), head_id.detach())?;
         Ok(Some((ahead, behind)))
+    }
+
+    fn status_count(&self, loc: &GitLoc) -> Result<usize> {
+        if loc.is_remote() {
+            return self.fallback.status_count(loc);
+        }
+        let (repo, mut status_route) = native_diff::discover_for_routed_status(loc.path())?;
+        let status = read_budget::budgeted_status(&repo).context("gix status")?;
+        with_read_deadline(git_read_timeout(), |interrupt| {
+            let iter = status
+                .should_interrupt_owned(interrupt.clone())
+                .into_iter(Vec::<gix::bstr::BString>::new())
+                .context("gix status iter")?;
+            let mut seen = std::collections::HashSet::<gix::bstr::BString>::new();
+            for item in iter {
+                let item = item.context("gix status item")?;
+                if status_route
+                    .as_mut()
+                    .map_or(Ok(true), |route| route.keep(&item))?
+                {
+                    seen.insert(item.location().to_owned());
+                }
+            }
+            if interrupt.load(std::sync::atomic::Ordering::SeqCst) {
+                anyhow::bail!("gix status exceeded the git read timeout");
+            }
+            Ok(seen.len())
+        })
+    }
+
+    fn ahead_behind_from_base(&self, loc: &GitLoc, base: &str) -> Result<(usize, usize)> {
+        if loc.is_remote() {
+            return self.fallback.ahead_behind_from_base(loc, base);
+        }
+        let repo = gix::discover(loc.path()).context("gix discover")?;
+        let head = repo.head_id().context("gix head id")?.detach();
+        let base = repo
+            .rev_parse_single(base)
+            .context("gix resolve list base")?
+            .detach();
+        if head == base {
+            return Ok((0, 0));
+        }
+        let count_excluding = |tip: gix::ObjectId, hidden: gix::ObjectId| -> Result<usize> {
+            let walk = repo
+                .rev_walk([tip])
+                .with_hidden([hidden])
+                .all()
+                .context("gix rev_walk")?;
+            let mut count = 0usize;
+            for info in walk {
+                info.map_err(|e| anyhow::anyhow!("gix rev_walk item: {e}"))?;
+                count += 1;
+            }
+            Ok(count)
+        };
+        let ahead = count_excluding(head, base)?;
+        let behind = count_excluding(base, head)?;
+        Ok((ahead, behind))
     }
 
     /// Native line counts, CLI on anything gix can't serve. A remote loc has no
@@ -3651,14 +4141,100 @@ mod tests {
                 &GitLoc::Local(std::path::PathBuf::from("/tmp/repo")),
                 &["status", "--porcelain=v1"]
             ),
+            // Read-side Git must not invoke repo-configured hooks, fsmonitor,
+            // or recursive submodule commands.
             vec![
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
-                "core.hooksPath=/dev/null",
+                "submodule.recurse=false",
                 "status",
-                "--porcelain=v1"
+                "--porcelain=v1",
+                "--ignore-submodules=dirty",
             ]
+        );
+    }
+
+    #[test]
+    fn status_does_not_run_clean_filters_from_a_submodule_config() {
+        let dir = tempfile::tempdir().unwrap();
+        super::testutil::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        let loc = GitLoc::for_worktree(dir.path());
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        super::testutil::git_in(&sub, &["init", "-q", "-b", "main"]);
+        std::fs::write(sub.join("tracked.txt"), "initial\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "tracked.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "initial"]);
+        std::fs::write(sub.join(".gitattributes"), "tracked.txt filter=canary\n").unwrap();
+        super::testutil::git_in(&sub, &["add", ".gitattributes"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "filter attribute"]);
+
+        let marker = dir.path().join("clean-filter-ran");
+        let filter = dir.path().join("clean-filter.sh");
+        std::fs::write(
+            &filter,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .unwrap();
+        super::testutil::git_in(
+            &sub,
+            &[
+                "config",
+                "filter.canary.clean",
+                &format!("sh '{}'", filter.display()),
+            ],
+        );
+        std::fs::write(sub.join("tracked.txt"), "changed\n").unwrap();
+        std::fs::write(
+            dir.path().join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        super::testutil::git_in(dir.path(), &["add", ".gitmodules", "sub"]);
+        super::testutil::git_in(dir.path(), &["commit", "-q", "-m", "add submodule"]);
+        std::fs::write(sub.join("pointer-change.txt"), "new commit\n").unwrap();
+        super::testutil::git_in(&sub, &["add", "pointer-change.txt"]);
+        super::testutil::git_in(&sub, &["commit", "-q", "-m", "advance pointer"]);
+        let next_sha = super::run(&GitLoc::Local(sub.clone()), &["rev-parse", "HEAD"]).unwrap();
+        super::testutil::git_in(
+            dir.path(),
+            &[
+                "update-index",
+                "--cacheinfo",
+                &format!("160000,{},sub", next_sha.trim()),
+            ],
+        );
+
+        // Setting up the fixture runs Git inside the submodule, which may run
+        // its clean filter itself; only the host reads below are under test.
+        if marker.exists() {
+            std::fs::remove_file(&marker).unwrap();
+        }
+        CliGit.status(&loc).unwrap();
+        CliGit.submodule_diffs(&loc, "HEAD").unwrap();
+        let states = CliGit.submodule_states(&loc).unwrap();
+        assert_eq!(states.len(), 1);
+        assert!(
+            states[0].dirty,
+            "uninspected nested state must be conservative"
+        );
+        assert_eq!(
+            states[0].pointer,
+            thegn_core::submodule::SubmodulePointer::Moved,
+            "staged gitlink pointer changes must survive the read fence"
+        );
+        let glyphs = CliGit.glyph_reads_with_submodules(&loc, true);
+        assert!(
+            glyphs.uncommitted.is_ok(),
+            "working-tree numstat should remain readable"
+        );
+
+        assert!(
+            !marker.exists(),
+            "host Git reads must not run nested clean filters"
         );
     }
 
@@ -3681,6 +4257,14 @@ mod tests {
         );
         let loc = GitLoc::for_worktree(dir.path());
 
+        assert_eq!(super::CliGit.log_commits(&loc, 2).unwrap().len(), 2);
+        assert_eq!(
+            super::CliGit
+                .log_commits_page(&loc, "HEAD", 0, 2)
+                .unwrap()
+                .len(),
+            2
+        );
         let entries = super::CliGit.reflog(&loc, 10).unwrap();
         let head = super::run(&loc, &["rev-parse", "HEAD"]).unwrap();
         let previous = super::run(&loc, &["rev-parse", "HEAD~1"]).unwrap();
@@ -4354,6 +4938,9 @@ mod tests {
         assert!(classify_presence_exit(0, "probe").unwrap());
         assert!(!classify_presence_exit(1, "probe").unwrap());
         assert!(classify_presence_exit(128, "probe").is_err());
+        // A remote transport failure is not an unborn branch, even if a later
+        // object-format command might succeed after the connection recovers.
+        assert!(classify_presence_exit(255, "HEAD").is_err());
     }
 
     #[test]
@@ -4526,6 +5113,155 @@ mod tests {
     }
 
     #[test]
+    fn diff_hunks_on_an_unborn_head_previews_staged_files() {
+        // Regression: the Changes list diffs an unborn HEAD against the empty
+        // tree, but the hunk preview passed the literal `HEAD`, so every
+        // preview in a fresh repository failed with "bad revision 'HEAD'".
+        let repo = testutil::TestRepo::new("hunks-unborn-head");
+        std::fs::write(repo.dir.join("new.txt"), "one\ntwo\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "new.txt"]);
+        let hunks = CliGit
+            .diff_hunks(&repo.loc(), "HEAD", "new.txt", 16)
+            .unwrap();
+        assert_eq!(hunks.len(), 1, "{hunks:?}");
+        assert_eq!(
+            hunks[0].lines,
+            vec![('+', "one".to_string()), ('+', "two".to_string())]
+        );
+    }
+
+    #[test]
+    fn cli_current_branch_matches_gix_for_unborn_tagged_and_detached_heads() {
+        // Both backends refuse an unborn HEAD (see
+        // `gix_current_branch_rejects_an_unborn_head_like_the_cli`).
+        let repo = testutil::TestRepo::new("current-branch-unborn");
+        let loc = repo.loc();
+        assert!(CliGit.current_branch(&loc).is_err());
+        assert!(GixGit::new().current_branch(&loc).is_err());
+
+        repo.commit_file("a.txt", "a\n", "first");
+        // A same-named tag makes `symbolic-ref --short HEAD` ambiguous and
+        // can produce `heads/main` instead of the checked-out branch name.
+        testutil::git_in(&repo.dir, &["tag", "main"]);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "main");
+        let head = repo.head();
+        testutil::git_in(&repo.dir, &["checkout", "-q", "--detach", &head]);
+        assert_eq!(CliGit.current_branch(&loc).unwrap(), "HEAD");
+        assert_eq!(GixGit::new().current_branch(&loc).unwrap(), "HEAD");
+    }
+
+    /// A repository whose HEAD commit carries a `gpgsig` header, with
+    /// `log.showSignature` on and a verifier that prints to stderr (which Git
+    /// relays onto stdout), so no real gpg is needed.
+    #[cfg(unix)]
+    fn signed_head_repo(tag: &str) -> testutil::TestRepo {
+        use std::os::unix::fs::PermissionsExt as _;
+        let repo = testutil::TestRepo::new(tag);
+        repo.commit_file("a.txt", "a\n", "base");
+        let tree = repo.out(&["rev-parse", "HEAD^{tree}"]);
+        let parent = repo.head();
+        let object = format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@e> 1700000000 +0000\n\
+             committer t <t@e> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n"
+        );
+        let object_path = repo.dir.join(".git").join("signed-commit");
+        std::fs::write(&object_path, object).unwrap();
+        let oid = repo.out(&[
+            "hash-object",
+            "-t",
+            "commit",
+            "-w",
+            object_path.to_str().unwrap(),
+        ]);
+        testutil::git_in(&repo.dir, &["update-ref", "refs/heads/main", &oid]);
+        let verifier = repo.dir.join(".git").join("fake-gpg");
+        std::fs::write(
+            &verifier,
+            "#!/bin/sh\necho 'gpg: fake verifier output' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&verifier, std::fs::Permissions::from_mode(0o755)).unwrap();
+        testutil::git_in(&repo.dir, &["config", "log.showSignature", "true"]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "gpg.program", verifier.to_str().unwrap()],
+        );
+        // Fixture self-check: a plain log really does carry verifier output.
+        assert!(
+            repo.out(&["log", "-1", "--format=%s"])
+                .contains("fake verifier output")
+        );
+        repo
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_reads_ignore_log_show_signature() {
+        // Regression: `log_commits`, `log_commits_ref` and `commit_times` did
+        // not pass `--no-show-signature` (unlike `reflog`/`log_graph`), so a
+        // user with `log.showSignature = true` got verifier text spliced into
+        // the records, and the configured gpg program ran on every read.
+        let repo = signed_head_repo("log-show-signature");
+        let loc = repo.loc();
+        let head = repo.head();
+
+        let commits = CliGit.log_commits(&loc, 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+        assert_eq!(commits[0].subject, "signed");
+
+        let commits = CliGit.log_commits_ref(&loc, "main", 5).unwrap();
+        assert_eq!(commits.len(), 2, "{commits:?}");
+        assert_eq!(commits[0].sha, head);
+
+        let times = CliGit.commit_times(&loc, 100_000).unwrap();
+        assert_eq!(times.len(), 2, "{times:?}");
+        assert!(times.contains(&1_700_000_000));
+
+        let patch = CliGit.commit_diff(&loc, &head, None).unwrap();
+        assert!(!patch.contains("fake verifier output"), "{patch}");
+    }
+
+    #[test]
+    fn merge_state_reports_a_rebase_paused_without_rebase_head() {
+        // Regression: a rebase stopped at a `break` (or a failed `exec`) has
+        // its state dir but no `REBASE_HEAD`. `name-rev` then prints nothing,
+        // so `merge_state` returned `Err` and the REBASING banner never showed.
+        let repo = testutil::TestRepo::new("rebase-break");
+        repo.commit_file("a.txt", "a\n", "first");
+        repo.commit_file("b.txt", "b\n", "second");
+        let editor = repo.dir.join(".git").join("seq-editor.sh");
+        std::fs::write(&editor, "#!/bin/sh\necho break > \"$1\"\n").unwrap();
+        let out = thegn_core::util::git_cmd(&repo.dir)
+            .args(GIT_FIXTURE_OVERRIDES)
+            .args(["rebase", "-i", "HEAD~1"])
+            .env("GIT_SEQUENCE_EDITOR", "sh .git/seq-editor.sh")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(repo.dir.join(".git/rebase-merge/onto").is_file());
+        assert!(!repo.dir.join(".git/REBASE_HEAD").exists());
+
+        let state = CliGit
+            .merge_state(&repo.loc())
+            .unwrap()
+            .expect("paused rebase detected");
+        assert_eq!(state.kind, MergeKind::Rebase);
+        assert_eq!(state.onto, "");
+    }
+
+    #[test]
     fn empty_tree_oid_follows_the_object_format() {
         assert_eq!(
             empty_tree_oid("sha1"),
@@ -4534,6 +5270,37 @@ mod tests {
         assert_eq!(
             empty_tree_oid("sha256"),
             "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_head_probe_does_not_fall_back_to_object_format() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_git = dir.path().join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\ncase \"$3\" in\n  *'rev-parse --verify'*) exit 255 ;;\n  *'--show-object-format'*) echo sha1; exit 0 ;;\nesac\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let loc = GitLoc::provider(
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "exec \"$0\" \"$@\"".into(),
+                fake_git.to_string_lossy().into_owned(),
+            ],
+            "/remote/repo",
+        );
+
+        let error = unborn_head_empty_tree(&loc).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("HEAD probe failed with exit 255")
         );
     }
 
@@ -4945,6 +5712,25 @@ mod tests {
     }
 
     #[test]
+    fn gix_current_branch_rejects_an_unborn_head_like_the_cli() {
+        let repo = testutil::TestRepo::new("unborn-current-branch");
+        assert!(CliGit.current_branch(&repo.loc()).is_err());
+        assert!(GixGit::new().current_branch(&repo.loc()).is_err());
+    }
+
+    #[test]
+    fn cli_current_branch_ignores_same_named_tag() {
+        let repo = testutil::TestRepo::new("branch-tag");
+        std::fs::write(repo.dir.join("tracked.txt"), "topic\n").unwrap();
+        testutil::git_in(&repo.dir, &["add", "tracked.txt"]);
+        testutil::git_in(&repo.dir, &["commit", "-q", "-m", "initial"]);
+        testutil::git_in(&repo.dir, &["branch", "-M", "topic"]);
+        testutil::git_in(&repo.dir, &["tag", "topic"]);
+
+        assert_eq!(CliGit.current_branch(&repo.loc()).unwrap(), "topic");
+    }
+
+    #[test]
     fn branches_full_round_trips_through_for_each_ref() {
         // Regression guard for the command↔parser contract. `for-each-ref`
         // takes `%XX` for a hex byte, NOT `git log`'s `%xXX`: the format once
@@ -4984,6 +5770,98 @@ mod tests {
             full.iter().find(|b| b.name == "main").unwrap().subject,
             "second"
         );
+    }
+
+    #[test]
+    fn branch_refs_keep_overlapping_branch_tag_and_remote_identities() {
+        let repo = testutil::TestRepo::new("branch-refs");
+        repo.commit_file("a.txt", "1", "first");
+        testutil::git_in(&repo.dir, &["branch", "release"]);
+        let release_tip = repo.head();
+        repo.commit_file("a.txt", "2", "second");
+        testutil::git_in(
+            &repo.dir,
+            &["tag", "-a", "release", "-m", "annotated", "HEAD"],
+        );
+        testutil::git_in(
+            &repo.dir,
+            &["update-ref", "refs/remotes/origin/release", &release_tip],
+        );
+        testutil::git_in(&repo.dir, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+        testutil::git_in(&repo.dir, &["config", "remote.origin.url", "."]);
+        testutil::git_in(
+            &repo.dir,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
+        );
+        testutil::git_in(&repo.dir, &["config", "branch.release.remote", "origin"]);
+        testutil::git_in(
+            &repo.dir,
+            &["config", "branch.release.merge", "refs/heads/release"],
+        );
+
+        let refs = CliGit.branch_refs(&repo.loc()).unwrap();
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Local
+                && reference.full_ref == "refs/heads/release"
+                && reference.name == "release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::RemoteTracking
+                && reference.full_ref == "refs/remotes/origin/release"
+                && reference.name == "origin/release"
+        }));
+        assert!(refs.iter().any(|reference| {
+            reference.kind == BranchRefKind::Tag
+                && reference.full_ref == "refs/tags/release"
+                && reference.name == "release"
+                && reference.sha != release_tip
+        }));
+        let branches = CliGit.branches_full(&repo.loc()).unwrap();
+        let current = branches
+            .iter()
+            .find(|branch| branch.name == "release")
+            .unwrap();
+        assert!(current.is_head);
+        assert_eq!(current.upstream.as_deref(), Some("origin/release"));
+        assert_eq!(
+            CliGit.current_branch_ref(&repo.loc()).unwrap().as_deref(),
+            Some("refs/heads/release")
+        );
+    }
+
+    #[test]
+    fn branch_ref_parser_rejects_oversized_fields_before_building_rows() {
+        let oversized = format!(
+            "refs/heads/{}\u{1f}{}\u{1f}0\u{1f}subject\n",
+            "x".repeat(thegn_core::gitrefs::MAX_GIT_FIELD_BYTES),
+            "a".repeat(40)
+        );
+        assert!(parse_branch_refs(&oversized).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn branch_refs_reject_invalid_utf8_even_when_replacement_character_ref_exists() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let repo = testutil::TestRepo::new("branch-refs-invalid-utf8");
+        repo.commit_file("a.txt", "1", "first");
+        testutil::git_in(&repo.dir, &["branch", "release�"]);
+        let invalid_ref = std::ffi::OsString::from_vec(b"refs/heads/release\xff".to_vec());
+        let output = thegn_core::util::git_cmd(&repo.dir)
+            .arg("update-ref")
+            .arg(invalid_ref)
+            .arg(repo.head())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let error = CliGit.branch_refs(&repo.loc()).unwrap_err();
+        assert!(error.to_string().contains("not valid UTF-8"));
     }
 
     #[test]
@@ -5056,6 +5934,35 @@ mod tests {
         non_utf8_path.extend_from_slice(oid.as_bytes());
         non_utf8_path.extend_from_slice(b"\0detached\0\0");
         assert!(parse_worktrees_z(&non_utf8_path).is_err());
+    }
+
+    #[test]
+    fn worktree_list_z_requires_complete_unique_bounded_records() {
+        let oid = "a".repeat(40);
+        for malformed in [
+            "worktree /incomplete\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0bare\0\0"),
+            "worktree /r\0bare\0bare\0\0".to_string(),
+            format!("worktree /r\0HEAD {oid}\0unknown value\0\0"),
+            format!("worktree /r\0HEAD {oid}\0locked\0locked again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0prunable\0prunable again\0\0"),
+            format!("worktree /r\0HEAD {oid}\0branch refs/heads/\0\0"),
+            "worktree /r\0bare\0\0worktree /r\0bare\0\0".to_string(),
+        ] {
+            assert!(
+                parse_worktrees_z(malformed.as_bytes()).is_err(),
+                "{malformed:?}"
+            );
+        }
+
+        let long_path = format!("worktree {}\0bare\0\0", "x".repeat(32 * 1024 + 1));
+        assert!(parse_worktrees_z(long_path.as_bytes()).is_err());
+        let too_many: String = (0..10_001)
+            .map(|index| format!("worktree /w{index}\0bare\0\0"))
+            .collect();
+        assert!(parse_worktrees_z(too_many.as_bytes()).is_err());
+        let oversized = vec![b'x'; 4 * 1024 * 1024 + 1];
+        assert!(parse_worktrees_z(&oversized).is_err());
     }
 
     #[test]
@@ -5498,8 +6405,11 @@ mod tests {
 
     #[test]
     fn parse_log_graph_argv_disables_signature_and_color_output() {
+        // One argv for every location: a remote/provider loc with
+        // log.showSignature or color.ui=always must not get verifier/ANSI text
+        // spliced into the graph (THE-3431).
         assert_eq!(
-            log_graph_args("6", true),
+            log_graph_args("6"),
             vec![
                 "log",
                 "--graph",
@@ -5510,10 +6420,35 @@ mod tests {
                 "6",
             ]
         );
+    }
+
+    #[test]
+    fn glyph_branch_read_names_an_unborn_branch() {
+        // The bridged batch's branch spec must name the branch of a worktree
+        // with no commits yet, where `rev-parse --abbrev-ref HEAD` exits 128.
+        let repo = tempfile::tempdir().unwrap();
+        testutil::git_in(repo.path(), &["init", "-q", "-b", "fresh"]);
+        let out = thegn_core::util::git_cmd(repo.path())
+            .args(GLYPH_BRANCH_ARGV)
+            .output()
+            .unwrap();
+        let branch = glyph_branch_from_symbolic_ref(
+            out.status.code().unwrap(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+        .unwrap();
+        assert_eq!(branch, "fresh");
+    }
+
+    #[test]
+    fn glyph_branch_mapping_reports_detached_as_head_and_errors_otherwise() {
         assert_eq!(
-            log_graph_args("6", false),
-            vec!["log", "--graph", "--format=%x1f%h%x1f%D%x1f%s", "-n", "6",]
+            glyph_branch_from_symbolic_ref(0, "main\n", "").unwrap(),
+            "main"
         );
+        assert_eq!(glyph_branch_from_symbolic_ref(1, "", "").unwrap(), "HEAD");
+        assert!(glyph_branch_from_symbolic_ref(128, "", "fatal: not a git repository").is_err());
     }
 
     #[test]
@@ -5578,6 +6513,40 @@ mod tests {
         assert_eq!(commits[0].email, "control@example.test");
         assert!(commits[0].date > 0);
         assert_eq!(commits[1].subject, "first");
+    }
+
+    #[test]
+    fn commit_log_pages_are_bounded_ordered_and_pinned_to_the_starting_tip() {
+        let repo = testutil::TestRepo::new("commit-log-pages");
+        for i in 0..165 {
+            repo.commit_file("history.txt", &format!("{i}\n"), &format!("commit {i}"));
+        }
+        let tip = repo.loc().git_out(&["rev-parse", "HEAD"]).unwrap();
+        let tip = tip.trim();
+        let first = CliGit.log_commits_page(&repo.loc(), tip, 0, 200).unwrap();
+        repo.commit_file("history.txt", "after captured tip\n", "new HEAD");
+        let second = CliGit.log_commits_page(&repo.loc(), tip, 80, 80).unwrap();
+        let third = CliGit.log_commits_page(&repo.loc(), tip, 160, 80).unwrap();
+        assert_eq!(first.len(), 80);
+        assert_eq!(second.len(), 80);
+        assert_eq!(third.len(), 5);
+        assert_ne!(first.last().unwrap().sha, second.first().unwrap().sha);
+        assert_eq!(first[0].sha, tip);
+        let all: Vec<_> = first.iter().chain(&second).chain(&third).collect();
+        assert_eq!(all.len(), 165);
+        assert_eq!(
+            all.iter()
+                .map(|commit| &commit.sha)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            165
+        );
+        let full = CliGit.log_commits_ref(&repo.loc(), tip, 165).unwrap();
+        assert_eq!(
+            all.iter().map(|commit| &commit.sha).collect::<Vec<_>>(),
+            full.iter().map(|commit| &commit.sha).collect::<Vec<_>>()
+        );
+        assert_ne!(CliGit.log_commits(&repo.loc(), 1).unwrap()[0].sha, tip);
     }
 
     #[test]
@@ -5955,6 +6924,50 @@ mod tests {
     }
 
     #[test]
+    fn missing_upstream_classification_keeps_config_errors_as_errors() {
+        // `git config --get` exits 1 only for an absent key; other non-zero
+        // exits (3 = unparsable config, 2/4/...) are failed reads, not the
+        // genuine no-upstream state (THE-3431).
+        assert_eq!(no_upstream_from_merge_config(1).unwrap(), None);
+        assert!(no_upstream_from_merge_config(0).is_err());
+        assert!(no_upstream_from_merge_config(3).is_err());
+        assert!(no_upstream_from_merge_config(128).is_err());
+    }
+
+    #[test]
+    fn ahead_behind_preserves_config_lookup_errors_and_missing_upstream() {
+        let loc = GitLoc::provider(vec!["controlled-runner".into()], "/remote/repo");
+        let mut calls = Vec::new();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((3, "fatal: bad config line 1".into())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+
+        assert!(cli_ahead_behind_with(&loc, &mut run).is_err());
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+
+        calls.clear();
+        let mut run = |_: &GitLoc, args: &[&str]| {
+            calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            match args.first().copied() {
+                Some("symbolic-ref") => Ok((0, "main\n".into())),
+                Some("for-each-ref") => Ok((0, String::new())),
+                Some("config") => Ok((1, String::new())),
+                _ => unreachable!("unexpected ahead_behind command: {args:?}"),
+            }
+        };
+        assert_eq!(cli_ahead_behind_with(&loc, &mut run).unwrap(), None);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2][0], "config");
+    }
+
+    #[test]
     fn commit_diff_of_a_merge_matches_first_parent() {
         use super::GitBackend;
         let repo = tempfile::tempdir().unwrap();
@@ -6058,6 +7071,16 @@ mod tests {
         });
         assert!(result.unwrap());
     }
+
+    #[test]
+    fn remote_rebase_marker_reads_second_candidate_after_first_is_present() {
+        let result = super::remote_rebase_marker(|rel| match rel {
+            "rebase-merge/onto" => Ok(Some(b"abc".to_vec())),
+            "rebase-apply/onto" => Err(std::io::Error::other("injected read failure")),
+            _ => unreachable!(),
+        });
+        assert!(result.is_err());
+    }
 }
 
 #[cfg(test)]
@@ -6139,6 +7162,56 @@ mod read_fence_tests {
         assert!(
             !marker.exists(),
             "diff readers must disable configured textconv drivers"
+        );
+    }
+
+    #[test]
+    fn commit_show_never_runs_gpg_program_under_log_show_signature() {
+        let (dir, loc) = private_repo();
+        let tree = super::run(&loc, &["hash-object", "-t", "tree", "-w", "/dev/null"]).unwrap();
+        // A hand-built commit carrying a (fake) gpgsig header, so the
+        // verifier would run if signature display were honoured.
+        let object = format!(
+            "tree {}\nauthor A <a@example.invalid> 0 +0000\ncommitter A <a@example.invalid> 0 +0000\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\nsigned\n",
+            tree.trim()
+        );
+        let object_path = dir.path().join("commit.obj");
+        std::fs::write(&object_path, object).unwrap();
+        let sha = super::run(
+            &loc,
+            &[
+                "hash-object",
+                "-t",
+                "commit",
+                "-w",
+                object_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let marker = dir.path().join("gpg-ran");
+        let signer = dir.path().join("gpg.sh");
+        std::fs::write(
+            &signer,
+            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+        )
+        .unwrap();
+        match thegn_core::fsperm::make_executable_for_test(&signer) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+            Err(error) => panic!("make signer fixture executable: {error}"),
+        }
+        super::testutil::git_in(
+            dir.path(),
+            &["config", "gpg.program", signer.to_str().unwrap()],
+        );
+        super::testutil::git_in(dir.path(), &["config", "log.showSignature", "true"]);
+
+        let shown = CliGit.commit_show(&loc, sha.trim()).unwrap();
+
+        assert!(shown.contains("signed"));
+        assert!(
+            !marker.exists(),
+            "commit detail must not execute the repo's gpg.program"
         );
     }
 
@@ -6278,7 +7351,7 @@ mod strict_text_tests {
             .to_string();
         assert_eq!(
             err,
-            "git ls-files -z output is not valid UTF-8 (non-UTF-8 path); refusing a lossy decode"
+            "git ls-files -z output is not valid UTF-8 (path or commit metadata); refusing a lossy decode"
         );
     }
 }

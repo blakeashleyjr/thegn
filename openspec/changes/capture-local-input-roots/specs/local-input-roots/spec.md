@@ -41,3 +41,8 @@ concurrent edit, so the caller can retry instead of using a mixed snapshot.
 - **WHEN** a workspace symlink names a missing target or places a regular file
   before another path component
 - **THEN** capture rejects the input root
+
+#### Scenario: A tracked directory becomes a file
+
+- **WHEN** a tracked path's parent directory has been replaced by a file
+- **THEN** capture records the tracked path as deleted and includes the file

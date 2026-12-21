@@ -50,8 +50,8 @@ network request, install, cache write, or model-request mutation.
   exact version/digest pins, and cache behavior.
 - Define deterministic selection over context, scope, policy, and stable order.
 - Define opt-in managed delivery at the accepted harness/proxy boundary.
-- Keep skills declarative prose. Reject executable package payloads and do not
-  provide lifecycle hooks, tools, MCP references, or code evaluation.
+- Keep skill bodies inert prose. Provide no executable payload format,
+  lifecycle hooks, tools, MCP references, or code evaluation.
 - Preserve the independently shipped embedded registry.
 
 ## Follow-ups before implementation

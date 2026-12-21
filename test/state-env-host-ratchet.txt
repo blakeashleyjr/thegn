@@ -3,6 +3,9 @@
 # SHRINK-ONLY: migrate tests and remove their entries. Seeded for cross-platform
 # state isolation (owner request 2026-10-16, cross-platform test layer piece 3).
 
+# build_cache.rs (THE-3374): the empty-$HOME regression needs HOME set to the
+# empty string, which IsolatedState does not model (it unsets or redirects HOME).
+build_cache.rs
 cmd/config.rs
 cmd/doctor.rs
 hydrate_tests.rs
@@ -17,3 +20,26 @@ merge_ops.rs
 platform/sandbox_floor_preflight_tests.rs
 platform/startup_watchdog_tests.rs
 run_tests.rs
+# dint-2 integration (THE-2909-S1): fake-ssh sync tests set PATH/HOME through EnvGuard;
+# migrate to testenv::IsolatedState.
+remote_sync.rs
+# eint-2 integration (THE-3547): agent_tests sets a non-UTF-8 HOME through EnvGuard,
+# which IsolatedState does not model; THE-3540 shell_snippet passes HOME to a
+# child shell's Command env only. Migrate to testenv::IsolatedState.
+agent_tests.rs
+shell_snippet.rs
+
+# handlers/sidebar_actions.rs (THE-3600): a folder-delete test points XDG_STATE_HOME at a
+# tempdir to observe the persisted file; migrate to IsolatedState.
+handlers/sidebar_actions.rs
+
+# mise_provider.rs (fint-5 lane): tests pass HOME/XDG to a spawned shell via
+# Command::env and to the pure shims_candidate lookup as an injected env map;
+# neither mutates the test process environment.
+mise_provider.rs
+
+# ssh_shim.rs (THE-3286): the bwrap ~/.ssh snapshot tests put HOME in its own
+# directory beside the worktree and agent socket under one temp root.
+# IsolatedState sets HOME to its root, which would nest the worktree and socket
+# inside the read-only home bind the tests inspect.
+ssh_shim.rs

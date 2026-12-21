@@ -267,6 +267,14 @@ fn quoted_string_end(bytes: &[u8], start: usize) -> usize {
 /// requiring it within the literal's bounded shape keeps `'static` and `'a`
 /// from being mistaken for unterminated literals.
 fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
+    char_literal_end_with(bytes, start, decode_single_char)
+}
+
+fn char_literal_end_with(
+    bytes: &[u8],
+    start: usize,
+    decode: impl FnOnce(&[u8]) -> Option<char>,
+) -> Option<usize> {
     if bytes.get(start) != Some(&b'\'') {
         return None;
     }
@@ -277,18 +285,37 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
             index += 1;
             if bytes.get(index) == Some(&b'u') && bytes.get(index + 1) == Some(&b'{') {
                 index += 2;
-                let digits_start = index;
-                while bytes
-                    .get(index)
-                    .is_some_and(|byte| byte.is_ascii_hexdigit())
-                {
-                    index += 1;
+                let mut digits = 0;
+                while let Some(byte) = bytes.get(index) {
+                    if byte.is_ascii_hexdigit() {
+                        digits += 1;
+                        index += 1;
+                    } else if *byte == b'_'
+                        && digits > 0
+                        && bytes
+                            .get(index + 1)
+                            .is_some_and(|next| next.is_ascii_hexdigit())
+                    {
+                        index += 1;
+                    } else {
+                        break;
+                    }
                 }
-                let digits = index - digits_start;
                 if !(1..=6).contains(&digits) || bytes.get(index) != Some(&b'}') {
                     return None;
                 }
                 index += 1;
+            } else if bytes.get(index) == Some(&b'x') {
+                // `\xNN`: exactly two hex digits. Treating it as a one-byte
+                // escape left `'\x00'` unrecognised, so its closing quote
+                // could open a phantom literal and swallow later code.
+                if !bytes
+                    .get(index + 1..index + 3)
+                    .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+                {
+                    return None;
+                }
+                index += 3;
             } else {
                 // Rust's simple escapes consume one byte here. The scanner's
                 // job is only to keep the literal opaque, so validation of
@@ -298,12 +325,61 @@ fn char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
         b'\'' => return None,
         _ => {
-            let character = std::str::from_utf8(&bytes[index..]).ok()?.chars().next()?;
-            index += character.len_utf8();
+            // Decode just the one char: validating `bytes[index..]` would
+            // rescan the rest of the file at every quote.
+            let tail = &bytes[index..bytes.len().min(index + 4)];
+            index += decode(tail)?.len_utf8();
         }
     }
 
     (bytes.get(index) == Some(&b'\'')).then_some(index + 1)
+}
+
+fn decode_single_char(tail: &[u8]) -> Option<char> {
+    let valid = match std::str::from_utf8(tail) {
+        Ok(text) => text,
+        Err(error) => std::str::from_utf8(&tail[..error.valid_up_to()]).ok()?,
+    };
+    valid.chars().next()
+}
+
+/// Replace the text of every string, byte-string, raw-string and char literal
+/// with spaces, keeping line breaks so byte offsets and line numbers match the
+/// input. `code` is expected to have passed through [`code_only`]; predicates
+/// that look for code shapes run on this so literal text cannot match them.
+pub(crate) fn blank_literals(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut output = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let end = raw_string_end(bytes, index)
+            .or_else(|| char_literal_end(bytes, index))
+            .or_else(|| {
+                (bytes[index] == b'b')
+                    .then(|| char_literal_end(bytes, index + 1))
+                    .flatten()
+            })
+            .or_else(|| match (bytes[index], bytes.get(index + 1)) {
+                (b'"', _) => Some(quoted_string_end(bytes, index)),
+                (b'b', Some(b'"')) => Some(quoted_string_end(bytes, index + 1)),
+                _ => None,
+            });
+        match end {
+            Some(end) => {
+                let end = end.min(bytes.len());
+                output.extend(bytes[index..end].iter().map(|&byte| match byte {
+                    b'\n' | b'\r' => byte,
+                    _ => b' ',
+                }));
+                index = end;
+            }
+            None => {
+                output.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(output).expect("blanking whole literals keeps UTF-8 boundaries")
 }
 
 /// Strip comments while respecting ordinary, escaped, byte, and raw strings.
@@ -494,7 +570,13 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
         Token::Ident(name) if tokens.get(index + 1) == Some(&Token::OpenParen) => {
             index += 2;
             let mut found = false;
-            while index < tokens.len() && tokens[index] != Token::CloseParen {
+            while index < tokens.len() {
+                // An empty group such as `all()` ends here; its closing paren
+                // belongs to this call, not to the enclosing one.
+                if tokens[index] == Token::CloseParen {
+                    index += 1;
+                    break;
+                }
                 let (nested, next) = predicate(tokens, index);
                 found |= nested;
                 if next == index {
@@ -549,7 +631,7 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
 ///
 /// * `let _ = …spawn();`
 /// * `…spawn().ok();` — but **not** `…spawn().ok()?`, which unwraps and keeps it
-/// * `…spawn().is_ok()` — the handle reduced to a bool
+/// * `…spawn().is_ok()` / `…spawn().is_err()` — the handle reduced to a bool
 /// * `drop(…spawn())`
 ///
 /// Anything that binds the child, or chains into `wait`/`wait_with_output`/
@@ -557,14 +639,26 @@ fn predicate(tokens: &[Token<'_>], mut index: usize) -> (bool, usize) {
 /// **empty**: the census found no real instance in the tree, so there is no debt
 /// to pin, and an addition is a regression rather than inherited history.
 pub fn discards_spawned_child(body: &str) -> bool {
-    let code = code_only(body);
+    // Literals are blanked as well as comments: a `{` in a `format!` string
+    // must not end the statement scan early, and prose in a string must not
+    // look like a spawn.
+    let code = blank_literals(&code_only(body));
     code.match_indices(".spawn()").any(|(at, _)| {
         let after = code[at + ".spawn()".len()..].trim_start();
-        // `.ok()?` / `.is_ok()` are distinguished by what follows the call.
+        // These chains consume or otherwise retain the spawned child before
+        // yielding their result, even when that result is later discarded.
+        let ownership_tail = after.strip_prefix('?').unwrap_or(after).trim_start();
+        if [".wait(", ".wait_with_output(", ".and_then("]
+            .iter()
+            .any(|chain| ownership_tail.starts_with(*chain))
+        {
+            return false;
+        }
+        // `.ok()?` / `.is_ok()` / `.is_err()` are distinguished by what follows the call.
         let discarded_tail = if let Some(rest) = after.strip_prefix(".ok()") {
             !rest.trim_start().starts_with('?')
         } else {
-            after.starts_with(".is_ok()")
+            after.starts_with(".is_ok()") || after.starts_with(".is_err()")
         };
         if discarded_tail {
             return true;
@@ -802,6 +896,44 @@ mod tests {
     }
 
     #[test]
+    fn discard_detection_sees_through_string_literal_contents() {
+        // A brace or semicolon inside a string literal is not a statement
+        // boundary: the `let _ =` / `drop(` before it still owns the spawn.
+        assert!(discards_spawned_child(
+            "fn a() { let _ = Command::new(format!(\"{bin}\")).spawn(); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn b() { let _ = Command::new(\"sh\").arg(\"-c\").arg(\"a; b\").spawn(); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn c() { drop(Command::new(\"x\").arg(r#\"}\"#).spawn()); }"
+        ));
+        assert!(discards_spawned_child(
+            "fn d() { let _ = Command::new(\"x\").arg(&'}'.to_string()).spawn(); }"
+        ));
+        assert!(discards_spawned_child(
+            r#"fn e() { drop(Command::new("x").arg('\u{00_7D}'.to_string()).spawn()); }"#
+        ));
+        // Text inside a literal is never code.
+        assert!(!discards_spawned_child(
+            "fn f() { let hint = \"let _ = cmd.spawn();\"; let c = cmd.spawn()?; }"
+        ));
+        assert!(!discards_spawned_child(
+            "fn g() { let c = cmd.spawn()?; log(\"x.spawn().ok();\"); }"
+        ));
+        assert!(!discards_spawned_child(
+            r#"fn h() { drop(Command::new(format!("{bin}")).spawn()?.wait_with_output()); }"#
+        ));
+    }
+
+    #[test]
+    fn discard_detection_flags_a_child_reduced_to_is_err() {
+        assert!(discards_spawned_child(
+            "fn e() { if cmd.spawn().is_err() { warn(); } }"
+        ));
+    }
+
+    #[test]
     fn platform_cfg_detection_walks_complete_predicates() {
         assert!(has_platform_cfg(
             "#[cfg(all(feature = \"profiling\", unix))] fn a() {}"
@@ -880,6 +1012,76 @@ let newline = '\n'; let unicode = '\u{1f600}'; let byte_quote = b'"';
         );
         assert_eq!(code_only(source), expected);
         assert!(!has_platform_cfg(source));
+    }
+
+    #[test]
+    fn char_literal_end_decodes_only_the_literal_char() {
+        // The scan must look at the one char inside the quotes, not validate
+        // the remainder of the file (quadratic over lifetime-heavy sources).
+        // Trailing bytes that are not UTF-8 prove only the literal is read.
+        assert_eq!(char_literal_end(b"'a'\xff\xfe", 0), Some(3));
+        assert_eq!(char_literal_end("'\u{e9}'".as_bytes(), 0), Some(4));
+        let mut emoji = "'\u{1f600}'".as_bytes().to_vec();
+        emoji.push(0xff);
+        assert_eq!(char_literal_end(&emoji, 0), Some(6));
+        assert_eq!(char_literal_end(b"'\xc3", 0), None);
+        assert_eq!(char_literal_end(b"'\xff'", 0), None);
+        assert_eq!(char_literal_end(b"'static str", 0), None);
+        assert_eq!(char_literal_end(b"'a", 0), None);
+    }
+
+    #[test]
+    fn char_literal_end_limits_validation_input_for_lifetime_heavy_source() {
+        let source = format!("'é' {}", "&'static str ".repeat(1_024));
+        let mut validated_len = 0;
+        assert_eq!(
+            char_literal_end_with(source.as_bytes(), 0, |tail| {
+                validated_len = tail.len();
+                decode_single_char(tail)
+            }),
+            Some(4)
+        );
+        assert_eq!(validated_len, 4);
+    }
+
+    #[test]
+    fn literal_text_is_blanked_without_moving_offsets() {
+        let source =
+            "let s = \"thread::spawn(\u{e9}\"; let r = r#\"x\ny\"#; let c = '\"'; b'x'; &'a str";
+        let blanked = blank_literals(source);
+        assert_eq!(blanked.len(), source.len());
+        assert!(!blanked.contains("thread::spawn"));
+        assert!(!blanked.contains('"'));
+        assert!(blanked.contains("let r ="));
+        assert!(blanked.contains("&'a str"));
+        assert_eq!(blanked.matches('\n').count(), 1);
+    }
+
+    #[test]
+    fn hex_escaped_char_literals_stay_opaque() {
+        // `'\x00'` must close where rustc closes it; otherwise its closing
+        // quote pairs with the next `,'` and the `"` after it opens a string
+        // that swallows the rest of the file.
+        let source = "let a = ['\\x00','\"']; // #[cfg(unix)]\n#[cfg(windows)] fn w() {}";
+        assert_eq!(
+            code_only(source),
+            "let a = ['\\x00','\"']; \n#[cfg(windows)] fn w() {}"
+        );
+        assert!(has_platform_cfg(source));
+        assert!(has_platform_cfg(
+            "let b = b'\\x7F'; let q = '\"'; #[cfg(unix)] fn u() {}"
+        ));
+    }
+
+    #[test]
+    fn empty_predicate_group_does_not_hide_a_later_sibling() {
+        // `all()` is a valid (always-true) predicate; its closing paren used
+        // to end the enclosing `any(...)` walk before `unix` was visited.
+        assert!(has_platform_cfg("#[cfg(any(all(), unix))] fn a() {}"));
+        assert!(has_platform_cfg(
+            "#[cfg(all(any(), not(any()), target_os = \"linux\"))] fn b() {}"
+        ));
+        assert!(!has_platform_cfg("#[cfg(any(all(), feature = \"x\"))]"));
     }
 
     #[test]

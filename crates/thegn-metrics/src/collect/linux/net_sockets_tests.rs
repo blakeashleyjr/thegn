@@ -425,6 +425,72 @@ fn proc_netdev_reader_uses_the_shared_parser_and_excludes_loopback_scope() {
 }
 
 #[test]
+fn proc_netdev_scope_cache_forgets_departed_interfaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_path = dir.path().join("net-dev-fixture");
+    let sysfs = dir.path().join("sys-class-net");
+    std::fs::create_dir(&sysfs).unwrap();
+    let header = "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n";
+    let mut reader = ProcNetDev::at(&proc_path, &sysfs);
+    let mut rows = Vec::new();
+    // Churning container interfaces must not exhaust the scope cache forever.
+    for generation in 0..3 {
+        let mut body = String::from(header);
+        for index in 0..20 {
+            body.push_str(&format!(
+                "veth{generation}x{index}: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
+            ));
+        }
+        std::fs::write(&proc_path, body).unwrap();
+        reader.read(&mut rows).unwrap();
+    }
+    // A physical NIC appearing afterwards must still be classified from sysfs.
+    let nic = sysfs.join("enp3s0");
+    std::fs::create_dir_all(nic.join("device")).unwrap();
+    std::fs::write(nic.join("type"), "1\n").unwrap();
+    std::fs::write(
+        &proc_path,
+        format!("{header}enp3s0: 5 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n"),
+    )
+    .unwrap();
+    reader.read(&mut rows).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].scope, Scope::Physical);
+}
+
+#[test]
+fn proc_netdev_classifies_replacement_nic_on_first_read_after_full_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let proc_path = dir.path().join("net-dev-fixture");
+    let sysfs = dir.path().join("sys-class-net");
+    std::fs::create_dir_all(&sysfs).unwrap();
+    let header = "Inter-| Receive | Transmit\n face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n";
+    let mut reader = ProcNetDev::at(&proc_path, &sysfs);
+    let mut rows = Vec::new();
+    let mut full = String::from(header);
+    for index in 0..32 {
+        full.push_str(&format!(
+            "veth{index}: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n"
+        ));
+    }
+    std::fs::write(&proc_path, full).unwrap();
+    reader.read(&mut rows).unwrap();
+    assert_eq!(rows.len(), 32);
+
+    let nic = sysfs.join("enp3s0");
+    std::fs::create_dir_all(nic.join("device")).unwrap();
+    std::fs::write(nic.join("type"), "1\n").unwrap();
+    std::fs::write(
+        &proc_path,
+        format!("{header}enp3s0: 5 1 0 0 0 0 0 0 6 1 0 0 0 0 0 0\n"),
+    )
+    .unwrap();
+    reader.read(&mut rows).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].scope, Scope::Physical);
+}
+
+#[test]
 fn permission_denial_is_absent_and_does_not_retry_on_each_tick() {
     let (collector, opens) = collector(Vec::new(), Some(libc::EPERM));
     let mut registry = Registry::new(vec![Box::new(collector)]);
@@ -527,7 +593,15 @@ fn timed_out_dump_is_gone_and_registry_reopens_before_next_sample() {
         &mut frame,
     );
     assert_eq!(opens.load(Ordering::SeqCst), 3);
-    let next_sample_tick = first_sample_tick + 5;
+    // The first sample is immediate (newly demanded); the next one waits for
+    // the collector's phase and retry backoff.
+    let next_sample_tick = (first_sample_tick + 1..first_sample_tick + 20)
+        .find(|tick| {
+            registry
+                .due(Mode::Open, demand, *tick)
+                .contains(CollectorId::NetSockets)
+        })
+        .unwrap();
     registry.tick(
         Mode::Open,
         demand,

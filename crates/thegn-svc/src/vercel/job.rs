@@ -167,11 +167,13 @@ pub const LAUNCH_SCRIPT: &str = r#"fail() { echo "thegn-job-launch-failed: $1" >
 cwd=$1
 home=$2
 shift 2
+# Captured once: the musl fallback below prepends assignments to "$@".
+recipe=$1
 rustup_home=${RUSTUP_HOME:-${HOME:-}/.rustup}
 [ -n "${PATH:-}" ] || fail path
 mkdir -p -- "$home/tmp" "$home/cargo" "$home/target" || fail dirs
 cd -- "$cwd" || fail cwd
-if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     # The default sandbox image has no Rust toolchain: install a minimal one
     # into the per-attempt home before the recipe starts.
     command -v curl >/dev/null 2>&1 || fail "no-cargo-and-no-curl: the sandbox image has no Rust toolchain and cannot fetch one; use a runtime image that provides cargo"
@@ -184,7 +186,7 @@ if [ "$1" = cargo ] && ! command -v cargo >/dev/null 2>&1; then
     PATH="$home/cargo/bin:$PATH"
     command -v cargo >/dev/null 2>&1 || fail "no-cargo: cargo is missing after the rustup install"
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`: reuse gcc or clang when the image has one rather
     # than installing (a deny-egress sandbox cannot reach a package repository).
     for alt in gcc clang; do
@@ -195,7 +197,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         fi
     done
 fi
-if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
+if [ "$recipe" = cargo ] && ! command -v cc >/dev/null 2>&1; then
     # Rust links through `cc`; minimal images ship none.
     echo "thegn-job-launch: installing a C linker" >&2
     sudo=
@@ -238,7 +240,7 @@ if [ "$1" = cargo ] && ! command -v cc >/dev/null 2>&1; then
         command -v cc >/dev/null 2>&1 || fail "no C linker (cc) after the package install"
     fi
 fi
-if [ "$1" = cargo ]; then
+if [ "$recipe" = cargo ]; then
     # A rustc can take ~3 GB, so cargo's default one-job-per-CPU parallelism
     # OOM-kills the build on a memory-tight sandbox (4 vCPU / 8 GB). Unless the
     # sandbox already sets it, use floor(MemTotal / 3 GiB) jobs, at least 1 and
@@ -493,19 +495,41 @@ fn store_error<T>(result: Result<T>) -> Result<T, ReserveRefusal> {
     result.map_err(ReserveRefusal::Store)
 }
 
-/// Take the ledger's reservation lock without waiting: a second writer is a
-/// retryable refusal, never an unbounded block.
+/// How long [`lock_ledger`] retries a held lock before refusing. Long enough to
+/// outwait a running attempt's heartbeat or a reserve, short enough that a stuck
+/// holder is still a prompt, retryable refusal.
+const LEDGER_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// Take the ledger's reservation lock, retrying a held lock with a short
+/// backoff for at most [`LEDGER_LOCK_WAIT`]: a writer that keeps it longer is a
+/// retryable refusal, never an unbounded block. Callers run on blocking threads.
 fn lock_ledger(root: &PrivateDir) -> Result<std::fs::File> {
+    lock_ledger_with_wait(root, std::thread::sleep)
+}
+
+fn lock_ledger_with_wait(
+    root: &PrivateDir,
+    mut wait: impl FnMut(Duration),
+) -> Result<std::fs::File> {
     let file = root
         .open_or_create_regular_nofollow(RESERVE_LOCK)
         .context("vercel job ledger: cannot open the ledger lock")?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("vercel job ledger: another attempt is reserving; retry")
-        }
-        Err(std::fs::TryLockError::Error(error)) => {
-            Err(error).context("vercel job ledger: cannot take the ledger lock")
+    let started = std::time::Instant::now();
+    let mut backoff = Duration::from_millis(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let waited = started.elapsed();
+                if waited >= LEDGER_LOCK_WAIT {
+                    bail!("vercel job ledger: another attempt is reserving; retry");
+                }
+                wait(backoff.min(LEDGER_LOCK_WAIT - waited));
+                backoff = (backoff * 2).min(Duration::from_millis(100));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("vercel job ledger: cannot take the ledger lock");
+            }
         }
     }
 }
@@ -2026,7 +2050,13 @@ impl VercelSelectedRunner {
                 if record.cleanup != Cleanup::Pending {
                     continue;
                 }
-            } else if record.state == AttemptState::Reserved || !self.is_stale(&record, now_ms) {
+            } else if (record.state == AttemptState::Reserved
+                && (record.sandbox.is_empty() || record.cleanup != Cleanup::Pending))
+                || !self.is_stale(&record, now_ms)
+            {
+                // A Reserved row that never named a sandbox touched nothing. One
+                // that did (cleanup Pending) may name a live sandbox left by a
+                // crash during create or transfer: settle it once stale.
                 continue;
             }
             let attempt = record.attempt;
@@ -2074,6 +2104,9 @@ impl VercelSelectedRunner {
             );
         }
         let expected = record.clone();
+        let estimate_reserved_spend = record.state == AttemptState::Reserved
+            && !record.sandbox.is_empty()
+            && record.spent_micros.is_none();
         let mut record = record;
         let name = record.sandbox.clone();
         let gone = if name.is_empty() {
@@ -2114,6 +2147,11 @@ impl VercelSelectedRunner {
             Cleanup::Pending
         };
         record.sandbox_deleted = gone;
+        if gone && estimate_reserved_spend {
+            let elapsed_ms = thegn_core::util::now_ms().saturating_sub(record.created_ms);
+            let elapsed = Duration::from_millis(u64::try_from(elapsed_ms).unwrap_or(u64::MAX));
+            record.spent_micros = self.cost(elapsed).0;
+        }
         if self.persist_if_unchanged(&expected, &record).await? {
             Ok((record, false))
         } else {
@@ -2147,6 +2185,7 @@ impl SelectedRunner for VercelSelectedRunner {
             return Err(RunnerRefusal::WrongRunner);
         }
         let cancelled = |this: &Self| SelectedJobResult {
+            attempt_id: None,
             runner: this.alias.clone(),
             recipe,
             source: source.clone(),
@@ -2178,6 +2217,7 @@ impl SelectedRunner for VercelSelectedRunner {
             Err(refusal) => return Err(refusal),
         };
         Ok(SelectedJobResult {
+            attempt_id: None,
             runner: self.alias.clone(),
             recipe,
             source: source.clone(),
@@ -2213,6 +2253,38 @@ mod tests {
         let fb = LAUNCH_SCRIPT.find("CARGO_BUILD_TARGET=").unwrap();
         assert!(fb < LAUNCH_SCRIPT.find("exec env -i").unwrap());
         assert!(LAUNCH_SCRIPT.contains("installing gcc with $pkg_failed failed"));
+    }
+
+    #[test]
+    fn the_ledger_lock_waits_out_a_brief_holder_but_not_a_stuck_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AttemptStore::at(dir.path().join("ledger"));
+        let root = store.open(true).unwrap().unwrap();
+        // A heartbeat-length hold is waited out, not refused.
+        let held = lock_ledger(&root).unwrap();
+        let (retrying, observed_retry) = std::sync::mpsc::channel();
+        let waiter_store = store.clone();
+        let waiter = std::thread::spawn(move || {
+            let waiter_root = waiter_store.open(true).unwrap().unwrap();
+            lock_ledger_with_wait(&waiter_root, |duration| {
+                retrying.send(()).unwrap();
+                std::thread::sleep(duration);
+            })
+        });
+        observed_retry
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the waiter observes the held lock before release");
+        drop(held);
+        let second = waiter
+            .join()
+            .unwrap()
+            .expect("the brief holder is waited out");
+        // A holder that never lets go is still a bounded, retryable refusal.
+        let started = std::time::Instant::now();
+        let error = lock_ledger(&root).expect_err("a stuck holder is refused");
+        assert!(format!("{error:#}").contains("another attempt is reserving"));
+        assert!(started.elapsed() <= LEDGER_LOCK_WAIT + Duration::from_secs(1));
+        drop(second);
     }
 
     #[test]

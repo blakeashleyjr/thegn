@@ -20,8 +20,24 @@ because an unexpected cold rebuild is a real cost to work in flight; the rule
 targets abandonment, which the existing merge/close rules do not cover.
 
 The decision SHALL be a pure function of already-measured facts (path, `target/`
-bytes, seconds since the newest modification, and the active/building/dirty
-flags), so it is testable without a filesystem.
+bytes, seconds since the newest modification, seconds since thegn last
+reclaimed it, and the active/building/dirty/awaiting-verification flags), so it
+is testable without a filesystem.
+
+Explicit `thegn wt disk --worktree P` and `thegn wt clean --worktree P` SHALL
+perform filesystem operations on the resolved `PathBuf`, preserving all path
+bytes. Cache operations SHALL use a separate store key: an exact path key takes
+precedence over canonical aliases, and a cache write or deletion SHALL be
+skipped when no lossless UTF-8 key is available. The active-worktree guard
+SHALL read `$THEGN_WORKTREE` as an OS path so non-UTF-8 paths remain protected.
+
+#### Scenario: Explicit path and cache key differ
+
+- **WHEN** an explicit worktree path resolves through a symlink to a path with
+  non-UTF-8 bytes, or multiple store keys name the same directory
+- **THEN** measurement and cleanup use the resolved filesystem path, cleanup
+  protects it when active, and cache work uses the exact matching row or is
+  skipped when no lossless key exists
 
 #### Scenario: A worktree nobody has touched for weeks
 
@@ -47,7 +63,15 @@ flags), so it is testable without a filesystem.
 When `[disk] reclaim_on_low_disk` is enabled and free space on the worktrees'
 filesystem is at or below `[stats] disk_free_critical`, thegn SHALL evict
 worktree `target/` dirs least-recently-touched first, stopping as soon as enough
-bytes have been selected to bring free space back above `[stats] disk_free_warn`.
+bytes have been selected (counting any idle-rule reclaims in the same round) to
+reach a planning target of `[stats] disk_free_warn` plus a fixed overshoot margin
+(`LOW_DISK_OVERSHOOT_PCT`, 5 percentage points), bounded by the bytes available
+in eligible candidates. The planner selects the next candidate only while the
+planned bytes remain below that target; it stops when planned bytes reach or
+exceed it. The target is a planning goal, and actual cleanup may recover fewer
+bytes than planned. The overshoot is deliberate hysteresis: stopping exactly on
+the warn line leaves the filesystem one build away from critical, so the rule
+would fire again on the next round.
 
 This rule SHALL reuse the existing free-space thresholds rather than introduce an
 absolute size budget: an absolute total is permanently exceeded on a machine that
@@ -59,13 +83,50 @@ Unlike the idle rule, uncommitted changes SHALL NOT exempt a worktree — pressu
 is an emergency. The active worktree, a worktree with a running build, and any
 worktree touched within the recent-activity window MUST still be exempt.
 
+Two further exemptions apply to both the idle and the pressure rule when the
+host records the corresponding state. A worktree recorded as still awaiting
+verification — one carrying an unclosed pipeline dispatch row — MUST NOT be
+reclaimed at any pressure, because the reviewing stage has still to build
+there. If reading the pipeline roster fails, the host supplies an empty
+dispatch set, so the planner cannot apply this exemption. A worktree whose
+`target/` has a recorded reclaim timestamp within the reclaim cooldown
+(`RECLAIM_COOLDOWN_SECS`, six hours) MUST NOT be reclaimed again until the
+cooldown has elapsed, so that reclaim and rebuild cannot oscillate on a disk
+that stays near the critical line. Missing or unreadable reclaim timestamps are
+treated as no recorded reclaim, so the cooldown exemption cannot be applied.
+
 #### Scenario: The filesystem crosses its critical line
 
 - **WHEN** free space is at or below `disk_free_critical` and several worktrees
   hold reclaimable `target/` dirs
 - **THEN** the least-recently-touched ones are reclaimed, in that order, only as
-  far as is needed to reach `disk_free_warn`, and the notification records that
-  the reason was low disk
+  far as is needed to reach `disk_free_warn` plus the overshoot margin, and the
+  notification records that the reason was low disk
+
+#### Scenario: Eviction overshoots the warn line
+
+- **WHEN** free space is at or below `disk_free_critical` and the planned bytes
+  remain below `disk_free_warn` plus the overshoot margin after a candidate
+- **THEN** the planner considers the next least-recently-touched candidate; it
+  stops when planned bytes reach or exceed the target, or when no eligible
+  candidates remain. Actual cleanup may recover fewer bytes than planned, so
+  the next round is not guaranteed to find free space above the warn line.
+
+#### Scenario: Unverified work is never evicted
+
+- **WHEN** the filesystem is under pressure and the host recorded an unclosed
+  pipeline dispatch row awaiting verification for a candidate worktree
+- **THEN** that worktree is skipped at any pressure and the next candidate is
+  considered instead. If the host cannot read the pipeline roster, it supplies
+  an empty dispatch set and this exemption does not protect the worktree.
+
+#### Scenario: A recently reclaimed worktree is left to rebuild
+
+- **WHEN** a candidate's `target/` has a recorded reclaim timestamp less than
+  the reclaim cooldown ago and has since been rebuilt
+- **THEN** neither rule reclaims it again until the cooldown has elapsed
+  Missing or unreadable timestamps are treated as no recorded reclaim and do
+  not trigger this exemption.
 
 #### Scenario: There is room on the disk
 
@@ -117,16 +178,18 @@ accounting as `thegn disk`, so a lane's `target/` and a worktree's `target/` are
 the same unit; only lanes classified `eligible` contribute to the eligible
 total.
 
-Ownership MUST come from the lane's own git checkout. A lane with no checkout of
-its own SHALL be reported with unknown ownership rather than attributed to the
-checkout that contains it, because ownership is what makes a lane reclaimable.
-A checkout whose git dir does not resolve or has no readable `HEAD` SHALL also be
-unknown. The owner is the lane's own checkout path, not a job.
-Activity MUST be Cargo's own per-profile `.cargo-lock` — held, never waited on —
-or the newest write anywhere in the lane, using the same recent-activity window
-as low-disk eviction. A lane SHALL be eligible only when it is a build lane, has
-a verifiable owner, holds no build lock, and has been idle longer than that
-window; every other lane MUST be reported `held` or `unknown` with its reason.
+Checkout-lane ownership MUST come from the lane's own git checkout, never from
+the checkout that contains it. A checkout whose git dir does not resolve or has
+no readable `HEAD` SHALL have unknown ownership. The owner is the lane's own
+checkout path, not a job. A bare Cargo target lane has no checkout; its ownership
+may instead be proven by the owner marker described below. Activity MUST be
+Cargo's own per-profile `.cargo-lock` — held, never waited on — or the newest
+write anywhere in the lane, using the same recent-activity window as low-disk
+eviction. A held lock or recent write takes precedence over missing ownership:
+the lane is `held` because a build may own it. A lane SHALL be eligible only
+when it is a build lane, has a verifiable checkout owner or bare-lane owner
+proof, holds no build lock, and has been idle longer than that window; every
+other lane MUST be reported `held` or `unknown` with its reason.
 
 #### Scenario: Active, idle, locked, and unowned lanes
 
@@ -148,12 +211,24 @@ classifies `eligible`: a build lane with a verifiable owner, no held Cargo lock,
 and no write inside the recent-activity window. It MUST re-read lane directory
 identity, kind, owner and branch, Cargo lock state, newest write, and measured
 bytes for each candidate immediately before removal. A candidate whose evidence
-changed, or is ambiguous, SHALL be retained and reported with the reason.
+changed, or is ambiguous, SHALL be retained and reported with the reason and
+the fresh class from that re-check: `held` only on positive activity evidence
+(a held Cargo lock, a recent write, or a newest write later than the report),
+otherwise `unknown`. A decrease in newest mtime, such as deleting the newest old
+artifact, is ambiguous and SHALL be `unknown`, not activity. Lanes SHALL be
+accounted by their own directory, so two lanes whose names render alike are
+reported separately.
 
 Removal SHALL take only regenerable build output: a checkout lane's `target/`
-subtree, leaving its `.git`, `Cargo.toml` and sources. A lane directory SHALL never be
-removed whole, and a bare Cargo target dir SHALL be reported `unknown` until an
-ownership proof exists. Shared build targets created for a worktree SHALL carry
+subtree, leaving its `.git`, `Cargo.toml` and sources. A checkout lane directory
+SHALL never be removed whole. A bare Cargo target dir is itself build output: it
+SHALL be reported `unknown` and kept until an ownership proof exists, and SHALL
+be removed whole only on that proof. The proof is an owner marker
+(`.thegn-lane-owner`) whose worktree id equals its absolute creator path and
+names a registered worktree, whose creator path no longer exists while its
+parent directory does, and whose last use is outside the recent-activity window,
+on a lane that holds no `.git`, `Cargo.toml`, `src/` or `.rs` file and no held
+Cargo lock. Shared build targets created for a worktree SHALL carry
 an atomically written owner marker naming that worktree before Cargo receives
 the target path. Cargo build locks SHALL be held across each removal, and a
 failed or partial removal SHALL make the command exit non-zero.
@@ -173,6 +248,14 @@ recovered bytes.
   in the lane is written before apply
 - **THEN** apply skips the lane, reports it as held with the fresh evidence, and
   removes nothing from it
+
+#### Scenario: A bare target lane's owner is gone
+
+- **WHEN** a bare Cargo target lane carries an owner marker naming a registered
+  worktree whose path no longer exists, unused for longer than the
+  recent-activity window, holding no sources and no held Cargo lock
+- **THEN** the inventory reports it `eligible` and apply removes the lane
+  directory whole; without that proof it is reported `unknown` and kept
 
 #### Scenario: Ownership changes after report
 

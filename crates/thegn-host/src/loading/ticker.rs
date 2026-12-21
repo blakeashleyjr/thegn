@@ -10,10 +10,8 @@
 //! `TerminalWaker`; a straggler tick after the splash cleared drains into an
 //! empty damage set and `render_plan` returns `Skip` (locked by its tests).
 //!
-//! Benign race, documented: a `false→true` flip that lands exactly as the
-//! old thread is exiting can miss spawning a replacement for one frame — the
-//! loop calls `set_visible` after every derive pass while a splash is up, so
-//! the next frame respawns it; a 250ms animation hiccup, nothing more.
+//! The exit handshake rechecks visibility after releasing thread ownership,
+//! so a `false→true` flip cannot strand a visible splash without a ticker.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +21,16 @@ use crate::chrome::{LoadStep, StepState};
 
 /// One spinner frame per tick (see `plan::SPINNER_FRAME_MS`).
 const PERIOD: Duration = Duration::from_millis(250);
+
+/// Release ticker ownership and reclaim it if visibility returned during the
+/// exit window. A caller that gets `true` keeps its thread; otherwise it exits.
+pub(crate) fn release_or_reclaim(active: &AtomicBool, running: &AtomicBool) -> bool {
+    running.store(false, Ordering::SeqCst);
+    active.load(Ordering::SeqCst)
+        && running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+}
 
 /// Whether the derived splash needs periodic animation repaints. A terminal
 /// Done/Failed row can remain drawn for context, but its elapsed value is
@@ -63,11 +71,11 @@ impl SplashTicker {
     /// ticker thread on the false→true edge; the thread parks itself out of
     /// existence (no send, no wake) within one period of `false`.
     pub(crate) fn set_visible(&self, visible: bool) {
-        self.active.store(visible, Ordering::Relaxed);
+        self.active.store(visible, Ordering::SeqCst);
         if visible
             && self
                 .running
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
         {
             let active = self.active.clone();
@@ -77,15 +85,17 @@ impl SplashTicker {
             thegn_core::thread_name::try_spawn_named("thegn-splash", move || {
                 loop {
                     std::thread::sleep(period);
-                    if !active.load(Ordering::Relaxed) {
-                        running.store(false, Ordering::Release);
+                    if !active.load(Ordering::SeqCst) {
+                        if release_or_reclaim(&active, &running) {
+                            continue;
+                        }
                         return;
                     }
                     tick();
                 }
             })
             .map(|_| ())
-            .unwrap_or_else(|_| self.running.store(false, Ordering::Release));
+            .unwrap_or_else(|_| self.running.store(false, Ordering::SeqCst));
         }
     }
 }
@@ -243,6 +253,34 @@ mod tests {
         wait_for("respawned", || count.load(Ordering::Relaxed) > settled);
         t.set_visible(false);
         wait_for("thread exits again", || !t.running.load(Ordering::Relaxed));
+    }
+
+    /// The lost-respawn race, replayed deterministically: the thread has
+    /// seen `active == false` (and still holds `running`) when the splash
+    /// becomes visible again. That `set_visible(true)` cannot spawn (its CAS
+    /// fails), so the exiting thread must take over instead of exiting with
+    /// nobody left to tick.
+    #[test]
+    fn exiting_thread_reclaims_when_visibility_returns_mid_exit() {
+        let t = SplashTicker::with_period(|| {}, Duration::from_secs(3600));
+        // The live thread's view: it holds `running` and just read
+        // `active == false`.
+        t.running.store(true, Ordering::SeqCst);
+        t.active.store(false, Ordering::SeqCst);
+        // The loop flips visible back on; with `running` held, no spawn.
+        t.set_visible(true);
+        assert!(t.running.load(Ordering::SeqCst));
+        // The thread finishes its exit path.
+        assert!(
+            release_or_reclaim(&t.active, &t.running),
+            "visible splash must keep its ticker"
+        );
+        assert!(t.running.load(Ordering::SeqCst), "slot reclaimed");
+
+        // Genuinely hidden: the thread releases and exits.
+        t.active.store(false, Ordering::SeqCst);
+        assert!(!release_or_reclaim(&t.active, &t.running));
+        assert!(!t.running.load(Ordering::SeqCst));
     }
 
     #[test]

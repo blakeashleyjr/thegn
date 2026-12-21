@@ -18,6 +18,10 @@ rule naming the action SHALL be refused.
 
 Autopilot runs and the Lead's manual spawns SHALL count against
 `max_concurrent_lanes` and `max_spawns_per_day`.
+Spawn actions that execute work at `propose`, including `autopilot.run`,
+`sessions.open` and `lead.wake`, SHALL count against the applicable budgets.
+`pipeline.start` at `propose` only raises an approval request and SHALL NOT
+count as a spawn or reserve a lane.
 
 #### Scenario: Limit reached
 
@@ -33,6 +37,9 @@ rule SHALL preserve the existing exact trigger label, authenticated
 assignee provenance, configured pickup status, per-repo limits and worker
 policy. Existing autopilot claims and rule approval ceilings SHALL survive
 the fold.
+If the headless runner is unavailable, the synthesized rule SHALL be audited
+as a typed `unsupported_headless_platform` skip before admission. The once
+key, spawn budget, autopilot claim, and attempt count SHALL remain unchanged.
 
 #### Scenario: Trigger replay after restart
 
@@ -53,6 +60,12 @@ the fold.
 - **WHEN** autopilot is enabled before the first issue cache is populated
 - **THEN** eligible issues are submitted only to their synthesized autopilot
   rule, without making unrelated `issue_matched` rules fire on the baseline
+
+#### Scenario: Unsupported headless capability does not admit a rule run
+
+- **WHEN** an eligible issue matches an enabled autopilot rule on an unsupported platform
+- **THEN** the audit exposes the typed capability code and reason
+- **AND** the rule once key, spawn budget, autopilot claim, and attempt count remain unspent
 
 #### Scenario: Retry an unchanged issue after a policy refusal
 

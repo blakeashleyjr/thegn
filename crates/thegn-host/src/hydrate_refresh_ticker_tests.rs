@@ -16,6 +16,7 @@ struct Observations {
     container_wakes: Vec<bool>,
     stats: Vec<u64>,
     stats_wakes: usize,
+    slow_refreshes: Vec<u64>,
 }
 
 struct FixtureIo {
@@ -25,6 +26,10 @@ struct FixtureIo {
     observed: Arc<Mutex<Observations>>,
     demand: Arc<std::sync::atomic::AtomicU8>,
     stats_demand: Arc<std::sync::atomic::AtomicBool>,
+    base_stats_demand: Arc<std::sync::atomic::AtomicBool>,
+    sampler_started: bool,
+    slow_enabled: bool,
+    force_slow: bool,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     tick: u64,
 }
@@ -76,10 +81,27 @@ impl TickerIo for FixtureIo {
     fn stats_demand(&self) -> bool {
         self.stats_demand.load(Ordering::Relaxed)
     }
+    fn sync_slow_metrics_demand(&mut self) {
+        let enabled = self.base_stats_demand.load(Ordering::Relaxed);
+        if self.sampler_started && enabled && !self.slow_enabled {
+            self.force_slow = true;
+        }
+        if self.sampler_started {
+            self.slow_enabled = enabled;
+        }
+    }
     fn send_stats_if_due(&mut self) -> Result<bool, ()> {
+        if !self.sampler_started {
+            self.sampler_started = true;
+            self.slow_enabled = self.base_stats_demand.load(Ordering::Relaxed);
+        }
         let mut observed = self.observed.lock().unwrap();
         observed.stats.push(self.tick);
         observed.stats_wakes = observed.stats_wakes.saturating_add(1);
+        if self.force_slow {
+            observed.slow_refreshes.push(self.tick);
+            self.force_slow = false;
+        }
         Ok(true)
     }
     fn container_demand(&self) -> ContainerDemand {
@@ -112,6 +134,7 @@ struct Fixture {
     wakes: Arc<std::sync::atomic::AtomicUsize>,
     demand: Arc<std::sync::atomic::AtomicU8>,
     stats_demand: Arc<std::sync::atomic::AtomicBool>,
+    base_stats_demand: Arc<std::sync::atomic::AtomicBool>,
     container_changed: Arc<std::sync::atomic::AtomicBool>,
     events: Vec<(u64, &'static str)>,
     tick: u64,
@@ -126,6 +149,7 @@ impl Fixture {
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let demand = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let stats_demand = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base_stats_demand = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let container_changed = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let notify = wakes.clone();
         // Exactly the config-to-effective-cadence projection used by the live
@@ -141,6 +165,10 @@ impl Fixture {
                 observed: observed.clone(),
                 demand: demand.clone(),
                 stats_demand: stats_demand.clone(),
+                base_stats_demand: base_stats_demand.clone(),
+                sampler_started: false,
+                slow_enabled: true,
+                force_slow: false,
                 container_changed: container_changed.clone(),
                 tick: 0,
             },
@@ -158,6 +186,7 @@ impl Fixture {
             wakes,
             demand,
             stats_demand,
+            base_stats_demand,
             container_changed,
             events: Vec::new(),
             tick: 0,
@@ -192,8 +221,6 @@ impl Fixture {
                     RefreshKind::Calendar => "calendar",
                     RefreshKind::CalendarReminders => "reminder",
                     RefreshKind::CalendarReminderResult { .. } => "reminder-result",
-                    RefreshKind::UsagePoll => "usage",
-                    RefreshKind::WeatherPoll => "weather",
                     RefreshKind::FleetPoll => "fleet",
                     RefreshKind::AutoFetch { sweep: false } => "fetch-startup",
                     RefreshKind::AutoFetch { sweep: true } => "fetch",
@@ -260,8 +287,6 @@ fn configured() -> Config {
         path: "unused-fixture.ics".into(),
         ..Default::default()
     }];
-    cfg.usage.enabled = true;
-    cfg.usage.poll_interval_secs = 60;
     cfg.weather.enabled = true;
     cfg.weather.refresh_interval_secs = 600;
     cfg.git.auto_fetch = false;
@@ -516,15 +541,7 @@ fn idle_tick_schedules_no_new_wake() {
 #[test]
 fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work() {
     for value in [1u64 << 61, u64::MAX] {
-        for family in [
-            "ci",
-            "prq",
-            "calendar-global",
-            "calendar-account",
-            "usage",
-            "weather",
-            "all",
-        ] {
+        for family in ["ci", "prq", "calendar-global", "calendar-account", "all"] {
             let mut cfg = configured();
             if matches!(family, "ci" | "all") {
                 cfg.ci.poll_interval_secs = value;
@@ -538,12 +555,6 @@ fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work
             if family == "calendar-account" {
                 cfg.calendar.accounts[0].refresh_interval_secs = value;
             }
-            if matches!(family, "usage" | "all") {
-                cfg.usage.poll_interval_secs = value;
-            }
-            if matches!(family, "weather" | "all") {
-                cfg.weather.refresh_interval_secs = value;
-            }
             let mut ticker = Fixture::start(&cfg);
             ticker.advance_to(80);
             assert_eq!(ticker.ticks("pr"), [40, 80], "{family} {value}");
@@ -553,8 +564,6 @@ fn adversarial_cadences_keep_the_running_shared_ticker_delivering_unrelated_work
                 ticker.ticks("model").contains(&78),
                 "{family} {value}: later model work missing"
             );
-            assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT]);
-            assert_eq!(ticker.ticks("weather"), [WEATHER_FIRST_SLOT]);
             if !matches!(family, "ci" | "all") {
                 assert_eq!(ticker.ticks("ci"), [10, 20, 30, 40, 50, 60, 70, 80]);
             }
@@ -574,7 +583,6 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
     let mut cfg = configured();
     cfg.pr_queue.enabled = false;
     cfg.calendar.enabled = false;
-    cfg.usage.enabled = false;
     cfg.weather.enabled = false;
     let mut ticker = Fixture::start(&cfg);
     ticker.advance_to(120);
@@ -582,8 +590,6 @@ fn disabled_optional_cadences_remain_silent_in_the_running_shared_ticker() {
         "prq",
         "calendar",
         "reminder",
-        "usage",
-        "weather",
         "fleet",
         "fetch",
         "fetch-startup",
@@ -612,7 +618,6 @@ fn startup_and_periodic_requests_coalesce_in_the_running_shared_ticker() {
     assert_eq!(ticker.ticks("prq"), [30, 60, 90, 120]);
     assert_eq!(ticker.ticks("calendar"), [120]);
     assert!(ticker.ticks("issues").is_empty());
-    assert_eq!(ticker.ticks("usage"), [USAGE_FIRST_SLOT, 120]);
     assert!(!ticker.ticks("model").contains(&120));
     assert_eq!(ticker.ticks("pr"), [40, 80, 120]);
     ticker.finish();
@@ -628,8 +633,6 @@ fn scheduled_name(kind: &RefreshKind) -> Option<&'static str> {
         RefreshKind::CalendarReminders => Some("calendar_reminders"),
         RefreshKind::Disk => Some("disk"),
         RefreshKind::Loc { .. } => Some("loc"),
-        RefreshKind::UsagePoll => Some("usage"),
-        RefreshKind::WeatherPoll => Some("weather"),
         RefreshKind::FleetPoll => Some("fleet"),
         _ => None,
     }
@@ -646,8 +649,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: false,
         disk_every_slots: 6,
         loc_every_slots: Some(7),
-        usage_every_slots: Some(8),
-        weather_every_slots: Some(9),
         fleet_every_slots: Some(10),
         pr_every_slots: 40,
     };
@@ -660,8 +661,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: true,
         disk_every_slots: 8,
         loc_every_slots: Some(9),
-        usage_every_slots: Some(10),
-        weather_every_slots: Some(11),
         fleet_every_slots: Some(12),
         pr_every_slots: 20,
     };
@@ -687,6 +686,10 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
             observed,
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            base_stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sampler_started: false,
+            slow_enabled: true,
+            force_slow: false,
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },
@@ -801,8 +804,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
             "disk",
             "loc",
             "pr_queue",
-            "usage",
-            "weather",
             "fleet",
         ]
         .into_iter()
@@ -825,8 +826,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         calendar_reminders: false,
         disk_every_slots: 8,
         loc_every_slots: None,
-        usage_every_slots: None,
-        weather_every_slots: None,
         fleet_every_slots: None,
         pr_every_slots: 40,
     });
@@ -849,8 +848,6 @@ fn live_owner_reloads_every_ticker_class_through_the_event_envelope() {
         "calendar",
         "calendar_reminders",
         "loc",
-        "usage",
-        "weather",
         "fleet",
     ] {
         assert!(!disabled.contains(name), "disabled {name} still emitted");
@@ -1005,6 +1002,48 @@ fn container_slot_two_publishes_without_take_keep_one_value_and_one_wake() {
 }
 
 #[test]
+fn oversized_refresh_does_not_replace_the_carried_footprint() {
+    let slot = crate::snapshot_slot::SnapshotSlot::with_waker(CONTAINER_SLOT_MAX_BYTES, || {});
+    let mut delivery = ContainerDelivery::default();
+    let first = prepare_container_refresh(
+        &mut delivery,
+        container_refresh(&["a"], Some(footprint(1))),
+        false,
+        true,
+    )
+    .expect("small initial refresh fits the slot")
+    .expect("initial listing is delivered");
+    let first_bytes = container_refresh_bytes(&first);
+    assert_eq!(
+        slot.publish(1, first, first_bytes),
+        crate::snapshot_slot::PublishOutcome::Stored
+    );
+
+    let oversized_rows = vec![sample_container("oversized"); 8192];
+    let oversized = ContainerRefresh {
+        containers: oversized_rows,
+        footprint: Some(footprint(2)),
+    };
+    assert!(container_refresh_bytes(&oversized) > CONTAINER_SLOT_MAX_BYTES);
+    assert!(prepare_container_refresh(&mut delivery, oversized, false, false).is_err());
+
+    let final_refresh =
+        prepare_container_refresh(&mut delivery, container_refresh(&["c"], None), false, false)
+            .expect("small final refresh fits the slot")
+            .expect("changed listing is delivered");
+    let final_bytes = container_refresh_bytes(&final_refresh);
+    assert_eq!(
+        slot.publish(2, final_refresh, final_bytes),
+        crate::snapshot_slot::PublishOutcome::Replaced
+    );
+
+    let (generation, published) = slot.take().expect("final container refresh");
+    assert_eq!(generation, 2);
+    assert_eq!(container_names(&published), vec!["c".to_owned()]);
+    assert_eq!(published.footprint, Some(footprint(1)));
+}
+
+#[test]
 fn container_refresh_bytes_scales_with_listing() {
     let small = container_refresh(&["a"], None);
     let large = container_refresh(&["a", "b", "c"], None);
@@ -1015,6 +1054,7 @@ fn container_refresh_bytes_scales_with_listing() {
 fn fly_env() -> thegn_core::config::EnvConfig {
     thegn_core::config::EnvConfig {
         provider: thegn_core::config::EnvProviderConfig {
+            api_version: None,
             provider: "fly".into(),
             ..Default::default()
         },
@@ -1072,6 +1112,34 @@ fn stats_worker_stays_idle_without_consumers_and_resumes_on_demand() {
 }
 
 #[test]
+fn slow_metrics_refresh_on_first_sample_after_base_demand_returns_from_idle() {
+    let cfg = configured();
+    let mut ticker = Fixture::start(&cfg);
+    ticker.base_stats_demand.store(true, Ordering::Relaxed);
+    ticker.stats_demand.store(true, Ordering::Relaxed);
+    ticker.advance_to(3);
+
+    ticker.base_stats_demand.store(false, Ordering::Relaxed);
+    ticker.advance_to(4);
+    ticker.stats_demand.store(false, Ordering::Relaxed);
+    ticker.advance_to(10);
+
+    ticker.base_stats_demand.store(true, Ordering::Relaxed);
+    ticker.stats_demand.store(true, Ordering::Relaxed);
+    ticker.advance_to(11);
+
+    let observed = ticker.observed.lock().unwrap();
+    assert_eq!(observed.stats.last(), Some(&11));
+    assert_eq!(
+        observed.slow_refreshes,
+        [11],
+        "the first published sample after idle must refresh the slow tier"
+    );
+    drop(observed);
+    ticker.finish();
+}
+
+#[test]
 fn idle_issue_refresh_cadence_is_bounded_to_twelve_passes_per_hour() {
     let mut ticker = Fixture::start(&configured());
     ticker.advance_to(7_200);
@@ -1109,6 +1177,10 @@ fn fleet_and_pr_slots_follow_a_live_reconfigure() {
             observed: Arc::new(Mutex::new(Observations::default())),
             demand: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            base_stats_demand: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sampler_started: false,
+            slow_enabled: true,
+            force_slow: false,
             container_changed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tick: 0,
         },

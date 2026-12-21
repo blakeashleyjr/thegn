@@ -95,8 +95,13 @@ impl fmt::Display for Refusal {
         match self {
             Refusal::EmptyCommand => f.write_str("command is empty"),
             Refusal::BadCwd(p) => write!(f, "cwd `{p}` must be workspace-relative (no `..`)"),
-            Refusal::BadOutput(p) => write!(f, "output `{p}` must be workspace-relative (no `..`)"),
-            Refusal::ZeroDeadline => f.write_str("deadline must be greater than zero"),
+            Refusal::BadOutput(p) => write!(
+                f,
+                "output `{p}` must be a workspace-relative path below the root (no `..`)"
+            ),
+            Refusal::ZeroDeadline => {
+                f.write_str("deadline, ready window and lease must be greater than zero")
+            }
             Refusal::NoPorts => f.write_str("a service must declare at least one port"),
             Refusal::InvalidPort(port) => {
                 write!(f, "service port {port} must be between 1 and 65535")
@@ -144,6 +149,14 @@ fn relative_ok(p: &str) -> bool {
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/// True when `p` has no `Normal` component, i.e. it canonicalises to the
+/// workspace root itself.
+fn names_workspace_root(p: &str) -> bool {
+    !Path::new(p)
+        .components()
+        .any(|c| matches!(c, Component::Normal(_)))
+}
+
 fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     match &spec.shape {
         Shape::Argv(a) if a.is_empty() || a[0].trim().is_empty() => {
@@ -155,10 +168,54 @@ fn validate(spec: &CommandSpec) -> Result<(), Refusal> {
     if !spec.cwd.is_empty() && !relative_ok(&spec.cwd) {
         return Err(Refusal::BadCwd(spec.cwd.clone()));
     }
-    if let Some(o) = spec.outputs.iter().find(|o| !relative_ok(o)) {
+    // An output whose canonical form is empty (`""`, `"."`, `"./"`) names the
+    // whole workspace root, which is never a declared artifact.
+    if let Some(o) = spec
+        .outputs
+        .iter()
+        .find(|o| !relative_ok(o) || names_workspace_root(o))
+    {
         return Err(Refusal::BadOutput(o.clone()));
     }
     Ok(())
+}
+
+/// The canonical spelling of a workspace-relative path: `.` components, empty
+/// segments and trailing `/` are dropped, so `.` is the root (`""`). A path
+/// that is not workspace-relative is kept verbatim so it cannot alias an
+/// admitted one.
+fn normalized_path(p: &str) -> std::borrow::Cow<'_, str> {
+    if !relative_ok(p) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    let parts: Vec<String> = Path::new(p)
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let normalized = parts.join("/");
+    if !relative_ok(&normalized) {
+        return std::borrow::Cow::Borrowed(p);
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
+/// Output paths retain trailing `/`, which requires a directory and changes
+/// their meaning compared with an output path that may name a regular file.
+fn normalized_output_path(p: &str) -> std::borrow::Cow<'_, str> {
+    let normalized = normalized_path(p);
+    if !relative_ok(p) || !p.ends_with('/') || normalized.is_empty() {
+        return normalized;
+    }
+    let mut output = normalized.into_owned();
+    output.push('/');
+    if relative_ok(&output) {
+        std::borrow::Cow::Owned(output)
+    } else {
+        std::borrow::Cow::Borrowed(p)
+    }
 }
 
 /// Hash one length-prefixed field, so adjacent fields can never run together.
@@ -167,8 +224,8 @@ fn field(h: &mut Sha256, s: &str) {
     h.update(s.as_bytes());
 }
 
-/// Stable idempotency key over the normalised spec, admitted lifetime and
-/// service ports. The route hint is a preference, so it is deliberately not
+/// Stable idempotency key over the normalised spec (workspace-relative paths
+/// in canonical form), admitted lifetime and service ports. The route hint is a preference, so it is deliberately not
 /// part of the key.
 #[must_use]
 pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> String {
@@ -200,10 +257,10 @@ pub fn receipt_key(spec: &CommandSpec, lifetime: Lifetime, ports: &[u16]) -> Str
             field(&mut h, s);
         }
     }
-    field(&mut h, &spec.cwd);
+    field(&mut h, &normalized_path(&spec.cwd));
     h.update((spec.outputs.len() as u64).to_le_bytes());
     for o in &spec.outputs {
-        field(&mut h, o);
+        field(&mut h, &normalized_output_path(o));
     }
     let mut normalized_ports = ports.to_vec();
     normalized_ports.sort_unstable();
@@ -281,18 +338,21 @@ pub fn admit_service(
     if let Some(port) = ports.iter().find(|port| **port == 0) {
         return Err(Refusal::InvalidPort(*port));
     }
+    // A zero readiness window or lease would expire on admission; refuse it
+    // like `admit_command` refuses a zero deadline rather than clamping up.
+    if ready_secs == Some(0) || ttl_secs == Some(0) {
+        return Err(Refusal::ZeroDeadline);
+    }
     if !caps.live_leasing {
         return Err(Refusal::Unsupported(
             "start_service (live environment leasing)",
         ));
     }
     let lifetime = Lifetime::Service {
-        ready_secs: ready_secs
-            .unwrap_or(DEFAULT_READY_SECS)
-            .clamp(1, MAX_READY_SECS),
+        ready_secs: ready_secs.unwrap_or(DEFAULT_READY_SECS).min(MAX_READY_SECS),
         ttl_secs: ttl_secs
             .unwrap_or(DEFAULT_SERVICE_TTL_SECS)
-            .clamp(1, MAX_SERVICE_TTL_SECS),
+            .min(MAX_SERVICE_TTL_SECS),
     };
     Ok(Receipt {
         key: receipt_key(spec, lifetime, ports),
@@ -402,6 +462,65 @@ mod tests {
         assert_ne!(
             receipt_key(&a, lifetime, &[]),
             receipt_key(&b, lifetime, &[])
+        );
+    }
+
+    /// Equivalent spellings of one workspace-relative path are one spec: a
+    /// retry that spells the cwd or an output differently must keep the
+    /// idempotency key, or the same external effect could run twice.
+    #[test]
+    fn key_normalises_equivalent_workspace_paths() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with = |cwd: &str, outputs: &[&str]| CommandSpec {
+            cwd: cwd.into(),
+            outputs: outputs.iter().map(|o| (*o).to_string()).collect(),
+            ..shell("ls")
+        };
+        let base = receipt_key(&with("app", &["out/bin"]), lifetime, &[]);
+        for (cwd, out) in [
+            ("app/", "out/bin"),
+            ("./app", "./out/bin"),
+            ("app/.", "out//bin"),
+        ] {
+            assert_eq!(
+                receipt_key(&with(cwd, &[out]), lifetime, &[]),
+                base,
+                "{cwd:?} {out:?}"
+            );
+        }
+        assert_eq!(
+            receipt_key(&with(".", &[]), lifetime, &[]),
+            receipt_key(&with("", &[]), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with("app/x", &["out/bin"]), lifetime, &[]),
+            base
+        );
+        assert_ne!(
+            receipt_key(&with("app", &["artifact"]), lifetime, &[]),
+            receipt_key(&with("app", &["artifact/"]), lifetime, &[])
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_relative_normalization_keeps_original_output_key_distinct() {
+        let lifetime = Lifetime::Finite { deadline_secs: 30 };
+        let with_output = |output: &str| CommandSpec {
+            outputs: vec![output.into()],
+            ..shell("build")
+        };
+        assert!(relative_ok("./C:artifact"));
+        assert!(!relative_ok("C:artifact"));
+        assert!(relative_ok("artifact"));
+        assert_eq!(normalized_path("./C:artifact"), "./C:artifact");
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("C:artifact"), lifetime, &[])
+        );
+        assert_ne!(
+            receipt_key(&with_output("./C:artifact"), lifetime, &[]),
+            receipt_key(&with_output("artifact"), lifetime, &[])
         );
     }
 
@@ -563,6 +682,45 @@ mod tests {
             admit_service(Source::Mcp, &shell("x"), &[0], None, None, live),
             Err(Refusal::InvalidPort(0))
         );
+    }
+
+    #[test]
+    fn zero_service_ready_window_or_ttl_is_refused_not_clamped() {
+        let live = Caps {
+            live_leasing: true,
+            ..Caps::default()
+        };
+        for (ready, ttl) in [(Some(0), None), (None, Some(0)), (Some(0), Some(0))] {
+            assert_eq!(
+                admit_service(Source::Mcp, &shell("x"), &[8080], ready, ttl, live),
+                Err(Refusal::ZeroDeadline),
+                "ready={ready:?} ttl={ttl:?}"
+            );
+        }
+        let r = admit_service(Source::Mcp, &shell("x"), &[8080], Some(1), Some(1), live).unwrap();
+        assert_eq!(
+            r.lifetime,
+            Lifetime::Service {
+                ready_secs: 1,
+                ttl_secs: 1
+            }
+        );
+    }
+
+    #[test]
+    fn output_naming_the_workspace_root_is_refused() {
+        for root in ["", ".", "./", "./."] {
+            let mut s = shell("ls");
+            s.outputs = vec![root.into()];
+            assert_eq!(
+                admit_command(Source::Mcp, &s, None, Caps::default()),
+                Err(Refusal::BadOutput(root.into())),
+                "{root:?}"
+            );
+        }
+        let mut s = shell("ls");
+        s.outputs = vec!["./target/out".into(), "dist".into()];
+        assert!(admit_command(Source::Mcp, &s, None, Caps::default()).is_ok());
     }
 
     #[test]
