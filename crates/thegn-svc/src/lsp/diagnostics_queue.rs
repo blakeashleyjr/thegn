@@ -725,7 +725,17 @@ impl DiagnosticsSender {
 }
 
 fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation: u64) -> bool {
-    let Some(streams) = state.active.get_mut(root) else {
+    // Preserve the stored spelling of the root: `Path` equality accepts
+    // equivalent separators (`/r` and `/r/`), but the byte accounting charges
+    // the raw encoded path, so substituting the caller's spelling would drift.
+    let Some(stored_root) = state
+        .active
+        .get_key_value(root)
+        .map(|(key, _)| key.clone())
+    else {
+        return false;
+    };
+    let Some(streams) = state.active.get_mut(&stored_root) else {
         return false;
     };
     if streams.get(identity).map(|s| s.generation) != Some(generation) {
@@ -734,32 +744,31 @@ fn retire_locked(state: &mut QueueState, root: &Path, identity: &str, generation
     let last_on_root = streams.len() == 1;
     streams.remove(identity); // cost released below
     if last_on_root {
-        state.active.remove(root);
+        state.active.remove(&stored_root);
     }
-    state.metadata_bytes =
-        state
-            .metadata_bytes
-            .saturating_sub(stream_cost(root, identity, last_on_root));
+    state.metadata_bytes = state
+        .metadata_bytes
+        .saturating_sub(stream_cost(&stored_root, identity, last_on_root));
     // When other streams remain on the root, the root's share of the cost
     // stays attributed to them (recompute attributes it to the first).
-    if let Some(queue) = state.per_root.remove(root) {
-        let mut kept = VecDeque::with_capacity(queue.len());
+    if let Some((stored_root, mut queue)) = state.per_root.remove_entry(root) {
         let mut purged = 0u64;
-        for key in queue {
+        queue.retain(|key| {
             if key.server_identity == identity && key.generation == generation {
-                if let Some(entry) = state.pending.remove(&key) {
+                if let Some(entry) = state.pending.remove(key) {
                     state.bytes = state.bytes.saturating_sub(entry.cost);
                     purged = purged.saturating_add(1);
                 }
+                false
             } else {
-                kept.push_back(key);
+                true
             }
-        }
-        if kept.is_empty() {
-            state.bytes = state.bytes.saturating_sub(ready_root_cost(root));
-            state.ready.retain(|candidate| candidate != root);
+        });
+        if queue.is_empty() {
+            state.bytes = state.bytes.saturating_sub(ready_root_cost(&stored_root));
+            state.ready.retain(|candidate| candidate != &stored_root);
         } else {
-            state.per_root.insert(root.to_path_buf(), kept);
+            state.per_root.insert(stored_root, queue);
         }
         state.counters.purged_on_retire = state.counters.purged_on_retire.saturating_add(purged);
     }
@@ -1479,6 +1488,55 @@ mod tests {
         assert_eq!(stats.counters.purged_on_retire, half);
         assert_eq!(stats.pending_documents, limits::MAX_QUEUE_DOCUMENTS - half as usize);
         assert_conserved(&rx);
+    }
+
+    #[test]
+    fn retirement_preserves_stored_root_spelling_and_accounting() {
+        let (tx, rx) = diagnostics_channel();
+        let root = Path::new("/r");
+        let alt_root = Path::new("/r/");
+        let other = Path::new("/other");
+        let rust = tx.register(root, "rust").unwrap();
+        let clang = tx.register(root, "clang").unwrap();
+        let other_rust = tx.register(other, "rust").unwrap();
+        tx.publish(pd("/r", "rust", rust, 1, "/r/a.rs", vec![diag("rust")]));
+        tx.publish(pd("/r", "clang", clang, 1, "/r/b.rs", vec![diag("clang")]));
+        tx.publish(pd(
+            "/other",
+            "rust",
+            other_rust,
+            1,
+            "/other/c.rs",
+            vec![diag("other")],
+        ));
+        assert_conserved(&rx);
+
+        // Retire one of two streams on the root through an equivalent spelling.
+        assert!(tx.retire(alt_root, "rust", rust));
+        let after_first = assert_conserved(&rx);
+        assert_eq!(after_first.documents, 2);
+
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.server_identity, "clang");
+        assert_eq!(first.root, root);
+        assert_conserved(&rx);
+
+        // Retiring the last stream with the alternate spelling empties its
+        // queue and releases the stored root's cost, not the caller's.
+        tx.publish(pd("/r", "clang", clang, 2, "/r/b.rs", vec![diag("next")]));
+        assert!(tx.retire(alt_root, "clang", clang));
+        let after_second = assert_conserved(&rx);
+        assert_eq!(after_second.documents, 1);
+
+        let rest = rx.try_recv().unwrap();
+        assert_eq!(rest.root, other);
+        assert_conserved(&rx);
+        assert!(tx.retire(other, "rust", other_rust));
+        let empty = assert_conserved(&rx);
+        assert_eq!(
+            (empty.bytes, empty.documents, empty.metadata_bytes),
+            (0, 0, 0)
+        );
     }
 
     #[test]

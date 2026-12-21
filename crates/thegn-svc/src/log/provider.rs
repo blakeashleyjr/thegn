@@ -576,20 +576,20 @@ mod tests {
     #[test]
     fn single_line_push_reserves_only_for_that_line() {
         let line = String::from("hello");
-        let (records, counts) = crate::bridge::test_alloc::measure(|| {
-            let mut records = Vec::new();
-            let woke = push_bounded(vec![line], |batch| {
-                records = batch;
-                false
-            });
-            assert!(!woke);
-            records
+        let mut records = Vec::new();
+        let woke = push_bounded(vec![line], |batch| {
+            records = batch;
+            false
         });
+        assert!(!woke);
         assert_eq!(records.len(), 1);
-        assert!(
-            counts.requested_bytes < 4096,
-            "single-line push allocated {} bytes",
-            counts.requested_bytes
+        // Assert the batch reservation directly: measuring allocations around
+        // `parse_log` would also count first-use timezone initialization.
+        assert_eq!(
+            records.capacity(),
+            1,
+            "single-line push reserved {} slots",
+            records.capacity()
         );
     }
 
