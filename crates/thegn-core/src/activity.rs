@@ -436,8 +436,8 @@ fn cpu_delta(prev: &BTreeMap<u32, u64>, cur: &BTreeMap<u32, u64>) -> f64 {
 }
 
 /// Linux `CLK_TCK`: jiffies in one second of one core. `scan_proc` normalizes
-/// every platform to this unit (see the macOS and sysinfo arms), so one core-second
-/// is 100 wherever this runs.
+/// every platform to this unit (see the macOS, Windows and sysinfo arms), so
+/// one core-second is 100 wherever this runs.
 const JIFFIES_PER_CORE_SEC: f64 = 100.0;
 
 /// How long a PID has been holding a core, and what it has cost so far.
@@ -662,7 +662,8 @@ fn scan_targets<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<(PathBuf, S
 /// the reusable core of the activity scan. Also served over the resident bridge
 /// (`proc.list`) so a remote env's *own* processes drive the activity dots.
 /// Longest-prefix wins (a nested worktree over its repo root). Linux reads
-/// /proc; every other platform (Windows, macOS) reads via sysinfo.
+/// /proc; macOS uses libproc, Windows reads the PEB natively, and any other
+/// target falls back to sysinfo.
 pub fn cpu_jiffies_by_path(paths: &[String]) -> BTreeMap<String, u64> {
     let targets = scan_targets(paths.iter().map(String::as_str));
     // The bridge wire format is one counter per path; the local FSM wants the
@@ -704,8 +705,9 @@ fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u6
 
 /// macOS: the same contract straight off libproc.
 ///
-/// This ran through `sysinfo` like Windows, which was ~5 syscalls and a multi-KB
-/// allocation **per process** for the two fields below. sysinfo constructs each
+/// This formerly ran through `sysinfo` (as Windows did before its native arm),
+/// which was ~5 syscalls and a multi-KB allocation **per process** for the two
+/// fields below. sysinfo constructs each
 /// process by reading `KERN_PROCARGS2` (two `sysctl`s plus a `Vec` sized from
 /// `ARG_MAX`) *before* consulting the refresh kind, so
 /// `ProcessRefreshKind::nothing().with_cwd().with_cpu()` did not buy out of it —
@@ -897,71 +899,383 @@ fn attribute_sysinfo_rows<'a>(
     out
 }
 
-/// Windows (and any other non-Linux, non-macOS unix): same contract via sysinfo
-/// (per-process cwd + accumulated CPU time) — the PEB read on Windows.
-/// sysinfo reports milliseconds; we divide by 10 to convert to jiffy-equivalents
-/// (CLK_TCK = 100) so the shared busy threshold — which is expressed in jiffies —
-/// means the same fraction of a core here as it does on Linux.
-///
-/// The `System` is retained across scans in `SYSINFO_SCANNER` rather than built
-/// fresh per call: a fresh table makes sysinfo construct every process from
-/// scratch on each tick (the cost the macOS arm above documents), whereas a
-/// retained one only refreshes the requested fields and prunes dead pids
-/// (`remove_dead_processes = true`). The table is process-global state, so it
-/// lives behind one lock shared by the poll thread and the bridge's `proc.list`.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
-    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
-    static SYSINFO_SCANNER: Mutex<Option<sysinfo::System>> = Mutex::new(None);
-    with_cached_scanner(
-        &SYSINFO_SCANNER,
-        || sysinfo::System::new().ok(),
-        |sys| {
-            sys.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing()
-                    .with_cwd(UpdateKind::Always)
-                    .with_cpu()
-                    // sysinfo enumerates tasks only on linux/android.
-                    .without_tasks(),
-            );
-            attribute_sysinfo_rows(
-                targets,
-                sys.processes().values().map(|proc| SysProcRow {
-                    pid: proc.pid().as_u32(),
-                    cwd: proc.cwd(),
-                    is_thread: proc.thread_kind().is_some(),
-                    cpu_ms: proc.accumulated_cpu_time(),
-                }),
-            )
-        },
+/// Turn per-process reads (cwd + accumulated CPU milliseconds) into the
+/// per-worktree, per-PID jiffies table. A failed read is simply absent from
+/// `read`, so each scan starts from fresh observations: a process whose open
+/// failed (or whose PID is later reused) is retried on the next scan, and a
+/// failed cwd refresh drops the process instead of reusing an old cwd.
+#[cfg(any(test, target_os = "windows"))]
+fn scan_process_rows(
+    targets: &[(PathBuf, String)],
+    pids: impl IntoIterator<Item = u32>,
+    mut read: impl FnMut(u32) -> Option<(PathBuf, u64)>,
+) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    let rows: Vec<(u32, PathBuf, u64)> = pids
+        .into_iter()
+        .filter_map(|pid| read(pid).map(|(cwd, cpu_ms)| (pid, cwd, cpu_ms)))
+        .collect();
+    attribute_sysinfo_rows(
+        targets,
+        rows.iter().map(|(pid, cwd, cpu_ms)| SysProcRow {
+            pid: *pid,
+            cwd: Some(cwd.as_path()),
+            is_thread: false,
+            cpu_ms: *cpu_ms,
+        }),
     )
-    .unwrap_or_default()
 }
 
-/// Run `scan` against the scanner cached in `slot`, building it with `init` on
-/// first use (or after a failed init, which is retried next call). `None` when
-/// no scanner could be built.
-///
-/// A poisoned lock means a previous scan panicked mid-refresh; its scanner may
-/// be half-updated, so it is dropped and rebuilt rather than trusted.
-#[cfg(any(test, not(any(target_os = "linux", target_os = "macos"))))]
-fn with_cached_scanner<T, R>(
-    slot: &Mutex<Option<T>>,
-    init: impl FnOnce() -> Option<T>,
-    scan: impl FnOnce(&mut T) -> R,
-) -> Option<R> {
-    let mut guard = slot.lock().unwrap_or_else(|poisoned| {
-        let mut guard = poisoned.into_inner();
-        *guard = None;
-        guard
-    });
-    slot.clear_poison();
-    if guard.is_none() {
-        *guard = init();
+/// Windows: a fresh native scan each tick (no retained process table), like the
+/// macOS libproc arm. Enumerating pids and reading each process's PEB afresh
+/// avoids both sysinfo-table hazards: an initially unreadable process whose PID
+/// is reused by a readable one is opened on the next tick, and a failed PEB/cwd
+/// read is skipped rather than carrying a cached cwd into the sample.
+#[cfg(target_os = "windows")]
+fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    scan_process_rows(targets, windows_process_ids(), read_windows_process)
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir {
+    dos_path: WinUnicodeString,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: windows_sys::Win32::Foundation::HANDLE,
+    console_flags: u32,
+    std_input: windows_sys::Win32::Foundation::HANDLE,
+    std_output: windows_sys::Win32::Foundation::HANDLE,
+    std_error: windows_sys::Win32::Foundation::HANDLE,
+    current_directory: WinCurDir,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinUnicodeString32 {
+    length: u16,
+    maximum_length: u16,
+    buffer: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinCurDir32 {
+    dos_path: WinUnicodeString32,
+    handle: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessParamsPrefix32 {
+    maximum_length: u32,
+    length: u32,
+    flags: u32,
+    debug_flags: u32,
+    console_handle: u32,
+    console_flags: u32,
+    std_input: u32,
+    std_output: u32,
+    std_error: u32,
+    current_directory: WinCurDir32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPebPrefix {
+    flags: [u8; 4],
+    mutant: *mut core::ffi::c_void,
+    image_base_address: *mut core::ffi::c_void,
+    ldr: *mut core::ffi::c_void,
+    process_parameters: *mut core::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinPeb32Prefix {
+    flags: [u8; 4],
+    mutant: u32,
+    image_base_address: u32,
+    ldr: u32,
+    process_parameters: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+#[repr(C)]
+struct WinProcessBasicInfo {
+    exit_status: i32,
+    peb_base_address: *mut core::ffi::c_void,
+    affinity_mask: usize,
+    base_priority: i32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_ids() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: no preconditions; a failed snapshot returns INVALID_HANDLE_VALUE.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
     }
-    guard.as_mut().map(scan)
+    let mut pids = Vec::new();
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: snapshot is valid and entry is sized/owned for the call.
+    let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.th32ProcessID != 0 {
+            pids.push(entry.th32ProcessID);
+        }
+        // SAFETY: same valid snapshot and writable, correctly-sized entry.
+        more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: snapshot was returned by CreateToolhelp32Snapshot and is closed once.
+    unsafe { CloseHandle(snapshot) };
+    pids
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_process(pid: u32) -> Option<(PathBuf, u64)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+
+    // SAFETY: OpenProcess has no pointer preconditions; null means failure.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, 0, pid) };
+    let handle = if handle.is_null() {
+        // SAFETY: same as above; the limited-info right still allows cwd reads
+        // when VM_READ is granted alongside it.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid) }
+    } else {
+        handle
+    };
+    if handle.is_null() {
+        return None;
+    }
+    let result = windows_process_cwd(handle)
+        .and_then(|cwd| windows_process_cpu_ms(handle).map(|cpu_ms| (cwd, cpu_ms)));
+    // SAFETY: handle is non-null, opened by OpenProcess, and closed once here.
+    unsafe { CloseHandle(handle) };
+    result
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn read_process_struct<T>(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    address: *const core::ffi::c_void,
+) -> Option<T> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    if address.is_null() {
+        return None;
+    }
+    let size = std::mem::size_of::<T>();
+    if size == 0 {
+        return None;
+    }
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, address is only passed to the
+    // kernel, and value/bytes_read are writable for the exact size requested.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            address,
+            value.as_mut_ptr().cast(),
+            size,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != size {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `size` bytes above.
+    Some(unsafe { value.assume_init() })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_unicode(
+    handle: windows_sys::Win32::Foundation::HANDLE,
+    byte_len: u16,
+    buffer: *const u16,
+) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt as _;
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+
+    let byte_len = usize::from(byte_len);
+    if byte_len == 0 || byte_len % 2 != 0 || buffer.is_null() {
+        return None;
+    }
+    let units = byte_len / 2;
+    let mut buf: Vec<u16> = Vec::with_capacity(units);
+    let mut bytes_read = 0usize;
+    // SAFETY: handle is a live process handle, buffer is only passed to the
+    // kernel, and buf/bytes_read are writable for the exact byte length.
+    let ok = unsafe {
+        ReadProcessMemory(
+            handle,
+            buffer.cast(),
+            buf.as_mut_ptr().cast(),
+            byte_len,
+            &mut bytes_read,
+        )
+    };
+    if ok == 0 || bytes_read != byte_len {
+        return None;
+    }
+    // SAFETY: ReadProcessMemory initialized all `units` u16 values above.
+    unsafe { buf.set_len(units) };
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buf)))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cwd(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<PathBuf> {
+    use core::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Wdk::System::Threading::{
+        NtQueryInformationProcess, ProcessBasicInformation, ProcessWow64Information,
+    };
+
+    let mut wow64: usize = 0;
+    // SAFETY: handle is a live process handle and wow64 is a writable
+    // pointer-sized out-value for ProcessWow64Information.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessWow64Information,
+            (&raw mut wow64).cast(),
+            std::mem::size_of::<usize>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    if wow64 != 0 {
+        // SAFETY: wow64 is the target process's 32-bit PEB address, and
+        // read_process_struct validates the full read before returning it.
+        let peb32: WinPeb32Prefix = unsafe { read_process_struct(handle, wow64 as *const c_void)? };
+        // SAFETY: peb32.process_parameters is the target's 32-bit parameter block.
+        let params: WinProcessParamsPrefix32 =
+            unsafe { read_process_struct(handle, peb32.process_parameters as *const c_void)? };
+        let unicode = params.current_directory.dos_path;
+        return read_windows_unicode(handle, unicode.length, unicode.buffer as *const u16);
+    }
+
+    let mut basic = std::mem::MaybeUninit::<WinProcessBasicInfo>::uninit();
+    // SAFETY: handle is live and basic is a writable, correctly-sized output.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            handle,
+            ProcessBasicInformation,
+            basic.as_mut_ptr().cast(),
+            std::mem::size_of::<WinProcessBasicInfo>() as u32,
+            null_mut(),
+        )
+    };
+    if status < 0 {
+        return None;
+    }
+    // SAFETY: the query succeeded, so it initialized the whole structure.
+    let basic = unsafe { basic.assume_init() };
+    // SAFETY: peb_base_address is the target process's PEB pointer.
+    let peb: WinPebPrefix = unsafe { read_process_struct(handle, basic.peb_base_address)? };
+    // SAFETY: process_parameters is the target's native parameter block pointer.
+    let params: WinProcessParamsPrefix =
+        unsafe { read_process_struct(handle, peb.process_parameters)? };
+    let unicode = params.current_directory.dos_path;
+    read_windows_unicode(handle, unicode.length, unicode.buffer.cast_const())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_process_cpu_ms(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: handle is live and all four FILETIME out-pointers are writable.
+    let ok = unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    let to_u64 = |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+    let total = to_u64(kernel).saturating_add(to_u64(user));
+    Some(total / 10_000)
+}
+
+/// Non-Linux, non-macOS, non-Windows unix: same contract via a fresh sysinfo
+/// table per call. Platforms whose backend can leave a stale cwd on a failed
+/// refresh stay off any retained cache. sysinfo reports milliseconds; we divide
+/// by 10 to convert to jiffy-equivalents (CLK_TCK = 100) so the shared busy
+/// threshold — which is expressed in jiffies — means the same fraction of a
+/// core here as it does on Linux.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn scan_proc(targets: &[(PathBuf, String)]) -> BTreeMap<String, BTreeMap<u32, u64>> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
+    let Ok(mut sys) = sysinfo::System::new() else {
+        return BTreeMap::new();
+    };
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cwd(UpdateKind::Always)
+            .with_cpu()
+            // sysinfo enumerates tasks only on linux/android.
+            .without_tasks(),
+    );
+    attribute_sysinfo_rows(
+        targets,
+        sys.processes().values().map(|proc| SysProcRow {
+            pid: proc.pid().as_u32(),
+            cwd: proc.cwd(),
+            is_thread: proc.thread_kind().is_some(),
+            cpu_ms: proc.accumulated_cpu_time(),
+        }),
+    )
 }
 
 /// utime+stime from /proc/PID/stat. comm (field 2) may contain spaces and
@@ -1771,8 +2085,8 @@ mod tests {
     /// The non-Linux scanner attributes a child process to the worktree it is
     /// running in.
     ///
-    /// This path (sysinfo — `proc_pidinfo` on macOS, the PEB on Windows) had no
-    /// test at all: every scanner test was `#[cfg(target_os = "linux")]`, so the
+    /// This path (libproc on macOS, the PEB scan on Windows) had no test at
+    /// all: every scanner test was `#[cfg(target_os = "linux")]`, so the
     /// implementation used by BOTH other platforms was unverified. It also rests
     /// on a load-bearing OS claim — that macOS exposes a process's cwd to the
     /// same user — which decides whether activity dots work there at all. If
@@ -2829,44 +3143,65 @@ mod tests {
         assert!(read_snapshot(&path).is_err());
     }
 
-    /// THE-3809: the non-Linux/non-macOS scan used to build a fresh sysinfo
-    /// `System` (and so the whole process table) on every tick. The cache must
-    /// build its scanner once and hand the same instance to every later scan.
+    /// THE-3809: the Windows scanner must open/read each PID afresh every tick.
+    /// An initial handle-open failure (or a PID later reused by a readable
+    /// process) cannot be cached as permanently invisible; once it reads, its
+    /// CPU is attributed to the worktree on that very scan.
     #[test]
-    fn cached_scanner_is_built_once_and_reused_across_scans() {
-        let slot: Mutex<Option<Vec<u32>>> = Mutex::new(None);
-        let mut inits = 0;
-        for tick in 0..3u32 {
-            let seen = with_cached_scanner(
-                &slot,
-                || {
-                    inits += 1;
-                    Some(Vec::new())
-                },
-                |scanner| {
-                    scanner.push(tick);
-                    scanner.clone()
-                },
-            );
-            assert_eq!(seen, Some((0..=tick).collect::<Vec<_>>()));
-        }
-        assert_eq!(inits, 1, "scanner must be retained across scans");
+    fn windows_scanner_recovers_after_failed_handle_and_pid_reuse() {
+        let targets = vec![(PathBuf::from("/w/a"), String::from("a"))];
+        let mut attempts = 0;
+        let mut scan = |tick: u32| {
+            scan_process_rows(&targets, [42], |pid| {
+                assert_eq!(pid, 42);
+                attempts += 1;
+                match tick {
+                    0 => None,
+                    1 => Some((PathBuf::from("/w/a"), 100)),
+                    _ => Some((PathBuf::from("/w/a"), 200)),
+                }
+            })
+        };
+        assert!(
+            scan(0).is_empty(),
+            "failed initial handle acquisition is skipped"
+        );
+        assert_eq!(
+            scan(1),
+            BTreeMap::from([(String::from("a"), BTreeMap::from([(42, 10)]))]),
+            "a readable process at the reused PID appears on the next scan"
+        );
+        assert_eq!(scan(2)["a"][&42], 20);
+        assert_eq!(
+            attempts, 3,
+            "every scan re-reads the PID instead of caching the failure"
+        );
     }
 
+    /// A successful sample must not make a later failed cwd refresh reuse the
+    /// cached worktree path: the failed read drops the process for that tick,
+    /// and recovery with a new cwd attributes fresh CPU only to the new tree.
     #[test]
-    fn cached_scanner_retries_failed_init_and_rebuilds_after_poison() {
-        let slot: Mutex<Option<u32>> = Mutex::new(None);
-        assert_eq!(with_cached_scanner(&slot, || None, |s| *s), None);
-        assert_eq!(with_cached_scanner(&slot, || Some(7), |s| *s), Some(7));
-
-        // A scan that panics poisons the lock; the half-refreshed scanner is
-        // discarded and rebuilt on the next call.
-        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            with_cached_scanner(&slot, || Some(0), |_| panic!("scan failed"))
-        }));
-        assert!(poisoned.is_err());
-        assert_eq!(with_cached_scanner(&slot, || Some(9), |s| *s), Some(9));
-        assert!(!slot.is_poisoned());
+    fn windows_scanner_skips_failed_cwd_refresh_and_recovers() {
+        let targets = vec![
+            (PathBuf::from("/w/a"), String::from("a")),
+            (PathBuf::from("/w/b"), String::from("b")),
+        ];
+        let scan = |tick: u32| {
+            scan_process_rows(&targets, [7], |_| match tick {
+                0 => Some((PathBuf::from("/w/a"), 120)),
+                1 => None,
+                _ => Some((PathBuf::from("/w/b"), 250)),
+            })
+        };
+        assert_eq!(scan(0)["a"][&7], 12);
+        assert!(
+            scan(1).is_empty(),
+            "a failed cwd refresh must not contribute the cached worktree path"
+        );
+        let recovered = scan(2);
+        assert!(!recovered.contains_key("a"));
+        assert_eq!(recovered["b"][&7], 25);
     }
 
     #[test]
