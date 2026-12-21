@@ -247,7 +247,7 @@ pub fn parse(body: &str) -> Vec<Block> {
             let mut rows: Vec<Vec<Vec<Inline>>> = Vec::new();
             while i < lines.len() {
                 let rt = lines[i].trim();
-                if rt.is_empty() || !rt.contains('|') {
+                if rt.starts_with("<!--") || rt.is_empty() || !rt.contains('|') {
                     break;
                 }
                 let mut cells: Vec<Vec<Inline>> =
@@ -266,6 +266,9 @@ pub fn parse(body: &str) -> Vec<Block> {
             let mut items: Vec<(u8, bool, String)> = Vec::new();
             while i < lines.len() {
                 let raw = lines[i].trim_end();
+                if raw.trim_start().starts_with("<!--") {
+                    break;
+                }
                 if let Some((depth, ordered, rest)) = list_item(raw) {
                     items.push((depth, ordered, rest.to_string()));
                     i += 1;
@@ -843,6 +846,25 @@ mod tests {
                     spans: vec![text("item")],
                 }]),
             ]
+        );
+        // A comment immediately after a table is not a table body row, even
+        // though it contains a pipe.
+        assert_eq!(
+            parse("| a | b |\n| - | - |\n| 1 | 2 |\n<!-- proof: a | b -->"),
+            vec![Block::Table {
+                header: vec![vec![text("a")], vec![text("b")]],
+                rows: vec![vec![vec![text("1")], vec![text("2")]]],
+            }]
+        );
+        // An indented comment immediately after a list item is not list
+        // continuation text.
+        assert_eq!(
+            parse("- item\n  <!-- proof: c -->"),
+            vec![Block::List(vec![ListItem {
+                depth: 0,
+                ordered: false,
+                spans: vec![text("item")],
+            }])]
         );
         // Inside a fence a comment is code, kept verbatim.
         assert_eq!(
