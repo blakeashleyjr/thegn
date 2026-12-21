@@ -7660,6 +7660,66 @@ fn is_transient_lock_classifies_busy_and_locked() {
     assert!(!is_transient_lock(&anyhow::anyhow!("disk I/O error")));
     assert!(is_transient_lock(&busy.context("wrapped read")));
 }
+/// Capture `thegn::db` warnings emitted while `f` runs.
+fn capture_db_warnings<R>(f: impl FnOnce() -> R) -> (R, String) {
+    #[derive(Clone)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Capture(buf.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let out = tracing::subscriber::with_default(subscriber, f);
+    let log = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+    (out, log)
+}
+
+#[test]
+fn undecodable_notification_rows_are_logged_not_silently_dropped() {
+    // THE-3458: a legacy/hand-edited row whose INTEGER column holds text (or
+    // whose TEXT column holds a blob) used to vanish from the inbox, unread
+    // feed and badge counts with nothing logged.
+    let db = db();
+    db.put_notification("status_changed", "good", "m", "/wt-good")
+        .unwrap();
+    db.put_notification("status_changed", "bad", "m", "/wt-bad")
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE notifications SET created_at_ms='not-a-number', worktree_path=X'00ff' \
+             WHERE issue_id='bad'",
+            [],
+        )
+        .unwrap();
+
+    let (list, log) = capture_db_warnings(|| db.get_unread_notifications());
+    assert!(list.is_err(), "an undecodable row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("failed to decode"),
+        "undecodable list row must be logged: {log}"
+    );
+
+    let (counts, log) = capture_db_warnings(|| {
+        db.get_unread_counts_by_worktree(&["status_changed"])
+    });
+    assert!(counts.is_err(), "an undecodable count row must surface as an error");
+    assert!(
+        log.contains("thegn::db") && log.contains("unread_counts"),
+        "undecodable count row must be logged: {log}"
+    );
+}
 
 #[test]
 fn recent_repos_propagates_row_errors() {
