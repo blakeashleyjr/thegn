@@ -644,14 +644,21 @@ done
         rows.push(serde_json::json!({"id": "2", "name": "compile", "state": "pass"}));
         let mut reply = serde_json::json!({"id": "1", "name": "build", "state": "pass"});
         reply["jobs"] = serde_json::Value::Array(rows);
+        let (_, validation_counts) = measure(|| {
+            for _ in 0..20_000 {
+                assert!(validate_ci_id("-bad").is_err());
+            }
+        });
         let (result, counts) = measure(|| parse_detail(reply, "1"));
         let detail = result.unwrap();
         assert_eq!(detail.run.jobs.len(), 1);
         assert_eq!(detail.discarded_jobs, 20_000);
+        let budget = validation_counts.requested_bytes + 16 * 1024;
         assert!(
-            counts.requested_bytes < 256 * 1024,
-            "discarding 20000 invalid job rows allocated {} bytes",
-            counts.requested_bytes
+            counts.requested_bytes < budget,
+            "discarding 20000 invalid job rows allocated {} bytes (validation baseline {} bytes)",
+            counts.requested_bytes,
+            validation_counts.requested_bytes
         );
     }
 
@@ -659,23 +666,23 @@ done
     fn runs_parse_moves_rows_instead_of_cloning_them() {
         use crate::bridge::test_alloc::measure;
         let rows = serde_json::Value::Array(
-            (0..4)
+            (0..32)
                 .map(|index| {
                     serde_json::json!({
                         "id": (index + 1).to_string(),
-                        "name": "n".repeat(60_000),
+                        "name": "n".repeat(MAX_PROVIDER_FIELD_BYTES),
                         "state": "pass"
                     })
                 })
                 .collect(),
         );
-        let (result, counts) = measure(|| parse_runs(rows, 4));
+        let (result, counts) = measure(|| parse_runs(rows, 32));
         let list = result.unwrap();
-        assert_eq!(list.runs.len(), 4);
+        assert_eq!(list.runs.len(), 32);
         assert_eq!(list.discarded_rows, 0);
         assert!(
             counts.requested_bytes < 64 * 1024,
-            "parsing 4 large run rows allocated {} bytes",
+            "parsing 32 large run rows allocated {} bytes",
             counts.requested_bytes
         );
     }
@@ -1046,11 +1053,11 @@ done
     fn workflows_parse_moves_rows_instead_of_cloning_them() {
         use crate::bridge::test_alloc::measure;
         let rows = serde_json::Value::Array(
-            (0..4)
+            (0..32)
                 .map(|index| {
                     serde_json::json!({
                         "id": format!("wf-{index}.yml"),
-                        "name": "n".repeat(60_000),
+                        "name": "n".repeat(MAX_PROVIDER_FIELD_BYTES),
                         "dispatchable": true
                     })
                 })
@@ -1058,11 +1065,11 @@ done
         );
         let (result, counts) = measure(|| parse_workflows(rows));
         let (workflows, discarded) = result.unwrap();
-        assert_eq!(workflows.len(), 4);
+        assert_eq!(workflows.len(), 32);
         assert_eq!(discarded, 0);
         assert!(
             counts.requested_bytes < 64 * 1024,
-            "parsing 4 large workflow rows allocated {} bytes",
+            "parsing 32 large workflow rows allocated {} bytes",
             counts.requested_bytes
         );
     }
