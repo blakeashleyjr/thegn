@@ -543,13 +543,27 @@ pub fn device_token_within_hard_cap(
     else {
         return false;
     };
-    let Some(max_ms) = i64::try_from(max_secs)
+    within_device_hard_cap(true, row.created_at, now_ms, max_secs)
+}
+
+/// The one device hard-cap predicate: a non-device credential, or a disabled
+/// cap (`max_secs == 0`), always passes; a device credential passes only before
+/// `created_at + max_secs`. It ignores `expires_at`, so a legacy device row
+/// whose expiry is NULL is still held to the cap. Shared by request auth and
+/// every long-lived stream re-check.
+pub fn within_device_hard_cap(
+    is_device: bool,
+    created_at: i64,
+    now_ms: i64,
+    max_secs: u64,
+) -> bool {
+    if !is_device || max_secs == 0 {
+        return true;
+    }
+    i64::try_from(max_secs)
         .ok()
         .and_then(|secs| secs.checked_mul(1000))
-    else {
-        return false;
-    };
-    now_ms < row.created_at.saturating_add(max_ms)
+        .is_some_and(|max_ms| now_ms < created_at.saturating_add(max_ms))
 }
 
 /// The hard ceiling on a Lead token's lifetime, however active it is.

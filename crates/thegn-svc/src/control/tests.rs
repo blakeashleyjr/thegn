@@ -6061,6 +6061,119 @@ async fn device_me_reports_expiry_fields() {
     assert_eq!(body["hard_expires_at"], created_at + 90 * 86_400_000);
 }
 
+/// fint-14 review: the THE-3149 peer binding refuses a copied device bearer,
+/// and that refusal must come before the idle-expiry slide. Otherwise every
+/// request from the wrong peer would keep the phone's token alive.
+#[tokio::test]
+async fn peer_mismatched_device_request_does_not_slide_expiry() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30 * 86_400;
+    r.state.device_token_max_secs = 90 * 86_400;
+    // Well under half the idle window remains, so a matching request slides.
+    let created_at = super::http::now_ms() - 30 * 86_400_000 + 60_000;
+    let expires_at = created_at + 30 * 86_400_000;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mut minted = auth::mint(
+        TokenKind::Control,
+        ScopeSet::parse("read"),
+        "phone",
+        None,
+        Some(expires_at),
+        created_at,
+    );
+    minted.row.device_kind = Some("phone".into());
+    minted.row.device_policy = Some(policy.to_json().unwrap());
+    minted.row.bound_peer = Some(DEVICE_PEER.into());
+    r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+    let stored = |r: &Rig| {
+        r.db.lock()
+            .unwrap()
+            .pairing_by_id(&minted.row.pairing_id)
+            .unwrap()
+            .unwrap()
+            .expires_at
+    };
+
+    for peer in [
+        None,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(
+            "other-peer".into(),
+        )),
+        Some(crate::ipc::PeerIdentity::UnixEuid(1000)),
+    ] {
+        let (status, _) = get_json_as(&r, "/v1/me", &minted.token, peer.clone()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{peer:?}");
+        assert_eq!(stored(&r), Some(expires_at), "{peer:?} moved expires_at");
+    }
+
+    // The bound peer still slides it (the test above is not vacuous).
+    let (status, _) = get_json_as(
+        &r,
+        "/v1/me",
+        &minted.token,
+        Some(crate::ipc::PeerIdentity::IrohEndpointId(DEVICE_PEER.into())),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(stored(&r).unwrap() > expires_at);
+}
+
+/// A legacy device row (NULL `expires_at`) still resolves through
+/// `pairing_for_auth`; both stream liveness re-checks must apply the same
+/// hard cap request auth does.
+#[tokio::test]
+async fn stream_liveness_checks_hold_legacy_devices_to_the_hard_cap() {
+    use thegn_core::store::ControlStore;
+
+    let mut r = rig(false);
+    r.state.device_token_idle_secs = 30;
+    r.state.device_token_max_secs = 90;
+    let policy = thegn_core::device_policy::DevicePolicy::phone_default(["/work"]);
+    let mint_at = |created_at: i64| {
+        let mut minted = auth::mint(
+            TokenKind::Control,
+            ScopeSet::parse("read"),
+            "phone",
+            None,
+            None,
+            created_at,
+        );
+        minted.row.device_kind = Some("phone".into());
+        minted.row.device_policy = Some(policy.to_json().unwrap());
+        minted.row.bound_peer = Some(DEVICE_PEER.into());
+        r.db.lock().unwrap().put_pairing(&minted.row).unwrap();
+        let ctx = auth::verify(&*r.db.lock().unwrap(), &minted.token, created_at)
+            .expect("device verifies");
+        assert!(ctx.device.is_some());
+        ctx
+    };
+    let now = super::http::now_ms();
+    let fresh = mint_at(now - 1_000);
+    let capped = mint_at(now - 90_000);
+
+    assert!(super::http::pairing_is_live(&r.state, &fresh).await);
+    assert!(super::http::pairing_is_live_after_lag(&r.state, &fresh).await);
+    assert!(!super::http::pairing_is_live(&r.state, &capped).await);
+    assert!(
+        !super::http::pairing_is_live_after_lag(&r.state, &capped).await,
+        "the lagged re-check must apply the hard cap too"
+    );
+    assert!(super::stream_guard::still_authorised(
+        &r.state.store,
+        &fresh,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+    assert!(!super::stream_guard::still_authorised(
+        &r.state.store,
+        &capped,
+        super::http::now_ms(),
+        r.state.device_token_max_secs
+    ));
+}
+
 #[tokio::test]
 async fn legacy_device_at_hard_cap_is_unauthorized() {
     use thegn_core::store::ControlStore;
