@@ -22,7 +22,7 @@ pub mod ssh_shim;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -761,8 +761,10 @@ pub struct VpsProvider {
     credential_ref: Option<String>,
     /// Resolved public IPs keyed by instance name (registry, then API). Keyed
     /// by name because every lifecycle/exec call takes the target id.
-    ips: Mutex<HashMap<String, String>>,
-    resolve_epochs: Mutex<HashMap<String, u64>>,
+    /// Shared (`Arc`) so the cold-resolve cache write can publish under the
+    /// epoch fence from the blocking pool.
+    ips: Arc<Mutex<HashMap<String, String>>>,
+    resolve_epochs: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl VpsProvider {
@@ -772,8 +774,8 @@ impl VpsProvider {
             client: crate::provider::provider_http_client(),
             owner: None,
             credential_ref: None,
-            ips: Mutex::new(HashMap::new()),
-            resolve_epochs: Mutex::new(HashMap::new()),
+            ips: Arc::new(Mutex::new(HashMap::new())),
+            resolve_epochs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -1130,7 +1132,13 @@ impl VpsProvider {
         {
             return Ok(ip);
         }
-        let existing = registry::read_checked(name).with_context(|| {
+        // Ledger I/O stays off the async runtime (as create and destroy do).
+        let read_name = name.to_owned();
+        let existing = off_runtime("resolve ledger read", move || {
+            registry::read_checked(&read_name)
+        })
+        .await
+        .with_context(|| {
             format!(
                 "vps: the ledger record for {name} is unreadable; refusing to resolve or rewrite it"
             )
@@ -1177,29 +1185,41 @@ impl VpsProvider {
             account: account.clone(),
             worktree: String::new(),
         };
-        let epochs = self.resolve_epochs.lock().unwrap();
-        if epochs.get(name).copied().unwrap_or_default() != resolve_epoch {
-            anyhow::bail!("vps: instance {name} was destroyed while resolving its address");
-        }
-        let cache_write = registry::update_locked_at(&registry::dir(), name, |current| {
-            let compatible = current.as_ref().is_none_or(|record| {
-                record.provider == self.spec.kind.as_str()
-                    && may_write_resolve_cache(Some(record), &account)
-            });
-            Ok(compatible.then_some(cache_record))
-        });
-        if let Err(error) = cache_write {
-            tracing::debug!(
-                target: "thegn::vps",
-                %error,
-                "registry cache write failed"
-            );
-        }
-        self.ips
-            .lock()
-            .unwrap()
-            .insert(name.to_string(), ip.clone());
-        drop(epochs);
+        // The cache write takes the ledger flock and fsyncs, so it runs on the
+        // blocking pool. The epoch fence is held across the write and the
+        // in-memory publish, exactly as before, so a destroy that started
+        // meanwhile still wins.
+        let epochs = Arc::clone(&self.resolve_epochs);
+        let ips = Arc::clone(&self.ips);
+        let kind = self.spec.kind.as_str();
+        let write_name = name.to_owned();
+        let cache_ip = ip.clone();
+        off_runtime("resolve cache write", move || {
+            let epochs = epochs.lock().unwrap();
+            if epochs.get(&write_name).copied().unwrap_or_default() != resolve_epoch {
+                anyhow::bail!(
+                    "vps: instance {write_name} was destroyed while resolving its address"
+                );
+            }
+            let cache_write =
+                registry::update_locked_at(&registry::dir(), &write_name, |current| {
+                    let compatible = current.as_ref().is_none_or(|record| {
+                        record.provider == kind && may_write_resolve_cache(Some(record), &account)
+                    });
+                    Ok(compatible.then_some(cache_record))
+                });
+            if let Err(error) = cache_write {
+                tracing::debug!(
+                    target: "thegn::vps",
+                    %error,
+                    "registry cache write failed"
+                );
+            }
+            ips.lock().unwrap().insert(write_name, cache_ip);
+            drop(epochs);
+            Ok(())
+        })
+        .await?;
         Ok(ip)
     }
 
@@ -3747,6 +3767,62 @@ mod tests {
             "destroy blocked the runtime thread on the custody ledger lock"
         );
         assert!(registry::read(name).is_none());
+    }
+
+    /// Regression: a cold `resolve_ip` wrote the ledger cache row (ledger
+    /// flock + fsync) on the async runtime thread while holding the resolve
+    /// epoch mutex, so a contended ledger lock stalled every task on that
+    /// worker until the other holder let go.
+    #[tokio::test(flavor = "current_thread")]
+    async fn resolve_ip_cache_write_does_not_block_the_runtime_thread() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let _state = thegn_core::testenv::IsolatedState::new();
+        let name = "tg-vps-destroy-proof";
+        // No ledger row: resolve falls through to the inventory, then writes
+        // the cache row under the ledger lock.
+        let (base, _server, requests) = fake_hetzner_server(200, true, 42, 200).await;
+        let provider = destroy_test_provider(name, base);
+
+        // Hold the ledger lock from another thread, as a concurrent thegn
+        // process would, for longer than the runtime probe waits.
+        let lock = registry::open_lock_at(&registry::dir(), registry::RESERVE_LOCK).unwrap();
+        lock.lock().unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = {
+            let released = Arc::clone(&released);
+            std::thread::spawn(move || {
+                if release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .is_err()
+                {
+                    tracing::debug!("resolve ledger-lock test watchdog released the lock");
+                }
+                released.store(true, Ordering::SeqCst);
+                drop(lock);
+            })
+        };
+
+        // The runtime is single-threaded: if resolve flocks on it, the probe's
+        // timer cannot fire until the holder (watchdog) lets go.
+        let (resolved, probe_saw_lock_held) = tokio::join!(provider.resolve_ip(name), async {
+            while requests.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let held = !released.load(Ordering::SeqCst);
+            if release_tx.send(()).is_err() {
+                tracing::debug!("resolve ledger-lock test holder already released");
+            }
+            held
+        });
+        holder.join().unwrap();
+        assert_eq!(resolved.unwrap(), "192.0.2.42");
+        assert!(
+            probe_saw_lock_held,
+            "resolve_ip blocked the runtime thread on the ledger lock"
+        );
+        assert_eq!(registry::read(name).unwrap().ip, "192.0.2.42");
     }
 
     async fn fake_json_server(
