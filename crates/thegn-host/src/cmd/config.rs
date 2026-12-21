@@ -94,20 +94,8 @@ pub fn run(
                     })
                     .map(|d| d.message.clone())
                     .collect();
-                let prior_errs: std::collections::HashSet<String> =
-                    thegn_core::config::validate_str(prior)
-                        .into_iter()
-                        .map(|message| {
-                            thegn_core::config_validate::diagnostic_identity(&message).to_string()
-                        })
-                        .collect();
-                let new_enum_errs: Vec<&String> = enum_errs
-                    .iter()
-                    .filter(|error| {
-                        !prior_errs
-                            .contains(thegn_core::config_validate::diagnostic_identity(error))
-                    })
-                    .collect();
+                let new_enum_errs =
+                    errors_not_in_prior(&enum_errs, || thegn_core::config::validate_str(prior));
                 if parse_err.is_some() || !new_enum_errs.is_empty() {
                     if let Some(error) = parse_err {
                         anyhow::bail!(
@@ -169,6 +157,29 @@ pub fn run(
         Action::Explain { key, repo, json } => explain(cfg, &key, repo, json, path)?,
     }
     Ok(())
+}
+
+/// The errors in `errors` that the prior file did not already have, compared
+/// by diagnostic identity (so a shifted line number is not a new error).
+///
+/// `prior_errors` re-validates the whole prior file, so it runs only when the
+/// written generation has an error to compare; a clean write skips it.
+fn errors_not_in_prior(
+    errors: &[String],
+    prior_errors: impl FnOnce() -> Vec<String>,
+) -> Vec<&String> {
+    if errors.is_empty() {
+        return Vec::new();
+    }
+    let prior = prior_errors();
+    let prior: std::collections::HashSet<&str> = prior
+        .iter()
+        .map(|message| thegn_core::config_validate::diagnostic_identity(message))
+        .collect();
+    errors
+        .iter()
+        .filter(|error| !prior.contains(thegn_core::config_validate::diagnostic_identity(error)))
+        .collect()
 }
 
 /// The value `key` holds in the written config text, rendered as TOML.
@@ -724,6 +735,35 @@ mod tests {
             Some("[\"/a\", \"/b\"]")
         );
         assert_eq!(written_value_at("[a]\n", "a.name"), None);
+    }
+
+    #[test]
+    fn set_validates_the_prior_file_only_when_the_written_one_has_errors() {
+        let mut prior_validations = 0;
+        assert!(
+            errors_not_in_prior(&[], || {
+                prior_validations += 1;
+                vec!["picker: bad value (line 1)".to_string()]
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            prior_validations, 0,
+            "a clean write must not re-validate the prior file"
+        );
+
+        // With errors to compare, the prior file is validated once and a
+        // pre-existing error is matched despite its shifted line number.
+        let errors = vec![
+            "picker: bad value (line 3)".to_string(),
+            "sandbox.backend: unknown (line 5)".to_string(),
+        ];
+        let new_errors = errors_not_in_prior(&errors, || {
+            prior_validations += 1;
+            vec!["picker: bad value (line 1)".to_string()]
+        });
+        assert_eq!(prior_validations, 1);
+        assert_eq!(new_errors, vec![&errors[1]]);
     }
 
     #[test]

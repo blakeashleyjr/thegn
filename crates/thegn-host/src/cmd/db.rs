@@ -409,6 +409,17 @@ impl BackupCandidate {
 }
 
 fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandidate>> {
+    tidy_backup_candidates_with(state_dir, now, directory_size)
+}
+
+/// `measure` sizes one live-backup directory. It runs only for the backups
+/// that survive the age and newest-copy filters: a recursive walk of a copy
+/// that is kept anyway would be wasted on every `thegn db tidy`.
+fn tidy_backup_candidates_with(
+    state_dir: &Path,
+    now: i64,
+    mut measure: impl FnMut(&Path) -> Result<u64>,
+) -> Result<Vec<BackupCandidate>> {
     let root = match state_dir.canonicalize() {
         Ok(root) => root,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -454,8 +465,9 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
                 report: TidyBackup {
                     kind,
                     name,
+                    // A live backup is measured after filtering, below.
                     bytes: if kind == "live-backup" {
-                        directory_size(&path)?
+                        0
                     } else {
                         metadata.len()
                     },
@@ -496,6 +508,11 @@ fn tidy_backup_candidates(state_dir: &Path, now: i64) -> Result<Vec<BackupCandid
             .cmp(b.report.kind)
             .then_with(|| a.file_name.cmp(&b.file_name))
     });
+    for candidate in &mut candidates {
+        if candidate.report.kind == "live-backup" {
+            candidate.report.bytes = measure(&candidate.directory.join(&candidate.file_name))?;
+        }
+    }
     Ok(candidates)
 }
 
@@ -986,6 +1003,53 @@ mod tests {
         assert!(
             state_dir.join(names[2]).exists(),
             "newest copy is preserved"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tidy_measures_only_the_live_backups_it_would_remove() {
+        use std::time::{Duration as StdDuration, SystemTime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let now: i64 = 1_800_000_000;
+        // One expired copy, one copy younger than the retention window and the
+        // newest copy. Only the first is a removal candidate.
+        for (name, age_secs) in [
+            ("live-backup-expired", 30 * 86_400_u64),
+            ("live-backup-recent", 2 * 86_400),
+            ("live-backup-newest", 86_400),
+        ] {
+            let path = state_dir.join(name);
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("copy"), b"db-copy").unwrap();
+            let time = SystemTime::UNIX_EPOCH + StdDuration::from_secs(now as u64 - age_secs);
+            std::fs::File::open(&path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .unwrap();
+        }
+
+        let mut measured = Vec::new();
+        let candidates = tidy_backup_candidates_with(&state_dir, now, |path| {
+            measured.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            directory_size(path)
+        })
+        .unwrap();
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.report.name.as_str(), candidate.report.bytes))
+                .collect::<Vec<_>>(),
+            vec![("live-backup-expired", 7)]
+        );
+        assert_eq!(
+            measured,
+            vec!["live-backup-expired".to_string()],
+            "a kept backup must not be walked for its size"
         );
     }
 
