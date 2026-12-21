@@ -744,10 +744,19 @@ fn unwired_detected_in(
     env: &dyn Fn(&str) -> Option<String>,
     command: &str,
 ) -> Vec<String> {
+    unwired_detected_in_with(home, env, command, |a| detected(a, home, env))
+}
+
+fn unwired_detected_in_with(
+    home: &std::path::Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    command: &str,
+    mut is_detected: impl FnMut(&Adapter) -> bool,
+) -> Vec<String> {
     ADAPTERS
         .iter()
         .filter(|a| hook_capable(a.kind))
-        .filter(|a| detected(a, home, env))
+        .filter(|a| is_detected(*a))
         .filter(|a| !is_wired(a, home, env, command))
         .map(|a| a.kind.to_string())
         .collect()
@@ -1898,6 +1907,35 @@ mod wire_tests {
             unwired_detected_in(tmp.path(), &no_env, "/bin/thegn"),
             vec!["claude".to_string()]
         );
+    }
+
+    #[test]
+    fn unwired_detection_checks_only_hook_capable_adapters_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let counts = std::cell::RefCell::new(std::collections::HashMap::<String, usize>::new());
+        {
+            let env = |key: &str| -> Option<String> {
+                *counts.borrow_mut().entry(key.to_owned()).or_insert(0) += 1;
+                None
+            };
+            assert!(unwired_detected_in(tmp.path(), &env, "/bin/thegn").is_empty());
+        }
+        let counts = counts.into_inner();
+        assert_eq!(counts.get("CODEX_HOME").copied(), Some(1), "{counts:?}");
+        assert_eq!(counts.get("HERMES_HOME").copied().unwrap_or(0), 0, "{counts:?}");
+        assert_eq!(
+            counts.get("PI_CODING_AGENT_DIR").copied().unwrap_or(0),
+            0,
+            "{counts:?}"
+        );
+
+        let mut seen = Vec::new();
+        let offered = unwired_detected_in_with(tmp.path(), &no_env, "/bin/thegn", |a| {
+            seen.push(a.kind);
+            true
+        });
+        assert_eq!(seen, vec!["claude", "codex"]);
+        assert_eq!(offered, vec!["claude".to_string(), "codex".to_string()]);
     }
 
     #[test]
