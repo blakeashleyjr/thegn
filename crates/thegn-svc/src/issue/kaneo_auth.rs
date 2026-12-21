@@ -107,8 +107,10 @@ enum TokenPoll {
 
 /// Pure interpreter of a token-endpoint response body (status + JSON), factored
 /// out so the OAuth error vocabulary is unit-tested without a live server.
-fn classify_token_response(ok: bool, body: &serde_json::Value) -> TokenPoll {
-    if ok && let Some(tok) = body.get("access_token").and_then(|t| t.as_str()) {
+fn classify_token_response(status: reqwest::StatusCode, body: &serde_json::Value) -> TokenPoll {
+    if status.is_success()
+        && let Some(tok) = body.get("access_token").and_then(|t| t.as_str())
+    {
         return TokenPoll::Token(tok.to_string());
     }
     match body
@@ -122,8 +124,8 @@ fn classify_token_response(ok: bool, body: &serde_json::Value) -> TokenPoll {
         Some("access_denied") => TokenPoll::Denied,
         Some("expired_token") => TokenPoll::Expired,
         // Never include server-controlled response content in a diagnostic.
-        Some(_) => TokenPoll::Other("unexpected OAuth error".into()),
-        None => TokenPoll::Other("unexpected token response".into()),
+        Some(_) => TokenPoll::Other(format!("HTTP {status}: unexpected OAuth error")),
+        None => TokenPoll::Other(format!("HTTP {status}: unexpected token response")),
     }
 }
 
@@ -172,39 +174,62 @@ pub async fn poll_access_token(
                 .send()
                 .await?;
             let status = response.status();
-            // An oversized or unreadable body is treated like an unparsable one.
-            let body = read_bounded_response(response, deadline, MAX_DEVICE_RESPONSE_BYTES)
-                .await
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                .unwrap_or(serde_json::Value::Null);
+            let body = read_bounded_response(response, deadline, MAX_DEVICE_RESPONSE_BYTES).await;
             Ok::<_, reqwest::Error>((status, body))
         })
         .await;
-        let (ok, body) = match resp {
+        // The shared body reader uses the same deadline, so it can report a
+        // timeout before the outer timeout fires. Check the absolute deadline
+        // before interpreting any poll result.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(device_timeout_error(last_server_error));
+        }
+        let (status, body) = match resp {
             Err(_) => return Err(device_timeout_error(last_server_error)),
-            Ok(Ok((status, v))) => {
-                // A 5xx without an OAuth `error` code (e.g. a reverse proxy's
-                // 502/503) is transient like a network error: keep polling.
-                let oauth_error = v
-                    .get("error")
-                    .and_then(|error| error.as_str())
-                    .map(str::trim)
-                    .filter(|code| !code.is_empty());
-                if status.is_server_error() && oauth_error.is_none() {
-                    last_server_error = Some(status);
-                    on_wait();
-                    continue;
-                }
-                (status.is_success(), v)
-            }
             // A transient network error: keep polling until the timeout.
             Ok(Err(_)) => {
                 on_wait();
                 continue;
             }
+            Ok(Ok((status, body))) => (status, body),
         };
-        match classify_token_response(ok, &body) {
+        let (value, oversized) = match body {
+            Ok(bytes) => (
+                serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .unwrap_or(serde_json::Value::Null),
+                false,
+            ),
+            Err(BodyReadError::Timeout) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(device_timeout_error(last_server_error));
+                }
+                on_wait();
+                continue;
+            }
+            Err(BodyReadError::Limit) => (serde_json::Value::Null, true),
+            Err(BodyReadError::Network(_)) => (serde_json::Value::Null, false),
+        };
+        // A 5xx without an OAuth `error` code (e.g. a reverse proxy's
+        // 502/503) is transient like a network error: keep polling.
+        let oauth_error = value
+            .get("error")
+            .and_then(|error| error.as_str())
+            .map(str::trim)
+            .filter(|code| !code.is_empty());
+        if status.is_server_error() && oauth_error.is_none() {
+            last_server_error = Some(status);
+            on_wait();
+            continue;
+        }
+        let poll = if oversized {
+            TokenPoll::Other(format!(
+                "HTTP {status}: unexpected token response \
+                 (body exceeds {MAX_DEVICE_RESPONSE_BYTES} bytes)"
+            ))
+        } else {
+            classify_token_response(status, &value)
+        };
+        match poll {
             TokenPoll::Token(t) => return Ok(t),
             TokenPoll::Pending => on_wait(),
             TokenPoll::SlowDown => {
@@ -400,7 +425,79 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("unexpected token response"), "{error}");
+        assert!(error.contains("HTTP 200"), "{error}");
+        assert!(!error.contains("access_token"), "{error}");
+        assert!(!error.contains("xxxx"), "{error}");
+        assert!(error.len() < 200, "diagnostic carried {} bytes", error.len());
         server.abort();
+    }
+
+    /// Serve one transient 503, then HTTP 200 headers with a body that stalls
+    /// until the caller's deadline.
+    async fn transient_then_stalled_token_server() -> (String, tokio::task::JoinHandle<()>) {
+        use axum::body::Body;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use futures_util::StreamExt as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let route_polls = Arc::clone(&polls);
+        let app = axum::Router::new().route(
+            "/api/auth/device/token",
+            axum::routing::post(move || {
+                let n = route_polls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, axum::Json(json!({})))
+                            .into_response();
+                    }
+                    let first = futures_util::stream::once(async {
+                        Ok::<_, std::io::Error>(b"{".to_vec())
+                    });
+                    let stalled =
+                        futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+                    let mut response = (StatusCode::OK, Body::from_stream(first.chain(stalled)))
+                        .into_response();
+                    response.headers_mut().insert(
+                        reqwest::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/json"),
+                    );
+                    response
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn stalled_token_body_times_out_instead_of_reporting_an_unexpected_response() {
+        // Regression: the shared body reader times out at the poll deadline and
+        // used to be flattened to a null body, reporting an unexpected response
+        // instead of the authorization timeout and its last server error.
+        let (base, server) = transient_then_stalled_token_server().await;
+        let error = poll_access_token(
+            &base,
+            "kaneo-cli",
+            "dc",
+            1,
+            Duration::from_millis(1500),
+            || {},
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(error.contains("last server error: HTTP 503"), "{error}");
+        assert!(!error.contains("unexpected"), "{error}");
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 
     #[test]
@@ -429,40 +526,58 @@ mod tests {
 
     #[test]
     fn classify_covers_the_oauth_vocabulary() {
+        use reqwest::StatusCode;
+
         assert_eq!(
-            classify_token_response(true, &json!({ "access_token": "tok" })),
+            classify_token_response(StatusCode::OK, &json!({ "access_token": "tok" })),
             TokenPoll::Token("tok".into())
         );
         // A 4xx with a pending error is a keep-polling signal, not a failure.
         assert_eq!(
-            classify_token_response(false, &json!({ "error": "authorization_pending" })),
+            classify_token_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "authorization_pending" })
+            ),
             TokenPoll::Pending
         );
         assert_eq!(
-            classify_token_response(false, &json!({ "error": "slow_down" })),
+            classify_token_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "slow_down" })
+            ),
             TokenPoll::SlowDown
         );
         assert_eq!(
-            classify_token_response(false, &json!({ "error": "access_denied" })),
+            classify_token_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "access_denied" })
+            ),
             TokenPoll::Denied
         );
         assert_eq!(
-            classify_token_response(false, &json!({ "error": "expired_token" })),
+            classify_token_response(
+                StatusCode::BAD_REQUEST,
+                &json!({ "error": "expired_token" })
+            ),
             TokenPoll::Expired
         );
         // An unknown error and an empty body both surface as Other.
         assert!(matches!(
-            classify_token_response(false, &json!({ "error": "weird" })),
+            classify_token_response(StatusCode::BAD_REQUEST, &json!({ "error": "weird" })),
             TokenPoll::Other(_)
         ));
         assert!(matches!(
-            classify_token_response(false, &json!({})),
+            classify_token_response(StatusCode::BAD_REQUEST, &json!({})),
             TokenPoll::Other(_)
         ));
-        // A 200 with no access_token but no error also falls through to Other.
-        assert!(matches!(
-            classify_token_response(true, &json!({})),
-            TokenPoll::Other(_)
-        ));
+        // A 200 with no access_token but no error also falls through to Other,
+        // keeping the HTTP status in the fixed diagnostic.
+        match classify_token_response(StatusCode::OK, &json!({})) {
+            TokenPoll::Other(message) => {
+                assert!(message.contains("HTTP 200"), "{message}");
+                assert!(message.contains("unexpected token response"), "{message}");
+            }
+            other => panic!("expected an unexpected-response classification, got {other:?}"),
+        }
     }
 }

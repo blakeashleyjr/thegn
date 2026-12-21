@@ -138,14 +138,18 @@ impl KaneoBackend {
         op.empty(reqwest::Method::DELETE, &api_path(path)?).await
     }
 
-    /// Best-effort resolve of the authenticated user's id, so `assignee_me` can
-    /// narrow via the `assigneeId` query param. Works for session / device-flow
-    /// tokens (`/auth/get-session` returns a user); under API-key auth the
-    /// session is null and we return `None`, which the listing reports as an
-    /// empty partial list rather than an un-narrowed one.
-    async fn current_user_id(&self, op: &mut TrackerHttpOperation<'_>) -> Option<String> {
-        let session: SessionResp = Self::get(op, "auth/get-session").await.ok()?;
-        session.user.map(|u| u.id)
+    /// Resolve the authenticated user's id, so `assignee_me` can narrow via
+    /// the `assigneeId` query param. Works for session / device-flow tokens
+    /// (`/auth/get-session` returns a user); under API-key auth the session is
+    /// null and we return `Ok(None)`, which the listing reports as an empty
+    /// partial list rather than an un-narrowed one. A failed request stays an
+    /// error so callers do not lose its typed failure classification.
+    async fn current_user_id(
+        &self,
+        op: &mut TrackerHttpOperation<'_>,
+    ) -> Result<Option<String>, IssueError> {
+        let session: SessionResp = Self::get(op, "auth/get-session").await?;
+        Ok(session.user.map(|u| u.id))
     }
 
     /// The project ids to scan: the single configured project, else every
@@ -735,23 +739,39 @@ impl KaneoBackend {
             }
             (None, None) => return Ok(Vec::new()),
         }
+        let mut unresolved_user = false;
         let assignee = if filter.assignee_me {
             // Under API-key auth the session has no user. Listing without the
             // narrowing would pass off everyone's tasks as "mine", so report an
             // empty partial list instead.
-            let Some(uid) = self.current_user_id(op).await else {
-                return Err(IssueError::PartialList {
-                    issues: Vec::new(),
-                    reason: "Kaneo could not resolve the current user",
-                });
-            };
-            Some(uid)
+            match self.current_user_id(op).await {
+                Ok(Some(uid)) => Some(uid),
+                Ok(None) => {
+                    return Err(IssueError::PartialList {
+                        issues: Vec::new(),
+                        reason: "Kaneo could not resolve the current user",
+                    });
+                }
+                Err(_) => {
+                    // An unsuccessful session request must not hide a project
+                    // discovery failure (for example a rejected token). Defer
+                    // the unresolved-user result until discovery has run.
+                    unresolved_user = true;
+                    None
+                }
+            }
         } else {
             None
         };
         let projects = self.scope_project_ids(op).await?;
         if projects.is_empty() {
             return Ok(Vec::new());
+        }
+        if unresolved_user {
+            return Err(IssueError::PartialList {
+                issues: Vec::new(),
+                reason: "Kaneo could not resolve the current user",
+            });
         }
         let per_project = if filter.limit == 0 {
             100
@@ -2114,6 +2134,44 @@ mod tests {
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             ["GET /api/auth/get-session"]
+        );
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn assignee_me_failed_session_and_workspace_listing_preserves_auth_failure() {
+        // Regression: a failed session lookup used to become an empty partial
+        // list before project discovery ran, hiding the server's 401.
+        let (backend, server, calls) = kaneo_fixture(
+            vec![
+                (
+                    "/api/auth/get-session".into(),
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+                (
+                    "/api/project".into(),
+                    StatusCode::UNAUTHORIZED,
+                    json!({"error": "unauthorized"}).to_string(),
+                ),
+            ],
+            None,
+        )
+        .await;
+        let result = backend
+            .list_issues(&IssueFilter {
+                assignee_me: true,
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(result, Err(IssueError::Auth(_))), "{result:?}");
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [
+                "GET /api/auth/get-session",
+                "GET /api/project?workspaceId=ws-1",
+            ]
         );
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
