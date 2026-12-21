@@ -759,11 +759,21 @@ mod tests {
                     .into(),
                     String::new(),
                 ))
+            } else if cmd.starts_with("podman 'volume'") {
+                Ok((
+                    true,
+                    concat!(
+                        r#"[{"Name":"vol-a","Size":18446744073709551615},"#,
+                        r#"{"Name":"vol-b","Size":1}]"#
+                    )
+                    .into(),
+                    String::new(),
+                ))
             } else {
                 Ok((true, "[]".into(), String::new()))
             }
         };
-        let plan = host_plan(
+        let images = host_plan(
             &listing,
             Backend::Podman,
             PruneKinds {
@@ -773,7 +783,24 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(plan.bytes, u64::MAX);
+        assert_eq!(images.bytes, u64::MAX);
+        assert_eq!(
+            images.images,
+            vec!["localhost/thegn/base:a", "localhost/thegn/base:b"]
+        );
+
+        let volumes = host_plan(
+            &listing,
+            Backend::Podman,
+            PruneKinds {
+                containers: false,
+                images: false,
+                volumes: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(volumes.bytes, u64::MAX);
+        assert_eq!(volumes.volumes, vec!["vol-a", "vol-b"]);
     }
 
     #[test]
