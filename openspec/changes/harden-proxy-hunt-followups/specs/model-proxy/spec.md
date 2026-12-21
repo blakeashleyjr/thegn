@@ -23,10 +23,12 @@ lane; a non-2xx body SHALL be truncated for classification rather than failed.
 OpenAI Chat Completions and Anthropic Messages SHALL accept the attribution key
 from `Authorization: Bearer` or `x-api-key`, verify its host HMAC signature and
 expiry, and reject missing, invalid, or expired keys before budget evaluation
-or upstream dispatch. The usage-snapshot endpoint (`POST /usage`) SHALL apply
-the same key check and MUST reject a missing, invalid, or expired key with HTTP
-401 without changing the snapshot, because a push replaces the whole snapshot
-that usage-aware ordering reads. The host SHALL mint keys for opted-in launches
+or upstream dispatch. The usage-snapshot endpoint (`POST /usage`) SHALL accept
+only the host usage-push token, derived from the host secret under its own HMAC
+domain and never injected into an agent environment. It MUST reject a missing
+or invalid token with HTTP 401 and a valid inference attribution key with HTTP
+403, in both cases without changing the snapshot, because a push replaces the
+process-wide snapshot that usage-aware ordering reads for every caller. The host SHALL mint keys for opted-in launches
 only after a challenge response proves the listener's HMAC identity and
 matching identity protocol version. These keys establish the current caller
 attribution boundary; issuer, audience, session revocation, and provenance

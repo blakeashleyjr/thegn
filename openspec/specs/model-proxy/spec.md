@@ -774,8 +774,13 @@ issuer, audience, session revocation, and provenance changes remain separately
 owned work and are not implied here. Health, model-listing, token-estimate,
 metrics, resolved-route, and stats endpoints do not consume this request
 attribution key in the current implementation. The usage-snapshot push endpoint
-(`POST /usage`) SHALL require a valid signed attribution key and reject a push
-whose key is missing, malformed, or expired. The sandbox owner
+(`POST /usage`) SHALL accept only the host usage-push token, which is derived
+from the host secret under its own HMAC domain and is never injected into an
+agent environment. It MUST reject a missing or invalid token with HTTP 401 and
+a valid inference attribution key with HTTP 403, in both cases without changing
+the snapshot, because a push replaces the process-wide snapshot that orders
+lanes for every caller. The usage-push token MUST NOT be accepted as an
+inference attribution key. The sandbox owner
 accepts each enforced backend against THE-2255 evidence; no backend is accepted
 as enforced by this contract alone. The listener defaults to loopback; a
 non-loopback address is currently accepted with a doctor/config warning, so
@@ -788,6 +793,12 @@ control boundary and backend-specific evidence.
 - **WHEN** an inference request omits its attribution key or presents a
   malformed, incorrectly signed, or expired key
 - **THEN** the proxy rejects it and does not dispatch to a provider
+
+#### Scenario: An agent key cannot replace the usage snapshot
+
+- **WHEN** a caller presents a valid, unexpired inference attribution key to
+  `POST /usage`
+- **THEN** the proxy answers HTTP 403 and the usage snapshot is unchanged
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 

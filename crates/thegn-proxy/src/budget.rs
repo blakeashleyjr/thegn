@@ -143,6 +143,40 @@ pub fn resolve_identity(virtual_key: Option<&str>) -> Identity {
     })
 }
 
+/// Why a usage-snapshot push was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsagePushRefusal {
+    /// No host secret is installed, or the credential is missing or invalid.
+    Unauthenticated(&'static str),
+    /// A valid inference attribution key: authenticated, but not the host.
+    NotHost,
+}
+
+/// Authorizes a usage-snapshot push. Only the host-derived usage-push token
+/// is accepted; a signed attribution key, which every routed agent holds,
+/// is refused because the snapshot steers lane ordering for all callers.
+pub fn authorize_usage_push(credential: Option<&str>) -> Result<(), UsagePushRefusal> {
+    let Some(secret) = ATTRIBUTION_SECRET.get() else {
+        return Err(UsagePushRefusal::Unauthenticated(
+            "proxy attribution secret is unavailable",
+        ));
+    };
+    let Some(credential) = credential else {
+        return Err(UsagePushRefusal::Unauthenticated(
+            "missing usage push token",
+        ));
+    };
+    if attribution::verify_usage_push_token(secret, credential) {
+        Ok(())
+    } else if attribution::verify(credential, secret, crate::shared::now_ms()).is_ok() {
+        Err(UsagePushRefusal::NotHost)
+    } else {
+        Err(UsagePushRefusal::Unauthenticated(
+            "invalid usage push token",
+        ))
+    }
+}
+
 fn rejected_identity(reason: &str) -> Identity {
     Identity {
         rejected: Some(reason.to_string()),
