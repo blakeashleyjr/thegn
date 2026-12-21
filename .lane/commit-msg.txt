@@ -1,0 +1,1 @@
+Updated the builder image digest helpers to use the merged RootedDir::read_regular_entry API. This resolves both reported compile errors while preserving anchored parent traversal and no-follow leaf handling. Existing anchored-parent tests cover the security behavior; build and test commands were not run here.

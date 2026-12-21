@@ -16,7 +16,6 @@
 //! loop. It never follows symlinks for hashed files.
 
 use std::collections::BTreeMap;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -384,8 +383,9 @@ fn input_digest_anchored_after_open(
     if metadata.file_type().is_symlink() {
         return Some(format!("unreadable:{:?}", std::io::ErrorKind::InvalidInput));
     }
-    Some(match dir.open_regular_nofollow(leaf) {
-        Ok(file) => digest_file(file),
+    Some(match dir.read_regular_entry(leaf, u64::MAX) {
+        Ok(Some((bytes, _))) => sha256_hex(&bytes),
+        Ok(None) => format!("unreadable:{:?}", std::io::ErrorKind::NotFound),
         Err(error) => format!("unreadable:{:?}", error.kind()),
     })
 }
@@ -401,24 +401,13 @@ fn file_digest_anchored(root: &crate::fsperm::RootedDir, relative: &str) -> Stri
         Ok(Some(metadata)) if metadata.file_type().is_symlink() => {
             format!("unreadable:{:?}", std::io::ErrorKind::InvalidInput)
         }
-        Ok(Some(_)) => match dir.open_regular_nofollow(leaf) {
-            Ok(file) => digest_file(file),
+        Ok(Some(_)) => match dir.read_regular_entry(leaf, u64::MAX) {
+            Ok(Some((bytes, _))) => sha256_hex(&bytes),
+            Ok(None) => format!("unreadable:{:?}", std::io::ErrorKind::NotFound),
             Err(error) => format!("unreadable:{:?}", error.kind()),
         },
         Ok(None) => format!("unreadable:{:?}", std::io::ErrorKind::NotFound),
         Err(error) => format!("unreadable:{:?}", error.kind()),
-    }
-}
-
-fn digest_file(mut file: std::fs::File) -> String {
-    let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 8192];
-    loop {
-        match file.read(&mut buffer) {
-            Ok(0) => return crate::util::hex_lower(hasher.finalize()),
-            Ok(read) => hasher.update(&buffer[..read]),
-            Err(error) => return format!("unreadable:{:?}", error.kind()),
-        }
     }
 }
 
