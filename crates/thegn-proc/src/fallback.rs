@@ -40,6 +40,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static JOB_ACCOUNTING_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CLEANUP_WAIT_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Number of armed owner drops on this thread that wait-confirmed the leader's exit.
+    static DROP_REAPED_LEADERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(all(test, windows))]
@@ -158,6 +160,40 @@ fn owner_deadline(budget: Duration) -> Instant {
 pub(super) struct TreeOwnerInner {
     child: Child,
     job: GroupGuard,
+    /// Cleared by `stop`, whose bounded phases already decided the outcome;
+    /// while set, drop kills the job and waits for the leader.
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for TreeOwnerInner {
+    fn drop(&mut self) {
+        if !self.armed {
+            // `stop` already ran its bounded teardown. A leader it reported as
+            // `Detached` must not be waited for again here; closing the job
+            // handle still requests kill-on-close.
+            return;
+        }
+        // Closing the job handle only requests asynchronous termination, so
+        // terminate explicitly and wait for the leader, as the Unix guard does.
+        let job_terminated = self.job.terminate();
+        // `Child::kill` also succeeds when the leader has already exited.
+        let leader_terminated = self.child.kill().is_ok();
+        if !job_terminated && !leader_terminated {
+            // Neither termination request was accepted: an unbounded wait could
+            // hang on a live leader, so leave it to kill-on-close.
+            return;
+        }
+        match self.child.wait() {
+            Ok(_status) => {
+                #[cfg(test)]
+                DROP_REAPED_LEADERS.with(|count| count.set(count.get() + 1));
+            }
+            Err(_unconfirmed) => {
+                // Best effort: drop has no channel to report a failed wait.
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -221,6 +257,7 @@ impl TreeOwnerInner {
             }
         };
         let leader = self.reap_leader(kill_settle);
+        self.armed = false;
         TreeStopOutcome { state, leader }
     }
 }
@@ -390,7 +427,11 @@ pub(super) fn spawn_tree(cmd: &mut Command, requested: OwnedPipeRequest) -> io::
     };
     Ok(OwnedChild {
         owner: TreeOwner {
-            inner: TreeOwnerInner { child, job },
+            inner: TreeOwnerInner {
+                child,
+                job,
+                armed: true,
+            },
         },
         pipes,
     })
@@ -412,7 +453,11 @@ pub(super) fn spawn_streaming_tree(
     };
     Ok(OwnedChild {
         owner: TreeOwner {
-            inner: TreeOwnerInner { child, job },
+            inner: TreeOwnerInner {
+                child,
+                job,
+                armed: true,
+            },
         },
         pipes,
     })
@@ -1312,6 +1357,50 @@ mod tests {
         JOB_ACCOUNTING_FAILURE.with(|failure| failure.set(false));
         assert_eq!(outcome.state, TreeStopState::Unverified);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tree_owner_drop_kills_the_job_and_reaps_the_leader() {
+        // THE-3881: dropping an owner without `stop` used to close the job
+        // handle and return while the leader could still be running.
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        let spawned = crate::spawn_tree(&mut cmd, OwnedPipeRequest::default()).unwrap();
+        DROP_REAPED_LEADERS.with(|count| count.set(0));
+        let started = Instant::now();
+        drop(spawned);
+        assert_eq!(
+            DROP_REAPED_LEADERS.with(std::cell::Cell::get),
+            1,
+            "drop must wait-confirm the leader's exit before returning"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "drop must kill the leader instead of waiting for its natural exit"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tree_stop_disarms_the_drop_wait_after_a_detached_leader() {
+        let mut cmd = Command::new("ping.exe");
+        cmd.args(["-n", "30", "127.0.0.1"]);
+        let spawned = crate::spawn_tree(&mut cmd, OwnedPipeRequest::default()).unwrap();
+        DROP_REAPED_LEADERS.with(|count| count.set(0));
+        // Failed accounting skips nothing but verification; zero budgets make
+        // `stop` give up on the leader at once unless it already exited.
+        JOB_ACCOUNTING_FAILURE.with(|failure| failure.set(true));
+        let started = Instant::now();
+        let outcome = spawned.owner.stop(Duration::ZERO, Duration::ZERO);
+        JOB_ACCOUNTING_FAILURE.with(|failure| failure.set(false));
+        assert_eq!(outcome.state, TreeStopState::Unverified);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            DROP_REAPED_LEADERS.with(std::cell::Cell::get),
+            0,
+            "stop owns its bounded outcome; the consumed owner must not wait again"
+        );
     }
 
     #[cfg(windows)]
