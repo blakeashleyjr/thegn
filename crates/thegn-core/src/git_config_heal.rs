@@ -194,6 +194,18 @@ fn content_of(line: &[u8]) -> &[u8] {
     l.strip_suffix(b"\r").unwrap_or(l)
 }
 
+/// Whether `t` (leading whitespace already trimmed) assigns the `worktree`
+/// key: the key name, then end of line, `=` or a comment.
+fn is_worktree_assignment(t: &[u8]) -> bool {
+    let key_len = t
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
+        .count();
+    let after = trim_start(&t[key_len..]);
+    t[..key_len].eq_ignore_ascii_case(b"worktree")
+        && (after.is_empty() || matches!(after.first(), Some(b'=' | b'#' | b';')))
+}
+
 /// Drop every `[core]`-section `worktree` assignment (with its continuation
 /// lines) from raw config bytes. `Ok(None)`: nothing to remove. `Err`: syntax
 /// the scanner will not guess at, so the caller must leave the file alone.
@@ -243,35 +255,21 @@ pub(crate) fn strip_core_worktree_bytes(src: &[u8]) -> Result<Option<Vec<u8>>, S
             let head = t[1..close].trim_ascii();
             let rest = trim_start(&t[close + 1..]);
             in_core = head.eq_ignore_ascii_case(b"core");
-            if in_core && !rest.is_empty() && !matches!(rest.first(), Some(b'#' | b';')) {
-                // `[core] worktree = x` on one line.
-                if rest
-                    .to_ascii_lowercase()
-                    .windows(8)
-                    .any(|w| w == b"worktree")
-                {
-                    return Err("core.worktree shares a line with its section header".into());
-                }
+            // `[core] worktree = x` on one line. Only the key counts: a value
+            // or comment that merely mentions "worktree" is not an assignment.
+            if in_core && is_worktree_assignment(rest) {
+                return Err("core.worktree shares a line with its section header".into());
             }
             in_continuation =
                 continues && !rest.is_empty() && !matches!(rest.first(), Some(b'#' | b';'));
             out.extend_from_slice(raw);
             continue;
         }
-        if in_core && !is_comment {
-            let key_len = t
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'-')
-                .count();
-            let key = &t[..key_len];
-            let after = trim_start(&t[key_len..]);
-            let is_assign = after.is_empty() || matches!(after.first(), Some(b'=' | b'#' | b';'));
-            if key.eq_ignore_ascii_case(b"worktree") && is_assign {
-                removed = true;
-                dropping_continuation = continues;
-                in_continuation = continues;
-                continue;
-            }
+        if in_core && !is_comment && is_worktree_assignment(t) {
+            removed = true;
+            dropping_continuation = continues;
+            in_continuation = continues;
+            continue;
         }
         in_continuation = continues;
         dropping_continuation = false;
@@ -353,6 +351,24 @@ mod tests {
             strip(b"[ core ]\nworktree = /x\n").unwrap(),
             b"[ core ]\n".to_vec()
         );
+    }
+
+    #[test]
+    fn header_line_value_mentioning_worktree_does_not_block_the_repair() {
+        // Another key on the header line whose value or comment merely
+        // contains "worktree" is not a core.worktree assignment.
+        let src = b"[core] hooksPath = /srv/worktree-hooks\n\tworktree = /x\n";
+        assert_eq!(
+            strip(src).unwrap(),
+            b"[core] hooksPath = /srv/worktree-hooks\n".to_vec()
+        );
+        let src = b"[core] bare = false ; worktree set below\n\tworktree = /x\n";
+        assert_eq!(
+            strip(src).unwrap(),
+            b"[core] bare = false ; worktree set below\n".to_vec()
+        );
+        assert!(strip_core_worktree_bytes(b"[core]worktree=/x\n").is_err());
+        assert!(strip_core_worktree_bytes(b"[core] WorkTree\n").is_err());
     }
 
     #[test]
