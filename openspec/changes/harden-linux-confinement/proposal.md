@@ -21,7 +21,8 @@ fail-closed rules for bwrap, systemd, and Landlock-only launches.
 ## Impact
 
 The sandbox task group in `tasks.md` is the implementation queue for the W0 to
-W3 contract. It follows the WS03-P0-01, P0-02, and P0-03 spike records (B8),
+W3 contract. It is reconciled with the WS03-P0-01 and P0-02 spike records and
+gates implementation on their final results and the P0-03 matrix (B8),
 keeps `standard` an accident guard and `sealed` with a private copy the
 boundary tier (B1), and
 preserves feature ownership and wave-level sync/archive timing (B3, B6). The

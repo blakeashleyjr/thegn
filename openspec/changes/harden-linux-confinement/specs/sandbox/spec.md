@@ -45,7 +45,7 @@ The Landlock policy MUST add no rule for `/dev/pts`. The helper SHALL grant read
 
 ### Requirement: Capabilities are floored per mechanism and reported, never silently best-effort
 
-Each Linux confinement capability SHALL be classified per profile as Required, BestEffort, or NotRequested and reported with its enforcing mechanism. `[sandbox.linux] confine` MUST accept `auto | require | off`; stable channel MUST force `off`. A Required capability with no available mechanism MUST refuse before spawn. If a Required Landlock right is only partly enforced, the helper MUST exit 126 with `landlock-partial`.
+Each Linux confinement capability SHALL be classified per profile as Required, BestEffort, or NotRequested and reported with its enforcing mechanism. `[sandbox.linux] confine` MUST accept `auto | require | off`; stable channel MUST force `off`. A Required capability with no available mechanism MUST refuse before spawn. If a Required Landlock right is only partly enforced, the helper MUST exit 126 with `landlock-partial`. Because an aggregate Landlock status cannot name a dropped right, an aggregate partial or not-enforced result while any Landlock right is Required MUST be treated as a partly enforced Required right.
 
 #### Scenario: Required capability has no mechanism
 
@@ -56,6 +56,11 @@ Each Linux confinement capability SHALL be classified per profile as Required, B
 
 - **WHEN** the helper observes that a Required right was enforced only in part
 - **THEN** it exits 126 with refusal code `landlock-partial`
+
+#### Scenario: Aggregate Landlock status is partial
+
+- **WHEN** the policy has a Required Landlock right and restriction reports aggregate partial enforcement without naming the dropped right
+- **THEN** the helper exits 126 with refusal code `landlock-partial` and the payload is not executed
 
 ### Requirement: bwrap availability is proven by running it, never before the first frame
 

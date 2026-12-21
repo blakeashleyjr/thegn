@@ -2,9 +2,12 @@
 
 ## Sandbox task group
 
-- [ ] W0: Attach and reconcile the WS03-P0-01 Landlock/seccompiler API record,
-      P0-02 helper exec-cost decision, and P0-03 userns distro matrix. Keep
-      unverified APIs and hosts unavailable (B8).
+- [x] W0: Author this change and reconcile it with the checked-in WS03-P0-01
+      (`apis.md`, partial) and P0-02 (`exec-cost.md`, provisional) records.
+- [ ] W0: Finalise the WS03-P0-01 API record, the P0-02 helper-shape decision
+      (amend the helper requirement if it selects `thegn-confine-exec`), and
+      the P0-03 userns distro matrix. Keep unverified APIs and hosts
+      unavailable; no item resting on them merges first (B8).
 - [ ] W1: Implement the `thegn-confine` policy types and helper entrypoint,
       materialisation, refusal codes, seccomp terminal filter, exact-tty Landlock
       rules, and capability-floor reporting (WS03-P1-02, P1-04, P1-05, P1-06,

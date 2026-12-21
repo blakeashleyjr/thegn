@@ -2,9 +2,29 @@
 
 This change specifies the WS03 Linux contract. The three spike procedures are
 in `docs/superpowers/specs/sandbox-remote-spikes/WS03-P0-01.md` through
-`WS03-P0-03.md`. P0-01's checked-in API record is provisional and treats
-unverified APIs as unavailable; P0-02 and P0-03 result artifacts must be
-attached before implementation claims their measurements or distro outcomes.
+`WS03-P0-03.md`. Their result records stand as follows (B8):
+
+- **WS03-P0-01** (`docs/audits/linux-confine-2026-11/apis.md`): partial, fail
+  closed. landlock 0.4.7 has no UDP network rights (only `BindTcp` and
+  `ConnectTcp`), so nothing here depends on UDP rules; the Landlock-only port
+  pin uses TCP connect. seccompiler 0.5.0 `Dword` and `MaskedEq` behaviour is
+  unverified, so the terminal-ioctl rule is stated on the observable low-32-bit
+  comparison and may lower to hand-written BPF. `RestrictionStatus` reports only
+  aggregate enforcement and cannot name a dropped right, so an aggregate
+  `PartiallyEnforced` result counts as a partial Required right.
+- **WS03-P0-02** (`docs/audits/linux-confine-2026-11/exec-cost.md`):
+  provisional, no helper shape selected. Under its rule (self-exec unless the
+  bare-exec p95 overhead exceeds 8 ms on a reference machine) the preliminary
+  6.4 to 6.6 ms VM observations keep self-exec as the default, so the first
+  requirement names `thegn __sandbox-exec`. If the dev-host or aarch64
+  reference run selects `[[bin]] thegn-confine-exec`, that requirement's
+  invocation and materialisation source must be amended in this change before
+  WS03-P1-06 or P1-06b merges; the materialisation, policy, refusal and exit
+  code rules are unchanged by that choice.
+- **WS03-P0-03** (distro userns matrix): no result record is checked in. The
+  requirements therefore fix only the reporting contract (observed
+  `UsernsStatus`, `Unknown` treated as unavailable) and no per-distro
+  classification. Hosts are unavailable until the matrix records them.
 
 `standard` is an accident guard, not a boundary against a hostile agent. Only
 `sealed` with `workspace.mode = "private-copy"` is the boundary tier. bwrap
