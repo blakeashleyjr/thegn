@@ -33,6 +33,7 @@ thread_local! {
     static PROC_DIR_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static GLOBAL_PROC_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MERGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MERGE_HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static REPARENT_AFTER_CHILDREN_READ: std::cell::RefCell<
         Option<(std::path::PathBuf, std::path::PathBuf, String)>,
     > = const { std::cell::RefCell::new(None) };
@@ -336,9 +337,14 @@ pub(crate) fn merge_tracked(into: &mut Vec<(libc::pid_t, u64)>, fresh: Vec<(libc
     }
     // Periodic snapshots usually repeat the already-tracked set. A small
     // snapshot checks membership directly instead of hashing the whole set on
-    // every refresh; large snapshots still get O(n + m) merge accounting.
-    let mut seen = (fresh.len().saturating_mul(into.len()) > 16_384)
-        .then(|| into.iter().copied().collect::<std::collections::HashSet<_>>());
+    // every refresh; large snapshots, or ones that would grow the set a lot,
+    // still get O(n + m) merge accounting.
+    let use_hash = fresh.len().saturating_mul(into.len().saturating_add(fresh.len())) > 16_384;
+    #[cfg(all(test, target_os = "linux"))]
+    if use_hash {
+        MERGE_HASH_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    }
+    let mut seen = use_hash.then(|| into.iter().copied().collect::<std::collections::HashSet<_>>());
     for entry in fresh {
         if into.len() >= MAX_TRACKED_DESCENDANTS {
             break;
@@ -981,6 +987,17 @@ impl Leader {
         self.signal_override = Some(Box::new(signal));
     }
 
+    /// Read a tracked node's stat record, honouring the test-only proc root.
+    #[cfg(target_os = "linux")]
+    fn read_tracked_stat(pid: libc::pid_t) -> io::Result<String> {
+        #[cfg(test)]
+        if let Some(proc_root) = SUBTREE_PROC_ROOT.with(|cell| cell.borrow().clone()) {
+            return proc_read_to_string(&proc_root.join(pid.to_string()).join("stat"));
+        }
+        let path = format!("/proc/{pid}/stat");
+        proc_read_to_string(Path::new(&path))
+    }
+
     /// Remember Linux descendants while the plugin is alive. Rechecking each
     /// retained node also finds descendants after an earlier node exits or is
     /// re-parented. PID plus start time prevents reuse signals.
@@ -1000,8 +1017,7 @@ impl Leader {
         }
         let mut live = Vec::new();
         for &(pid, start_time) in &self.tracked_descendants {
-            let path = format!("/proc/{pid}/stat");
-            let Ok(stat) = proc_read_to_string(Path::new(&path)) else {
+            let Ok(stat) = Self::read_tracked_stat(pid) else {
                 continue;
             };
             let Some((ppid, current_start)) = proc_stat_ppid_start(&stat) else {
@@ -1318,16 +1334,113 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn refresh_merges_disjoint_roots_in_one_batch() {
-        MERGE_CALLS.with(|calls| calls.set(0));
+    fn merge_tracked_large_new_snapshot_uses_hash_set_and_keeps_dedup_and_cap() {
+        let mut fresh = (0..MAX_TRACKED_DESCENDANTS as libc::pid_t)
+            .map(|pid| (pid, 1))
+            .collect::<Vec<_>>();
+        fresh.insert(100, (0, 1));
         let mut tracked = Vec::new();
-        merge_descendant_roots(&mut tracked, [10, 20, 30], |pid| vec![(pid, 1)]);
-        assert_eq!(tracked, vec![(10, 1), (20, 1), (30, 1)]);
+        MERGE_HASH_CALLS.with(|calls| calls.set(0));
+
+        merge_tracked(&mut tracked, fresh);
+
         assert_eq!(
-            MERGE_CALLS.with(|calls| calls.get()),
+            MERGE_HASH_CALLS.with(std::cell::Cell::get),
             1,
-            "one merge per root instead of per refresh batch"
+            "a large mostly-new snapshot did not use the scalable hash merge"
         );
+        assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS);
+        assert_eq!(
+            tracked.iter().filter(|entry| **entry == (0, 1)).count(),
+            1,
+            "duplicate descendant was retained twice"
+        );
+        let overflow = MAX_TRACKED_DESCENDANTS as libc::pid_t;
+        merge_tracked(&mut tracked, vec![(overflow, 1)]);
+        assert_eq!(tracked.len(), MAX_TRACKED_DESCENDANTS);
+        assert!(!tracked.contains(&(overflow, 1)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn refresh_descendants_merges_live_disjoint_roots_in_one_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let first_root = 1_000_010;
+        let first_child = 1_000_011;
+        let second_root = 1_000_020;
+        let second_child = 1_000_021;
+        let unrelated_parent = 1_000_099;
+        fake_proc_process(
+            root.path(),
+            first_root,
+            &fake_proc_stat(first_root, unrelated_parent, 1),
+            &first_child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            first_child,
+            &fake_proc_stat(first_child, first_root, 2),
+            "",
+        );
+        fake_proc_process(
+            root.path(),
+            second_root,
+            &fake_proc_stat(second_root, unrelated_parent, 3),
+            &second_child.to_string(),
+        );
+        fake_proc_process(
+            root.path(),
+            second_child,
+            &fake_proc_stat(second_child, second_root, 4),
+            "",
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = runtime.enter();
+        let mut command = Command::new("sleep");
+        command
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Prepared::new().unwrap().spawn(command).unwrap();
+        drop(entered);
+        process.leader.tracked_descendants = vec![(first_root, 1), (second_root, 3)];
+        MERGE_CALLS.with(|calls| calls.set(0));
+
+        with_subtree_proc_root_for_test(root.path(), || {
+            process.leader.refresh_descendants();
+        });
+        let merge_calls = MERGE_CALLS.with(|calls| calls.get());
+        let tracked = process.leader.tracked_descendants.clone();
+        process.leader.tracked_descendants.clear();
+        runtime.block_on(async {
+            process.leader.terminate().unwrap();
+            tokio::time::timeout(Duration::from_secs(2), process.leader.wait_ready())
+                .await
+                .unwrap()
+                .unwrap();
+            process.leader.reap().unwrap();
+            assert!(process.settle_pipes(Instant::now()).await);
+        });
+
+        assert_eq!(
+            merge_calls, 1,
+            "refresh merged each root separately instead of one batch"
+        );
+        for entry in [
+            (first_root, 1),
+            (second_root, 3),
+            (first_child, 2),
+            (second_child, 4),
+        ] {
+            assert!(
+                tracked.contains(&entry),
+                "refresh lost tracked descendant {entry:?}: {tracked:?}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1348,17 +1461,12 @@ mod tests {
         drop(entered);
         let first = 1_000_000;
         let last = first + MAX_TRACKED_DESCENDANTS as libc::pid_t;
-        process.leader.tracked_descendants =
-            (first..last).map(|pid| (pid, 1)).collect();
+        process.leader.tracked_descendants = (first..last).map(|pid| (pid, 1)).collect();
         PROC_READS.with(|reads| reads.set(0));
 
         process.leader.refresh_descendants();
+        let proc_reads = PROC_READS.with(std::cell::Cell::get);
 
-        assert_eq!(
-            PROC_READS.with(|reads| reads.get()),
-            0,
-            "a full tracked set still rescanned /proc"
-        );
         process.leader.tracked_descendants.clear();
         runtime.block_on(async {
             process.leader.terminate().unwrap();
@@ -1369,6 +1477,7 @@ mod tests {
             process.leader.reap().unwrap();
             assert!(process.settle_pipes(Instant::now()).await);
         });
+        assert_eq!(proc_reads, 0, "a full tracked set still rescanned /proc");
     }
 
     #[cfg(target_os = "linux")]
