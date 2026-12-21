@@ -51,6 +51,21 @@ may block; callers that need a bounded outcome SHALL use explicit stop.
 - **THEN** the owner returns an unverified outcome within its bounded teardown
   phases
 
+### Requirement: A natural leader exit takes precedence over supervision deadlines
+
+Supervision SHALL observe the leader's exit before evaluating the execution
+timeout or idle-output deadline. When the leader has already exited, the run
+SHALL report `End::LeaderExited` with the reaped leader status, including when
+the execution or idle deadline has elapsed by the time the exit is observed.
+`idle_expired` SHALL remain false in that case.
+
+#### Scenario: Leader exits before an elapsed deadline is observed
+
+- **WHEN** the leader exits naturally before a supervision poll and the
+  execution timeout or idle-output deadline has elapsed at that poll
+- **THEN** the run reports `End::LeaderExited`, marks `leader_exited_first`,
+  reaps the leader's status, and does not set `idle_expired`
+
 ### Requirement: Streaming child startup owns both output readers
 
 The process crate SHALL provide a startup operation that returns a contained
