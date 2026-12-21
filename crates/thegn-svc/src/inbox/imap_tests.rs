@@ -33,6 +33,8 @@ struct Script {
     caps: &'static str,
     continuation: &'static str,
     login_ok: bool,
+    /// The response-code word a rejecting server sends.
+    login_code: &'static str,
     search: &'static str,
     /// (uid, header block)
     messages: Vec<(u32, String)>,
@@ -48,6 +50,7 @@ impl Default for Script {
             caps: "AUTH=PLAIN SASL-IR",
             continuation: "+ go on\r\n",
             login_ok: true,
+            login_code: "AUTHENTICATIONFAILED",
             search: "3 5 9",
             messages: vec![
                 (
@@ -137,7 +140,8 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
                 } else {
                     // A hostile server echoes the credential back.
                     format!(
-                        "{tag} NO [AUTHENTICATIONFAILED] bad password {PASSWORD} for {USER}\r\n"
+                        "{tag} NO [{}] bad password {PASSWORD} for {USER}\r\n",
+                        script.login_code
                     )
                 }
             }
@@ -449,6 +453,33 @@ async fn auth_failure_is_auth_and_never_carries_the_password() {
         assert!(!rendered.contains(USER), "login name leaked: {rendered}");
     }
     assert_eq!(err.class(), super::super::InboxErrorClass::Auth);
+}
+
+#[tokio::test]
+async fn auth_failure_never_carries_a_credential_as_the_response_code() {
+    const DUMMY: &str = "DUMMY7PASS";
+    for caps in ["AUTH=PLAIN SASL-IR", "IDLE"] {
+        let script = Script {
+            caps,
+            login_ok: false,
+            login_code: DUMMY,
+            ..Script::default()
+        };
+        let f = fixture_with(script, true, DUMMY, "").await;
+        let err = f.backend.fetch("", 10).await.expect_err("rejected");
+        let log = f.server.await.expect("server");
+        assert_read_only(&log);
+        match &err {
+            InboxError::Auth(message) => {
+                assert!(!message.contains(DUMMY), "credential leaked: {message}");
+            }
+            other => panic!("expected Auth, got {other:?}"),
+        }
+        for rendered in [err.to_string(), format!("{err:?}")] {
+            assert!(!rendered.contains(DUMMY), "credential leaked: {rendered}");
+        }
+        assert_eq!(err.class(), super::super::InboxErrorClass::Auth);
+    }
 }
 
 #[tokio::test]

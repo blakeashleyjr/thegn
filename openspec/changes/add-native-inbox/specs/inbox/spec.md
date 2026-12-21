@@ -152,9 +152,11 @@ A `command` account whose configured `cwd` is not a directory SHALL fail to
 start and its probe SHALL report it unavailable, rather than running in the
 daemon's directory. An IMAP account using `LOGIN` SHALL send non-ASCII
 credentials as literals; `AUTHENTICATE PLAIN` continues to use its base64
-SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. The sender
-display SHALL use only the first mailbox and ignore comments when identifying
-its address or display name. A command stream that exceeds the subprocess
+SASL payload. A non-ASCII mailbox name SHALL use modified UTF-7. An IMAP
+error SHALL name the command and at most a recognized protocol response-code
+word, never unrecognized server text or a server-echoed credential. The
+sender display SHALL use only the first mailbox and ignore comments when
+identifying its address or display name. A command stream that exceeds the subprocess
 output bounds SHALL fail as incomplete. Dropping a command fetch future SHALL
 terminate the command's process group, reap the direct child, and publish no
 partial page.
@@ -165,6 +167,13 @@ partial page.
 test` runs against it
 - **THEN** timed backend I/O fails with a timeout no later than the account's
   `timeout_secs`, including all pagination
+
+#### Scenario: Echoed IMAP response code
+
+- **WHEN** an IMAP server rejects authentication with a credential echoed as
+  the bracketed response-code word
+- **THEN** the authentication error does not contain the credential and only
+  a recognized response-code constant may be rendered
 
 #### Scenario: First mailbox sender display
 

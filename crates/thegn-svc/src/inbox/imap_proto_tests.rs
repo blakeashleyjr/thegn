@@ -336,15 +336,19 @@ fn builders_emit_only_read_only_commands() {
 }
 
 #[test]
-fn status_code_word_is_scrubbed() {
+fn status_code_word_is_limited_to_recognized_protocol_constants() {
     let st = status(&one(
         b"A2 NO [AUTHENTICATIONFAILED] Invalid credentials hunter2\r\n",
     ))
     .unwrap();
     assert_eq!(st.kind, StatusKind::No);
     assert_eq!(st.code_word().as_deref(), Some("AUTHENTICATIONFAILED"));
+    let st = status(&one(b"A2 OK [read-write] done\r\n")).unwrap();
+    assert_eq!(st.code_word().as_deref(), Some("READ-WRITE"));
+    let st = status(&one(b"A2 NO [DUMMY7PASS] rejected\r\n")).unwrap();
+    assert_eq!(st.code_word(), None);
     let st = status(&one(b"A2 NO [\x1b[31mX\x07 y] z\r\n")).unwrap();
-    assert_eq!(st.code_word().as_deref(), Some("31MX"));
+    assert_eq!(st.code_word(), None);
 }
 
 #[test]
