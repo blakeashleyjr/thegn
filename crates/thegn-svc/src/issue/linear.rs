@@ -838,13 +838,7 @@ fn build_list_page_query(
     }
 
     if let Some(team_id) = filter.team.as_deref().or(team_id) {
-        let team_id = escape_graphql_str(team_id);
-        let field = if is_uuid(team_id.as_str()) {
-            "id"
-        } else {
-            "key"
-        };
-        conditions.push(format!(r#"team: {{ {field}: {{ eq: "{team_id}" }} }}"#));
+        conditions.push(team_condition(team_id));
     }
 
     // Join the arguments rather than splicing a possibly-empty filter block:
@@ -869,6 +863,19 @@ fn build_list_page_query(
     )
 }
 
+/// The `IssueFilter` clause that scopes a query to one team, by id when the
+/// value is a UUID and by key otherwise. Shared by list and search so neither
+/// can drift out of the configured team pin.
+fn team_condition(team_id: &str) -> String {
+    let team_id = escape_graphql_str(team_id);
+    let field = if is_uuid(team_id.as_str()) {
+        "id"
+    } else {
+        "key"
+    };
+    format!(r#"team: {{ {field}: {{ eq: "{team_id}" }} }}"#)
+}
+
 fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 36
@@ -888,12 +895,23 @@ fn build_list_query(filter: &IssueFilter, team_id: Option<&str>) -> String {
     build_list_page_query(filter, team_id, None, page_size(filter.limit))
 }
 
-fn build_search_page_query(query: &str, after: Option<&str>, first: usize) -> String {
+/// `team_id` is the account's configured team pin. Search has no caller-chosen
+/// team, so the pin is applied to every page: a pinned account must not answer
+/// a search with another team's issues.
+fn build_search_page_query(
+    query: &str,
+    team_id: Option<&str>,
+    after: Option<&str>,
+    first: usize,
+) -> String {
     let q_escaped = escape_graphql_str(query);
+    let team = team_id
+        .map(|team_id| format!(", {}", team_condition(team_id)))
+        .unwrap_or_default();
     let after = after.map(|cursor| format!(r#", after: "{}""#, escape_graphql_str(cursor)));
     format!(
         r#"query {{
-                issues(filter: {{ title: {{ containsIgnoreCase: "{q_escaped}" }} }},
+                issues(filter: {{ title: {{ containsIgnoreCase: "{q_escaped}" }}{team} }},
                        first: {}{}, orderBy: updatedAt) {{
                     nodes {{ {ISSUE_FIELDS} }}
                     pageInfo {{ hasNextPage endCursor }}
@@ -906,7 +924,7 @@ fn build_search_page_query(query: &str, after: Option<&str>, first: usize) -> St
 
 #[cfg(test)]
 fn build_search_query(query: &str, limit: usize) -> String {
-    build_search_page_query(query, None, page_size(limit))
+    build_search_page_query(query, None, None, page_size(limit))
 }
 
 /// Every user-controlled value is a GraphQL variable, so the mutation document
@@ -1970,8 +1988,12 @@ impl IssueBackend for LinearBackend {
             let mut op = http.operation();
             op.prepare().await?;
             ensure_dynamic_input(query_str)?;
+            let team_id = self.team_id.as_deref();
+            if let Some(team_id) = team_id {
+                ensure_dynamic_input(team_id)?;
+            }
             collect_linear_pages(&mut op, limit, &SEARCH_REASONS, None, |after, first| {
-                build_search_page_query(query_str, after, first)
+                build_search_page_query(query_str, team_id, after, first)
             })
             .await
         })
@@ -2657,6 +2679,15 @@ mod tests {
         responses: Vec<serde_json::Value>,
         budget: Arc<TrackerHttpBudget>,
     ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
+        run_search_with_team(None, limit, responses, budget).await
+    }
+
+    async fn run_search_with_team(
+        team_id: Option<&str>,
+        limit: usize,
+        responses: Vec<serde_json::Value>,
+        budget: Arc<TrackerHttpBudget>,
+    ) -> (Result<Vec<Issue>, IssueError>, Vec<String>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2693,7 +2724,7 @@ mod tests {
         });
         let backend = LinearBackend::new_for_test(
             "linear-secret".into(),
-            None,
+            team_id.map(str::to_string),
             budget,
             &format!("http://{address}"),
         );
@@ -3410,6 +3441,63 @@ mod tests {
         assert!(queries[0].contains("pageInfo { hasNextPage endCursor }"));
         assert!(queries[1].contains("after: \"cursor-1\""), "{}", queries[1]);
         assert!(queries[1].contains("first: 1"), "{}", queries[1]);
+    }
+
+    /// The team pin is a ceiling for search as well as list: every page of a
+    /// pinned account's search carries the team filter, by id for a UUID pin
+    /// and by key otherwise, and an unpinned account stays workspace-wide.
+    #[tokio::test]
+    async fn search_stays_within_the_configured_team_pin_on_every_page() {
+        let pages = || {
+            vec![
+                json!({"data":{"issues":{"nodes":[list_item(1)],"pageInfo":{"hasNextPage":true,"endCursor":"cursor-1"}}}}),
+                json!({"data":{"issues":{"nodes":[list_item(2)],"pageInfo":{"hasNextPage":false,"endCursor":null}}}}),
+            ]
+        };
+        let uuid = "0a1b2c3d-0000-4000-8000-000000000001";
+        let (result, queries) = run_search_with_team(
+            Some(uuid),
+            0,
+            pages(),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert_eq!(result.unwrap().len(), 2);
+        assert_eq!(queries.len(), 2);
+        let pinned = format!(r#"team: {{ id: {{ eq: "{uuid}" }} }}"#);
+        for query in &queries {
+            assert!(query.contains(&pinned), "{query}");
+            assert!(
+                query.contains(r#"title: { containsIgnoreCase: "needle" }"#),
+                "{query}"
+            );
+        }
+
+        let (_, queries) = run_search_with_team(
+            Some("THE"),
+            0,
+            pages(),
+            Arc::new(TrackerHttpBudget::with_permits(1)),
+        )
+        .await;
+        assert!(
+            queries[0].contains(r#"team: { key: { eq: "THE" } }"#),
+            "{}",
+            queries[0]
+        );
+
+        let (_, queries) =
+            run_search(0, pages(), Arc::new(TrackerHttpBudget::with_permits(1))).await;
+        assert!(!queries[0].contains("team:"), "{}", queries[0]);
+    }
+
+    #[test]
+    fn search_query_escapes_the_team_pin() {
+        let query = build_search_page_query("needle", Some("T\"} }) { x"), None, 5);
+        assert!(
+            query.contains(r#"team: { key: { eq: "T\"} }) { x" } }"#),
+            "{query}"
+        );
     }
 
     #[tokio::test]
