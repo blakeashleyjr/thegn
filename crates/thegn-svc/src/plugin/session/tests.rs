@@ -182,6 +182,47 @@ fn resident_child_sees_allowlist_but_not_ambient_secrets() {
 }
 
 #[test]
+fn resident_spawn_refuses_a_missing_cwd() {
+    let fixture = FixtureSupervisor::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = tmp.path().join("missing-cwd");
+    let error = match fixture.spawn(
+        &sh("sleep 30"),
+        &BTreeMap::new(),
+        Some(missing.as_path()),
+        |_| {},
+    ) {
+        Ok(_) => panic!("resident spawn accepted a missing cwd"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("working directory"), "{message}");
+    assert!(message.contains("does not exist"), "{message}");
+}
+
+#[test]
+fn resident_scrubs_every_repo_targeting_git_env_var() {
+    let mut env = BTreeMap::new();
+    for var in thegn_core::util::GIT_ENV_VARS {
+        env.insert(var.to_string(), "/nonexistent/git-state".to_string());
+    }
+    let (tx, rx) = mpsc::channel();
+    let fixture = FixtureSupervisor::new();
+    let script = r#"printf '{"method":"probe","params":{"dir":"%s","index":"%s","work":"%s","common":"%s","ns":"%s","objects":"%s","alternates":"%s"}}\n' "${GIT_DIR:-unset}" "${GIT_INDEX_FILE:-unset}" "${GIT_WORK_TREE:-unset}" "${GIT_COMMON_DIR:-unset}" "${GIT_NAMESPACE:-unset}" "${GIT_OBJECT_DIRECTORY:-unset}" "${GIT_ALTERNATE_OBJECT_DIRECTORIES:-unset}""#;
+    let _session = fixture
+        .spawn(&sh(script), &env, None, move |ev| drop(tx.send(ev)))
+        .unwrap();
+
+    let events = collect(&rx);
+    let Some(SessionEvent::Message(message)) = events.first() else {
+        panic!("resident git env probe missing: {events:?}");
+    };
+    for key in ["dir", "index", "work", "common", "ns", "objects", "alternates"] {
+        assert_eq!(message.params[key], "unset", "{key} leaked");
+    }
+}
+
+#[test]
 fn invalid_utf8_resident_line_is_junk_and_later_message_is_delivered() {
     let (tx, rx) = mpsc::channel();
     let fixture = FixtureSupervisor::new();

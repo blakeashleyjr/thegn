@@ -22,8 +22,8 @@ Two equivalent homes:
   fields. Its `cwd` defaults to that directory, and a relative `cwd` is
   resolved against that directory. It must resolve inside the plugin directory;
   parent paths and symlinks that leave the directory are refused. A one-shot
-  launch refuses a configured or default `cwd` that no longer exists (say the
-  directory was renamed).
+  or resident launch refuses a configured or default `cwd` that no longer
+  exists (say the directory was renamed).
 
 Plugins start with a clean environment: only PATH, HOME, the user, locale,
 time-zone, terminal, and temp-directory variables (plus the Windows system
@@ -31,7 +31,12 @@ variables a process needs) are passed through, along with the plugin's own
 `env` map. Tokens, agent sockets, and thegn's own variables are not passed
 through unless the user's `[[plugins]]` entry sets `trusted_native = true`,
 which keeps the full environment, including variables whose name or value
-is not UTF-8. In particular, untrusted plugins do not receive `XDG_*`
+is not UTF-8. The repo-targeting Git variables (`GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_NAMESPACE`, `GIT_OBJECT_DIRECTORY`,
+`GIT_ALTERNATE_OBJECT_DIRECTORIES`) are always removed, even when inherited or
+set in `env`, so a plugin never acts on the repository thegn has open;
+sandboxed plugins also lose `SSH_AUTH_SOCK` even when `env` sets it. In
+particular, untrusted plugins do not receive `XDG_*`
 config, state, data, or runtime paths; `DISPLAY`,
 `WAYLAND_DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`, `SHELL`, `SSL_CERT_FILE`,
 `NIX_SSL_CERT_FILE`, `RUST_LOG`, or proxy variables. Notification and GUI
@@ -357,10 +362,13 @@ under a Seatbelt profile thegn generates for that plugin and runs through
 - **Filesystem.** Your home directory, thegn's own config, state, data and
   cache directories, the agent harness homes (`~/.claude`, `~/.codex`,
   `~/.pi`), `$XDG_RUNTIME_DIR` and the daemon's control-socket directory are
-  hidden. The plugin sees its own directory (or configured `cwd`, a relative
-  one resolved against the host's working directory, where it also starts)
-  and its program read-only by default, and its `THEGN_PLUGIN_STATE_DIR`
-  read-write. A
+  hidden. The plugin sees its own directory and its program read-only by
+  default, and its `THEGN_PLUGIN_STATE_DIR` read-write. An absolute configured
+  `cwd` is also bound read-only. A discovered directory plugin's relative
+  `cwd` resolves against its own directory and is bound read-only with it; a
+  config-declared plugin's relative `cwd` resolves against the host's working
+  directory, where bwrap also binds it read-only while macOS starts there
+  without adding a Seatbelt path grant. A
   permitted writable grant can cover the plugin directory or program. An
   `fs` capability names an absolute path: `fs:/srv/notes` (read-only) or
   `fs:rw:/srv/out` (read-write). Ordinary subpaths of your home may be
