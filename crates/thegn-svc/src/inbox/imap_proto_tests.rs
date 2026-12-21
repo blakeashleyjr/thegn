@@ -22,10 +22,42 @@ fn reader_splits_tagged_untagged_and_continuation_lines() {
 
 #[test]
 fn continuation_with_literal_shaped_text_is_complete_at_crlf() {
-    let (response, used) = parse_response(b"+ Ready for literal {10}\r\n").unwrap().unwrap();
+    let (response, used) = parse_response(b"+ Ready for literal {10}\r\n")
+        .unwrap()
+        .unwrap();
     assert_eq!(response.tag, Tag::Continuation);
     assert_eq!(response.body, b"Ready for literal {10}");
     assert_eq!(used, b"+ Ready for literal {10}\r\n".len());
+}
+
+/// A status response's text is plain text (RFC 3501 `resp-text`), so braces
+/// at its end announce nothing: waiting for a literal would stall the command
+/// until its deadline, or swallow the bytes of the next response.
+#[test]
+fn status_text_ending_in_braces_is_complete_at_crlf() {
+    let untagged = b"* OK [ALERT] quota {3}\r\n";
+    let (response, used) = parse_response(untagged).unwrap().unwrap();
+    assert_eq!(used, untagged.len());
+    assert_eq!(response.tag, Tag::Untagged);
+    assert_eq!(response.body, b"OK [ALERT] quota {3}");
+
+    let wire = b"A7 no [LIMIT] over {3}\r\n* 1 EXISTS\r\n";
+    let (response, used) = parse_response(wire).unwrap().unwrap();
+    assert_eq!(used, b"A7 no [LIMIT] over {3}\r\n".len());
+    assert_eq!(response.tag, Tag::Tagged("A7".into()));
+    assert_eq!(status(&response).unwrap().kind, StatusKind::No);
+    for wire in [
+        b"* BYE closing {1}\r\n".as_slice(),
+        b"* BAD {2}\r\n",
+        b"* PREAUTH hello {0}\r\n",
+    ] {
+        let (_, used) = parse_response(wire).unwrap().unwrap();
+        assert_eq!(used, wire.len());
+    }
+
+    // Data responses still announce literals.
+    assert_eq!(parse_response(b"* 1 FETCH (BODY[] {3}\r\n"), Ok(None));
+    assert_eq!(parse_response(b"* LIST () \"/\" {2}\r\n"), Ok(None));
 }
 
 #[test]
@@ -156,6 +188,20 @@ fn fetch_parses_uid_flags_internaldate_and_header() {
     assert_eq!((parsed.uid, parsed.header), (None, None));
     assert!(fetch(&one(b"* 4 FETCH (UID)\r\n")).unwrap().is_err());
     assert!(fetch(&one(b"* 4 EXISTS\r\n")).is_none());
+}
+
+#[test]
+fn fetch_parses_a_partial_header_reply() {
+    let header = "From: a@x.org\r\nSubject: cut he";
+    let wire = format!(
+        "* 2 FETCH (UID 8 BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]<0> {{{}}}\r\n{header})\r\n",
+        header.len()
+    );
+    let parsed = fetch(&one(wire.as_bytes())).unwrap().unwrap();
+    assert_eq!(parsed.uid, Some(8));
+    let headers = parse_headers(parsed.header.as_deref().unwrap());
+    assert_eq!(headers.from.as_deref(), Some("a@x.org"));
+    assert_eq!(headers.subject.as_deref(), Some("cut he"));
 }
 
 #[test]
@@ -322,8 +368,11 @@ fn builders_emit_only_read_only_commands() {
     );
     assert_eq!(
         String::from_utf8(cmd_uid_fetch("A5", &[1, 2]).unwrap().to_vec()).unwrap(),
-        "A5 UID FETCH 1,2 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)])\r\n"
+        "A5 UID FETCH 1,2 (UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]<0.8192>)\r\n"
     );
+    // The header is fetched in part, so a sender cannot push one message's
+    // literal past MAX_LITERAL or a full batch past MAX_RESPONSE.
+    assert!(FETCH_ITEMS.ends_with(&format!("]<0.{FETCH_HEADER_BYTES}>)")));
     assert_eq!(
         String::from_utf8(cmd_authenticate_plain("A2", "me", "pw").unwrap().to_vec()).unwrap(),
         "A2 AUTHENTICATE PLAIN AG1lAHB3\r\n"

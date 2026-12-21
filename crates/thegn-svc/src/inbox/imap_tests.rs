@@ -107,7 +107,11 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
             .and_then(|head| head.rsplit_once('{'))
             .and_then(|(_, n)| n.parse::<usize>().ok())
         {
-            if write.write_all(script.continuation.as_bytes()).await.is_err() {
+            if write
+                .write_all(script.continuation.as_bytes())
+                .await
+                .is_err()
+            {
                 return log;
             }
             let mut literal = vec![0u8; n];
@@ -152,11 +156,19 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
                     .split(',')
                     .filter_map(|n| n.parse().ok())
                     .collect();
+                // A partial fetch (`<0.n>`) is honoured as a real server
+                // does: at most n bytes, and the origin octet in the reply.
+                let partial = line.rsplit_once("]<0.").and_then(|(_, tail)| {
+                    tail.split_once('>')
+                        .and_then(|(n, _)| n.parse::<usize>().ok())
+                });
+                let origin = if partial.is_some() { "<0>" } else { "" };
                 let mut out = String::from("* 1 FETCH (FLAGS (\\Seen))\r\n");
                 for (seq, (uid, header)) in script.messages.iter().enumerate() {
                     if !set.contains(uid) {
                         continue;
                     }
+                    let header = &header[..partial.map_or(header.len(), |n| n.min(header.len()))];
                     let literal = if script.hostile_literal {
                         format!("{{{}}}\r\n", proto::MAX_LITERAL + 1)
                     } else {
@@ -164,7 +176,7 @@ async fn serve(listener: TcpListener, script: Script) -> Vec<String> {
                     };
                     writeln!(
                         out,
-                        "* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"17-Jul-1996 02:44:25 +0000\" BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)] {literal})\r",
+                        "* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"17-Jul-1996 02:44:25 +0000\" BODY[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID)]{origin} {literal})\r",
                         seq + 1
                     )
                     .expect("writing to String cannot fail");
@@ -364,7 +376,10 @@ async fn login_accepts_literal_shaped_continuation_text() {
     let page = f.backend.fetch("", 50).await.expect("fetch");
     let log = f.server.await.expect("server");
     assert_read_only(&log);
-    assert_eq!(log[1], format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>"));
+    assert_eq!(
+        log[1],
+        format!("A2 LOGIN \"{USER}\" {{10}}<literal pässwörd>")
+    );
     assert_eq!(page.items.len(), 3);
 }
 
@@ -479,6 +494,51 @@ async fn hostile_oversize_literal_is_a_parse_error() {
     }
     let log = f.server.await.expect("server");
     assert_read_only(&log);
+}
+
+/// A sender controls the Subject's length, and a mail server may accept a
+/// header far above [`proto::MAX_LITERAL`]. Such a message must not fail
+/// the poll: the header is fetched in part, and a full batch of them still
+/// fits the per-command reply budget.
+#[tokio::test]
+async fn oversize_message_headers_do_not_fail_the_poll() {
+    let uids: Vec<u32> = (1..=proto::MAX_UIDS as u32).collect();
+    let search: &'static str = Box::leak(
+        uids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into_boxed_str(),
+    );
+    let padding = "x".repeat(proto::MAX_LITERAL + 4096);
+    let script = Script {
+        search,
+        messages: uids
+            .iter()
+            .map(|uid| {
+                (
+                    *uid,
+                    format!("From: u{uid}@x.org\r\nSubject: Big{uid} {padding}\r\n\r\n"),
+                )
+            })
+            .collect(),
+        ..Script::default()
+    };
+    let f = fixture(script, true).await;
+    let page = f.backend.fetch("", proto::MAX_UIDS).await.expect("fetch");
+    let log = f.server.await.expect("server");
+    assert_read_only(&log);
+    assert_eq!(page.items.len(), proto::MAX_UIDS);
+    let newest = &page.items[0];
+    assert_eq!(newest.id, format!("77-{}", proto::MAX_UIDS));
+    assert_eq!(newest.from, format!("u{}@x.org", proto::MAX_UIDS));
+    assert!(
+        newest
+            .title
+            .starts_with(&format!("Big{} xxx", proto::MAX_UIDS)),
+        "the head of the subject survives"
+    );
+    assert!(newest.title.len() <= proto::FETCH_HEADER_BYTES);
 }
 
 #[tokio::test]

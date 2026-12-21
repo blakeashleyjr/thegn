@@ -84,6 +84,9 @@ mailbox = "INBOX"
 unseen_only = true
 ```
 
+Only the `From`, `Subject` and `Message-ID` headers are read, and at most the
+first 8 KiB of them per message, so one oversized header cannot fail a poll.
+
 A `mailbox` name with non-ASCII characters is sent in modified UTF-7 for you;
 an all-ASCII name (including one you already wrote in modified UTF-7) is sent
 as written.
@@ -145,7 +148,8 @@ instead of running the command somewhere else.
 The command prints newline-delimited JSON, one message per line. Items come in
 `{"method":"items","params":{"items":[...]}}` lines; each item is an object
 with `id` and optionally `title`, `url`, `from`, `labels`, `due`, `updated_at`
-and `priority`. Several `items` lines are joined. A `{"method":"log",
+and `priority`; a `null` optional field counts as omitted. Several `items`
+lines are joined. A `{"method":"log",
 "params":{"level":"...","message":"..."}}` line goes to the daemon log only.
 A run that prints no `items` line, an unknown method, or more than
 `THEGN_INBOX_MAX_ITEMS` items fails as a whole and changes nothing. The
