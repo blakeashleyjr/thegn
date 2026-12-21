@@ -128,34 +128,25 @@ impl Db {
     /// Delete every row whose account is not in `keep`. Returns the number
     /// deleted.
     pub fn prune_inbox_states(&self, keep: &[&str]) -> Result<usize> {
-        prune_inbox_states_after_read(self, keep, || {})
+        // Read and delete in one immediate write transaction: a deferred
+        // read-to-write upgrade under WAL contention fails with
+        // SQLITE_BUSY_SNAPSHOT instead of waiting for the busy handler.
+        self.transaction_immediate(|db| {
+            let accounts = {
+                let mut stmt = db.conn().prepare("SELECT account FROM inbox_account_state")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<rusqlite::Result<Vec<String>>>()?
+            };
+            let mut removed = 0;
+            for account in accounts.iter().filter(|a| !keep.contains(&a.as_str())) {
+                removed += db.conn().execute(
+                    "DELETE FROM inbox_account_state WHERE account = ?1",
+                    [account],
+                )?;
+            }
+            Ok(removed)
+        })
     }
-}
-
-fn prune_inbox_states_after_read(
-    db: &Db,
-    keep: &[&str],
-    after_read: impl FnOnce(),
-) -> Result<usize> {
-    // Read and delete in one immediate write transaction: a deferred
-    // read-to-write upgrade under WAL contention fails with SQLITE_BUSY_SNAPSHOT
-    // instead of waiting for the busy handler.
-    db.transaction_immediate(|db| {
-        let accounts = {
-            let mut stmt = db.conn().prepare("SELECT account FROM inbox_account_state")?;
-            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<String>>>()?
-        };
-        after_read();
-        let mut removed = 0;
-        for account in accounts.iter().filter(|a| !keep.contains(&a.as_str())) {
-            removed += db.conn().execute(
-                "DELETE FROM inbox_account_state WHERE account = ?1",
-                [account],
-            )?;
-        }
-        Ok(removed)
-    })
 }
 
 #[cfg(test)]
@@ -267,52 +258,42 @@ mod tests {
 
     #[test]
     fn prune_avoids_wal_read_to_write_upgrade_under_contention() {
-        use std::sync::mpsc;
-        use std::time::Duration;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("inbox.db");
-        let db = Db::open_at(&path).unwrap();
+        let mut db = Db::open_at(&path).unwrap();
         let writer = Db::open_at(&path).unwrap();
         db.put_inbox_state(&state("old")).unwrap();
         writer.conn().execute_batch("BEGIN IMMEDIATE").unwrap();
         writer.put_inbox_state(&state("committed")).unwrap();
 
-        let (read_tx, read_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
+        // The handler signals only when prune actually contests the writer's
+        // lock, so the writer commits exactly when the transaction needs it.
+        static BUSY_SEEN: AtomicBool = AtomicBool::new(false);
+        BUSY_SEEN.store(false, Ordering::Release);
+        fn note_busy(_: i32) -> bool {
+            BUSY_SEEN.store(true, Ordering::Release);
+            true
+        }
+        db.conn_mut().busy_handler(Some(note_busy)).unwrap();
+
         let prune = std::thread::spawn(move || {
-            let result = prune_inbox_states_after_read(&db, &["kept"], || {
-                read_tx.send(()).unwrap();
-                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-            });
+            let result = db.prune_inbox_states(&["kept"]);
             (result, db)
         });
-        // Commit soon, whether the transaction begins before or after this
-        // release. The bounded wait turns a stuck test into a clear failure.
-        let (commit_now_tx, commit_now_rx) = mpsc::channel();
-        let (commit_tx, commit_rx) = mpsc::channel();
-        let commit = std::thread::spawn(move || {
-            match commit_now_rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    panic!("prune contention coordinator stopped before commit")
-                }
-            }
-            writer.conn().execute_batch("COMMIT").unwrap();
-            commit_tx.send(()).unwrap();
-        });
-        match read_rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {
-                commit_now_tx.send(()).unwrap();
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                panic!("prune exited before the contention writer committed")
-            }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !BUSY_SEEN.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        commit_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        release_tx.send(()).unwrap();
-        commit.join().unwrap();
-        let (result, db) = prune.join().unwrap();
+        let contention_seen = BUSY_SEEN.load(Ordering::Acquire);
+        writer.conn().execute_batch("COMMIT").unwrap();
+        let (result, db) = prune.join().expect("prune worker must not panic");
+        assert!(
+            contention_seen,
+            "prune never contested the write lock before reading accounts"
+        );
         assert_eq!(result.unwrap(), 2);
         assert!(db.inbox_states().unwrap().is_empty());
     }
