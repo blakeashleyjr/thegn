@@ -942,6 +942,11 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
 
+        let agent = test_key(TEST_ATTRIBUTION_SECRET, crate::shared::now_ms() + 60_000);
+        let response = push(Some(agent), 99.0).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.provider_used_percent("anthropic"), Some(42.0));
+
         // The push token is not an inference credential: it is refused the
         // way every other bad inference key is.
         let response = client

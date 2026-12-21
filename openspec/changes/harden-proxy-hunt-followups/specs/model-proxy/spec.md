@@ -48,11 +48,20 @@ access control boundary and backend-specific evidence.
   malformed, incorrectly signed, or expired key
 - **THEN** the proxy rejects it and does not dispatch to a provider
 
-#### Scenario: An unauthenticated usage push is refused
+#### Scenario: A usage push without valid push credentials is refused
 
-- **WHEN** a process posts a usage snapshot without a valid attribution key
+- **WHEN** a process posts a usage snapshot with a missing or invalid
+  usage-push token
 - **THEN** the proxy answers HTTP 401 and lane ordering keeps the previous
   snapshot
+
+#### Scenario: An agent key cannot replace the usage snapshot
+
+- **WHEN** a caller presents a valid, unexpired inference attribution key to
+  `POST /usage`
+- **THEN** the proxy answers HTTP 403 and the usage snapshot is unchanged
+
+The usage-push token MUST NOT be accepted as an inference attribution key.
 
 #### Scenario: Host refuses an untrusted or incompatible listener
 
