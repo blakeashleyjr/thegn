@@ -1799,6 +1799,76 @@ fn timed_override(start: DateTime<Utc>, title: &str) -> CalEvent {
 }
 
 #[test]
+fn expansion_ordering_resolves_each_start_once_and_matches_per_comparison_sort() {
+    // Ties on time, title and uid included, so stability is exercised too.
+    let mut events: Vec<Arc<CalEvent>> = Vec::new();
+    for i in 0..24u32 {
+        let start = match i % 4 {
+            0 => EventTime::Date {
+                date: d(2026, 8, 1 + i % 3),
+            },
+            1 => zoned(2026, 8, 1 + i % 3, 9 + i % 2, 0, "America/New_York"),
+            2 => zoned(2026, 8, 1 + i % 3, 9, 0, "Asia/Tokyo"),
+            _ => EventTime::Instant {
+                at: utc(2026, 8, 1 + i % 3, 13 + i % 2, 0),
+            },
+        };
+        let mut e = CalEvent::new(
+            format!("u{}", i % 5),
+            format!("t{}", i % 3),
+            start.clone(),
+            start,
+        );
+        e.description = format!("insertion {i}");
+        events.push(Arc::new(e));
+    }
+    events.reverse();
+    let mut buckets: BTreeMap<NaiveDate, Vec<Arc<CalEvent>>> = BTreeMap::new();
+    for (i, e) in events.iter().enumerate() {
+        buckets
+            .entry(d(2026, 8, 1 + (i % 3) as u32))
+            .or_default()
+            .push(Arc::clone(e));
+        if i % 2 == 0 {
+            buckets
+                .entry(d(2026, 8, 9))
+                .or_default()
+                .push(Arc::clone(e));
+        }
+    }
+
+    // The pre-cache algorithm: resolve both starts inside every comparison.
+    let home = Tz::Europe__London;
+    let instant = |e: &CalEvent| e.start.instant_in(home, GapPolicy::ShiftForward);
+    let reference =
+        |a: &Arc<CalEvent>, b: &Arc<CalEvent>| occurrence_order(a, instant(a), b, instant(b));
+    let mut expected_unique = events.clone();
+    expected_unique.sort_by(reference);
+    let mut expected_buckets = buckets.clone();
+    for bucket in expected_buckets.values_mut() {
+        bucket.sort_by(reference);
+    }
+
+    let mut resolutions = 0usize;
+    let mut unique = events.clone();
+    order_expansion(&mut unique, &mut buckets, |e| {
+        resolutions += 1;
+        instant(e)
+    });
+
+    assert_eq!(
+        resolutions,
+        events.len(),
+        "one start resolution per occurrence"
+    );
+    let ids = |v: &[Arc<CalEvent>]| v.iter().map(|e| e.description.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&unique), ids(&expected_unique));
+    for (date, bucket) in &buckets {
+        assert_eq!(ids(bucket), ids(&expected_buckets[date]), "bucket {date}");
+    }
+}
+
+#[test]
 fn override_replaces_its_generated_slot() {
     let master = daily_master();
     let override_event = timed_override(utc(2026, 8, 3, 11, 0), "Replacement");
