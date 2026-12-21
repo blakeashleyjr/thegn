@@ -854,13 +854,14 @@ pub(crate) fn additive_schema(conn: &Connection) -> Result<()> {
 /// Add the pane identity fence to the v39 snapshot table. The default keeps
 /// rows created before v139 visible to provider snapshot readers.
 pub(crate) fn migrate_hibernations_v139(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "worktree_hibernations");
     for (column, definition) in [
         ("record_kind", "TEXT NOT NULL DEFAULT 'snapshot'"),
         ("session_id", "TEXT"),
         ("daemon_id", "TEXT"),
         ("generation", "INTEGER"),
     ] {
-        if !has_column(conn, "worktree_hibernations", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE worktree_hibernations ADD COLUMN {column} {definition}"),
                 [],
@@ -1051,31 +1052,33 @@ pub(crate) fn migrate_v69(conn: &Connection) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let conn = &*tx;
     refuse_v69_rebuild_remnants(conn)?;
-    if !has_column(conn, "worktrees", "instance_id") {
+    let worktree_columns = table_columns(conn, "worktrees");
+    if !worktree_columns.iter().any(|name| name.as_str() == "instance_id") {
         conn.execute("ALTER TABLE worktrees ADD COLUMN instance_id BLOB", [])?;
     }
-    if !has_column(conn, "worktrees", "identity_state") {
+    if !worktree_columns.iter().any(|name| name.as_str() == "identity_state") {
         conn.execute(
             "ALTER TABLE worktrees ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
             [],
         )?;
     }
-    if !has_column(conn, "worktrees", "quarantine_reason") {
+    if !worktree_columns.iter().any(|name| name.as_str() == "quarantine_reason") {
         conn.execute(
             "ALTER TABLE worktrees ADD COLUMN quarantine_reason TEXT",
             [],
         )?;
     }
-    if !has_column(conn, "tab_groups", "instance_id") {
+    let group_columns = table_columns(conn, "tab_groups");
+    if !group_columns.iter().any(|name| name.as_str() == "instance_id") {
         conn.execute("ALTER TABLE tab_groups ADD COLUMN instance_id BLOB", [])?;
     }
-    if !has_column(conn, "tab_groups", "identity_state") {
+    if !group_columns.iter().any(|name| name.as_str() == "identity_state") {
         conn.execute(
             "ALTER TABLE tab_groups ADD COLUMN identity_state TEXT NOT NULL DEFAULT 'legacy'",
             [],
         )?;
     }
-    if !has_column(conn, "tab_groups", "quarantine_reason") {
+    if !group_columns.iter().any(|name| name.as_str() == "quarantine_reason") {
         conn.execute(
             "ALTER TABLE tab_groups ADD COLUMN quarantine_reason TEXT",
             [],
@@ -1557,13 +1560,14 @@ pub(crate) fn verify_v81_schema(conn: &Connection) -> Result<()> {
 
 /// v82: persist forge/project identity and checkout generation for PR queue rows.
 pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
-    if !has_column(conn, "pr_queue", "forge_host") {
+    let present = table_columns(conn, "pr_queue");
+    if !present.iter().any(|name| name.as_str() == "forge_host") {
         conn.execute("ALTER TABLE pr_queue ADD COLUMN forge_host TEXT", [])?;
     }
-    if !has_column(conn, "pr_queue", "project") {
+    if !present.iter().any(|name| name.as_str() == "project") {
         conn.execute("ALTER TABLE pr_queue ADD COLUMN project TEXT", [])?;
     }
-    if !has_column(conn, "pr_queue", "checkout_gen") {
+    if !present.iter().any(|name| name.as_str() == "checkout_gen") {
         conn.execute(
             "ALTER TABLE pr_queue ADD COLUMN checkout_gen INTEGER NOT NULL DEFAULT 0",
             [],
@@ -1698,10 +1702,10 @@ pub(crate) fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v82_schema(conn: &Connection) -> Result<()> {
-    for column in ["forge_host", "project", "checkout_gen"] {
-        if !has_column(conn, "pr_queue", column) {
-            bail!("schema v82 migration did not add pr_queue.{column}");
-        }
+    if let Some(column) =
+        first_missing_column(conn, "pr_queue", &["forge_host", "project", "checkout_gen"])
+    {
+        bail!("schema v82 migration did not add pr_queue.{column}");
     }
     let index_shape = conn
         .query_row(
@@ -1728,6 +1732,7 @@ pub(crate) fn verify_v82_schema(conn: &Connection) -> Result<()> {
 
 /// v83: persist merge queue ownership and fencing state.
 pub(crate) fn migrate_v83(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for (column, declaration) in [
         ("claim_owner", "TEXT"),
         ("claim_generation", "INTEGER NOT NULL DEFAULT 0"),
@@ -1737,7 +1742,7 @@ pub(crate) fn migrate_v83(conn: &Connection) -> Result<()> {
         ("claim_launch_nonce", "TEXT"),
         ("claim_diagnostic", "TEXT"),
     ] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE merge_queue ADD COLUMN {column} {declaration}"),
                 [],
@@ -1748,6 +1753,7 @@ pub(crate) fn migrate_v83(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v83_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in [
         "claim_owner",
         "claim_generation",
@@ -1757,7 +1763,7 @@ pub(crate) fn verify_v83_schema(conn: &Connection) -> Result<()> {
         "claim_launch_nonce",
         "claim_diagnostic",
     ] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v83 migration did not add merge_queue.{column}");
         }
     }
@@ -1845,12 +1851,13 @@ pub(crate) fn verify_v84_schema(conn: &Connection) -> Result<()> {
 
 /// v85: durable reason and timestamp for a forced dispatch completion.
 pub(crate) fn migrate_v85(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "agent_dispatches");
     for (column, kind) in [
         ("override_kind", "TEXT"),
         ("override_reason", "TEXT"),
         ("override_at_ms", "INTEGER"),
     ] {
-        if !has_column(conn, "agent_dispatches", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {kind}"),
                 [],
@@ -1862,8 +1869,13 @@ pub(crate) fn migrate_v85(conn: &Connection) -> Result<()> {
 
 /// Verify all fields of the v85 forced-completion record.
 pub(crate) fn verify_v85_schema(conn: &Connection) -> Result<()> {
-    for column in ["override_kind", "override_reason", "override_at_ms"] {
-        if !has_column(conn, "agent_dispatches", column) {
+    let present = table_columns(conn, "agent_dispatches");
+    for column in [
+        "override_kind",
+        "override_reason",
+        "override_at_ms",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v85 migration did not add agent_dispatches.{column}");
         }
     }
@@ -1872,12 +1884,13 @@ pub(crate) fn verify_v85_schema(conn: &Connection) -> Result<()> {
 
 /// v86: durable, run-fenced transport-retry budget for dispatch rows (THE-239).
 pub(crate) fn migrate_v86(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "agent_dispatches");
     for (column, kind) in [
         ("retry_attempt", "INTEGER NOT NULL DEFAULT 0"),
         ("retry_counted_gen", "INTEGER"),
         ("retry_last_class", "TEXT"),
     ] {
-        if !has_column(conn, "agent_dispatches", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {kind}"),
                 [],
@@ -1889,8 +1902,13 @@ pub(crate) fn migrate_v86(conn: &Connection) -> Result<()> {
 
 /// Verify all fields of the v86 durable transport-retry budget.
 pub(crate) fn verify_v86_schema(conn: &Connection) -> Result<()> {
-    for column in ["retry_attempt", "retry_counted_gen", "retry_last_class"] {
-        if !has_column(conn, "agent_dispatches", column) {
+    let present = table_columns(conn, "agent_dispatches");
+    for column in [
+        "retry_attempt",
+        "retry_counted_gen",
+        "retry_last_class",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v86 migration did not add agent_dispatches.{column}");
         }
     }
@@ -1899,8 +1917,9 @@ pub(crate) fn verify_v86_schema(conn: &Connection) -> Result<()> {
 
 /// v87: merge_queue.branch_ref + candidate_oid, the identity captured at enqueue (THE-230).
 pub(crate) fn migrate_v87(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in ["branch_ref", "candidate_oid"] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
                 [],
@@ -1912,10 +1931,10 @@ pub(crate) fn migrate_v87(conn: &Connection) -> Result<()> {
 
 /// Verify all fields of the v87 merge candidate identity.
 pub(crate) fn verify_v87_schema(conn: &Connection) -> Result<()> {
-    for column in ["branch_ref", "candidate_oid"] {
-        if !has_column(conn, "merge_queue", column) {
-            bail!("schema v87 migration did not add merge_queue.{column}");
-        }
+    if let Some(column) =
+        first_missing_column(conn, "merge_queue", &["branch_ref", "candidate_oid"])
+    {
+        bail!("schema v87 migration did not add merge_queue.{column}");
     }
     Ok(())
 }
@@ -1941,6 +1960,7 @@ pub(crate) fn migrate_v88(conn: &Connection) -> Result<()> {
 
 /// Verify the v88 per-row worker capability table (THE-206).
 pub(crate) fn verify_v88_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "dispatch_capabilities");
     for column in [
         "token_sha256",
         "dispatch_id",
@@ -1951,7 +1971,7 @@ pub(crate) fn verify_v88_schema(conn: &Connection) -> Result<()> {
         "expires_at_ms",
         "revoked_at_ms",
     ] {
-        if !has_column(conn, "dispatch_capabilities", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v88 migration did not add dispatch_capabilities.{column}");
         }
     }
@@ -1997,6 +2017,7 @@ pub(crate) fn migrate_v89(conn: &Connection) -> Result<()> {
 
 /// Verify the v89 append-only trusted gate evidence store (THE-207).
 pub(crate) fn verify_v89_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pipeline_gate_attestations");
     for column in [
         "id",
         "dispatch_id",
@@ -2014,7 +2035,7 @@ pub(crate) fn verify_v89_schema(conn: &Connection) -> Result<()> {
         "log_path",
         "runner",
     ] {
-        if !has_column(conn, "pipeline_gate_attestations", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v89 migration did not add pipeline_gate_attestations.{column}");
         }
     }
@@ -2056,13 +2077,14 @@ pub(crate) fn verify_v90_schema(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn migrate_v91(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pr_queue");
     for (column, definition) in [
         ("agent_claim_owner", "TEXT"),
         ("agent_claim_generation", "INTEGER NOT NULL DEFAULT 0"),
         ("agent_claim_lease_until_ms", "INTEGER"),
         ("agent_claim_owner_hint", "TEXT"),
     ] {
-        if !has_column(conn, "pr_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE pr_queue ADD COLUMN {column} {definition}"),
                 [],
@@ -2073,13 +2095,14 @@ pub(crate) fn migrate_v91(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v91_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pr_queue");
     for column in [
         "agent_claim_owner",
         "agent_claim_generation",
         "agent_claim_lease_until_ms",
         "agent_claim_owner_hint",
     ] {
-        if !has_column(conn, "pr_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v91 migration did not add pr_queue.{column}");
         }
     }
@@ -2113,8 +2136,12 @@ pub(crate) fn migrate_v92(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v92_schema(conn: &Connection) -> Result<()> {
-    for column in ["source_ref", "claimed_ms"] {
-        if !has_column(conn, "calendar_reminder_claims", column) {
+    let present = table_columns(conn, "calendar_reminder_claims");
+    for column in [
+        "source_ref",
+        "claimed_ms",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v92 migration did not add calendar_reminder_claims.{column}");
         }
     }
@@ -2166,8 +2193,9 @@ pub(crate) fn verify_v93_schema(conn: &Connection) -> Result<()> {
 
 /// v94: merge_queue.enqueue_common_dir + enqueue_admin_dir, the repository and linked-worktree identity captured at a local enqueue (THE-230).
 pub(crate) fn migrate_v94(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in ["enqueue_common_dir", "enqueue_admin_dir"] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
                 [],
@@ -2178,8 +2206,12 @@ pub(crate) fn migrate_v94(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v94_schema(conn: &Connection) -> Result<()> {
-    for column in ["enqueue_common_dir", "enqueue_admin_dir"] {
-        if !has_column(conn, "merge_queue", column) {
+    let present = table_columns(conn, "merge_queue");
+    for column in [
+        "enqueue_common_dir",
+        "enqueue_admin_dir",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v94 migration did not add merge_queue.{column}");
         }
     }
@@ -2227,13 +2259,14 @@ pub(crate) fn migrate_v95(conn: &Connection, compact_legacy: bool) -> Result<()>
 }
 
 pub(crate) fn verify_v95_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "usage_alert_claims");
     for column in [
         "claim_key",
         "account_window",
         "notification_id",
         "claimed_at",
     ] {
-        if !has_column(conn, "usage_alert_claims", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v95 migration did not add usage_alert_claims.{column}");
         }
     }
@@ -2275,6 +2308,7 @@ pub(crate) fn migrate_v96(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v96_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue_events");
     for column in [
         "id",
         "worktree",
@@ -2288,7 +2322,7 @@ pub(crate) fn verify_v96_schema(conn: &Connection) -> Result<()> {
         "actor",
         "at_ms",
     ] {
-        if !has_column(conn, "merge_queue_events", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v96 migration did not add merge_queue_events.{column}");
         }
     }
@@ -2395,6 +2429,7 @@ pub(crate) fn migrate_v100(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v100_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "calendar_diagnostics");
     for column in [
         "account",
         "quarantined_events",
@@ -2403,7 +2438,7 @@ pub(crate) fn verify_v100_schema(conn: &Connection) -> Result<()> {
         "overflow",
         "recorded_at",
     ] {
-        if !has_column(conn, "calendar_diagnostics", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v100 migration did not add calendar_diagnostics.{column}");
         }
     }
@@ -2412,8 +2447,9 @@ pub(crate) fn verify_v100_schema(conn: &Connection) -> Result<()> {
 
 /// v101: shares.owner_pid + shares.owner_start_ticks, the `thegn share start` process that owns a share row (THE-341).
 pub(crate) fn migrate_v101(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "shares");
     for column in ["owner_pid", "owner_start_ticks"] {
-        if !has_column(conn, "shares", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE shares ADD COLUMN {column} INTEGER"),
                 [],
@@ -2424,8 +2460,12 @@ pub(crate) fn migrate_v101(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v101_schema(conn: &Connection) -> Result<()> {
-    for column in ["owner_pid", "owner_start_ticks"] {
-        if !has_column(conn, "shares", column) {
+    let present = table_columns(conn, "shares");
+    for column in [
+        "owner_pid",
+        "owner_start_ticks",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v101 migration did not add shares.{column}");
         }
     }
@@ -2434,8 +2474,9 @@ pub(crate) fn verify_v101_schema(conn: &Connection) -> Result<()> {
 
 /// v102: bind worktree issue links to the account that produced them (THE-324).
 pub(crate) fn migrate_v102(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "issue_links");
     for column in ["provider", "account"] {
-        if !has_column(conn, "issue_links", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE issue_links ADD COLUMN {column} TEXT"),
                 [],
@@ -2446,18 +2487,19 @@ pub(crate) fn migrate_v102(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v102_schema(conn: &Connection) -> Result<()> {
-    for column in ["provider", "account"] {
-        if !has_column(conn, "issue_links", column) {
-            bail!("schema v102 migration did not add issue_links.{column}");
-        }
+    if let Some(column) =
+        first_missing_column(conn, "issue_links", &["provider", "account"])
+    {
+        bail!("schema v102 migration did not add issue_links.{column}");
     }
     Ok(())
 }
 
 /// v103: record the provider attempt and redaction-change metadata for CI logs.
 pub(crate) fn migrate_v103(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "ci_log_cache");
     for column in ["attempt", "redaction_changed"] {
-        if !has_column(conn, "ci_log_cache", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE ci_log_cache ADD COLUMN {column} INTEGER"),
                 [],
@@ -2468,8 +2510,12 @@ pub(crate) fn migrate_v103(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v103_schema(conn: &Connection) -> Result<()> {
-    for column in ["attempt", "redaction_changed"] {
-        if !has_column(conn, "ci_log_cache", column) {
+    let present = table_columns(conn, "ci_log_cache");
+    for column in [
+        "attempt",
+        "redaction_changed",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v103 migration did not add ci_log_cache.{column}");
         }
     }
@@ -2579,6 +2625,7 @@ pub(crate) fn migrate_v106(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v106_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "workspace_clone_provenance");
     for column in [
         "dest",
         "canonical_origin",
@@ -2589,7 +2636,7 @@ pub(crate) fn verify_v106_schema(conn: &Connection) -> Result<()> {
         "started_at",
         "validated_at",
     ] {
-        if !has_column(conn, "workspace_clone_provenance", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v106 migration did not add workspace_clone_provenance.{column}");
         }
     }
@@ -2606,8 +2653,9 @@ pub(crate) fn verify_v106_schema(conn: &Connection) -> Result<()> {
 
 /// v107: merge_queue.landed_source_oid + landed_target_base_oid (THE-401).
 pub(crate) fn migrate_v107(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in ["landed_source_oid", "landed_target_base_oid"] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
                 [],
@@ -2618,8 +2666,12 @@ pub(crate) fn migrate_v107(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v107_schema(conn: &Connection) -> Result<()> {
-    for column in ["landed_source_oid", "landed_target_base_oid"] {
-        if !has_column(conn, "merge_queue", column) {
+    let present = table_columns(conn, "merge_queue");
+    for column in [
+        "landed_source_oid",
+        "landed_target_base_oid",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v107 migration did not add merge_queue.{column}");
         }
     }
@@ -2628,12 +2680,13 @@ pub(crate) fn verify_v107_schema(conn: &Connection) -> Result<()> {
 
 /// v108: pr_queue.agent_outcome + agent_outcome_gen + agent_outcome_at (THE-549).
 pub(crate) fn migrate_v108(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pr_queue");
     for (column, definition) in [
         ("agent_outcome", "TEXT"),
         ("agent_outcome_gen", "INTEGER"),
         ("agent_outcome_at", "INTEGER"),
     ] {
-        if !has_column(conn, "pr_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE pr_queue ADD COLUMN {column} {definition}"),
                 [],
@@ -2644,8 +2697,13 @@ pub(crate) fn migrate_v108(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v108_schema(conn: &Connection) -> Result<()> {
-    for column in ["agent_outcome", "agent_outcome_gen", "agent_outcome_at"] {
-        if !has_column(conn, "pr_queue", column) {
+    let present = table_columns(conn, "pr_queue");
+    for column in [
+        "agent_outcome",
+        "agent_outcome_gen",
+        "agent_outcome_at",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v108 migration did not add pr_queue.{column}");
         }
     }
@@ -2931,8 +2989,9 @@ pub(crate) fn verify_v116_schema(conn: &Connection) -> Result<()> {
 /// describes (THE-1991). Purely additive: a pre-v117 row reads back as no
 /// refusal, which is exactly the pre-change behaviour, so no vacuum entry.
 pub(crate) fn migrate_v117(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pr_queue");
     for column in ["admission_refusal", "admission_refusal_head"] {
-        if !has_column(conn, "pr_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             let sql = format!("ALTER TABLE pr_queue ADD COLUMN {column} TEXT");
             conn.execute(&sql, [])?;
         }
@@ -2941,8 +3000,12 @@ pub(crate) fn migrate_v117(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v117_schema(conn: &Connection) -> Result<()> {
-    for column in ["admission_refusal", "admission_refusal_head"] {
-        if !has_column(conn, "pr_queue", column) {
+    let present = table_columns(conn, "pr_queue");
+    for column in [
+        "admission_refusal",
+        "admission_refusal_head",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v117 migration did not add pr_queue.{column}");
         }
     }
@@ -3046,11 +3109,12 @@ pub(crate) fn migrate_v120(conn: &Connection) -> Result<usize> {
 /// claim, so later pipeline terminal work cannot borrow a replacement holder's
 /// proof from the live lease row.
 pub(crate) fn migrate_v121(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "agent_dispatches");
     for (column, definition) in [
         ("lead_lease_owner", "TEXT"),
         ("lead_lease_generation", "INTEGER"),
     ] {
-        if !has_column(conn, "agent_dispatches", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
                 [],
@@ -3061,8 +3125,12 @@ pub(crate) fn migrate_v121(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
-    for column in ["lead_lease_owner", "lead_lease_generation"] {
-        if !has_column(conn, "agent_dispatches", column) {
+    let present = table_columns(conn, "agent_dispatches");
+    for column in [
+        "lead_lease_owner",
+        "lead_lease_generation",
+    ] {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v121 migration did not add agent_dispatches.{column}");
         }
     }
@@ -3071,13 +3139,14 @@ pub(crate) fn verify_v121_schema(conn: &Connection) -> Result<()> {
 
 /// v141: persist the immutable client intent for a stage launch on its roster row.
 pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "agent_dispatches");
     for (column, definition) in [
         ("stage_launch_id", "TEXT"),
         ("stage_launch_run_gen", "INTEGER"),
         ("stage_launch_config_digest", "TEXT"),
         ("stage_launch_issuer", "TEXT"),
     ] {
-        if !has_column(conn, "agent_dispatches", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE agent_dispatches ADD COLUMN {column} {definition}"),
                 [],
@@ -3092,13 +3161,14 @@ pub(crate) fn migrate_v141(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v141_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "agent_dispatches");
     for column in [
         "stage_launch_id",
         "stage_launch_run_gen",
         "stage_launch_config_digest",
         "stage_launch_issuer",
     ] {
-        if !has_column(conn, "agent_dispatches", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v141 migration did not add agent_dispatches.{column}");
         }
     }
@@ -3624,13 +3694,14 @@ pub(crate) fn verify_v129_schema(conn: &Connection) -> Result<()> {
 /// Existing rows remain readable for reconciliation, but NULL identity fields
 /// ensure they cannot be treated as generation-authoritative ownership.
 pub(crate) fn migrate_v130(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "pool_spares");
     for (column, definition) in [
         ("provider_scope", "TEXT"),
         ("attempt_id", "TEXT"),
         ("resource_generation", "INTEGER"),
         ("row_version", "INTEGER NOT NULL DEFAULT 0"),
     ] {
-        if !has_column(conn, "pool_spares", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE pool_spares ADD COLUMN {column} {definition}"),
                 [],
@@ -3834,12 +3905,13 @@ pub(crate) fn verify_v132_schema(conn: &Connection) -> Result<()> {
 
 /// v135: physical root/common/admin directory identities for local merge enqueue snapshots.
 pub(crate) fn migrate_v135(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in [
         "enqueue_root_identity",
         "enqueue_common_identity",
         "enqueue_admin_identity",
     ] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             conn.execute(
                 &format!("ALTER TABLE merge_queue ADD COLUMN {column} TEXT"),
                 [],
@@ -3850,12 +3922,13 @@ pub(crate) fn migrate_v135(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn verify_v135_schema(conn: &Connection) -> Result<()> {
+    let present = table_columns(conn, "merge_queue");
     for column in [
         "enqueue_root_identity",
         "enqueue_common_identity",
         "enqueue_admin_identity",
     ] {
-        if !has_column(conn, "merge_queue", column) {
+        if !present.iter().any(|name| name.as_str() == column) {
             bail!("schema v135 migration did not add merge_queue.{column}");
         }
     }
@@ -4108,17 +4181,19 @@ pub(crate) fn verify_v118_schema(conn: &Connection) -> Result<()> {
 /// missing column/table must never look like a completed migration.
 pub(crate) fn verify_v69_schema(conn: &Connection) -> Result<()> {
     refuse_v69_rebuild_remnants(conn)?;
-    for (table, column) in [
-        ("worktrees", "instance_id"),
-        ("worktrees", "identity_state"),
-        ("worktrees", "quarantine_reason"),
-        ("tab_groups", "instance_id"),
-        ("tab_groups", "identity_state"),
-        ("tab_groups", "quarantine_reason"),
-    ] {
-        if !has_column(conn, table, column) {
-            bail!("schema v69 migration did not add {table}.{column}");
-        }
+    if let Some(column) = first_missing_column(
+        conn,
+        "worktrees",
+        &["instance_id", "identity_state", "quarantine_reason"],
+    ) {
+        bail!("schema v69 migration did not add worktrees.{column}");
+    }
+    if let Some(column) = first_missing_column(
+        conn,
+        "tab_groups",
+        &["instance_id", "identity_state", "quarantine_reason"],
+    ) {
+        bail!("schema v69 migration did not add tab_groups.{column}");
     }
     let kind: Option<String> = conn
         .query_row(
@@ -4286,18 +4361,40 @@ pub(crate) fn verify_v69_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Declared column names of `table` in declaration order, or an empty list when
+/// the table is absent — the base DDL will have created it in its current shape.
+fn table_columns(conn: &Connection, table: &str) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// First column in `columns` that `table` does not declare, or `None` when it
+/// has them all. Probes `PRAGMA table_info` once instead of once per column.
+fn first_missing_column(
+    conn: &Connection,
+    table: &str,
+    columns: &[&'static str],
+) -> Option<&'static str> {
+    let present = table_columns(conn, table);
+    columns
+        .iter()
+        .copied()
+        .find(|column| !present.iter().any(|name| name.as_str() == *column))
+}
+
 /// Does `table` have a column named `col`? The probe for migrations that can't
 /// be expressed as an idempotent `ALTER` (a primary-key change forces a
 /// rebuild-and-copy, which must run exactly once). Returns false when the table
 /// doesn't exist — the base DDL will have created it in its current shape.
 fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
-    let Ok(mut stmt) = conn.prepare(&format!("PRAGMA table_info({table})")) else {
-        return false;
-    };
-    let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) else {
-        return false;
-    };
-    rows.flatten().any(|name| name == col)
+    table_columns(conn, table)
+        .iter()
+        .any(|name| name.as_str() == col)
 }
 
 /// The legacy additive ladder is intentionally best-effort for cache-only
@@ -4428,12 +4525,14 @@ pub(crate) fn verify_v63_schema(conn: &Connection) -> Result<()> {
     // This build's additive pair rides the same verifier: the exit columns and
     // the ownership lease. Losing either silently returns the supervisor to the
     // exited-vs-running conflation that caused the 2026-08-29 runaway.
-    for col in ["exit_code", "exited_at_ms"] {
-        if !has_column(conn, "agent_dispatches", col) {
-            anyhow::bail!(
-                "schema v63 incomplete: agent_dispatches.{col} is missing after the additive pass"
-            );
-        }
+    if let Some(col) = first_missing_column(
+        conn,
+        "agent_dispatches",
+        &["exit_code", "exited_at_ms"],
+    ) {
+        anyhow::bail!(
+            "schema v63 incomplete: agent_dispatches.{col} is missing after the additive pass"
+        );
     }
     conn.prepare("SELECT name, owner, expires_at_ms FROM pipeline_leases LIMIT 0")
         .map_err(|e| anyhow::anyhow!("schema v63 incomplete: pipeline_leases unusable ({e})"))?;
@@ -5589,6 +5688,73 @@ mod tests {
         assert!(super::verify_v96_schema(&conn).is_err());
         super::migrate_v96(&conn).unwrap();
         super::verify_v96_schema(&conn).unwrap();
+    }
+
+    fn count_table_info_probes(
+        conn: &mut Connection,
+    ) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::Ordering;
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&probes);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Pragma {
+                pragma_name: "table_info",
+                ..
+            } = ctx.action
+            {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        probes
+    }
+
+    #[test]
+    fn column_verification_probes_each_table_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE merge_queue_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 worktree TEXT NOT NULL,
+                 operation TEXT NOT NULL,
+                 outcome TEXT NOT NULL,
+                 old_status TEXT NOT NULL,
+                 new_status TEXT,
+                 row_updated_at INTEGER NOT NULL,
+                 candidate_oid TEXT,
+                 result_oid TEXT,
+                 actor TEXT NOT NULL,
+                 at_ms INTEGER NOT NULL
+             );
+             CREATE INDEX idx_merge_queue_events_worktree
+                 ON merge_queue_events(worktree, id);",
+        )
+        .unwrap();
+        let probes = count_table_info_probes(&mut conn);
+
+        super::verify_v96_schema(&conn).unwrap();
+        assert!(
+            probes.load(std::sync::atomic::Ordering::Relaxed) <= 2,
+            "verify_v96_schema must probe merge_queue_events once, not once per column"
+        );
+    }
+
+    #[test]
+    fn column_migrations_probe_each_table_once() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE merge_queue (worktree TEXT PRIMARY KEY);")
+            .unwrap();
+        let probes = count_table_info_probes(&mut conn);
+
+        super::migrate_v83(&conn).unwrap();
+        assert!(
+            probes.load(std::sync::atomic::Ordering::Relaxed) <= 2,
+            "migrate_v83 must probe merge_queue once, not once per added column"
+        );
+        assert!(has_column(&conn, "merge_queue", "claim_owner"));
+        assert!(has_column(&conn, "merge_queue", "claim_diagnostic"));
     }
 
     #[test]
